@@ -17,6 +17,8 @@ struct MobileUiSnapshot: Decodable, Equatable {
     var files = FilesUiSnapshot()
     var remote = RemoteUiSnapshot()
     var table = CoffeeTableUiSnapshot()
+    var relay = RelayUiSnapshot()
+    var workspaceSwitcher: [WorkspaceSwitcherItemUi] = []
 
     enum CodingKeys: String, CodingKey {
         case engineId = "engine_id"
@@ -25,7 +27,162 @@ struct MobileUiSnapshot: Decodable, Equatable {
         case notificationText = "notification_text"
         case personal
         case nearbyPeers = "nearby_peers"
-        case clipboard, files, remote, table
+        case clipboard, files, remote, table, relay
+        case workspaceSwitcher = "workspace_switcher"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        engineId = try c.decodeIfPresent(UInt64.self, forKey: .engineId) ?? 0
+        snapshotVersion = try c.decodeIfPresent(UInt64.self, forKey: .snapshotVersion) ?? 0
+        fingerprint = try c.decodeIfPresent(String.self, forKey: .fingerprint) ?? ""
+        notificationText = try c.decodeIfPresent(String.self, forKey: .notificationText) ?? "共 1 台，1 台在线"
+        personal = try c.decodeIfPresent(PersonalUiSnapshot.self, forKey: .personal) ?? PersonalUiSnapshot()
+        nearbyPeers = try c.decodeIfPresent([NearbyPeerUi].self, forKey: .nearbyPeers) ?? []
+        clipboard = try c.decodeIfPresent(ClipboardUiSnapshot.self, forKey: .clipboard) ?? ClipboardUiSnapshot()
+        files = try c.decodeIfPresent(FilesUiSnapshot.self, forKey: .files) ?? FilesUiSnapshot()
+        remote = try c.decodeIfPresent(RemoteUiSnapshot.self, forKey: .remote) ?? RemoteUiSnapshot()
+        table = try c.decodeIfPresent(CoffeeTableUiSnapshot.self, forKey: .table) ?? CoffeeTableUiSnapshot()
+        relay = try c.decodeIfPresent(RelayUiSnapshot.self, forKey: .relay) ?? RelayUiSnapshot()
+        workspaceSwitcher = try c.decodeIfPresent([WorkspaceSwitcherItemUi].self, forKey: .workspaceSwitcher) ?? []
+    }
+}
+
+struct RelayProbeUi: Decodable, Equatable {
+    var tlsOk: Bool = false
+    var authOk: Bool = false
+    var udpOk: Bool = false
+    var tlsRttMs: Double?
+    var udpRttMs: Double?
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case tlsOk = "tls_ok"
+        case authOk = "auth_ok"
+        case udpOk = "udp_ok"
+        case tlsRttMs = "tls_rtt_ms"
+        case udpRttMs = "udp_rtt_ms"
+        case error
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tlsOk = try c.decodeIfPresent(Bool.self, forKey: .tlsOk) ?? false
+        authOk = try c.decodeIfPresent(Bool.self, forKey: .authOk) ?? false
+        udpOk = try c.decodeIfPresent(Bool.self, forKey: .udpOk) ?? false
+        tlsRttMs = try c.decodeIfPresent(Double.self, forKey: .tlsRttMs)
+        udpRttMs = try c.decodeIfPresent(Double.self, forKey: .udpRttMs)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+struct RelayUiSnapshot: Decodable, Equatable {
+    var enabled: Bool = false
+    var mode: String = "custom"
+    var controlAddr: String = ""
+    var tlsSha256Pin: String = ""
+    var nodeName: String = ""
+    var hasToken: Bool = false
+    var onDemandOnly: Bool = true
+    var syncClipboardOverWan: Bool = false
+    var autoUpgradeLan: Bool = true
+    var enableP2p: Bool = true
+    var state: String = "disabled"
+    var statusLabel: String = "未启用"
+    var tlsRttMs: Double?
+    var udpRttMs: Double?
+    var error: String?
+    var onlinePeerCount: Int = 0
+    var probing: Bool = false
+    var lastProbe: RelayProbeUi?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, mode, state, error, probing
+        case controlAddr = "control_addr"
+        case tlsSha256Pin = "tls_sha256_pin"
+        case nodeName = "node_name"
+        case hasToken = "has_token"
+        case onDemandOnly = "on_demand_only"
+        case syncClipboardOverWan = "sync_clipboard_over_wan"
+        case autoUpgradeLan = "auto_upgrade_lan"
+        case enableP2p = "enable_p2p"
+        case statusLabel = "status_label"
+        case tlsRttMs = "tls_rtt_ms"
+        case udpRttMs = "udp_rtt_ms"
+        case onlinePeerCount = "online_peer_count"
+        case lastProbe = "last_probe"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "custom"
+        controlAddr = try c.decodeIfPresent(String.self, forKey: .controlAddr) ?? ""
+        tlsSha256Pin = try c.decodeIfPresent(String.self, forKey: .tlsSha256Pin) ?? ""
+        nodeName = try c.decodeIfPresent(String.self, forKey: .nodeName) ?? ""
+        hasToken = try c.decodeIfPresent(Bool.self, forKey: .hasToken) ?? false
+        onDemandOnly = try c.decodeIfPresent(Bool.self, forKey: .onDemandOnly) ?? true
+        syncClipboardOverWan = try c.decodeIfPresent(Bool.self, forKey: .syncClipboardOverWan) ?? false
+        autoUpgradeLan = try c.decodeIfPresent(Bool.self, forKey: .autoUpgradeLan) ?? true
+        enableP2p = try c.decodeIfPresent(Bool.self, forKey: .enableP2p) ?? true
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "disabled"
+        statusLabel = try c.decodeIfPresent(String.self, forKey: .statusLabel) ?? "未启用"
+        tlsRttMs = try c.decodeIfPresent(Double.self, forKey: .tlsRttMs)
+        udpRttMs = try c.decodeIfPresent(Double.self, forKey: .udpRttMs)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        onlinePeerCount = try c.decodeIfPresent(Int.self, forKey: .onlinePeerCount) ?? 0
+        probing = try c.decodeIfPresent(Bool.self, forKey: .probing) ?? false
+        lastProbe = try c.decodeIfPresent(RelayProbeUi.self, forKey: .lastProbe)
+    }
+}
+
+struct WorkspaceSwitcherItemUi: Decodable, Identifiable, Equatable {
+    let fingerprint: String
+    let route: String?
+    let targetKey: String
+    let displayName: String
+    let platformKind: String
+    let statusText: String
+    let connectionPathLabel: String
+    let online: Bool
+    let wanReachable: Bool
+    let screenOff: Bool
+    let input: Bool
+    let active: Bool
+
+    var id: String { fingerprint }
+
+    enum CodingKeys: String, CodingKey {
+        case fingerprint, route, online, input, active
+        case targetKey = "target_key"
+        case displayName = "display_name"
+        case platformKind = "platform_kind"
+        case statusText = "status_text"
+        case connectionPathLabel = "connection_path_label"
+        case wanReachable = "wan_reachable"
+        case screenOff = "screen_off"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fingerprint = try c.decode(String.self, forKey: .fingerprint)
+        route = try c.decodeIfPresent(String.self, forKey: .route)
+        targetKey = try c.decode(String.self, forKey: .targetKey)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        platformKind = try c.decode(String.self, forKey: .platformKind)
+        statusText = try c.decode(String.self, forKey: .statusText)
+        connectionPathLabel = try c.decodeIfPresent(String.self, forKey: .connectionPathLabel) ?? ""
+        online = try c.decode(Bool.self, forKey: .online)
+        wanReachable = try c.decodeIfPresent(Bool.self, forKey: .wanReachable) ?? false
+        screenOff = try c.decodeIfPresent(Bool.self, forKey: .screenOff) ?? false
+        input = try c.decode(Bool.self, forKey: .input)
+        active = try c.decode(Bool.self, forKey: .active)
     }
 }
 
@@ -96,17 +253,66 @@ struct PersonalMemberUi: Decodable, Identifiable, Equatable {
     let online: Bool
     let route: String?
     let peerId: String?
+    let connectionPath: String
+    let connectionPathLabel: String
+    let rttMs: Double?
+    let wanReachable: Bool
+    let wanConnecting: Bool
+    let wanError: String?
+    let reachable: Bool
+    let screenOff: Bool
+    let monitorCount: Int
+    let streaming: Bool
+    let viewActionLabel: String
 
     var id: String { fingerprint }
 
     enum CodingKeys: String, CodingKey {
-        case fingerprint, name, platform, code, paused, input, online, route
+        case fingerprint, name, platform, code, paused, input, online, route, reachable, streaming
         case displayName = "display_name"
         case platformLabel = "platform_label"
         case platformKind = "platform_kind"
         case pickerLabel = "picker_label"
         case statusText = "status_text"
         case peerId = "peer_id"
+        case connectionPath = "connection_path"
+        case connectionPathLabel = "connection_path_label"
+        case rttMs = "rtt_ms"
+        case wanReachable = "wan_reachable"
+        case wanConnecting = "wan_connecting"
+        case wanError = "wan_error"
+        case screenOff = "screen_off"
+        case monitorCount = "monitor_count"
+        case viewActionLabel = "view_action_label"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fingerprint = try c.decode(String.self, forKey: .fingerprint)
+        name = try c.decode(String.self, forKey: .name)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        platform = try c.decode(String.self, forKey: .platform)
+        platformLabel = try c.decode(String.self, forKey: .platformLabel)
+        platformKind = try c.decode(String.self, forKey: .platformKind)
+        code = try c.decode(String.self, forKey: .code)
+        pickerLabel = try c.decode(String.self, forKey: .pickerLabel)
+        statusText = try c.decode(String.self, forKey: .statusText)
+        paused = try c.decode(Bool.self, forKey: .paused)
+        input = try c.decode(Bool.self, forKey: .input)
+        online = try c.decode(Bool.self, forKey: .online)
+        route = try c.decodeIfPresent(String.self, forKey: .route)
+        peerId = try c.decodeIfPresent(String.self, forKey: .peerId)
+        connectionPath = try c.decodeIfPresent(String.self, forKey: .connectionPath) ?? ""
+        connectionPathLabel = try c.decodeIfPresent(String.self, forKey: .connectionPathLabel) ?? ""
+        rttMs = try c.decodeIfPresent(Double.self, forKey: .rttMs)
+        wanReachable = try c.decodeIfPresent(Bool.self, forKey: .wanReachable) ?? false
+        wanConnecting = try c.decodeIfPresent(Bool.self, forKey: .wanConnecting) ?? false
+        wanError = try c.decodeIfPresent(String.self, forKey: .wanError)
+        reachable = try c.decodeIfPresent(Bool.self, forKey: .reachable) ?? (online || wanReachable)
+        screenOff = try c.decodeIfPresent(Bool.self, forKey: .screenOff) ?? false
+        monitorCount = max(1, try c.decodeIfPresent(Int.self, forKey: .monitorCount) ?? 1)
+        streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
+        viewActionLabel = try c.decodeIfPresent(String.self, forKey: .viewActionLabel) ?? "进入画面"
     }
 }
 
@@ -219,6 +425,64 @@ struct ReceivedFileUi: Decodable, Identifiable, Equatable {
     }
 }
 
+struct RemoteStreamUiSnapshot: Decodable, Equatable {
+    var active: Bool = false
+    var sessionId: UInt64 = 0
+    var connecting: Bool = false
+    var waking: Bool = false
+    var transitionLabel: String = ""
+    var width: UInt32 = 0
+    var height: UInt32 = 0
+    var fps: Float = 0
+    var rttMs: Float = 0
+    var bitrateKbps: UInt32 = 0
+    var transport: String = ""
+    var mode: String = "hybrid"
+    var codec: String = ""
+    var displayIndex: UInt32 = 0
+    var audioActive: Bool = false
+    var audioMuted: Bool = true
+    var adaptiveResolution: Bool = false
+    var pointerMode: String = "direct"
+
+    enum CodingKeys: String, CodingKey {
+        case active, connecting, waking, width, height, fps, transport, mode, codec
+        case sessionId = "session_id"
+        case transitionLabel = "transition_label"
+        case rttMs = "rtt_ms"
+        case bitrateKbps = "bitrate_kbps"
+        case displayIndex = "display_index"
+        case audioActive = "audio_active"
+        case audioMuted = "audio_muted"
+        case adaptiveResolution = "adaptive_resolution"
+        case pointerMode = "pointer_mode"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        sessionId = try c.decodeIfPresent(UInt64.self, forKey: .sessionId) ?? 0
+        connecting = try c.decodeIfPresent(Bool.self, forKey: .connecting) ?? false
+        waking = try c.decodeIfPresent(Bool.self, forKey: .waking) ?? false
+        transitionLabel = try c.decodeIfPresent(String.self, forKey: .transitionLabel) ?? ""
+        width = try c.decodeIfPresent(UInt32.self, forKey: .width) ?? 0
+        height = try c.decodeIfPresent(UInt32.self, forKey: .height) ?? 0
+        fps = try c.decodeIfPresent(Float.self, forKey: .fps) ?? 0
+        rttMs = try c.decodeIfPresent(Float.self, forKey: .rttMs) ?? 0
+        bitrateKbps = try c.decodeIfPresent(UInt32.self, forKey: .bitrateKbps) ?? 0
+        transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? ""
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "hybrid"
+        codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? ""
+        displayIndex = try c.decodeIfPresent(UInt32.self, forKey: .displayIndex) ?? 0
+        audioActive = try c.decodeIfPresent(Bool.self, forKey: .audioActive) ?? false
+        audioMuted = try c.decodeIfPresent(Bool.self, forKey: .audioMuted) ?? true
+        adaptiveResolution = try c.decodeIfPresent(Bool.self, forKey: .adaptiveResolution) ?? false
+        pointerMode = try c.decodeIfPresent(String.self, forKey: .pointerMode) ?? "direct"
+    }
+}
+
 struct RemoteUiSnapshot: Decodable, Equatable {
     var viewTarget: String?
     var viewTargetLabel: String = "暂无在线设备"
@@ -233,9 +497,14 @@ struct RemoteUiSnapshot: Decodable, Equatable {
     var logicalHeight: Float = 0
     var frameSeq: UInt64 = 0
     var requestSeq: UInt64 = 0
+    var controlStatusLabel: String = ""
+    var viewTargetFingerprint: String?
+    var targetScreenOff: Bool = false
+    var monitorCount: Int = 1
+    var stream = RemoteStreamUiSnapshot()
 
     enum CodingKeys: String, CodingKey {
-        case interactive, error
+        case interactive, error, stream
         case viewTarget = "view_target"
         case viewTargetLabel = "view_target_label"
         case canPreview = "can_preview"
@@ -247,6 +516,34 @@ struct RemoteUiSnapshot: Decodable, Equatable {
         case logicalHeight = "logical_height"
         case frameSeq = "frame_seq"
         case requestSeq = "request_seq"
+        case controlStatusLabel = "control_status_label"
+        case viewTargetFingerprint = "view_target_fingerprint"
+        case targetScreenOff = "target_screen_off"
+        case monitorCount = "monitor_count"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        viewTarget = try c.decodeIfPresent(String.self, forKey: .viewTarget)
+        viewTargetLabel = try c.decodeIfPresent(String.self, forKey: .viewTargetLabel) ?? "暂无在线设备"
+        canPreview = try c.decodeIfPresent(Bool.self, forKey: .canPreview) ?? false
+        viewOnly = try c.decodeIfPresent(Bool.self, forKey: .viewOnly) ?? false
+        interactive = try c.decodeIfPresent(Bool.self, forKey: .interactive) ?? false
+        accessHint = try c.decodeIfPresent(String.self, forKey: .accessHint) ?? "对方允许远端操控后，可轻点画面进行操作。"
+        isLoading = try c.decodeIfPresent(Bool.self, forKey: .isLoading) ?? false
+        hasFrame = try c.decodeIfPresent(Bool.self, forKey: .hasFrame) ?? false
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        logicalWidth = try c.decodeIfPresent(Float.self, forKey: .logicalWidth) ?? 0
+        logicalHeight = try c.decodeIfPresent(Float.self, forKey: .logicalHeight) ?? 0
+        frameSeq = try c.decodeIfPresent(UInt64.self, forKey: .frameSeq) ?? 0
+        requestSeq = try c.decodeIfPresent(UInt64.self, forKey: .requestSeq) ?? 0
+        controlStatusLabel = try c.decodeIfPresent(String.self, forKey: .controlStatusLabel) ?? ""
+        viewTargetFingerprint = try c.decodeIfPresent(String.self, forKey: .viewTargetFingerprint)
+        targetScreenOff = try c.decodeIfPresent(Bool.self, forKey: .targetScreenOff) ?? false
+        monitorCount = max(1, try c.decodeIfPresent(Int.self, forKey: .monitorCount) ?? 1)
+        stream = try c.decodeIfPresent(RemoteStreamUiSnapshot.self, forKey: .stream) ?? RemoteStreamUiSnapshot()
     }
 }
 
@@ -399,6 +696,49 @@ struct LogEntry: Identifiable, Equatable {
     let message: String
 }
 
+struct UiNotice: Identifiable, Equatable {
+    let id = UUID()
+    let level: String
+    let message: String
+}
+
+/// Coalesced off-main-thread USP RGBA8 frame puller backed by a reusable `Data` buffer.
+private final class UspFramePuller: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.unbezel.ios.usp-frame", qos: .userInteractive)
+    private let lock = NSLock()
+    private var pullScheduled = false
+    private var reusableBuffer = Data()
+    private var lastSeq: Int64 = 0
+
+    func schedulePull(onFrame: @escaping @Sendable (DecodedUspFrame) -> Void) {
+        lock.lock()
+        if pullScheduled {
+            lock.unlock()
+            return
+        }
+        pullScheduled = true
+        lock.unlock()
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.pullScheduled = false
+            let previousSeq = self.lastSeq
+            self.lock.unlock()
+
+            if let decoded = UnbezelCoreBridge.shared.copyLatestFrame(
+                into: &self.reusableBuffer,
+                lastSeq: previousSeq
+            ) {
+                self.lock.lock()
+                self.lastSeq = decoded.seq
+                self.lock.unlock()
+                onFrame(decoded)
+            }
+        }
+    }
+}
+
 struct AppReleaseInfo: Equatable {
     let version: String
     let pubDate: String
@@ -483,6 +823,9 @@ final class UnbezelStore: ObservableObject {
     @Published var remoteScreenshot: UIImage?
     @Published private(set) var remoteScreenshotRoute: String?
     @Published private(set) var remoteScreenshotFrameSeq: UInt64 = 0
+    @Published private(set) var remoteScreenshotIsUspLive: Bool = false
+    @Published private(set) var remoteScreenshotSessionId: UInt64 = 0
+    @Published var activeNotice: UiNotice?
     @Published var tablePreviews: [String: UIImage] = [:]
     private var tablePreviewOrder: [String] = []
     @Published var remoteTypeInput: String = ""
@@ -517,6 +860,9 @@ final class UnbezelStore: ObservableObject {
     private var personalProtocol = 0
     private var pendingPasteboardWrite: PendingPasteboardWrite?
     private let bridge = UnbezelCoreBridge.shared
+    private let uspFramePuller = UspFramePuller()
+    private var pendingUspFrame: DecodedUspFrame?
+    private var noticeDismissTask: Task<Void, Never>?
     private let discovery = BonjourDiscovery()
     private let defaults = UserDefaults.standard
     private var foreground = true
@@ -545,11 +891,21 @@ final class UnbezelStore: ObservableObject {
     var canShare: Bool { snapshot.personal.canShare }
 
     var canInteractWithRemote: Bool {
-        snapshot.remote.interactive
-            && snapshot.remote.frameSeq > 0
-            && remoteScreenshot != nil
-            && remoteScreenshotRoute == snapshot.remote.viewTarget
-            && remoteScreenshotFrameSeq == snapshot.remote.frameSeq
+        guard snapshot.remote.interactive,
+              let target = snapshot.remote.viewTarget,
+              remoteScreenshot != nil,
+              remoteScreenshotRoute == target,
+              snapshot.remote.frameSeq > 0 else {
+            return false
+        }
+        if remoteScreenshotIsUspLive {
+            return true
+        }
+        return remoteScreenshotFrameSeq == snapshot.remote.frameSeq
+    }
+
+    var activeRemoteFrameSeq: UInt64 {
+        remoteScreenshotIsUspLive ? snapshot.remote.frameSeq : remoteScreenshotFrameSeq
     }
 
     init() {
@@ -637,6 +993,14 @@ final class UnbezelStore: ObservableObject {
                 self?.handleCoreEvent(jsonStr)
             }
         }
+        bridge.setFrameHandler { [weak self] _ in
+            guard let self else { return }
+            self.uspFramePuller.schedulePull { [weak self] decoded in
+                DispatchQueue.main.async {
+                    self?.applyDecodedUspFrame(decoded)
+                }
+            }
+        }
         discovery.onPeersChanged = { [weak self] peers in
             Task { @MainActor in
                 self?.discoveryChanged(peers)
@@ -647,6 +1011,41 @@ final class UnbezelStore: ObservableObject {
                 self?.appendLog(level: level, message: msg)
             }
         }
+    }
+
+    private func applyDecodedUspFrame(_ frame: DecodedUspFrame) {
+        let remote = snapshot.remote
+        if remote.stream.sessionId > 0 && frame.sessionId != remote.stream.sessionId {
+            return
+        }
+        if let target = remote.viewTarget {
+            remoteScreenshot = frame.image
+            remoteScreenshotRoute = target
+            remoteScreenshotIsUspLive = true
+            remoteScreenshotSessionId = frame.sessionId
+            remoteScreenshotFrameSeq = remote.frameSeq
+            pendingUspFrame = nil
+        } else if remote.stream.active || remote.stream.connecting || remote.stream.waking {
+            pendingUspFrame = frame
+        }
+    }
+
+    func showNotice(level: String, message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        activeNotice = UiNotice(level: level, message: trimmed)
+        noticeDismissTask?.cancel()
+        noticeDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.activeNotice = nil
+        }
+    }
+
+    func dismissNotice() {
+        noticeDismissTask?.cancel()
+        noticeDismissTask = nil
+        activeNotice = nil
     }
 
     private func bootEngine() {
@@ -731,9 +1130,29 @@ final class UnbezelStore: ObservableObject {
 
         if next.remote.viewTarget != snapshot.remote.viewTarget {
             remoteTypeInput = ""
+            pendingUspFrame = nil
         }
-        if (!next.remote.hasFrame && !next.remote.isLoading) || remoteScreenshotRoute != next.remote.viewTarget {
+        let streamBusy = next.remote.stream.active || next.remote.stream.connecting || next.remote.stream.waking
+        if remoteScreenshot != nil && remoteScreenshotRoute != next.remote.viewTarget {
             clearRemoteImage()
+        } else if !next.remote.hasFrame && !next.remote.isLoading && !streamBusy {
+            clearRemoteImage()
+        }
+        if remoteScreenshotIsUspLive && remoteScreenshot != nil && remoteScreenshotRoute == next.remote.viewTarget {
+            remoteScreenshotFrameSeq = next.remote.frameSeq
+        }
+        if remoteScreenshot == nil,
+           let pending = pendingUspFrame,
+           let target = next.remote.viewTarget,
+           next.remote.stream.sessionId == 0 || next.remote.stream.sessionId == pending.sessionId {
+            remoteScreenshot = pending.image
+            remoteScreenshotRoute = target
+            remoteScreenshotIsUspLive = true
+            remoteScreenshotSessionId = pending.sessionId
+            remoteScreenshotFrameSeq = next.remote.frameSeq
+            pendingUspFrame = nil
+        } else if !streamBusy {
+            pendingUspFrame = nil
         }
 
         let validPreviewKeys = Set(next.table.allPreviewKeys)
@@ -761,6 +1180,9 @@ final class UnbezelStore: ObservableObject {
         remoteScreenshot = nil
         remoteScreenshotRoute = nil
         remoteScreenshotFrameSeq = 0
+        remoteScreenshotIsUspLive = false
+        remoteScreenshotSessionId = 0
+        pendingUspFrame = nil
     }
 
     private func storeTablePreview(key: String, image: UIImage) {
@@ -905,10 +1327,10 @@ final class UnbezelStore: ObservableObject {
     func sendTestOtp() async -> (ok: Bool, code: String?, message: String) {
         let personal = snapshot.personal
         if personal.blocked {
-            return (false, nil, "名册未能保存，请先回到「设备」页点击「重新保存」")
+            return (false, nil, "名册未能保存，请先回到「工作空间」页点击「重新保存」")
         }
         if !personal.joined {
-            return (false, nil, "请先在「设备」页添加一台个人设备后再测试")
+            return (false, nil, "请先在「工作空间」页添加一台个人设备后再测试")
         }
         if !personal.canShare {
             return (false, nil, "当前没有在线的个人设备，请先在电脑或其他设备上打开 Unbezel")
@@ -940,6 +1362,10 @@ final class UnbezelStore: ObservableObject {
         guard foreground else { return }
         foreground = false
         backgroundedAt = Date()
+        releaseAllInput()
+        if snapshot.remote.stream.active || snapshot.remote.stream.connecting || snapshot.remote.stream.waking {
+            stopRemoteStream()
+        }
         ensureBackgroundReadableStorage()
         discovery.stopAdvertising()
         discovery.stopBrowsing()
@@ -1007,6 +1433,201 @@ final class UnbezelStore: ObservableObject {
         dispatchAction("request_screenshot")
     }
 
+    // MARK: - Cross-WAN Relay & Unified Workspace Actions
+
+    @discardableResult
+    func saveRelayConfig(
+        enabled: Bool,
+        mode: String,
+        controlAddr: String,
+        tlsSha256Pin: String,
+        nodeName: String,
+        bearerToken: String? = nil,
+        clearToken: Bool = false,
+        onDemandOnly: Bool,
+        syncClipboardOverWan: Bool,
+        autoUpgradeLan: Bool,
+        enableP2p: Bool
+    ) -> Bool {
+        var fields: [String: Any] = [
+            "enabled": enabled,
+            "mode": mode,
+            "control_addr": controlAddr,
+            "tls_sha256_pin": tlsSha256Pin,
+            "node_name": nodeName,
+            "clear_token": clearToken,
+            "on_demand_only": onDemandOnly,
+            "sync_clipboard_over_wan": syncClipboardOverWan,
+            "auto_upgrade_lan": autoUpgradeLan,
+            "enable_p2p": enableP2p,
+        ]
+        if let bearerToken, !bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            fields["bearer_token"] = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return dispatchAction("save_relay_config", fields)
+    }
+
+    @discardableResult
+    func importRelayUri(_ uri: String) -> Bool {
+        dispatchAction("import_relay_uri", ["uri": uri])
+    }
+
+    @discardableResult
+    func exportRelayUri() -> Bool {
+        dispatchAction("export_relay_uri")
+    }
+
+    @discardableResult
+    func testRelayConnection(
+        controlAddr: String? = nil,
+        tlsSha256Pin: String? = nil,
+        bearerToken: String? = nil
+    ) -> Bool {
+        var fields: [String: Any] = [:]
+        if let controlAddr, !controlAddr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            fields["control_addr"] = controlAddr.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let tlsSha256Pin, !tlsSha256Pin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            fields["tls_sha256_pin"] = tlsSha256Pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let bearerToken, !bearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            fields["bearer_token"] = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return dispatchAction("test_relay_connection", fields)
+    }
+
+    @discardableResult
+    func connectWanPeer(fingerprint: String, openStream: Bool = true) -> Bool {
+        dispatchAction("connect_wan_peer", [
+            "fingerprint": fingerprint,
+            "open_stream": openStream,
+        ])
+    }
+
+    @discardableResult
+    func startRemoteStream(
+        route: String? = nil,
+        mode: String? = nil,
+        maxWidth: UInt32? = nil,
+        targetFps: UInt32? = nil,
+        displayIndex: UInt32? = nil,
+        enableAudio: Bool? = nil
+    ) -> Bool {
+        var fields: [String: Any] = [:]
+        if let route, !route.isEmpty { fields["route"] = route }
+        if let mode, !mode.isEmpty { fields["mode"] = mode }
+        if let maxWidth { fields["max_width"] = maxWidth }
+        if let targetFps { fields["target_fps"] = targetFps }
+        if let displayIndex { fields["display_index"] = displayIndex }
+        if let enableAudio { fields["enable_audio"] = enableAudio }
+        return dispatchAction("start_remote_stream", fields)
+    }
+
+    @discardableResult
+    func stopRemoteStream() -> Bool {
+        bridge.releaseAllInput()
+        return dispatchAction("stop_remote_stream")
+    }
+
+    @discardableResult
+    func setStreamAudioMuted(_ muted: Bool) -> Bool {
+        dispatchAction("set_stream_audio_muted", ["muted": muted])
+    }
+
+    @discardableResult
+    func setAdaptiveDisplay(
+        enabled: Bool,
+        width: UInt32,
+        height: UInt32,
+        scaleFactor: Float,
+        displayIndex: UInt32
+    ) -> Bool {
+        dispatchAction("set_adaptive_display", [
+            "enabled": enabled,
+            "width": width,
+            "height": height,
+            "scale_factor": scaleFactor,
+            "display_index": displayIndex,
+        ])
+    }
+
+    @discardableResult
+    func wakeRemoteDisplay(target: String? = nil, openStream: Bool = true) -> Bool {
+        var fields: [String: Any] = ["open_stream": openStream]
+        if let target, !target.isEmpty {
+            fields["target"] = target
+        }
+        return dispatchAction("wake_remote_display", fields)
+    }
+
+    @discardableResult
+    func switchWorkspaceTarget(
+        _ target: String,
+        mode: String? = nil,
+        maxWidth: UInt32? = nil,
+        targetFps: UInt32? = nil,
+        displayIndex: UInt32? = nil,
+        enableAudio: Bool? = nil
+    ) -> Bool {
+        bridge.releaseAllInput()
+        var fields: [String: Any] = ["target": target]
+        if let mode, !mode.isEmpty { fields["mode"] = mode }
+        if let maxWidth { fields["max_width"] = maxWidth }
+        if let targetFps { fields["target_fps"] = targetFps }
+        if let displayIndex { fields["display_index"] = displayIndex }
+        if let enableAudio { fields["enable_audio"] = enableAudio }
+        return dispatchAction("switch_workspace_target", fields)
+    }
+
+    @discardableResult
+    func setPointerMode(_ mode: String) -> Bool {
+        dispatchAction("set_pointer_mode", ["mode": mode])
+    }
+
+    // MARK: - Hot-Path Remote Input Wrappers
+
+    func setRemoteControl(route: String?, keyboardCapture: Bool) {
+        bridge.setRemoteControl(route: route, keyboardCapture: keyboardCapture)
+    }
+
+    func sendPointerMove(normalizedX: Float, normalizedY: Float) {
+        guard canInteractWithRemote, let route = snapshot.remote.viewTarget else { return }
+        let nx = min(max(normalizedX, 0), 1)
+        let ny = min(max(normalizedY, 0), 1)
+        bridge.pointerMove(route: route, x: nx, y: ny)
+    }
+
+    func sendMouseButton(normalizedX: Float, normalizedY: Float, button: UInt8, down: Bool) {
+        guard let route = snapshot.remote.viewTarget else { return }
+        if down && !canInteractWithRemote { return }
+        let nx = min(max(normalizedX, 0), 1)
+        let ny = min(max(normalizedY, 0), 1)
+        bridge.mouseButton(route: route, x: nx, y: ny, button: button, down: down)
+    }
+
+    func sendHotPathScroll(normalizedX: Float, normalizedY: Float, dx: Float, dy: Float) {
+        guard canInteractWithRemote, let route = snapshot.remote.viewTarget else { return }
+        let nx = min(max(normalizedX, 0), 1)
+        let ny = min(max(normalizedY, 0), 1)
+        bridge.scroll(route: route, x: nx, y: ny, dx: dx, dy: dy)
+    }
+
+    func sendRemoteKey(code: String, down: Bool) {
+        guard let route = snapshot.remote.viewTarget else { return }
+        if down && !canInteractWithRemote { return }
+        bridge.key(route: route, code: code, down: down)
+    }
+
+    func sendRemoteHotkey(modifiers: [String], key: String) {
+        guard canInteractWithRemote, let route = snapshot.remote.viewTarget else { return }
+        let csv = modifiers.isEmpty ? nil : modifiers.joined(separator: ",")
+        bridge.hotkey(route: route, modifiersCsv: csv, key: key)
+    }
+
+    func releaseAllInput() {
+        bridge.releaseAllInput()
+    }
+
     func sendRemoteClick(
         expectedRoute: String,
         frameSeq: UInt64,
@@ -1017,7 +1638,7 @@ final class UnbezelStore: ObservableObject {
     ) {
         guard canInteractWithRemote,
               remoteScreenshotRoute == expectedRoute,
-              remoteScreenshotFrameSeq == frameSeq else { return }
+              activeRemoteFrameSeq == frameSeq else { return }
         dispatchAction("remote_click", [
             "expected_route": expectedRoute,
             "frame_seq": frameSeq,
@@ -1032,7 +1653,7 @@ final class UnbezelStore: ObservableObject {
         guard canInteractWithRemote, let route = remoteScreenshotRoute else { return }
         dispatchAction("remote_scroll", [
             "expected_route": route,
-            "frame_seq": remoteScreenshotFrameSeq,
+            "frame_seq": activeRemoteFrameSeq,
             "dx": dx,
             "dy": dy,
         ])
@@ -1044,7 +1665,7 @@ final class UnbezelStore: ObservableObject {
         remoteTypeInput = ""
         dispatchAction("remote_type_text", [
             "expected_route": route,
-            "frame_seq": remoteScreenshotFrameSeq,
+            "frame_seq": activeRemoteFrameSeq,
             "text": text,
         ])
     }
@@ -1336,6 +1957,9 @@ final class UnbezelStore: ObservableObject {
                     self.remoteScreenshot = image
                     self.remoteScreenshotRoute = route
                     self.remoteScreenshotFrameSeq = frameSeq
+                    self.remoteScreenshotIsUspLive = false
+                    self.remoteScreenshotSessionId = 0
+                    self.pendingUspFrame = nil
                     self.dispatchAction("confirm_remote_frame", [
                         "route": route,
                         "request_id": reqId,
@@ -1390,6 +2014,16 @@ final class UnbezelStore: ObservableObject {
                 level: (obj["level"] as? String) ?? "info",
                 message: (obj["message"] as? String) ?? ""
             )
+        case "notice":
+            if let message = obj["message"] as? String, !message.isEmpty {
+                showNotice(level: (obj["level"] as? String) ?? "info", message: message)
+            }
+        case "relay_uri_exported":
+            if let uri = obj["uri"] as? String, !uri.isEmpty {
+                PasteboardCoordinator.shared.writeLocal(text: uri, sensitive: true)
+                showNotice(level: "ok", message: "已复制跨网配置链接")
+                appendLog(level: "ok", message: "已复制跨网配置链接到本机剪贴板")
+            }
         case "clipboard_write":
             if let text = obj["text"] as? String {
                 let sensitive = (obj["sensitive"] as? Bool) ?? false

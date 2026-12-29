@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,25 +33,32 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,10 +66,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -72,9 +82,12 @@ import com.yomage.unbezel.EnhancedShellStage
 import com.yomage.unbezel.EnhancedShellStatus
 import com.yomage.unbezel.LocalDeviceInfo
 import com.yomage.unbezel.LogEntryItem
+import com.yomage.unbezel.MobileActions
 import com.yomage.unbezel.MobileUiSnapshot
 import com.yomage.unbezel.OtpSyncManager
+import com.yomage.unbezel.RelayUiSnapshot
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
@@ -170,6 +183,13 @@ fun SettingsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        item(key = "wan_relay") {
+            WanRelaySettingsCard(
+                relay = snapshot.relay,
+                onShowMessage = onShowMessage,
+            )
+        }
+
         item(key = "remote_access") {
             UnbezelCard {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -497,13 +517,22 @@ fun SettingsScreen(
                     )
                 }
                 if (deviceInfoExpanded) {
+                    val memberPathRows = snapshot.personal.members
+                        .filter { it.reachable || it.connectionPathLabel.isNotBlank() }
+                        .map { m ->
+                            val detail = buildString {
+                                append(m.connectionPathLabel.ifBlank { m.statusText })
+                                m.rttMs?.let { append(" · ${it.roundToInt()} ms") }
+                            }
+                            Triple(m.displayName, detail, true)
+                        }
                     val rows = listOf(
                         Triple("设备名称", deviceInfo.deviceName.ifBlank { Build.MODEL.orEmpty() }, false),
                         Triple("设备 ID", deviceInfo.deviceId.ifBlank { "初始化中…" }, false),
                         Triple("本机配对码", deviceInfo.fingerprint.ifBlank { "生成中…" }, true),
                         Triple("局域网 IP", deviceInfo.lanIp.ifBlank { "未检测到局域网 IP" }, true),
                         Triple("屏幕规格", deviceInfo.displaySummary.ifBlank { "未知" }, false),
-                    )
+                    ) + memberPathRows
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         rows.forEachIndexed { idx, (label, value, mono) ->
                             Row(
@@ -609,6 +638,376 @@ fun SettingsScreen(
                     Text("取消")
                 }
             },
+        )
+    }
+}
+
+@Composable
+private fun WanRelaySettingsCard(
+    relay: RelayUiSnapshot,
+    onShowMessage: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var mode by remember { mutableStateOf(relay.mode.ifBlank { "custom" }) }
+    var controlAddr by remember { mutableStateOf(relay.controlAddr) }
+    var tlsPin by remember { mutableStateOf(relay.tlsSha256Pin) }
+    var nodeName by remember { mutableStateOf(relay.nodeName) }
+    var bearerToken by remember { mutableStateOf("") }
+    var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showImportDialog by remember { mutableStateOf(false) }
+    var importUriInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(relay.mode, relay.controlAddr, relay.tlsSha256Pin, relay.nodeName) {
+        mode = relay.mode.ifBlank { "custom" }
+        controlAddr = relay.controlAddr
+        tlsPin = relay.tlsSha256Pin
+        nodeName = relay.nodeName
+    }
+
+    val saveCurrent: (Boolean, Boolean, Boolean, Boolean, Boolean) -> Unit = {
+        enabled,
+        onDemand,
+        syncClip,
+        autoLan,
+        p2p ->
+        MobileActions.saveRelayConfig(
+            enabled = enabled,
+            mode = mode,
+            controlAddr = controlAddr.trim(),
+            tlsSha256Pin = tlsPin.trim(),
+            nodeName = nodeName.trim(),
+            bearerToken = bearerToken.trim().takeIf { it.isNotEmpty() },
+            clearToken = false,
+            onDemandOnly = onDemand,
+            syncClipboardOverWan = syncClip,
+            autoUpgradeLan = autoLan,
+            enableP2p = p2p,
+        )
+        if (bearerToken.isNotBlank()) bearerToken = ""
+    }
+
+    UnbezelCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.Cloud, contentDescription = null, tint = UnbezelColors.cobalt, modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "跨网连接",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = UnbezelColors.ink,
+                )
+                Text(
+                    text = buildString {
+                        append(relay.statusLabel.ifBlank { if (relay.enabled) "已启用" else "未启用" })
+                        if (relay.onlinePeerCount > 0) append(" · ${relay.onlinePeerCount} 台跨网可达")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = when (relay.state) {
+                        "connected" -> UnbezelColors.okText
+                        "error" -> UnbezelColors.err
+                        "connecting" -> UnbezelColors.cobalt
+                        else -> UnbezelColors.muted
+                    },
+                )
+            }
+            Switch(
+                checked = relay.enabled,
+                onCheckedChange = { checked ->
+                    if (checked && !relay.enabled) {
+                        showPrivacyDialog = true
+                    } else {
+                        saveCurrent(
+                            false,
+                            relay.onDemandOnly,
+                            relay.syncClipboardOverWan,
+                            relay.autoUpgradeLan,
+                            relay.enableP2p,
+                        )
+                    }
+                },
+            )
+        }
+
+        // One-tap URI import / export row (`unbezel-relay://`)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    val clip = cm.primaryClip?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+                    importUriInput = if (clip.startsWith("unbezel-relay://", ignoreCase = true)) clip else ""
+                    showImportDialog = true
+                },
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+            ) {
+                Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("导入配置链接", maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = { MobileActions.exportRelayUri() },
+                enabled = relay.controlAddr.isNotBlank(),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+            ) {
+                Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("复制配置链接", maxLines = 1)
+            }
+        }
+
+        // Mode switcher: Self-hosted vs Official
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf("custom" to "自建中继", "official" to "官方中继").forEach { (id, label) ->
+                val active = mode == id
+                Button(
+                    onClick = { mode = id },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (active) UnbezelColors.cobalt else UnbezelColors.cardAlt,
+                        contentColor = if (active) Color.White else UnbezelColors.ink,
+                    ),
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                ) { Text(label, fontWeight = FontWeight.SemiBold) }
+            }
+        }
+
+        OutlinedTextField(
+            value = controlAddr,
+            onValueChange = { controlAddr = it },
+            label = { Text("中继节点地址（host:port）") },
+            placeholder = { Text("relay.example.com:443") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = tlsPin,
+            onValueChange = { tlsPin = it },
+            label = { Text("TLS 证书 SHA-256 指纹（可选）") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = bearerToken,
+            onValueChange = { bearerToken = it },
+            label = { Text(if (relay.hasToken) "访问令牌（已保存，留空保持不变）" else "访问令牌（Bearer Token）") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = {
+                    saveCurrent(
+                        relay.enabled,
+                        relay.onDemandOnly,
+                        relay.syncClipboardOverWan,
+                        relay.autoUpgradeLan,
+                        relay.enableP2p,
+                    )
+                    onShowMessage("已保存跨网连接配置")
+                },
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) { Text("保存配置", fontWeight = FontWeight.SemiBold) }
+
+            OutlinedButton(
+                onClick = {
+                    MobileActions.testRelayConnection(
+                        controlAddr = controlAddr.trim().takeIf { it.isNotEmpty() },
+                        tlsSha256Pin = tlsPin.trim().takeIf { it.isNotEmpty() },
+                        bearerToken = bearerToken.trim().takeIf { it.isNotEmpty() },
+                    )
+                },
+                enabled = !relay.probing && controlAddr.isNotBlank(),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                if (relay.probing) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("检测中…")
+                } else {
+                    Text("检测连通性")
+                }
+            }
+        }
+
+        // Probe & runtime RTT pills
+        val probe = relay.lastProbe
+        if (probe != null || relay.tlsRttMs != null || relay.udpRttMs != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val tlsMs = probe?.tlsRttMs ?: relay.tlsRttMs
+                val udpMs = probe?.udpRttMs ?: relay.udpRttMs
+                if (probe != null) {
+                    RelayStatusPill(
+                        text = if (probe.tlsOk) "TLS ${tlsMs?.roundToInt() ?: 0}ms" else "TLS 失败",
+                        ok = probe.tlsOk,
+                    )
+                    RelayStatusPill(
+                        text = if (probe.authOk) "鉴权通过" else "鉴权失败",
+                        ok = probe.authOk,
+                    )
+                    RelayStatusPill(
+                        text = if (probe.udpOk) "UDP ${udpMs?.roundToInt() ?: 0}ms" else "UDP 不可达",
+                        ok = probe.udpOk,
+                    )
+                } else {
+                    tlsMs?.let { RelayStatusPill(text = "TLS ${it.roundToInt()}ms", ok = true) }
+                    udpMs?.let { RelayStatusPill(text = "UDP ${it.roundToInt()}ms", ok = true) }
+                }
+            }
+        }
+        val errText = probe?.error ?: relay.error
+        if (!errText.isNullOrBlank()) {
+            Text(
+                text = errText,
+                style = MaterialTheme.typography.bodySmall,
+                color = UnbezelColors.err,
+            )
+        }
+
+        HorizontalDivider(color = UnbezelColors.border)
+
+        SettingsSwitchRow(
+            title = "按需接通（默认）",
+            subtitle = "平时仅保持轻量在线状态（跨网待机），点击进入画面时再自动建立数据通道。",
+            checked = relay.onDemandOnly,
+            enabled = true,
+            onCheckedChange = {
+                saveCurrent(relay.enabled, it, relay.syncClipboardOverWan, relay.autoUpgradeLan, relay.enableP2p)
+            },
+        )
+        HorizontalDivider(color = UnbezelColors.border)
+        SettingsSwitchRow(
+            title = "跨网同步剪贴板",
+            subtitle = "默认关闭，开启后跨网连接期间也自动同步文本剪贴板。",
+            checked = relay.syncClipboardOverWan,
+            enabled = true,
+            onCheckedChange = {
+                saveCurrent(relay.enabled, relay.onDemandOnly, it, relay.autoUpgradeLan, relay.enableP2p)
+            },
+        )
+        HorizontalDivider(color = UnbezelColors.border)
+        SettingsSwitchRow(
+            title = "回到局域网自动切回直连",
+            subtitle = "发现同局域网设备后自动升级为低延迟局域网直连。",
+            checked = relay.autoUpgradeLan,
+            enabled = true,
+            onCheckedChange = {
+                saveCurrent(relay.enabled, relay.onDemandOnly, relay.syncClipboardOverWan, it, relay.enableP2p)
+            },
+        )
+        HorizontalDivider(color = UnbezelColors.border)
+        SettingsSwitchRow(
+            title = "优先尝试 P2P 跨网直连",
+            subtitle = "通过中继交换候选用地址，打洞成功后免中继转发，失败自动无缝回退中继。",
+            checked = relay.enableP2p,
+            enabled = true,
+            onCheckedChange = {
+                saveCurrent(relay.enabled, relay.onDemandOnly, relay.syncClipboardOverWan, relay.autoUpgradeLan, it)
+            },
+        )
+    }
+
+    if (showPrivacyDialog) {
+        AlertDialog(
+            onDismissRequest = { showPrivacyDialog = false },
+            title = { Text("启用跨网连接？") },
+            text = {
+                Text(
+                    "启用后，本机将连接你配置的中继节点以汇报个人设备在线状态，并在跨网访问时转发端到端加密的 QUIC 与画面流量。" +
+                        "中继节点无法解密你的剪贴板、文件或屏幕内容，但可看到设备在线时间与公网 IP。"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPrivacyDialog = false
+                        saveCurrent(
+                            true,
+                            relay.onDemandOnly,
+                            relay.syncClipboardOverWan,
+                            relay.autoUpgradeLan,
+                            relay.enableP2p,
+                        )
+                    },
+                ) { Text("确认启用") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPrivacyDialog = false }) { Text("取消") }
+            },
+        )
+    }
+
+    if (showImportDialog) {
+        AlertDialog(
+            onDismissRequest = { showImportDialog = false },
+            title = { Text("导入跨网配置链接") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "粘贴桌面端生成的 unbezel-relay:// 配置链接，将自动填入地址、证书指纹与令牌。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = UnbezelColors.muted,
+                    )
+                    OutlinedTextField(
+                        value = importUriInput,
+                        onValueChange = { importUriInput = it },
+                        label = { Text("unbezel-relay://...") },
+                        singleLine = false,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = importUriInput.trim().startsWith("unbezel-relay://", ignoreCase = true),
+                    onClick = {
+                        val uri = importUriInput.trim()
+                        showImportDialog = false
+                        MobileActions.importRelayUri(uri)
+                    },
+                ) { Text("导入") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImportDialog = false }) { Text("取消") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun RelayStatusPill(text: String, ok: Boolean) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (ok) UnbezelColors.okSoft else UnbezelColors.errSoft,
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+            ),
+            color = if (ok) UnbezelColors.okText else UnbezelColors.err,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
 }

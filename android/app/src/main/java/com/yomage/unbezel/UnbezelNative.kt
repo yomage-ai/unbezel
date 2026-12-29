@@ -14,6 +14,14 @@ interface UnbezelCallback {
     fun onUiTreeRequest(requestId: Long, maxDepth: Int, includeInvisible: Boolean)
     fun onUiActionRequest(requestId: Long, actionJson: String)
     fun onCommandExecRequest(requestId: Long, requestJson: String)
+    fun onUspFrameReady(
+        sessionId: Long,
+        frameId: Int,
+        width: Int,
+        height: Int,
+        logicalWidth: Int,
+        logicalHeight: Int,
+    )
 }
 
 object UnbezelNative {
@@ -101,4 +109,32 @@ object UnbezelNative {
     ): String
     external fun nativeDetectLanIp(): String
     external fun nativeRecordLog(level: String, subsystem: String, message: String)
+
+    /**
+     * Copies the latest decoded RGBA8 USP frame into [outBuffer] (must be a direct ByteBuffer).
+     * Returns positive monotonic sequence on copy, `0` when no frame is ready, or `-requiredBytes`
+     * when [outBuffer] is null or smaller than the frame.
+     * [metaOut] receives `[frameId, width, height, logicalWidth, logicalHeight, displayIndex, byteLen]`.
+     */
+    external fun nativeCopyLatestUspFrame(outBuffer: java.nio.ByteBuffer?, metaOut: IntArray): Long
+
+    external fun nativeSetRemoteControl(route: String?, keyboardCapture: Boolean)
+    external fun nativeSendPointerMove(route: String, normalizedX: Float, normalizedY: Float)
+    external fun nativeSendMouseButton(
+        route: String,
+        normalizedX: Float,
+        normalizedY: Float,
+        button: Int,
+        down: Boolean,
+    )
+    external fun nativeSendScroll(
+        route: String,
+        normalizedX: Float,
+        normalizedY: Float,
+        dx: Float,
+        dy: Float,
+    )
+    external fun nativeSendKey(route: String, code: String, down: Boolean)
+    external fun nativeSendHotkey(route: String, modifiersCsv: String?, key: String)
+    external fun nativeReleaseAllInput()
 }

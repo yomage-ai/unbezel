@@ -12,5 +12,9 @@ pub use engine::{
 };
 pub use projection::{
     MobileAction, MobileSidebandEvent, MobileUiConfig, MobileUiSnapshot, MobileUiStore,
+    RelayProbeUi, RelayUiSnapshot, RemoteStreamUiSnapshot, WorkspaceSwitcherItemUi,
     format_byte_size, is_valid_nearby_peer, peer_title, platform_display_name, platform_kind,
+};
+pub use unbezel_runtime::mobile_space::{
+    LatestUspCursor, LatestUspFrame, mouse_button_from_code, parse_key_code,
 };

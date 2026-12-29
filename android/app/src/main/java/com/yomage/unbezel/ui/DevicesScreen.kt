@@ -87,7 +87,7 @@ fun DevicesScreen(
     accessibilityConnected: Boolean,
     onRescanNearby: () -> Unit,
     onSendFile: (route: String) -> Unit,
-    onViewScreen: (route: String) -> Unit,
+    onViewScreen: (member: PersonalMemberUi) -> Unit,
     onShowMessage: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -100,6 +100,7 @@ fun DevicesScreen(
     var chosen by rememberSaveable { mutableStateOf<String?>(null) }
 
     val selected = personal.members.firstOrNull { it.fingerprint == chosen }
+        ?: personal.members.firstOrNull { it.reachable }
         ?: personal.members.firstOrNull { it.route != null }
     val copyCode = {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -146,8 +147,15 @@ fun DevicesScreen(
         item(key = "stage") {
             if (personal.joined) {
                 DeviceStage(
-                    screens = personal.members.filter { it.route != null }
-                        .map { StageScreen(it.fingerprint, it.displayName, it.platformKind) } + thisDevice,
+                    screens = personal.members.filter { it.reachable }
+                        .map {
+                            StageScreen(
+                                key = it.fingerprint,
+                                name = it.displayName,
+                                kind = it.platformKind,
+                                standby = it.wanReachable && !it.online,
+                            )
+                        } + thisDevice,
                     selectedKey = selected?.fingerprint,
                     onSelect = { chosen = it },
                 )
@@ -397,7 +405,7 @@ private fun MyDevicesCard(
     onAddDevice: () -> Unit,
     onOpenUpdates: (UpdatePlanUi) -> Unit,
     onSendFile: (route: String) -> Unit,
-    onViewScreen: (route: String) -> Unit,
+    onViewScreen: (member: PersonalMemberUi) -> Unit,
     onRequestRemove: (PersonalMemberUi) -> Unit,
 ) {
     UnbezelCard {
@@ -459,16 +467,38 @@ private fun MyDevicesCard(
                     val active = member.fingerprint == selected?.fingerprint
                     MemberRow(member, active, onSelect = { onSelect(member) }, onRemove = { onRequestRemove(member) })
                     val route = member.route
-                    if (active && route != null) {
+                    val viewLabel = member.viewActionLabel.ifBlank { if (member.streaming) "回到画面" else "进入画面" }
+                    if (active && member.reachable) {
                         Row(
                             modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            ActionButton("发文件", Icons.Rounded.ArrowUpward, primary = true, Modifier.weight(1f)) {
-                                onSendFile(route)
-                            }
-                            ActionButton("看画面", Icons.Rounded.Visibility, primary = false, Modifier.weight(1f)) {
-                                onViewScreen(route)
+                            if (route != null) {
+                                ActionButton(
+                                    label = "发文件",
+                                    icon = Icons.Rounded.ArrowUpward,
+                                    primary = !member.streaming,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    onSendFile(route)
+                                }
+                                ActionButton(
+                                    label = viewLabel,
+                                    icon = Icons.Rounded.Visibility,
+                                    primary = member.streaming,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    onViewScreen(member)
+                                }
+                            } else {
+                                ActionButton(
+                                    label = viewLabel,
+                                    icon = Icons.Rounded.Visibility,
+                                    primary = true,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    onViewScreen(member)
+                                }
                             }
                         }
                     }
@@ -515,10 +545,13 @@ private fun MemberRow(
     ) {
         SoftIconBadge(
             icon = platformIconForKind(member.platformKind),
-            tint = if (member.online) UnbezelColors.cobalt else UnbezelColors.muted,
+            tint = when {
+                member.online || member.wanReachable -> UnbezelColors.cobalt
+                else -> UnbezelColors.muted
+            },
             background = when {
                 active -> UnbezelColors.cardSurface
-                member.online -> UnbezelColors.cobaltSoft
+                member.online || member.wanReachable -> UnbezelColors.cobaltSoft
                 else -> UnbezelColors.cardAlt
             },
         )
@@ -526,14 +559,18 @@ private fun MemberRow(
             Text(
                 text = member.displayName,
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
-                color = if (member.online) UnbezelColors.ink else UnbezelColors.muted,
+                color = if (member.reachable) UnbezelColors.ink else UnbezelColors.muted,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = "${member.statusText} · ${member.platformLabel}",
                 style = MaterialTheme.typography.bodySmall,
-                color = if (member.online && !member.paused) UnbezelColors.okText else UnbezelColors.muted,
+                color = when {
+                    member.online && !member.paused -> UnbezelColors.okText
+                    member.wanReachable && !member.paused -> UnbezelColors.cobalt
+                    else -> UnbezelColors.muted
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -551,8 +588,35 @@ private fun MemberRow(
                     text = "配对码 ${member.code}",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                     color = UnbezelColors.muted,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 )
+                if (member.connectionPathLabel.isNotBlank() || member.rttMs != null) {
+                    val pathLine = buildString {
+                        if (member.connectionPathLabel.isNotBlank()) append(member.connectionPathLabel)
+                        member.rttMs?.let { rtt ->
+                            if (isNotEmpty()) append(" · ")
+                            append("${rtt.toInt()} ms")
+                        }
+                    }
+                    Text(
+                        text = pathLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = UnbezelColors.muted,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
+                if (member.screenOff && member.reachable) {
+                    DropdownMenuItem(
+                        text = { Text("唤醒远端屏幕") },
+                        onClick = {
+                            menuExpanded = false
+                            MobileActions.wakeRemoteDisplay(
+                                target = member.route ?: member.fingerprint,
+                                openStream = false,
+                            )
+                        },
+                    )
+                }
                 DropdownMenuItem(
                     text = { Text(if (member.paused) "恢复连接" else "暂停连接") },
                     onClick = {

@@ -1,5 +1,13 @@
 //! Shared signed listener and multi-peer desktop hub for Android, iOS and iPadOS.
 //! Only native discovery supplies addresses. The hub owns all active connections.
+mod input;
+
+pub use input::{
+    LatestUspCursor, LatestUspFrame, UspFrameCallback, mouse_button_from_code, parse_key_code,
+    parse_stream_mode,
+};
+
+use input::{FastInputController, FastRouteInfo};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicU16, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -19,23 +27,30 @@ use tokio::{
     time::{self, Instant, timeout},
 };
 use unbezel_proto::{
-    ControlMessage, DeviceId, DeviceInfo, DisplaySpec, Edge, ImageFormat, InlineClipboard, PROTOCOL_VERSION,
-    PayloadId, PayloadKind, PayloadOffer, PermissionPolicy, ScreenCaptureRequest,
+    ClipboardIsolation, ControlMessage, DeviceId, DeviceInfo, DisplaySpec, Edge, ImageFormat,
+    InlineClipboard, KeyCode, MouseButton, PROTOCOL_VERSION, PayloadId, PayloadKind, PayloadOffer,
+    PeerAccessPolicy, PeerRelation, PermissionPolicy, ScreenCaptureRequest,
 };
 use unbezel_transport::{
-    NodeIdentity, PeerSession, PersonalLink, QuicConfig, QuicNode, TrustStore,
-    storage::write_atomic,
+    ConnectionPath, NodeIdentity, PeerSession, PersonalLink, QuicConfig, QuicNode,
+    RelayProbeReport, TrustStore, storage::write_atomic,
 };
 
 use crate::{
     DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES, DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig,
     HubNotification, MAX_INLINE_CLIPBOARD_BYTES, PlatformServices, UnbezelLogStore,
+    UspStreamRequest,
     hub::{CLIPBOARD_INLINE_ACK_PREFIX, CLIPBOARD_INLINE_CAP_PROBE},
     mobile_link,
     personal::{
         PersonalSpace,
         table::Tables,
         updates::{UpdateInfo, UpdateTarget, Updates, now_ms},
+    },
+    wan_relay::{
+        WanPeerReachability, WanPeerStatus, WanRelayClient, WanRelayConfig, WanRelayEvent,
+        WanRelayHandle, WanRelaySecret, WanRelayStatus, apply_relay_uri, build_relay_endpoint,
+        build_relay_endpoint_for_probe, format_relay_uri, redact_relay_secret,
     },
 };
 
@@ -129,6 +144,144 @@ enum Request {
         target: String,
         text: String,
     },
+    SaveRelayConfig {
+        enabled: bool,
+        #[serde(default)]
+        mode: String,
+        #[serde(default)]
+        control_addr: String,
+        #[serde(default)]
+        tls_sha256_pin: String,
+        #[serde(default)]
+        node_name: String,
+        #[serde(default)]
+        bearer_token: Option<String>,
+        #[serde(default)]
+        clear_token: bool,
+        #[serde(default = "default_true")]
+        on_demand_only: bool,
+        #[serde(default)]
+        sync_clipboard_over_wan: bool,
+        #[serde(default = "default_true")]
+        auto_upgrade_lan: bool,
+        #[serde(default = "default_true")]
+        enable_p2p: bool,
+    },
+    ImportRelayUri {
+        uri: String,
+    },
+    ExportRelayUri,
+    TestRelayConnection {
+        #[serde(default)]
+        control_addr: Option<String>,
+        #[serde(default)]
+        tls_sha256_pin: Option<String>,
+        #[serde(default)]
+        bearer_token: Option<String>,
+    },
+    ConnectWanPeer {
+        fingerprint: String,
+        #[serde(default)]
+        open_stream: bool,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        max_width: Option<u32>,
+        #[serde(default)]
+        target_fps: Option<u32>,
+        #[serde(default)]
+        display_index: Option<u32>,
+        #[serde(default)]
+        enable_audio: Option<bool>,
+    },
+    StartRemoteStream {
+        target: String,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        max_width: Option<u32>,
+        #[serde(default)]
+        target_fps: Option<u32>,
+        #[serde(default)]
+        display_index: Option<u32>,
+        #[serde(default)]
+        enable_audio: Option<bool>,
+    },
+    StopRemoteStream,
+    SetStreamAudioMuted {
+        muted: bool,
+    },
+    SetAdaptiveDisplay {
+        target: String,
+        enabled: bool,
+        #[serde(default)]
+        width: u32,
+        #[serde(default)]
+        height: u32,
+        #[serde(default)]
+        scale_factor: f32,
+        #[serde(default)]
+        display_index: u32,
+    },
+    WakeRemoteDisplay {
+        target: String,
+        #[serde(default)]
+        open_stream: bool,
+    },
+    SwitchWorkspaceTarget {
+        target: String,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        max_width: Option<u32>,
+        #[serde(default)]
+        target_fps: Option<u32>,
+        #[serde(default)]
+        display_index: Option<u32>,
+        #[serde(default)]
+        enable_audio: Option<bool>,
+    },
+    SetRemoteControl {
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        keyboard_capture: bool,
+    },
+    RemotePointerMove {
+        target: String,
+        normalized_x: f32,
+        normalized_y: f32,
+    },
+    RemoteMouseButton {
+        target: String,
+        normalized_x: f32,
+        normalized_y: f32,
+        button: u8,
+        down: bool,
+    },
+    RemoteScrollAt {
+        target: String,
+        normalized_x: f32,
+        normalized_y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    RemoteKey {
+        target: String,
+        code: String,
+        down: bool,
+    },
+    RemoteHotkey {
+        target: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+        key: String,
+    },
+    RemoteReleaseAllInput,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 enum ActorCmd {
@@ -169,6 +322,9 @@ pub struct MobileSpace {
     logs: Arc<UnbezelLogStore>,
     tx: mpsc::UnboundedSender<ActorCmd>,
     port: Arc<AtomicU16>,
+    latest_frame: Arc<Mutex<Option<LatestUspFrame>>>,
+    latest_cursor: Arc<Mutex<LatestUspCursor>>,
+    fast_input: Arc<FastInputController>,
 }
 
 impl std::fmt::Debug for MobileSpace {
@@ -215,6 +371,19 @@ impl MobileSpace {
         inbox: PathBuf,
         emit: impl Fn(Value) + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::start_with_frame_callback(local, identity, space, services, inbox, emit, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn start_with_frame_callback(
+        local: DeviceInfo,
+        identity: NodeIdentity,
+        space: PersonalSpace,
+        services: PlatformServices,
+        inbox: PathBuf,
+        emit: impl Fn(Value) + Send + Sync + 'static,
+        frame_callback: Option<UspFrameCallback>,
+    ) -> Result<Self> {
         // Native file pickers can outlive the engine. Do not reuse their
         // connection/approval tokens after a service or process restart.
         let mut seed = [0; 8];
@@ -244,8 +413,30 @@ impl MobileSpace {
         // would replay copies made offline and trigger system paste prompts.
         config.poll_local_clipboard = false;
         config.auto_materialize_clipboard_max_bytes = DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES;
-        let hub =
-            DeskHubRuntime::spawn(local.clone(), services, mpsc::unbounded_channel().1, config)?;
+        let (platform_events_tx, platform_events_rx) = mpsc::unbounded_channel();
+        let hub = DeskHubRuntime::spawn(local.clone(), services, platform_events_rx, config)?;
+
+        let relay_config_path = space.path().with_file_name("relay-config.json");
+        let relay_secret_path = space.path().with_file_name("relay-secret.json");
+        let relay_config = WanRelayConfig::load_from_path(&relay_config_path).unwrap_or_default();
+        let relay_secret = WanRelaySecret::load_from_path(&relay_secret_path).unwrap_or_default();
+        if relay_config.enabled && relay_config.mode == "custom" {
+            let ep = build_relay_endpoint(&relay_config, &relay_secret).ok();
+            let _ = hub.client().update_relay_endpoint(ep);
+        }
+        let relay = WanRelayClient::spawn(
+            local.clone(),
+            identity.clone(),
+            space.clone(),
+            relay_config.clone(),
+            relay_secret.clone(),
+        );
+
+        let fast_input = Arc::new(FastInputController::new(hub.client(), platform_events_tx));
+        let latest_frame: Arc<Mutex<Option<LatestUspFrame>>> = Arc::new(Mutex::new(None));
+        let latest_cursor: Arc<Mutex<LatestUspCursor>> =
+            Arc::new(Mutex::new(LatestUspCursor::default()));
+
         let (tx, rx) = mpsc::unbounded_channel();
         #[cfg(test)]
         let test_tables = tables.clone();
@@ -277,8 +468,25 @@ impl MobileSpace {
             clipboard: None,
             nearby: Vec::new(),
             retries: HashMap::new(),
+            lan_upgrade_retries: HashMap::new(),
             jobs: JoinSet::new(),
             pairing: false,
+            relay,
+            relay_config_path,
+            relay_secret_path,
+            relay_config,
+            relay_secret,
+            relay_status: WanRelayStatus::default(),
+            wan_peers: HashMap::new(),
+            last_probe: None,
+            active_stream: None,
+            pending_stream: None,
+            active_adaptive_display: None,
+            latest_frame: Arc::clone(&latest_frame),
+            latest_cursor: Arc::clone(&latest_cursor),
+            frame_seq: Arc::new(AtomicU64::new(0)),
+            frame_callback,
+            fast_input: Arc::clone(&fast_input),
             update: UpdateInfo {
                 current: unbezel_proto::APP_VERSION.into(),
                 channel: "stable".into(),
@@ -301,7 +509,97 @@ impl MobileSpace {
             logs,
             tx,
             port,
+            latest_frame,
+            latest_cursor,
+            fast_input,
         })
+    }
+
+    /// Returns the latest decoded RGBA8 USP frame without touching JSON.
+    pub fn latest_usp_frame(&self) -> Option<LatestUspFrame> {
+        self.latest_frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the latest decoupled hardware cursor position/visibility from USP.
+    pub fn latest_usp_cursor(&self) -> LatestUspCursor {
+        *self
+            .latest_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Clears the binary latest-frame slot (used when leaving viewer or switching targets).
+    pub fn clear_latest_usp_frame(&self) {
+        *self
+            .latest_frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Engages or releases real-time remote input control (with optional hardware keyboard capture).
+    pub fn set_remote_control(&self, route: Option<&str>, keyboard_capture: bool) -> Result<()> {
+        self.fast_input.set_remote_control(route, keyboard_capture)
+    }
+
+    /// Hot-path normalized pointer move (`0.0..=1.0`) bypassing JSON serialization.
+    pub fn send_remote_pointer_move(
+        &self,
+        route: &str,
+        normalized_x: f32,
+        normalized_y: f32,
+    ) -> Result<()> {
+        self.fast_input
+            .send_pointer_move(route, normalized_x, normalized_y)
+    }
+
+    /// Hot-path normalized mouse button down/up bypassing JSON serialization.
+    pub fn send_remote_mouse_button(
+        &self,
+        route: &str,
+        normalized_x: f32,
+        normalized_y: f32,
+        button: MouseButton,
+        down: bool,
+    ) -> Result<()> {
+        self.fast_input
+            .send_mouse_button(route, normalized_x, normalized_y, button, down)
+    }
+
+    /// Hot-path normalized two-axis scroll bypassing JSON serialization.
+    pub fn send_remote_scroll(
+        &self,
+        route: &str,
+        normalized_x: f32,
+        normalized_y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Result<()> {
+        self.fast_input
+            .send_scroll(route, normalized_x, normalized_y, dx, dy)
+    }
+
+    /// Hot-path hardware keyboard key down/up bypassing JSON serialization.
+    pub fn send_remote_key(&self, route: &str, code: KeyCode, down: bool) -> Result<()> {
+        self.fast_input.send_key(route, code, down)
+    }
+
+    /// Hot-path system shortcut chord bypassing JSON serialization.
+    pub fn send_remote_hotkey(
+        &self,
+        route: &str,
+        modifiers: Vec<KeyCode>,
+        key: KeyCode,
+    ) -> Result<()> {
+        self.fast_input.send_hotkey(route, modifiers, key)
+    }
+
+    /// Releases every held key and mouse button and clears remote focus control.
+    pub fn release_all_remote_input(&self) -> Result<()> {
+        self.fast_input.release_all();
+        Ok(())
     }
 
     pub fn record_log(&self, level: &str, subsystem: &str, message: impl Into<String>) {
@@ -433,6 +731,33 @@ struct Route {
     input: bool,
     generation: u64,
     key: String,
+    connection_path: ConnectionPath,
+    rtt_ms: f64,
+    screen_off: bool,
+    monitor_count: usize,
+    logical_width: f32,
+    logical_height: f32,
+}
+struct ActiveStreamState {
+    request_id: u64,
+    session_id: Option<u64>,
+    route: String,
+    fingerprint: String,
+    device_id: DeviceId,
+    audio_muted: bool,
+    display_index: u32,
+    first_frame_seen: bool,
+    last_dims: (u32, u32, u32, u32),
+}
+struct PendingStreamConnect {
+    fingerprint: String,
+    request: UspStreamRequest,
+    expires_at: Instant,
+}
+struct ActiveAdaptiveDisplay {
+    device_id: DeviceId,
+    generation: u64,
+    display_index: u32,
 }
 struct Retry {
     next: Option<Instant>,
@@ -456,7 +781,14 @@ enum Job {
         manual: bool,
         dial: Option<String>,
         dial_addr: Option<SocketAddr>,
+        lan_upgrade: bool,
         result: Box<Result<PeerSession>>,
+    },
+    StreamStart {
+        request_id: u64,
+        route: String,
+        fingerprint: String,
+        result: Result<u64>,
     },
     Reply {
         route: String,
@@ -484,10 +816,27 @@ struct Actor {
     next: u64,
     nearby: Vec<Address>,
     retries: HashMap<String, Retry>,
+    lan_upgrade_retries: HashMap<String, Retry>,
     jobs: JoinSet<Job>,
     pairing: bool,
     offers: HashMap<u64, (Offer, std::collections::HashSet<String>)>,
     clipboard: Option<ClipboardOfferState>,
+    relay: WanRelayHandle,
+    relay_config_path: PathBuf,
+    relay_secret_path: PathBuf,
+    relay_config: WanRelayConfig,
+    relay_secret: WanRelaySecret,
+    relay_status: WanRelayStatus,
+    wan_peers: HashMap<String, WanPeerReachability>,
+    last_probe: Option<RelayProbeReport>,
+    active_stream: Option<ActiveStreamState>,
+    pending_stream: Option<PendingStreamConnect>,
+    active_adaptive_display: Option<ActiveAdaptiveDisplay>,
+    latest_frame: Arc<Mutex<Option<LatestUspFrame>>>,
+    latest_cursor: Arc<Mutex<LatestUspCursor>>,
+    frame_seq: Arc<AtomicU64>,
+    frame_callback: Option<UspFrameCallback>,
+    fast_input: Arc<FastInputController>,
     update: UpdateInfo,
     last: Value,
 }
@@ -502,6 +851,7 @@ impl Actor {
         let _ = hub.set_screen_active(active);
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<ActorCmd>) {
         let mut tick = time::interval(Duration::from_millis(400));
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -574,6 +924,7 @@ impl Actor {
                     Err(_) => continue,
                 },
                 Some(note) = self.hub.notifications.recv() => self.note(note),
+                Some(relay_event) = self.relay.events.recv() => self.handle_relay_event(relay_event),
                 Some(Ok(job)) = self.admissions.join_next(), if !self.admissions.is_empty() => {
                     self.complete(job);
                 }
@@ -595,9 +946,12 @@ impl Actor {
                 self.snapshot();
             }
         }
+        self.fast_input.release_all();
+        self.restore_adaptive_display_if_active();
         self.admissions.abort_all();
         self.jobs.abort_all();
         self.node.close("mobile service stopped");
+        self.relay.shutdown().await;
         let _ = self.hub.shutdown().await;
     }
 
@@ -620,6 +974,15 @@ impl Actor {
             || (self.peers.is_empty() && self.pending.is_none() && !self.pairing)
         {
             self.renew_listener();
+            if self.relay_config.enabled && background_ms >= crate::hub::IDLE_TIMEOUT_MS {
+                let mut disabled = self.relay_config.clone();
+                disabled.enabled = false;
+                let _ = self.relay.client.update_config(disabled, None);
+                let _ = self
+                    .relay
+                    .client
+                    .update_config(self.relay_config.clone(), Some(self.relay_secret.clone()));
+            }
         } else {
             self.announce_listener();
         }
@@ -650,7 +1013,10 @@ impl Actor {
         self.pending = None;
         self.pairing = false;
         self.retries.clear();
-        for (_, route) in self.peers.drain() {
+        self.lan_upgrade_retries.clear();
+        self.stop_active_stream("network resumed");
+        for (fp, route) in self.peers.drain() {
+            let _ = self.relay.client.mark_peer_disconnected(fp);
             let _ = self.hub.send(HubCommand::RemovePeer {
                 device_id: route.id,
             });
@@ -701,20 +1067,60 @@ impl Actor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn snapshot(&mut self) {
         let mut devices = Vec::new();
         for member in self.space.devices() {
+            let fp_lower = member.fingerprint.to_ascii_lowercase();
             let code = unbezel_transport::PeerFingerprint::from_hex(&member.fingerprint)
                 .map(|p| p.short_code());
             let route = self
                 .peers
                 .get(&member.fingerprint)
                 .filter(|_| !member.paused);
+            let wan_state = (!member.paused)
+                .then(|| self.wan_peers.get(&fp_lower))
+                .flatten();
+            let connection_path = route.map_or("", |r| connection_path_code(&r.connection_path));
+            let rtt_ms = route.and_then(|r| {
+                (r.rtt_ms.is_finite() && r.rtt_ms >= 0.0)
+                    .then(|| (r.rtt_ms * 2.0).round() / 2.0)
+            });
+            let wan_reachable = !member.paused
+                && (route.is_some_and(|r| r.connection_path.is_wan())
+                    || wan_state.is_some_and(|w| {
+                        matches!(w.status, WanPeerStatus::Reachable | WanPeerStatus::Connecting)
+                    }));
+            let wan_connecting = !member.paused
+                && (wan_state.is_some_and(|w| w.status == WanPeerStatus::Connecting)
+                    || self
+                        .pending_stream
+                        .as_ref()
+                        .is_some_and(|p| p.fingerprint == fp_lower));
+            let wan_error = wan_state
+                .filter(|w| w.status == WanPeerStatus::Failed)
+                .and_then(|w| w.detail.clone());
+            let streaming = self
+                .active_stream
+                .as_ref()
+                .is_some_and(|s| s.fingerprint == fp_lower);
             devices.push(json!({
-                "fingerprint": member.fingerprint, "code": code,
-                "name": route.map_or(&member.name, |r| &r.name), "platform": member.platform,
-                "paused": member.paused, "route": route.map(|r| &r.key),
-                "input": route.is_some_and(|r| r.input), "id": route.map(|r| &r.id)
+                "fingerprint": member.fingerprint,
+                "code": code,
+                "name": route.map_or(&member.name, |r| &r.name),
+                "platform": member.platform,
+                "paused": member.paused,
+                "route": route.map(|r| &r.key),
+                "input": route.is_some_and(|r| r.input),
+                "id": route.map(|r| &r.id),
+                "connection_path": connection_path,
+                "rtt_ms": rtt_ms,
+                "wan_reachable": wan_reachable,
+                "wan_connecting": wan_connecting,
+                "wan_error": wan_error,
+                "screen_off": route.is_some_and(|r| r.screen_off),
+                "monitor_count": route.map_or(1, |r| r.monitor_count),
+                "streaming": streaming,
             }));
         }
         let pending = self.pending.as_ref().map(|p| {
@@ -749,6 +1155,34 @@ impl Actor {
             })
             .collect::<Vec<_>>()
             .join("\n\n");
+        let last_probe = self.last_probe.as_ref().map(|p| {
+            json!({
+                "tls_ok": p.tls_ok,
+                "auth_ok": p.auth_ok,
+                "udp_ok": p.udp_ok,
+                "tls_rtt_ms": p.tls_rtt_ms,
+                "udp_rtt_ms": p.udp_rtt_ms,
+                "error": p.error,
+            })
+        });
+        let relay_snap = json!({
+            "enabled": self.relay_config.enabled,
+            "mode": self.relay_config.mode,
+            "control_addr": self.relay_config.control_addr,
+            "tls_sha256_pin": self.relay_config.tls_sha256_pin,
+            "node_name": self.relay_config.node_name,
+            "has_token": self.relay_secret.has_token(),
+            "on_demand_only": self.relay_config.on_demand_only,
+            "sync_clipboard_over_wan": self.relay_config.sync_clipboard_over_wan,
+            "auto_upgrade_lan": self.relay_config.auto_upgrade_lan,
+            "enable_p2p": self.relay_config.enable_p2p,
+            "state": self.relay_status.state.as_str(),
+            "tls_rtt_ms": self.relay_status.tls_rtt_ms,
+            "udp_rtt_ms": self.relay_status.udp_rtt_ms,
+            "error": self.relay_status.error,
+            "online_peer_count": self.relay_status.online_peer_count,
+            "last_probe": last_probe,
+        });
         let value = json!({
             "type": "personal", "event": "roster",
             "updates": { "summary": updates.summary(), "details": details, "targets": updates.targets(),
@@ -762,6 +1196,7 @@ impl Actor {
             "clipboard_materialized": clip_materialized,
             "clipboard_bytes": clip_bytes,
             "clipboard_mimes": clip_mimes,
+            "relay": relay_snap,
         });
         if value != self.last {
             (self.emit)(value.clone());
@@ -801,12 +1236,17 @@ impl Actor {
                 manual,
                 dial: None,
                 dial_addr: None,
+                lan_upgrade: false,
                 result: Box::new(result),
             }
         });
     }
 
     fn dial(&mut self, addr: SocketAddr, expected: String, manual: bool) {
+        self.dial_inner(addr, expected, manual, false);
+    }
+
+    fn dial_inner(&mut self, addr: SocketAddr, expected: String, manual: bool, lan_upgrade: bool) {
         let (node, local, space) = (self.node.clone(), self.local.clone(), self.space.clone());
         self.pairing |= manual;
         self.admissions.spawn(async move {
@@ -838,37 +1278,45 @@ impl Actor {
                 manual,
                 dial: (!manual).then_some(expected),
                 dial_addr: Some(addr),
+                lan_upgrade,
                 result: Box::new(result),
             }
         });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn complete(&mut self, job: Job) {
         match job {
             Job::Admission {
                 manual,
                 dial,
                 dial_addr,
+                lan_upgrade,
                 result,
             } => {
                 if manual {
                     self.pairing = false;
                 }
-                if let Some(fp) = dial
-                    && let Some(retry) = self.retries.get_mut(&fp)
-                {
-                    if let Err(error) = &*result
-                        && matches!(retry.failures, 0 | 4)
-                    {
-                        self.logs.record(
-                            "warn",
-                            "network",
-                            format!("自动重连 {} 失败：{error}", retry.addr),
-                        );
+                if let Some(fp) = dial {
+                    let retry_map = if lan_upgrade {
+                        &mut self.lan_upgrade_retries
+                    } else {
+                        &mut self.retries
+                    };
+                    if let Some(retry) = retry_map.get_mut(&fp) {
+                        if let Err(error) = &*result
+                            && matches!(retry.failures, 0 | 4)
+                        {
+                            self.logs.record(
+                                "warn",
+                                "network",
+                                format!("自动重连 {} 失败：{error}", retry.addr),
+                            );
+                        }
+                        let delay = (1_u64 << retry.failures.min(5)).min(30);
+                        retry.next = Some(Instant::now() + Duration::from_secs(delay));
+                        retry.failures = retry.failures.saturating_add(1);
                     }
-                    let delay = (1_u64 << retry.failures.min(5)).min(30);
-                    retry.next = Some(Instant::now() + Duration::from_secs(delay));
-                    retry.failures = retry.failures.saturating_add(1);
                 }
                 match *result {
                     Ok(session)
@@ -891,8 +1339,56 @@ impl Actor {
                 }
                 self.snapshot();
             }
+            Job::StreamStart {
+                request_id,
+                route,
+                fingerprint,
+                result,
+            } => {
+                let matches = self
+                    .active_stream
+                    .as_ref()
+                    .is_some_and(|s| s.request_id == request_id);
+                if !matches {
+                    if let Ok(sid) = result {
+                        let _ = self.hub.client().stop_usp_stream(Some(sid), None);
+                    }
+                    return;
+                }
+                match result {
+                    Ok(session_id) => {
+                        if let Some(stream) = self.active_stream.as_mut() {
+                            stream.session_id = Some(session_id);
+                        }
+                    }
+                    Err(reason) => {
+                        self.active_stream = None;
+                        self.clear_latest_frame();
+                        let still_online = self.route(&route).is_ok();
+                        (self.emit)(json!({
+                            "type": "personal",
+                            "event": "stream_stopped",
+                            "route": route,
+                            "fingerprint": fingerprint,
+                            "session_id": 0,
+                            "reason": reason,
+                            "is_error": true,
+                            "fallback_png": still_online,
+                        }));
+                        self.snapshot();
+                    }
+                }
+            }
             Job::Reply { route, value } => {
                 if self.route(&route).is_ok() {
+                    if value["event"] == "screen" && value["ok"] == true {
+                        let lw = value["logical_width"].as_f64().unwrap_or(0.0) as f32;
+                        let lh = value["logical_height"].as_f64().unwrap_or(0.0) as f32;
+                        if lw > 0.0 && lh > 0.0 {
+                            self.fast_input
+                                .update_route_geometry(&route, lw, lh, 0.0, 0.0);
+                        }
+                    }
                     (self.emit)(value);
                 } else if value["event"] == "sent" {
                     self.error("接收设备已断开，无法确认文件发送结果");
@@ -901,6 +1397,7 @@ impl Actor {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn tick(&mut self) {
         if let Some(next) = self.retry_listener {
             if Instant::now() < next {
@@ -925,17 +1422,64 @@ impl Actor {
             }
             self.snapshot();
         }
+        if self
+            .pending_stream
+            .as_ref()
+            .is_some_and(|p| p.expires_at <= Instant::now())
+            && let Some(expired) = self.pending_stream.take()
+        {
+            (self.emit)(json!({
+                "type": "personal",
+                "event": "stream_stopped",
+                "route": Value::Null,
+                "fingerprint": expired.fingerprint,
+                "session_id": 0,
+                "reason": "连接工作区超时，请重试",
+                "is_error": true,
+                "fallback_png": false,
+            }));
+            self.snapshot();
+        }
         if !self.space.has_history() || self.space.is_blocked() {
             return;
         }
         let now = Instant::now();
         let pending = self.space.pending_receipts();
         let mut dials = Vec::new();
+        let mut lan_upgrades = Vec::new();
         for candidate in &self.nearby {
             let Some(fp) = self.space.reconnect_candidate(&candidate.code) else {
                 continue;
             };
-            if self.peers.contains_key(&fp) || (!self.space.joined() && !pending.contains(&fp)) {
+            if let Some(existing) = self.peers.get(&fp) {
+                let streaming_this = self
+                    .active_stream
+                    .as_ref()
+                    .is_some_and(|s| s.fingerprint.eq_ignore_ascii_case(&fp));
+                if self.relay_config.auto_upgrade_lan
+                    && existing.connection_path.is_wan()
+                    && !streaming_this
+                {
+                    let retry = self.lan_upgrade_retries.entry(fp.clone()).or_insert(Retry {
+                        next: Some(now),
+                        failures: 0,
+                        addr: candidate.addr,
+                    });
+                    if retry
+                        .next
+                        .is_some_and(|next| next <= now || retry.addr != candidate.addr)
+                    {
+                        if retry.addr != candidate.addr {
+                            retry.failures = 0;
+                            retry.addr = candidate.addr;
+                        }
+                        retry.next = None;
+                        lan_upgrades.push((candidate.addr, fp));
+                    }
+                }
+                continue;
+            }
+            if !self.space.joined() && !pending.contains(&fp) {
                 continue;
             }
             // Give one endpoint the first attempt. One-way discovery must still
@@ -965,14 +1509,20 @@ impl Actor {
         for (addr, fp) in dials {
             self.dial(addr, fp, false);
         }
+        for (addr, fp) in lan_upgrades {
+            self.dial_inner(addr, fp, false, true);
+        }
     }
 
     fn reconcile(&mut self) {
         self.tables.reconcile();
+        let _ = self.relay.client.sync_personal_roster();
+        self.wan_peers.retain(|fp, _| self.space.allows(fp));
         self.peers.retain(|fp, peer| {
             if self.space.allows(fp) {
                 return true;
             }
+            let _ = self.relay.client.mark_peer_disconnected(fp.clone());
             if self.space.joined() || self.space.is_blocked() {
                 let _ = self.hub.send(HubCommand::RemovePeer {
                     device_id: peer.id.clone(),
@@ -980,6 +1530,13 @@ impl Actor {
             }
             false
         });
+        if self
+            .active_stream
+            .as_ref()
+            .is_some_and(|s| !self.space.allows(&s.fingerprint))
+        {
+            self.stop_active_stream("peer removed or paused");
+        }
         self.prune_peer_addrs();
         self.prune();
         self.snapshot();
@@ -1026,6 +1583,26 @@ impl Actor {
             .live_targets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+        let fast_routes: HashMap<String, FastRouteInfo> = self
+            .peers
+            .iter()
+            .filter(|(fp, _)| self.space.allows(fp))
+            .map(|(_, r)| {
+                (
+                    r.key.clone(),
+                    FastRouteInfo {
+                        id: r.id.clone(),
+                        generation: r.generation,
+                        input: r.input,
+                        logical_width: r.logical_width,
+                        logical_height: r.logical_height,
+                        logical_origin_x: 0.0,
+                        logical_origin_y: 0.0,
+                    },
+                )
+            })
+            .collect();
+        self.fast_input.sync_routes(fast_routes);
     }
 
     fn route(&self, key: &str) -> Result<&Route> {
@@ -1036,13 +1613,296 @@ impl Actor {
             .ok_or_else(|| "目标已离线或已重新连接，请重新选择".into())
     }
 
+    fn clear_latest_frame(&self) {
+        *self
+            .latest_frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .latest_cursor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = LatestUspCursor::default();
+    }
+
+    fn restore_adaptive_display_if_active(&mut self) {
+        if let Some(active) = self.active_adaptive_display.take() {
+            let _ = self
+                .hub
+                .client()
+                .for_connection(active.device_id.clone(), active.generation)
+                .set_remote_display_profile(
+                    active.device_id,
+                    active.display_index,
+                    0,
+                    0,
+                    1.0,
+                    true,
+                );
+        }
+    }
+
+    fn stop_active_stream(&mut self, reason: &str) {
+        self.fast_input.release_all();
+        self.restore_adaptive_display_if_active();
+        self.clear_latest_frame();
+        if let Some(stream) = self.active_stream.take() {
+            let _ = self
+                .hub
+                .client()
+                .stop_usp_stream(stream.session_id, Some(reason.to_owned()));
+            (self.emit)(json!({
+                "type": "personal",
+                "event": "stream_stopped",
+                "route": stream.route,
+                "fingerprint": stream.fingerprint,
+                "session_id": stream.session_id.unwrap_or(0),
+                "reason": reason,
+                "is_error": false,
+                "fallback_png": false,
+            }));
+        }
+        if let Some(pending) = self.pending_stream.take() {
+            (self.emit)(json!({
+                "type": "personal",
+                "event": "stream_stopped",
+                "route": Value::Null,
+                "fingerprint": pending.fingerprint,
+                "session_id": 0,
+                "reason": reason,
+                "is_error": false,
+                "fallback_png": false,
+            }));
+        }
+    }
+
+    fn start_stream_for_route(
+        &mut self,
+        route_key: &str,
+        mut req: UspStreamRequest,
+    ) -> Result<()> {
+        let (fp, device_id, generation, screen_off) = self
+            .peers
+            .iter()
+            .find(|(fp, r)| r.key == route_key && self.space.allows(fp))
+            .map(|(fp, r)| {
+                (
+                    fp.to_ascii_lowercase(),
+                    r.id.clone(),
+                    r.generation,
+                    r.screen_off,
+                )
+            })
+            .ok_or_else(|| "目标已离线或已重新连接，请重新选择".to_owned())?;
+
+        self.stop_active_stream("switch target");
+        self.next += 1;
+        let request_id = self.next;
+        req.request_id = request_id;
+        let display_index = req.display_index;
+        let audio_muted = !req.enable_audio;
+
+        self.active_stream = Some(ActiveStreamState {
+            request_id,
+            session_id: None,
+            route: route_key.to_owned(),
+            fingerprint: fp.clone(),
+            device_id: device_id.clone(),
+            audio_muted,
+            display_index,
+            first_frame_seen: false,
+            last_dims: (0, 0, 0, 0),
+        });
+
+        (self.emit)(json!({
+            "type": "personal",
+            "event": "stream_connecting",
+            "fingerprint": fp,
+            "route": route_key,
+            "waking": screen_off,
+        }));
+
+        let client = self
+            .hub
+            .client()
+            .for_connection(device_id.clone(), generation);
+        if screen_off {
+            let _ = client.wake_remote_display(device_id.clone(), true);
+        }
+
+        let route_owned = route_key.to_owned();
+        self.jobs.spawn(async move {
+            let result = client.start_usp_stream(Some(device_id), req).await;
+            Job::StreamStart {
+                request_id,
+                route: route_owned,
+                fingerprint: fp,
+                result,
+            }
+        });
+        Ok(())
+    }
+
+    fn apply_wan_peer_clipboard_policies(&self) {
+        for route in self.peers.values() {
+            if !route.connection_path.is_wan() {
+                continue;
+            }
+            let mut policy = PeerAccessPolicy::for_relation(PeerRelation::Personal);
+            policy.shared_table = false;
+            if !self.relay_config.sync_clipboard_over_wan {
+                policy.clipboard = ClipboardIsolation::ManualOnly;
+            }
+            let _ = self
+                .hub
+                .client()
+                .for_connection(route.id.clone(), route.generation)
+                .set_peer_policy(route.id.clone(), policy);
+        }
+    }
+
+    fn sync_hub_relay_endpoint(&self) {
+        let ep = if self.relay_config.enabled && self.relay_config.mode == "custom" {
+            build_relay_endpoint(&self.relay_config, &self.relay_secret).ok()
+        } else {
+            None
+        };
+        let _ = self.hub.client().update_relay_endpoint(ep);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_relay_event(&mut self, event: WanRelayEvent) {
+        match event {
+            WanRelayEvent::StatusChanged(status) => {
+                self.relay_status = status;
+                self.sync_hub_relay_endpoint();
+                self.snapshot();
+            }
+            WanRelayEvent::ReachabilityChanged(peers) => {
+                self.wan_peers = peers
+                    .into_iter()
+                    .filter(|p| self.space.allows(&p.fingerprint))
+                    .map(|p| (p.fingerprint.to_ascii_lowercase(), p))
+                    .collect();
+                self.snapshot();
+            }
+            WanRelayEvent::SessionEstablished {
+                fingerprint,
+                session,
+                via_p2p,
+                ..
+            } => {
+                let fp = fingerprint.to_ascii_lowercase();
+                if !self.space.allows(&fp) || session.is_closed() {
+                    session.close("admission expired");
+                    return;
+                }
+                self.logs.record(
+                    "info",
+                    "wan_relay",
+                    format!(
+                        "跨网会话已建立（{}）: {}",
+                        if via_p2p { "P2P 直连" } else { "中继转发" },
+                        session.remote_device().name
+                    ),
+                );
+                self.tables.attach((*session).clone());
+                let _ = self.hub.send(HubCommand::AddPeer {
+                    session: *session,
+                    preferred_edge: None,
+                    origin_mm: None,
+                });
+                self.snapshot();
+            }
+            WanRelayEvent::DialFailed {
+                fingerprint,
+                manual,
+                error,
+            } => {
+                let fp = fingerprint.to_ascii_lowercase();
+                if self
+                    .pending_stream
+                    .as_ref()
+                    .is_some_and(|p| p.fingerprint == fp)
+                {
+                    self.pending_stream = None;
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "stream_stopped",
+                        "route": Value::Null,
+                        "fingerprint": fp,
+                        "session_id": 0,
+                        "reason": error,
+                        "is_error": true,
+                        "fallback_png": false,
+                    }));
+                } else if manual {
+                    self.error(&error);
+                }
+                self.snapshot();
+            }
+            WanRelayEvent::P2pSignalOutbound { peer_id, signal } => {
+                let _ = self.hub.client().send_wan_p2p_signal(peer_id, signal);
+            }
+            WanRelayEvent::P2pUpgradeFailed {
+                fingerprint, error, ..
+            } => {
+                self.logs.record(
+                    "info",
+                    "wan_relay",
+                    format!("P2P 直连升级未成功，保持中继连接 ({fingerprint}): {error}"),
+                );
+            }
+            WanRelayEvent::ProbeFinished {
+                matches_active,
+                report,
+            } => {
+                self.last_probe = Some(report.clone());
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "relay_probe",
+                    "matches_active": matches_active,
+                    "report": {
+                        "tls_ok": report.tls_ok,
+                        "auth_ok": report.auth_ok,
+                        "udp_ok": report.udp_ok,
+                        "tls_rtt_ms": report.tls_rtt_ms,
+                        "udp_rtt_ms": report.udp_rtt_ms,
+                        "error": report.error,
+                    }
+                }));
+                self.snapshot();
+            }
+        }
+    }
+
     fn connected(&mut self, peer: crate::HubPeerSnapshot, generation: u64) {
         let fp = peer.fingerprint;
         if !self.space.allows(&fp) {
             return;
         }
+        let fp_lower = fp.to_ascii_lowercase();
         self.retries.remove(&fp);
+        if !peer.connection_path.is_wan() {
+            self.lan_upgrade_retries.remove(&fp);
+        }
+        let _ = self
+            .relay
+            .client
+            .mark_peer_connected(fp_lower.clone(), peer.connection_path.clone());
+        let (lw, lh) = peer.monitors.first().map_or_else(
+            || {
+                let scale = peer.device.display.scale_factor.max(1.0);
+                (
+                    peer.device.display.pixel_width as f32 / scale,
+                    peer.device.display.pixel_height as f32 / scale,
+                )
+            },
+            |m| (m.width.max(1) as f32, m.height.max(1) as f32),
+        );
         self.next += 1;
+        let route_key = format!("{fp}/{}", self.next);
+        let is_wan = peer.connection_path.is_wan();
+        let peer_id = peer.device.id.clone();
         self.peers.insert(
             fp.clone(),
             Route {
@@ -1050,10 +1910,46 @@ impl Actor {
                 generation,
                 name: peer.device.name,
                 input: peer.device.capabilities.input_inject,
-                key: format!("{fp}/{}", self.next),
+                key: route_key.clone(),
+                connection_path: peer.connection_path,
+                rtt_ms: peer.rtt_ms,
+                screen_off: peer.screen_off,
+                monitor_count: peer.monitors.len().max(1),
+                logical_width: lw,
+                logical_height: lh,
             },
         );
+        if is_wan && !self.relay_config.sync_clipboard_over_wan {
+            let mut policy = PeerAccessPolicy::for_relation(PeerRelation::Personal);
+            policy.shared_table = false;
+            policy.clipboard = ClipboardIsolation::ManualOnly;
+            let _ = self
+                .hub
+                .client()
+                .for_connection(peer_id.clone(), generation)
+                .set_peer_policy(peer_id, policy);
+        }
         self.prune();
+
+        // Fulfill any pending on-demand WAN stream/switch request immediately on connect.
+        if self
+            .pending_stream
+            .as_ref()
+            .is_some_and(|p| p.fingerprint == fp_lower)
+            && let Some(pending) = self.pending_stream.take()
+            && let Err(err) = self.start_stream_for_route(&route_key, pending.request)
+        {
+            (self.emit)(json!({
+                "type": "personal",
+                "event": "stream_stopped",
+                "route": route_key,
+                "fingerprint": fp_lower,
+                "session_id": 0,
+                "reason": err,
+                "is_error": true,
+                "fallback_png": false,
+            }));
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1063,8 +1959,297 @@ impl Actor {
                 self.connected(peer, generation);
             }
             HubNotification::PeerDisconnected { device_id, .. } => {
+                let removed_fps: Vec<String> = self
+                    .peers
+                    .iter()
+                    .filter(|(_, r)| r.id == device_id)
+                    .map(|(fp, _)| fp.to_ascii_lowercase())
+                    .collect();
                 self.peers.retain(|_, r| r.id != device_id);
+                for fp in removed_fps {
+                    let _ = self.relay.client.mark_peer_disconnected(fp);
+                }
+                if self
+                    .active_stream
+                    .as_ref()
+                    .is_some_and(|s| s.device_id == device_id)
+                {
+                    self.stop_active_stream("peer disconnected");
+                }
+                if self
+                    .active_adaptive_display
+                    .as_ref()
+                    .is_some_and(|a| a.device_id == device_id)
+                {
+                    self.active_adaptive_display = None;
+                }
                 self.prune();
+            }
+            HubNotification::LayoutChanged(peers) => {
+                let mut changed = false;
+                for peer in peers {
+                    if let Some(route) = self.peers.get_mut(&peer.fingerprint) {
+                        let next_monitors = peer.monitors.len().max(1);
+                        let rtt_changed = (route.rtt_ms - peer.rtt_ms).abs() >= 2.0;
+                        if route.connection_path != peer.connection_path
+                            || route.screen_off != peer.screen_off
+                            || route.monitor_count != next_monitors
+                            || rtt_changed
+                        {
+                            route.connection_path = peer.connection_path;
+                            route.screen_off = peer.screen_off;
+                            route.monitor_count = next_monitors;
+                            route.rtt_ms = peer.rtt_ms;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    return;
+                }
+            }
+            HubNotification::WanP2pReady {
+                peer_id,
+                full_fingerprint_hex,
+            } => {
+                let fp = full_fingerprint_hex.to_ascii_lowercase();
+                if let Some(route) = self
+                    .peers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&fp))
+                    .map(|(_, r)| r)
+                    && let ConnectionPath::Relay { udp_addr, .. } = route.connection_path
+                {
+                    let _ = self.relay.client.notify_p2p_ready(peer_id, fp, udp_addr);
+                }
+                return;
+            }
+            HubNotification::WanP2pSignalReceived {
+                from,
+                full_fingerprint_hex,
+                relay_udp_addr,
+                signal,
+            } => {
+                let _ = self.relay.client.handle_p2p_signal(
+                    from,
+                    full_fingerprint_hex,
+                    relay_udp_addr,
+                    *signal,
+                );
+                return;
+            }
+            HubNotification::UspStreamStarted {
+                request_id,
+                session_id,
+                width,
+                height,
+                mode,
+                ..
+            } => {
+                let Some(stream) = self.active_stream.as_mut() else {
+                    return;
+                };
+                if stream.request_id != request_id && stream.session_id != Some(session_id) {
+                    return;
+                }
+                stream.session_id = Some(session_id);
+                let route = stream.route.clone();
+                let fp = stream.fingerprint.clone();
+                let audio_muted = stream.audio_muted;
+                let display_index = stream.display_index;
+                let mode_str = match mode {
+                    crate::UspStreamMode::SharpDesktop => "sharp",
+                    crate::UspStreamMode::UltraLowLatencyVideo => "video",
+                    crate::UspStreamMode::HybridAdaptive => "hybrid",
+                };
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "stream_started",
+                    "route": route,
+                    "fingerprint": fp,
+                    "session_id": session_id,
+                    "width": width,
+                    "height": height,
+                    "mode": mode_str,
+                    "audio_muted": audio_muted,
+                    "display_index": display_index,
+                }));
+            }
+            HubNotification::UspStreamFrame(frame) => {
+                let Some(stream) = self.active_stream.as_mut() else {
+                    return;
+                };
+                if stream.request_id != frame.request_id
+                    && stream.session_id != Some(frame.session_id)
+                {
+                    return;
+                }
+                stream.session_id = Some(frame.session_id);
+                let route = stream.route.clone();
+                let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                let logical_w = frame.logical_width.max(1);
+                let logical_h = frame.logical_height.max(1);
+                self.fast_input.update_route_geometry(
+                    &route,
+                    logical_w as f32,
+                    logical_h as f32,
+                    frame.logical_origin_x,
+                    frame.logical_origin_y,
+                );
+                let latest = LatestUspFrame {
+                    seq,
+                    session_id: frame.session_id,
+                    route: route.clone(),
+                    frame_id: frame.frame_id,
+                    width: frame.width,
+                    height: frame.height,
+                    logical_width: logical_w,
+                    logical_height: logical_h,
+                    display_index: frame.display_index,
+                    logical_origin_x: frame.logical_origin_x,
+                    logical_origin_y: frame.logical_origin_y,
+                    rgba: Arc::clone(&frame.rgba),
+                };
+                *self
+                    .latest_frame
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(latest.clone());
+                if let Some(ref cb) = self.frame_callback {
+                    cb(&latest);
+                }
+                let dims = (frame.width, frame.height, logical_w, logical_h);
+                if !stream.first_frame_seen || stream.last_dims != dims {
+                    stream.first_frame_seen = true;
+                    stream.last_dims = dims;
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "stream_frame_meta",
+                        "route": route,
+                        "session_id": frame.session_id,
+                        "frame_id": frame.frame_id,
+                        "width": frame.width,
+                        "height": frame.height,
+                        "logical_width": logical_w,
+                        "logical_height": logical_h,
+                        "display_index": frame.display_index,
+                    }));
+                }
+                return;
+            }
+            HubNotification::UspStreamCursor(cursor) => {
+                if self
+                    .active_stream
+                    .as_ref()
+                    .is_some_and(|s| s.session_id == Some(cursor.session_id))
+                {
+                    *self
+                        .latest_cursor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = LatestUspCursor {
+                        session_id: cursor.session_id,
+                        x: cursor.x,
+                        y: cursor.y,
+                        visible: cursor.visible,
+                    };
+                }
+                return;
+            }
+            HubNotification::UspStreamTelemetry {
+                request_id,
+                telemetry,
+                ..
+            } => {
+                let Some(stream) = self.active_stream.as_ref() else {
+                    return;
+                };
+                if stream.request_id != request_id && stream.session_id != Some(telemetry.session_id)
+                {
+                    return;
+                }
+                let rtt_ms = (telemetry.rtt_us as f32) / 1000.0;
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "stream_telemetry",
+                    "route": stream.route,
+                    "session_id": telemetry.session_id,
+                    "fps": telemetry.fps,
+                    "rtt_ms": rtt_ms,
+                    "bitrate_kbps": telemetry.bitrate_kbps,
+                    "transport": telemetry.transport_label(),
+                    "mode": telemetry.mode_label,
+                    "codec": telemetry.codec_label,
+                    "audio_active": telemetry.audio_active,
+                    "audio_muted": stream.audio_muted,
+                }));
+                return;
+            }
+            HubNotification::UspStreamStopped {
+                request_id,
+                session_id,
+                reason,
+                is_error,
+                ..
+            } => {
+                let matches = self.active_stream.as_ref().is_some_and(|s| {
+                    s.request_id == request_id || s.session_id == Some(session_id)
+                });
+                if !matches {
+                    return;
+                }
+                let stream = self.active_stream.take().expect("checked");
+                self.fast_input.release_all();
+                self.restore_adaptive_display_if_active();
+                self.clear_latest_frame();
+                let still_online = self.route(&stream.route).is_ok();
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "stream_stopped",
+                    "route": stream.route,
+                    "fingerprint": stream.fingerprint,
+                    "session_id": session_id,
+                    "reason": reason,
+                    "is_error": is_error,
+                    "fallback_png": is_error && still_online,
+                }));
+            }
+            HubNotification::WakeDisplayResult { device_id, result } => {
+                if let Some(route) = self.peers.values().find(|r| r.id == device_id) {
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "wake_result",
+                        "route": route.key,
+                        "ok": result.awake && result.error.is_none(),
+                        "awake": result.awake,
+                        "screen_locked": result.screen_locked,
+                        "message": result.error,
+                    }));
+                }
+                return;
+            }
+            HubNotification::DisplayProfileChanged {
+                device_id,
+                is_local,
+                ack,
+            } => {
+                if !is_local
+                    && let Some(route) = self.peers.values().find(|r| r.id == device_id)
+                {
+                    if ack.restored {
+                        self.active_adaptive_display = None;
+                    }
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "display_profile",
+                        "route": route.key,
+                        "ok": ack.applied,
+                        "applied_width": ack.actual_width,
+                        "applied_height": ack.actual_height,
+                        "applied_scale_factor": ack.actual_scale_factor,
+                        "restored": ack.restored,
+                        "message": ack.error,
+                    }));
+                }
+                return;
             }
             HubNotification::ClipboardOfferReceived(offer) => {
                 let Some(route) = self.peers.values().find(|r| r.id == offer.source) else {
@@ -1383,6 +2568,366 @@ impl Actor {
                     }));
                 }
             }
+            Request::SaveRelayConfig {
+                enabled,
+                mode,
+                control_addr,
+                tls_sha256_pin,
+                node_name,
+                bearer_token,
+                clear_token,
+                on_demand_only,
+                sync_clipboard_over_wan,
+                auto_upgrade_lan,
+                enable_p2p,
+            } => {
+                let mut next_cfg = WanRelayConfig {
+                    enabled,
+                    mode,
+                    control_addr,
+                    tls_sha256_pin,
+                    node_name,
+                    on_demand_only,
+                    sync_clipboard_over_wan,
+                    auto_upgrade_lan,
+                    enable_p2p,
+                };
+                next_cfg.normalize();
+
+                let mut next_secret = self.relay_secret.clone();
+                if clear_token {
+                    next_secret.set_token("")?;
+                } else if let Some(tok) = bearer_token.as_deref()
+                    && !tok.trim().is_empty()
+                {
+                    next_secret.set_token(tok)?;
+                }
+
+                next_cfg.save_to_path(&self.relay_config_path)?;
+                next_secret.save_to_path(&self.relay_secret_path)?;
+
+                let clip_policy_changed =
+                    self.relay_config.sync_clipboard_over_wan != next_cfg.sync_clipboard_over_wan;
+                self.relay_config = next_cfg.clone();
+                self.relay_secret = next_secret.clone();
+                let _ = self
+                    .relay
+                    .client
+                    .update_config(next_cfg, Some(next_secret));
+                self.sync_hub_relay_endpoint();
+                if clip_policy_changed {
+                    self.apply_wan_peer_clipboard_policies();
+                }
+            }
+            Request::ImportRelayUri { uri } => {
+                let mut next_cfg = self.relay_config.clone();
+                let mut next_secret = self.relay_secret.clone();
+                apply_relay_uri(&mut next_cfg, &mut next_secret, &uri)
+                    .map_err(|e| redact_relay_secret(&e, next_secret.token()))?;
+                next_cfg.save_to_path(&self.relay_config_path)?;
+                next_secret.save_to_path(&self.relay_secret_path)?;
+                self.relay_config = next_cfg.clone();
+                self.relay_secret = next_secret.clone();
+                let _ = self
+                    .relay
+                    .client
+                    .update_config(next_cfg, Some(next_secret));
+                self.sync_hub_relay_endpoint();
+            }
+            Request::ExportRelayUri => {
+                let uri = format_relay_uri(&self.relay_config, &self.relay_secret)?;
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "relay_uri",
+                    "uri": uri,
+                }));
+            }
+            Request::TestRelayConnection {
+                control_addr,
+                tls_sha256_pin,
+                bearer_token,
+            } => {
+                match build_relay_endpoint_for_probe(
+                    &self.relay_config,
+                    &self.relay_secret,
+                    control_addr.as_deref(),
+                    tls_sha256_pin.as_deref(),
+                    bearer_token.as_deref(),
+                ) {
+                    Ok(ep) => {
+                        let _ = self.relay.client.probe_endpoint(Some(ep));
+                    }
+                    Err(err) => {
+                        let report = RelayProbeReport {
+                            error: Some(err),
+                            ..RelayProbeReport::default()
+                        };
+                        self.last_probe = Some(report.clone());
+                        (self.emit)(json!({
+                            "type": "personal",
+                            "event": "relay_probe",
+                            "matches_active": false,
+                            "report": {
+                                "tls_ok": report.tls_ok,
+                                "auth_ok": report.auth_ok,
+                                "udp_ok": report.udp_ok,
+                                "tls_rtt_ms": report.tls_rtt_ms,
+                                "udp_rtt_ms": report.udp_rtt_ms,
+                                "error": report.error,
+                            }
+                        }));
+                    }
+                }
+            }
+            Request::ConnectWanPeer {
+                fingerprint,
+                open_stream,
+                mode,
+                max_width,
+                target_fps,
+                display_index,
+                enable_audio,
+            } => {
+                let fp = fingerprint.trim().to_ascii_lowercase();
+                if !self.space.allows(&fp) {
+                    return Err("目标设备不在已启用的个人空间名册中".into());
+                }
+                let req = build_usp_request(
+                    mode.as_deref(),
+                    max_width,
+                    target_fps,
+                    display_index,
+                    enable_audio,
+                );
+                if let Some(route_key) = self
+                    .peers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&fp))
+                    .map(|(_, r)| r.key.clone())
+                {
+                    if open_stream {
+                        self.start_stream_for_route(&route_key, req)?;
+                    }
+                } else {
+                    if open_stream {
+                        self.stop_active_stream("connecting wan workspace");
+                        self.pending_stream = Some(PendingStreamConnect {
+                            fingerprint: fp.clone(),
+                            request: req,
+                            expires_at: Instant::now() + Duration::from_secs(20),
+                        });
+                        (self.emit)(json!({
+                            "type": "personal",
+                            "event": "stream_connecting",
+                            "fingerprint": fp,
+                            "route": Value::Null,
+                            "waking": false,
+                        }));
+                    }
+                    self.relay.client.dial_peer(fp, true)?;
+                }
+            }
+            Request::StartRemoteStream {
+                target,
+                mode,
+                max_width,
+                target_fps,
+                display_index,
+                enable_audio,
+            } => {
+                let req = build_usp_request(
+                    mode.as_deref(),
+                    max_width,
+                    target_fps,
+                    display_index,
+                    enable_audio,
+                );
+                self.start_stream_for_route(&target, req)?;
+            }
+            Request::StopRemoteStream => {
+                self.stop_active_stream("stopped by user");
+            }
+            Request::SetStreamAudioMuted { muted } => {
+                if let Some(stream) = self.active_stream.as_mut() {
+                    stream.audio_muted = muted;
+                    let _ = self
+                        .hub
+                        .client()
+                        .set_usp_audio_muted(stream.session_id, muted);
+                }
+            }
+            Request::SetAdaptiveDisplay {
+                target,
+                enabled,
+                width,
+                height,
+                scale_factor,
+                display_index,
+            } => {
+                let route = self.route(&target)?;
+                let device_id = route.id.clone();
+                let generation = route.generation;
+                if enabled {
+                    self.active_adaptive_display = Some(ActiveAdaptiveDisplay {
+                        device_id: device_id.clone(),
+                        generation,
+                        display_index,
+                    });
+                } else {
+                    self.active_adaptive_display = None;
+                }
+                self.hub
+                    .client()
+                    .for_connection(device_id.clone(), generation)
+                    .set_remote_display_profile(
+                        device_id,
+                        display_index,
+                        width,
+                        height,
+                        scale_factor.max(1.0),
+                        !enabled,
+                    )?;
+            }
+            Request::WakeRemoteDisplay {
+                target,
+                open_stream,
+            } => {
+                let (device_id, generation, route_key) = self
+                    .peers
+                    .iter()
+                    .find(|(fp, r)| {
+                        self.space.allows(fp)
+                            && (r.key == target || fp.eq_ignore_ascii_case(&target))
+                    })
+                    .map(|(_, r)| (r.id.clone(), r.generation, r.key.clone()))
+                    .ok_or_else(|| "目标已离线或已重新连接，请重新选择".to_owned())?;
+                self.hub
+                    .client()
+                    .for_connection(device_id.clone(), generation)
+                    .wake_remote_display(device_id, open_stream)?;
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "stream_connecting",
+                    "route": route_key,
+                    "waking": true,
+                }));
+            }
+            Request::SwitchWorkspaceTarget {
+                target,
+                mode,
+                max_width,
+                target_fps,
+                display_index,
+                enable_audio,
+            } => {
+                let req = build_usp_request(
+                    mode.as_deref(),
+                    max_width,
+                    target_fps,
+                    display_index,
+                    enable_audio,
+                );
+                let trimmed = target.trim();
+                let online_route = self
+                    .peers
+                    .iter()
+                    .find(|(fp, r)| {
+                        self.space.allows(fp)
+                            && (r.key == trimmed || fp.eq_ignore_ascii_case(trimmed))
+                    })
+                    .map(|(_, r)| r.key.clone());
+                if let Some(route_key) = online_route {
+                    self.start_stream_for_route(&route_key, req)?;
+                } else {
+                    let fp_lower = trimmed.to_ascii_lowercase();
+                    let is_wan_target = self.space.allows(&fp_lower)
+                        && self.wan_peers.contains_key(&fp_lower);
+                    if !is_wan_target {
+                        return Err("目标设备当前不可达".into());
+                    }
+                    self.stop_active_stream("switch workspace target");
+                    self.pending_stream = Some(PendingStreamConnect {
+                        fingerprint: fp_lower.clone(),
+                        request: req,
+                        expires_at: Instant::now() + Duration::from_secs(20),
+                    });
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "stream_connecting",
+                        "fingerprint": fp_lower,
+                        "route": Value::Null,
+                        "waking": false,
+                    }));
+                    self.relay.client.dial_peer(fp_lower, true)?;
+                }
+            }
+            Request::SetRemoteControl {
+                target,
+                keyboard_capture,
+            } => {
+                self.fast_input
+                    .set_remote_control(target.as_deref(), keyboard_capture)?;
+            }
+            Request::RemotePointerMove {
+                target,
+                normalized_x,
+                normalized_y,
+            } => {
+                self.fast_input
+                    .send_pointer_move(&target, normalized_x, normalized_y)?;
+                return Ok(());
+            }
+            Request::RemoteMouseButton {
+                target,
+                normalized_x,
+                normalized_y,
+                button,
+                down,
+            } => {
+                self.fast_input.send_mouse_button(
+                    &target,
+                    normalized_x,
+                    normalized_y,
+                    mouse_button_from_code(button),
+                    down,
+                )?;
+                return Ok(());
+            }
+            Request::RemoteScrollAt {
+                target,
+                normalized_x,
+                normalized_y,
+                dx,
+                dy,
+            } => {
+                self.fast_input
+                    .send_scroll(&target, normalized_x, normalized_y, dx, dy)?;
+                return Ok(());
+            }
+            Request::RemoteKey { target, code, down } => {
+                let parsed = parse_key_code(&code).ok_or_else(|| format!("未知按键: {code}"))?;
+                self.fast_input.send_key(&target, parsed, down)?;
+                return Ok(());
+            }
+            Request::RemoteHotkey {
+                target,
+                modifiers,
+                key,
+            } => {
+                let parsed_mods: Vec<KeyCode> = modifiers
+                    .iter()
+                    .filter_map(|m| parse_key_code(m))
+                    .collect();
+                let parsed_key =
+                    parse_key_code(&key).ok_or_else(|| format!("未知快捷键主按键: {key}"))?;
+                self.fast_input
+                    .send_hotkey(&target, parsed_mods, parsed_key)?;
+                return Ok(());
+            }
+            Request::RemoteReleaseAllInput => {
+                self.fast_input.release_all();
+                return Ok(());
+            }
             request => self.task(request)?,
         }
         self.snapshot();
@@ -1451,6 +2996,31 @@ impl Actor {
             Job::Reply { route: key, value }
         });
         Ok(())
+    }
+}
+
+fn connection_path_code(path: &ConnectionPath) -> &'static str {
+    match path {
+        ConnectionPath::DirectLan => "lan",
+        ConnectionPath::DirectWan => "p2p",
+        ConnectionPath::Relay { .. } => "relay",
+    }
+}
+
+fn build_usp_request(
+    mode: Option<&str>,
+    max_width: Option<u32>,
+    target_fps: Option<u32>,
+    display_index: Option<u32>,
+    enable_audio: Option<bool>,
+) -> UspStreamRequest {
+    UspStreamRequest {
+        request_id: 0,
+        mode: parse_stream_mode(mode),
+        max_width: max_width.unwrap_or(1920).clamp(640, 3840),
+        target_fps: target_fps.unwrap_or(60).clamp(15, 120),
+        display_index: display_index.unwrap_or(0).min(15),
+        enable_audio: enable_audio.unwrap_or(false),
     }
 }
 

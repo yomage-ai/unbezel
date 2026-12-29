@@ -23,7 +23,7 @@ use unbezel_runtime::{
     mobile_space::{MobileSpace, push_otp_oneshot_detailed, push_otp_oneshot_with_space},
 };
 
-use crate::bridge::{IosHostSink, UnbezelEventCallback};
+use crate::bridge::{IosHostSink, UnbezelEventCallback, UnbezelFrameCallback};
 
 static ENGINE: OnceLock<Mutex<Option<Arc<MobileEngine>>>> = OnceLock::new();
 /// Serializes cold-start roster access in one-shot `AppIntents` against `init_inner`
@@ -572,6 +572,172 @@ pub extern "C" fn unbezel_ios_personal(request: *const c_char) -> *mut c_char {
     json_result(res)
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_set_frame_callback(
+    callback: Option<UnbezelFrameCallback>,
+    user_data: *mut c_void,
+) {
+    bridge::set_frame_callback(callback, user_data as usize);
+}
+
+/// Copies the latest decoded opaque RGBA8 USP frame into `out_rgba`.
+///
+/// # Safety
+/// Any non-null output pointer must be valid and properly aligned for writes; if `out_rgba` is
+/// non-null it must point to at least `out_capacity` writable bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn unbezel_ios_copy_latest_frame(
+    out_rgba: *mut u8,
+    out_capacity: usize,
+    out_session_id: *mut u64,
+    out_frame_id: *mut u32,
+    out_width: *mut u32,
+    out_height: *mut u32,
+    out_logical_width: *mut u32,
+    out_logical_height: *mut u32,
+    out_byte_len: *mut usize,
+) -> i64 {
+    let Ok(eng) = current_engine() else {
+        return 0;
+    };
+    let Some(frame) = eng.latest_usp_frame() else {
+        return 0;
+    };
+    let byte_len = frame.rgba.len();
+    // SAFETY: Caller guarantees any non-null metadata pointer is valid for writes.
+    unsafe {
+        if !out_session_id.is_null() {
+            *out_session_id = frame.session_id;
+        }
+        if !out_frame_id.is_null() {
+            *out_frame_id = frame.frame_id;
+        }
+        if !out_width.is_null() {
+            *out_width = frame.width;
+        }
+        if !out_height.is_null() {
+            *out_height = frame.height;
+        }
+        if !out_logical_width.is_null() {
+            *out_logical_width = frame.logical_width;
+        }
+        if !out_logical_height.is_null() {
+            *out_logical_height = frame.logical_height;
+        }
+        if !out_byte_len.is_null() {
+            *out_byte_len = byte_len;
+        }
+    }
+    if out_rgba.is_null() || out_capacity < byte_len {
+        return -1;
+    }
+    // SAFETY: Caller guarantees `out_rgba` points to `out_capacity >= byte_len` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(frame.rgba.as_ptr(), out_rgba, byte_len);
+    }
+    frame.seq.cast_signed()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_set_remote_control(route: *const c_char, keyboard_capture: bool) {
+    let route_s = read_c_str(route);
+    let route_opt = (!route_s.is_empty()).then_some(route_s.as_str());
+    if let Ok(eng) = current_engine() {
+        let _ = eng.set_remote_control(route_opt, keyboard_capture);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_pointer_move(
+    route: *const c_char,
+    normalized_x: f32,
+    normalized_y: f32,
+) {
+    let route_s = read_c_str(route);
+    if route_s.is_empty() {
+        return;
+    }
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_pointer_move(&route_s, normalized_x, normalized_y);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_mouse_button(
+    route: *const c_char,
+    normalized_x: f32,
+    normalized_y: f32,
+    button: u8,
+    down: bool,
+) {
+    let route_s = read_c_str(route);
+    if route_s.is_empty() {
+        return;
+    }
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_mouse_button(&route_s, normalized_x, normalized_y, button, down);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_scroll(
+    route: *const c_char,
+    normalized_x: f32,
+    normalized_y: f32,
+    dx: f32,
+    dy: f32,
+) {
+    let route_s = read_c_str(route);
+    if route_s.is_empty() {
+        return;
+    }
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_scroll(&route_s, normalized_x, normalized_y, dx, dy);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_key(route: *const c_char, code: *const c_char, down: bool) {
+    let route_s = read_c_str(route);
+    let code_s = read_c_str(code);
+    if route_s.is_empty() || code_s.is_empty() {
+        return;
+    }
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_key(&route_s, &code_s, down);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_hotkey(
+    route: *const c_char,
+    modifiers_csv: *const c_char,
+    key: *const c_char,
+) {
+    let route_s = read_c_str(route);
+    let key_s = read_c_str(key);
+    if route_s.is_empty() || key_s.is_empty() {
+        return;
+    }
+    let mods_raw = read_c_str(modifiers_csv);
+    let mods: Vec<&str> = mods_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_hotkey(&route_s, &mods, &key_s);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_release_all_input() {
+    if let Ok(eng) = current_engine() {
+        let _ = eng.release_all_remote_input();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,7 +802,34 @@ mod tests {
             serde_json::from_str(&read_c_str(snap_ptr)).expect("valid snapshot json");
         unsafe { unbezel_ios_free_string(snap_ptr) };
         assert!(snap_json["table"]["footer_hint"].is_string());
+        assert!(snap_json["relay"]["enabled"].is_boolean());
+        assert!(snap_json["workspace_switcher"].is_array());
+        assert!(snap_json["remote"]["control_status_label"].is_string());
+        assert!(snap_json["remote"]["stream"]["pointer_mode"].is_string());
         assert!(snap_json["snapshot_version"].as_u64().unwrap_or(0) >= 2);
+
+        let mut session_id = 0u64;
+        let mut frame_id = 0u32;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut logical_width = 0u32;
+        let mut logical_height = 0u32;
+        let mut byte_len = 0usize;
+        let copied = unsafe {
+            unbezel_ios_copy_latest_frame(
+                std::ptr::null_mut(),
+                0,
+                &raw mut session_id,
+                &raw mut frame_id,
+                &raw mut width,
+                &raw mut height,
+                &raw mut logical_width,
+                &raw mut logical_height,
+                &raw mut byte_len,
+            )
+        };
+        assert_eq!(copied, 0);
+        unbezel_ios_release_all_input();
 
         let ip_ptr = unbezel_ios_detect_lan_ip();
         let ip_json: serde_json::Value =

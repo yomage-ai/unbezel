@@ -2,7 +2,10 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::{CString, c_char, c_void};
+use std::{
+    ffi::{CString, c_char, c_void},
+    sync::{Mutex, OnceLock},
+};
 
 use serde_json::json;
 use unbezel_mobile::MobileHostSink;
@@ -10,6 +13,28 @@ use unbezel_platform::PlatformError;
 
 pub(crate) type UnbezelEventCallback =
     extern "C" fn(event_json: *const c_char, user_data: *mut c_void);
+
+pub(crate) type UnbezelFrameCallback = extern "C" fn(
+    session_id: u64,
+    frame_id: u32,
+    width: u32,
+    height: u32,
+    logical_width: u32,
+    logical_height: u32,
+    user_data: *mut c_void,
+);
+
+static FRAME_CALLBACK: OnceLock<Mutex<Option<(UnbezelFrameCallback, usize)>>> = OnceLock::new();
+
+fn frame_callback_cell() -> &'static Mutex<Option<(UnbezelFrameCallback, usize)>> {
+    FRAME_CALLBACK.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn set_frame_callback(cb: Option<UnbezelFrameCallback>, user_data: usize) {
+    if let Ok(mut guard) = frame_callback_cell().lock() {
+        *guard = cb.map(|f| (f, user_data));
+    }
+}
 
 /// C-ABI host sink forwarding shared mobile engine events to Swift.
 pub(crate) struct IosHostSink {
@@ -90,5 +115,28 @@ impl MobileHostSink for IosHostSink {
         Err(PlatformError::Unsupported(
             "iOS sandbox does not allow system-wide keyboard injection".to_owned(),
         ))
+    }
+
+    fn on_usp_frame_ready(
+        &self,
+        session_id: u64,
+        frame_id: u32,
+        width: u32,
+        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+    ) {
+        let cb = frame_callback_cell().lock().ok().and_then(|g| *g);
+        if let Some((func, user_data)) = cb {
+            func(
+                session_id,
+                frame_id,
+                width,
+                height,
+                logical_width,
+                logical_height,
+                user_data as *mut c_void,
+            );
+        }
     }
 }

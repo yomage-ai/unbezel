@@ -1042,3 +1042,118 @@ async fn oneshot_otp_fails_closed_when_blocked_and_confirms_legacy_bulk_receipt(
         .unwrap();
     assert_eq!(received_bytes, b"654321");
 }
+
+#[tokio::test]
+async fn relay_config_persists_atomically_redacts_secret_and_roundtrips_uri() {
+    let mut phone = Phone::new("relay-phone", Platform::Ios);
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let token = "secret-mobile-token-987654";
+    let uri = format!("unbezel-relay://relay.example.com:44781?pin={pin}&token={token}&name=Home");
+
+    phone.send(&json!({
+        "action": "import_relay_uri",
+        "uri": uri,
+    }));
+
+    let roster = phone
+        .wait("roster", |v| {
+            v["relay"]["control_addr"] == "relay.example.com:44781"
+                && v["relay"]["has_token"] == true
+                && v["relay"]["node_name"] == "Home"
+        })
+        .await;
+    // Bearer token MUST NEVER appear in UI roster snapshots!
+    assert!(!roster.to_string().contains(token));
+
+    let cfg_path = phone.dir.path().join("relay-config.json");
+    let secret_path = phone.dir.path().join("relay-secret.json");
+    assert!(cfg_path.is_file());
+    assert!(secret_path.is_file());
+    let cfg_raw = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(!cfg_raw.contains(token));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "relay-secret.json must be mode 0600");
+    }
+
+    // Export URI sideband roundtrips the persisted profile.
+    phone.send(&json!({ "action": "export_relay_uri" }));
+    let exported = phone
+        .wait("relay_uri", |v| v["uri"].is_string())
+        .await;
+    let exported_uri = exported["uri"].as_str().unwrap();
+    assert!(exported_uri.starts_with("unbezel-relay://relay.example.com:44781?"));
+    assert!(exported_uri.contains(pin));
+    assert!(exported_uri.contains(token));
+}
+
+#[tokio::test]
+async fn fast_remote_input_tracks_and_releases_held_keys_with_zero_stuck_keys() {
+    let mut controller = Phone::new("tablet-ctrl", Platform::Android);
+    let target_dir = tempfile::tempdir().unwrap();
+    let target_local = DeviceInfo::new(
+        "desktop-tgt".into(),
+        "desktop-tgt",
+        Platform::MacOs,
+        DeviceRole::Control,
+        DisplaySpec::from_diagonal_inches(1920, 1080, 15.0, 2.0),
+        DeviceCapabilities::desktop_full(),
+    );
+    let (target_id, target_space) =
+        MobileSpace::load(&target_dir.path().join("identity.json"), "desktop-tgt").unwrap();
+    let target_fp = target_id.fingerprint().full_hex();
+    let target_code = target_id.fingerprint().short_code();
+    let (target_mock, target_bundle) = MockPlatform::create();
+    let (target_services, _) = crate::split_platform_bundle(target_bundle).unwrap();
+    let (ttx, trx) = mpsc::unbounded_channel();
+    let target_client = MobileSpace::start(
+        target_local,
+        target_id,
+        target_space,
+        target_services,
+        target_dir.path().to_owned(),
+        move |v| {
+            let _ = ttx.send(v);
+        },
+    )
+    .unwrap();
+    let target_addr = json!({"code": target_code, "addr": format!("127.0.0.1:{}", target_client.info()["port"])});
+    let mut target = Phone {
+        client: target_client,
+        rx: trx,
+        mock: target_mock,
+        address: target_addr,
+        fp: target_fp,
+        dir: target_dir,
+    };
+
+    controller.pair(&mut target).await;
+    let route = controller.route(&target).await;
+
+    // Hold modifier + key via direct hot-path (bypassing JSON).
+    controller
+        .client
+        .send_remote_key(&route, KeyCode::MetaLeft, true)
+        .unwrap();
+    controller
+        .client
+        .send_remote_key(&route, KeyCode::KeyC, true)
+        .unwrap();
+    assert_eq!(controller.client.fast_input.held_key_count(), 2);
+
+    // Releasing all input MUST drain every held key with zero stuck keys.
+    controller.client.release_all_remote_input().unwrap();
+    assert_eq!(controller.client.fast_input.held_key_count(), 0);
+
+    // Key parser sanity check.
+    assert_eq!(parse_key_code("Escape"), Some(KeyCode::Escape));
+    assert_eq!(parse_key_code("Cmd"), Some(KeyCode::MetaLeft));
+    assert_eq!(parse_key_code("Ctrl"), Some(KeyCode::ControlLeft));
+    assert_eq!(mouse_button_from_code(1), MouseButton::Right);
+    assert_eq!(
+        parse_stream_mode(Some("sharp")),
+        crate::UspStreamMode::SharpDesktop
+    );
+}

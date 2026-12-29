@@ -121,6 +121,20 @@ pub trait MobileHostSink: Send + Sync + std::fmt::Debug {
             "host does not provide an external encoded video stream".to_owned(),
         ))
     }
+
+    /// Lightweight notification fired directly when a new decoded binary RGBA8 USP frame lands
+    /// in `MobileEngine::latest_usp_frame()`. Hosts should pull the pixels via direct FFI buffer
+    /// copy instead of passing frames through JSON callbacks.
+    fn on_usp_frame_ready(
+        &self,
+        _session_id: u64,
+        _frame_id: u32,
+        _width: u32,
+        _height: u32,
+        _logical_width: u32,
+        _logical_height: u32,
+    ) {
+    }
 }
 
 /// Shared mobile bridge implementing all `unbezel-platform` traits.

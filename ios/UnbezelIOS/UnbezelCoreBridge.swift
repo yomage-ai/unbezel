@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import UIKit
 import UnbezelCore
@@ -7,11 +8,37 @@ struct ExtractedOtp {
     let sender: String?
 }
 
+struct UspFrameMeta: Sendable {
+    let sessionId: UInt64
+    let frameId: UInt32
+    let width: UInt32
+    let height: UInt32
+    let logicalWidth: UInt32
+    let logicalHeight: UInt32
+}
+
+struct DecodedUspFrame: @unchecked Sendable {
+    let seq: Int64
+    let sessionId: UInt64
+    let frameId: UInt32
+    let width: UInt32
+    let height: UInt32
+    let logicalWidth: UInt32
+    let logicalHeight: UInt32
+    let image: UIImage
+}
+
 /// Thin Swift-to-C-ABI bridge wrapping `UnbezelCore.xcframework` (`libunbezel_ios.a`).
 final class UnbezelCoreBridge {
     static let shared = UnbezelCoreBridge()
 
+    private static let maxUspFrameBytes = 64 * 1024 * 1024
+    private static let srgbColorSpace: CGColorSpace =
+        CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
     private var eventHandler: ((String) -> Void)?
+    private let frameHandlerLock = NSLock()
+    private var frameHandler: ((UspFrameMeta) -> Void)?
 
     private init() {}
 
@@ -19,11 +46,38 @@ final class UnbezelCoreBridge {
         self.eventHandler = handler
     }
 
+    func setFrameHandler(_ handler: ((UspFrameMeta) -> Void)?) {
+        frameHandlerLock.lock()
+        self.frameHandler = handler
+        frameHandlerLock.unlock()
+        unbezel_ios_set_frame_callback(handler != nil ? Self.rawFrameCallback : nil, nil)
+    }
+
+    private func dispatchFrameReady(_ meta: UspFrameMeta) {
+        frameHandlerLock.lock()
+        let handler = self.frameHandler
+        frameHandlerLock.unlock()
+        handler?(meta)
+    }
+
     private static let rawCallback: UnbezelEventCallback = { cStr, _ in
         let jsonString = String(cString: cStr)
         DispatchQueue.main.async {
             UnbezelCoreBridge.shared.eventHandler?(jsonString)
         }
+    }
+
+    private static let rawFrameCallback: UnbezelFrameCallback = {
+        sessionId, frameId, width, height, logicalWidth, logicalHeight, _ in
+        let meta = UspFrameMeta(
+            sessionId: sessionId,
+            frameId: frameId,
+            width: width,
+            height: height,
+            logicalWidth: logicalWidth,
+            logicalHeight: logicalHeight
+        )
+        UnbezelCoreBridge.shared.dispatchFrameReady(meta)
     }
 
     private func consumeCString(_ ptr: UnsafeMutablePointer<CChar>) -> String {
@@ -222,6 +276,163 @@ final class UnbezelCoreBridge {
     func detectLanIp() -> String? {
         let raw = consumeCString(unbezel_ios_detect_lan_ip())
         return Self.parseJson(raw)["ip"] as? String
+    }
+
+    /// Pulls and decodes the latest binary opaque RGBA8 USP frame off the main thread using a
+    /// reusable `Data` backing buffer (zero JSON serialization).
+    func copyLatestFrame(into reusableBuffer: inout Data, lastSeq: Int64) -> DecodedUspFrame? {
+        var sessionId: UInt64 = 0
+        var frameId: UInt32 = 0
+        var width: UInt32 = 0
+        var height: UInt32 = 0
+        var logicalWidth: UInt32 = 0
+        var logicalHeight: UInt32 = 0
+        var byteLen: Int = 0
+
+        func attemptCopy(buffer: inout Data) -> Int64 {
+            let capacity = buffer.count
+            if capacity == 0 {
+                return unbezel_ios_copy_latest_frame(
+                    nil,
+                    0,
+                    &sessionId,
+                    &frameId,
+                    &width,
+                    &height,
+                    &logicalWidth,
+                    &logicalHeight,
+                    &byteLen
+                )
+            }
+            return buffer.withUnsafeMutableBytes { rawBuf in
+                let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                return unbezel_ios_copy_latest_frame(
+                    ptr,
+                    capacity,
+                    &sessionId,
+                    &frameId,
+                    &width,
+                    &height,
+                    &logicalWidth,
+                    &logicalHeight,
+                    &byteLen
+                )
+            }
+        }
+
+        var seq = attemptCopy(buffer: &reusableBuffer)
+        if seq == -1 && byteLen > 0 {
+            guard byteLen <= Self.maxUspFrameBytes else { return nil }
+            reusableBuffer = Data(count: byteLen)
+            seq = attemptCopy(buffer: &reusableBuffer)
+        }
+
+        guard seq > 0, seq != lastSeq else { return nil }
+        let w = Int(width)
+        let h = Int(height)
+        guard w > 0, h > 0 else { return nil }
+        let (expectedBytes, overflow) = w.multipliedReportingOverflow(by: h * 4)
+        guard !overflow, expectedBytes > 0, byteLen >= expectedBytes, reusableBuffer.count >= expectedBytes else {
+            return nil
+        }
+
+        // Preserve exact frame byte count when dimensions shrink so `CFData` starts at offset 0.
+        let pixelData: Data = reusableBuffer.count == expectedBytes
+            ? reusableBuffer
+            : Data(reusableBuffer.prefix(expectedBytes))
+
+        guard let provider = CGDataProvider(data: pixelData as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )
+        guard let cgImage = CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: Self.srgbColorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+
+        let image = UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
+        return DecodedUspFrame(
+            seq: seq,
+            sessionId: sessionId,
+            frameId: frameId,
+            width: width,
+            height: height,
+            logicalWidth: logicalWidth > 0 ? logicalWidth : width,
+            logicalHeight: logicalHeight > 0 ? logicalHeight : height,
+            image: image
+        )
+    }
+
+    // MARK: - Hot-Path Remote Input (Zero JSON)
+
+    func setRemoteControl(route: String?, keyboardCapture: Bool) {
+        if let route, !route.isEmpty {
+            route.withCString { cRoute in
+                unbezel_ios_set_remote_control(cRoute, keyboardCapture)
+            }
+        } else {
+            unbezel_ios_set_remote_control(nil, false)
+        }
+    }
+
+    func pointerMove(route: String, x: Float, y: Float) {
+        guard !route.isEmpty else { return }
+        route.withCString { cRoute in
+            unbezel_ios_pointer_move(cRoute, x, y)
+        }
+    }
+
+    func mouseButton(route: String, x: Float, y: Float, button: UInt8, down: Bool) {
+        guard !route.isEmpty else { return }
+        route.withCString { cRoute in
+            unbezel_ios_mouse_button(cRoute, x, y, button, down)
+        }
+    }
+
+    func scroll(route: String, x: Float, y: Float, dx: Float, dy: Float) {
+        guard !route.isEmpty else { return }
+        route.withCString { cRoute in
+            unbezel_ios_scroll(cRoute, x, y, dx, dy)
+        }
+    }
+
+    func key(route: String, code: String, down: Bool) {
+        guard !route.isEmpty, !code.isEmpty else { return }
+        route.withCString { cRoute in
+            code.withCString { cCode in
+                unbezel_ios_key(cRoute, cCode, down)
+            }
+        }
+    }
+
+    func hotkey(route: String, modifiersCsv: String?, key: String) {
+        guard !route.isEmpty, !key.isEmpty else { return }
+        route.withCString { cRoute in
+            key.withCString { cKey in
+                if let modifiersCsv, !modifiersCsv.isEmpty {
+                    modifiersCsv.withCString { cMods in
+                        unbezel_ios_hotkey(cRoute, cMods, cKey)
+                    }
+                } else {
+                    unbezel_ios_hotkey(cRoute, nil, cKey)
+                }
+            }
+        }
+    }
+
+    func releaseAllInput() {
+        unbezel_ios_release_all_input()
     }
 
     static func parseJson(_ raw: String) -> [String: Any] {

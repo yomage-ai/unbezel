@@ -2,7 +2,7 @@ import SwiftUI
 
 /// The desktop's workspaces, in the same order and with the same names.
 enum AppSection: String, CaseIterable, Identifiable {
-    case devices = "设备"
+    case devices = "工作空间"
     case table = "共享茶几"
     case transfers = "传输记录"
 

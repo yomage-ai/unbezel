@@ -33,12 +33,22 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** One screen on the stage. This phone has no [key] and cannot be selected. */
-internal data class StageScreen(val key: String?, val name: String, val kind: String)
+internal data class StageScreen(
+    val key: String?,
+    val name: String,
+    val kind: String,
+    val standby: Boolean = false,
+)
 
 private val Glass = Brush.linearGradient(
     0f to Color(0xFF0F2BB8),
     0.45f to Color(0xFF284EF5),
     1f to Color(0xFF8FB0FF),
+)
+private val StandbyGlass = Brush.linearGradient(
+    0f to Color(0xFF334155),
+    0.5f to Color(0xFF475569),
+    1f to Color(0xFF7B93C9),
 )
 private val Seam = Color(0xFFAFC0FF)
 
@@ -111,10 +121,19 @@ private fun ScreenFrame(screen: StageScreen, selected: Boolean, onSelect: (Strin
                 .size(sizeOf(screen.kind))
                 .softShadow(6.dp, glass)
                 .clip(glass)
-                .background(Glass)
+                .background(if (screen.standby) StandbyGlass else Glass)
                 .border(3.dp, Color(0xFF171B26), glass)
                 .padding(horizontal = 6.dp, vertical = 5.dp),
         ) {
+            if (screen.standby) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(7.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color(0xFF93C5FD)),
+                )
+            }
             Text(
                 text = screen.name,
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),

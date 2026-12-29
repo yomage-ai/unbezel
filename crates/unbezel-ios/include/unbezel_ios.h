@@ -87,6 +87,76 @@ void unbezel_ios_complete_screenshot(
 /// Detects the current LAN IPv4 address (returns JSON `{"ip":"192.168.x.x"}` or `{"ip":null}`).
 char * _Nonnull unbezel_ios_detect_lan_ip(void);
 
+/// Lightweight binary USP frame-ready notification callback invoked from background Rust threads.
+/// Swift should pull RGBA8 pixel bytes via `unbezel_ios_copy_latest_frame`.
+typedef void (*UnbezelFrameCallback)(
+    uint64_t session_id,
+    uint32_t frame_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t logical_width,
+    uint32_t logical_height,
+    void * _Nullable user_data
+);
+
+/// Registers or clears the binary USP frame-ready callback.
+void unbezel_ios_set_frame_callback(
+    UnbezelFrameCallback _Nullable callback,
+    void * _Nullable user_data
+);
+
+/// Copies the latest decoded opaque RGBA8 USP frame into `out_rgba`.
+/// Returns positive monotonic frame sequence on copy, `0` if no frame is available,
+/// or `-1` when `out_rgba` is null / `out_capacity` is smaller than `*out_byte_len`.
+int64_t unbezel_ios_copy_latest_frame(
+    uint8_t * _Nullable out_rgba,
+    size_t out_capacity,
+    uint64_t * _Nullable out_session_id,
+    uint32_t * _Nullable out_frame_id,
+    uint32_t * _Nullable out_width,
+    uint32_t * _Nullable out_height,
+    uint32_t * _Nullable out_logical_width,
+    uint32_t * _Nullable out_logical_height,
+    size_t * _Nullable out_byte_len
+);
+
+/// Engages or releases remote window control (with optional hardware keyboard capture).
+void unbezel_ios_set_remote_control(const char * _Nullable route, bool keyboard_capture);
+
+/// Hot-path normalized pointer move (`0.0..=1.0`) bypassing JSON serialization.
+void unbezel_ios_pointer_move(const char * _Nonnull route, float normalized_x, float normalized_y);
+
+/// Hot-path normalized mouse button down/up (`0=Left, 1=Right, 2=Middle, 3=Back, 4=Forward`).
+void unbezel_ios_mouse_button(
+    const char * _Nonnull route,
+    float normalized_x,
+    float normalized_y,
+    uint8_t button,
+    bool down
+);
+
+/// Hot-path normalized two-axis scroll bypassing JSON serialization.
+void unbezel_ios_scroll(
+    const char * _Nonnull route,
+    float normalized_x,
+    float normalized_y,
+    float dx,
+    float dy
+);
+
+/// Hot-path hardware keyboard key down/up (`code` matches canonical `KeyCode` name).
+void unbezel_ios_key(const char * _Nonnull route, const char * _Nonnull code, bool down);
+
+/// Hot-path system shortcut chord (`modifiers_csv` is comma-separated `KeyCode` names).
+void unbezel_ios_hotkey(
+    const char * _Nonnull route,
+    const char * _Nullable modifiers_csv,
+    const char * _Nonnull key
+);
+
+/// Releases every held key and mouse button and clears remote control focus.
+void unbezel_ios_release_all_input(void);
+
 #ifdef __cplusplus
 }
 #endif

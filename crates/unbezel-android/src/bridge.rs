@@ -308,6 +308,33 @@ impl MobileHostSink for AndroidHostSink {
         };
         crate::daemon_stream::connect_abstract_daemon_stream(&socket_name, &token, config)
     }
+
+    fn on_usp_frame_ready(
+        &self,
+        session_id: u64,
+        frame_id: u32,
+        width: u32,
+        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+    ) {
+        if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
+            let _ = env.call_method(
+                self.callback.as_obj(),
+                "onUspFrameReady",
+                "(JIIIII)V",
+                &[
+                    JValue::Long(session_id.cast_signed()),
+                    JValue::Int(frame_id.cast_signed()),
+                    JValue::Int(width.cast_signed()),
+                    JValue::Int(height.cast_signed()),
+                    JValue::Int(logical_width.cast_signed()),
+                    JValue::Int(logical_height.cast_signed()),
+                ],
+            );
+            clear_exc(&mut env);
+        }
+    }
 }
 
 fn clear_exc(env: &mut jni::JNIEnv<'_>) {

@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use tokio::runtime::{Handle, Runtime};
 use unbezel_proto::{DeviceInfo, DisplaySpec, RemoteCommandResult, UiTreeResponse};
 use unbezel_runtime::{
-    mobile_space::{MobileSpace, OtpDeliveryReport},
+    mobile_space::{
+        LatestUspCursor, LatestUspFrame, MobileSpace, OtpDeliveryReport, mouse_button_from_code,
+        parse_key_code,
+    },
     personal::PersonalSpace,
     split_platform_bundle,
 };
@@ -202,6 +205,7 @@ impl MobileEngine {
             .map_err(|e| format!("build tokio runtime: {e}"))?;
 
         let events = OrderedEventQueue::start(engine_id, Arc::clone(&sink));
+        let frame_sink = Arc::clone(&sink);
         let (bridge, bundle) =
             MobilePlatformBridge::new(sink, config.bridge, config.local_device.display);
         let (services, _) = split_platform_bundle(bundle)?;
@@ -237,7 +241,7 @@ impl MobileEngine {
             let _enter = rt.enter();
             let ui_ref = Arc::clone(&ui);
             let events_ref = Arc::clone(&events);
-            MobileSpace::start(
+            MobileSpace::start_with_frame_callback(
                 config.local_device,
                 identity,
                 space,
@@ -254,6 +258,16 @@ impl MobileEngine {
                         events_ref.enqueue_sideband(sideband);
                     }
                 },
+                Some(Arc::new(move |frame: &LatestUspFrame| {
+                    frame_sink.on_usp_frame_ready(
+                        frame.session_id,
+                        frame.frame_id,
+                        frame.width,
+                        frame.height,
+                        frame.logical_width,
+                        frame.logical_height,
+                    );
+                })),
             )?
         };
 
@@ -294,9 +308,93 @@ impl MobileEngine {
     /// Cancels in-flight screenshot requests, breaks hook references, and drains the ordered
     /// event queue. Safe to call multiple times.
     pub fn shutdown(&self) {
+        let _ = self.personal.release_all_remote_input();
+        self.personal.clear_latest_usp_frame();
         self.bridge.clear_clipboard_write_hook();
         self.bridge.cancel_pending_screenshots();
         self.events.close_and_join();
+    }
+
+    /// Returns the latest decoded RGBA8 USP live frame without JSON serialization.
+    pub fn latest_usp_frame(&self) -> Option<LatestUspFrame> {
+        self.personal.latest_usp_frame()
+    }
+
+    /// Returns the latest decoupled hardware cursor position/visibility from USP.
+    pub fn latest_usp_cursor(&self) -> LatestUspCursor {
+        self.personal.latest_usp_cursor()
+    }
+
+    /// Clears the cached binary USP latest-frame slot.
+    pub fn clear_latest_usp_frame(&self) {
+        self.personal.clear_latest_usp_frame();
+    }
+
+    /// Engages or releases remote window control (with optional hardware keyboard capture).
+    pub fn set_remote_control(&self, route: Option<&str>, keyboard_capture: bool) -> Result<(), String> {
+        self.personal.set_remote_control(route, keyboard_capture)
+    }
+
+    /// Hot-path normalized pointer move (`0.0..=1.0`) bypassing JSON serialization.
+    pub fn send_remote_pointer_move(&self, route: &str, nx: f32, ny: f32) -> Result<(), String> {
+        self.personal.send_remote_pointer_move(route, nx, ny)
+    }
+
+    /// Hot-path normalized mouse button down/up bypassing JSON serialization.
+    pub fn send_remote_mouse_button(
+        &self,
+        route: &str,
+        nx: f32,
+        ny: f32,
+        button: u8,
+        down: bool,
+    ) -> Result<(), String> {
+        self.personal.send_remote_mouse_button(
+            route,
+            nx,
+            ny,
+            mouse_button_from_code(button),
+            down,
+        )
+    }
+
+    /// Hot-path normalized two-axis scroll bypassing JSON serialization.
+    pub fn send_remote_scroll(
+        &self,
+        route: &str,
+        nx: f32,
+        ny: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Result<(), String> {
+        self.personal.send_remote_scroll(route, nx, ny, dx, dy)
+    }
+
+    /// Hot-path hardware keyboard key down/up bypassing JSON serialization.
+    pub fn send_remote_key(&self, route: &str, code: &str, down: bool) -> Result<(), String> {
+        let parsed = parse_key_code(code).ok_or_else(|| format!("未知按键: {code}"))?;
+        self.personal.send_remote_key(route, parsed, down)
+    }
+
+    /// Hot-path system shortcut chord bypassing JSON serialization.
+    pub fn send_remote_hotkey(
+        &self,
+        route: &str,
+        modifiers: &[&str],
+        key: &str,
+    ) -> Result<(), String> {
+        let parsed_mods = modifiers
+            .iter()
+            .filter_map(|m| parse_key_code(m))
+            .collect();
+        let parsed_key = parse_key_code(key).ok_or_else(|| format!("未知快捷键主按键: {key}"))?;
+        self.personal
+            .send_remote_hotkey(route, parsed_mods, parsed_key)
+    }
+
+    /// Releases every held key and mouse button and clears remote control focus.
+    pub fn release_all_remote_input(&self) -> Result<(), String> {
+        self.personal.release_all_remote_input()
     }
 
     pub fn snapshot_value(&self) -> Result<Value, String> {

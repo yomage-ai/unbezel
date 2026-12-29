@@ -50,6 +50,9 @@ data class RemoteScreenshotFrame(
     val bitmap: Bitmap,
     val route: String,
     val frameSeq: Long,
+    val isUspLive: Boolean = false,
+    val logicalWidth: Int = 0,
+    val logicalHeight: Int = 0,
 )
 
 /**
@@ -172,13 +175,12 @@ object UnbezelState {
             _deviceInfo.update { it.copy(fingerprint = patched.fingerprint) }
         }
 
-        // Drop decoded remote screenshot if route changed or Rust cleared the frame.
+        // Drop decoded remote frame if target changed or Rust cleared both PNG & USP stream frames.
         val currentFrame = _remoteScreenshot.value
-        if (!patched.remote.hasFrame && currentFrame != null && patched.remote.viewTarget != currentFrame.route) {
+        val streamBusy = patched.remote.stream.active || patched.remote.stream.connecting || patched.remote.stream.waking
+        if (currentFrame != null && patched.remote.viewTarget != currentFrame.route) {
             _remoteScreenshot.value = null
-        } else if (!patched.remote.hasFrame && !patched.remote.isLoading) {
-            _remoteScreenshot.value = null
-        } else if (currentFrame != null && patched.remote.viewTarget != currentFrame.route) {
+        } else if (!patched.remote.hasFrame && !patched.remote.isLoading && !streamBusy) {
             _remoteScreenshot.value = null
         }
 

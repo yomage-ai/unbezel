@@ -1,6 +1,9 @@
 package com.yomage.unbezel
 
 import android.graphics.Bitmap
+import android.view.KeyEvent
+import com.yomage.unbezel.ui.MainTab
+import com.yomage.unbezel.ui.RemoteInputHelpers
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -51,6 +54,19 @@ class MobileUiSnapshotTest {
         assertEquals(1440f, snap.remote.logicalWidth, 1e-4f)
         assertTrue(snap.remote.interactive)
         assertTrue(snap.remote.frameSeq > 0L)
+        assertEquals("可控制", snap.remote.controlStatusLabel)
+        assertEquals("FP-MAC", snap.remote.viewTargetFingerprint)
+        assertEquals("hybrid", snap.remote.stream.mode)
+        assertEquals("direct", snap.remote.stream.pointerMode)
+        assertTrue(snap.remote.stream.audioMuted)
+        assertFalse(snap.relay.enabled)
+        assertEquals("未启用", snap.relay.statusLabel)
+        assertTrue(snap.relay.onDemandOnly)
+        assertEquals(1, snap.workspaceSwitcher.size)
+        assertEquals("Mac Studio", snap.workspaceSwitcher.first().displayName)
+        assertTrue(snap.workspaceSwitcher.first().active)
+        assertEquals("回到画面", snap.personal.members.first().viewActionLabel)
+        assertTrue(snap.personal.members.first().reachable)
         assertEquals("design.png", snap.table.cards.first().name)
         assertTrue(snap.table.loaded)
         assertEquals("image", snap.table.cards.first().kind)
@@ -101,5 +117,51 @@ class MobileUiSnapshotTest {
         assertNull(UnbezelState.snapshot.value.remote.viewTarget)
         assertEquals(1, UnbezelState.snapshot.value.files.receivedFiles.size)
         assertEquals("photo.png", UnbezelState.snapshot.value.files.receivedFiles.first().name)
+    }
+
+    @Test
+    fun navigationTabsAndRemoteInputHelpersMatchUnifiedWorkspaceSpec() {
+        // Standardized tab order & labels verbatim from DESIGN.md
+        assertEquals(
+            listOf("工作空间", "共享茶几", "传输记录"),
+            MainTab.entries.map { it.label },
+        )
+
+        // Trackpad relative movement stays clamped inside normalized [0, 1] viewport
+        val (nx, ny) = RemoteInputHelpers.applyTrackpadDelta(
+            cursorX = 0.5f,
+            cursorY = 0.5f,
+            dxPx = 100f,
+            dyPx = -50f,
+            viewportWidthPx = 1000f,
+            viewportHeightPx = 500f,
+        )
+        assertTrue(nx > 0.5f && nx <= 1.0f)
+        assertTrue(ny < 0.5f && ny >= 0.0f)
+        val (clampedX, clampedY) = RemoteInputHelpers.applyTrackpadDelta(
+            cursorX = 0.99f,
+            cursorY = 0.01f,
+            dxPx = 5000f,
+            dyPx = -5000f,
+            viewportWidthPx = 100f,
+            viewportHeightPx = 100f,
+        )
+        assertEquals(1.0f, clampedX, 1e-5f)
+        assertEquals(0.0f, clampedY, 1e-5f)
+
+        // Esc x 2 detector triggers only within the 400ms window
+        val detector = RemoteInputHelpers.DoubleEscapeDetector(windowMs = 400L)
+        assertFalse(detector.onEscapePressed(1000L))
+        assertFalse(detector.onEscapePressed(1500L))
+        assertTrue(detector.onEscapePressed(1750L))
+        assertFalse(detector.onEscapePressed(1800L))
+
+        // Hardware key mapping covers modifiers, navigation, and function keys
+        assertEquals("KeyA", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_A))
+        assertEquals("Escape", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_ESCAPE))
+        assertEquals("Space", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_SPACE))
+        assertEquals("ControlLeft", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_CTRL_LEFT))
+        assertEquals("MetaLeft", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_META_LEFT))
+        assertEquals("F12", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_F12))
     }
 }

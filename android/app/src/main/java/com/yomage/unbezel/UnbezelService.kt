@@ -13,6 +13,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.display.DisplayManager
 import android.net.wifi.WifiManager
@@ -33,10 +34,12 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import org.json.JSONObject
 import java.io.File
+import java.nio.ByteBuffer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Foreground Service keeping the Rust QUIC 3-lane runtime, NSD discovery, and clipboard sync alive.
@@ -115,6 +118,13 @@ class UnbezelService : Service(), UnbezelCallback {
     private val decodeExecutor = Executors.newFixedThreadPool(2) { r ->
         Thread(r, "unbezel-media-decode").apply { isDaemon = true }
     }
+    private val uspFrameExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "unbezel-usp-frame").apply { isDaemon = true }
+    }
+    private val uspPullScheduled = AtomicBoolean(false)
+    private var uspRgbaBuffer: ByteBuffer? = null
+    private val uspMetaOut = IntArray(7)
+    @Volatile private var lastUspFrameSeq: Long = 0L
     private var nsdManager: NsdDiscoveryManager? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var smsInboxObserver: OtpSyncManager.SmsInboxObserver? = null
@@ -328,6 +338,7 @@ class UnbezelService : Service(), UnbezelCallback {
         nsdManager?.stopAll()
         EnhancedShellManager.shutdown()
         shutdownEngine()
+        uspFrameExecutor.shutdownNow()
         decodeExecutor.shutdownNow()
         super.onDestroy()
     }
@@ -342,6 +353,8 @@ class UnbezelService : Service(), UnbezelCallback {
         AppUpdater.removeListener(updateReporter)
         lastUpdateReport = null
         enhancedTouchDown = false
+        lastUspFrameSeq = 0L
+        UnbezelNative.nativeReleaseAllInput()
         UnbezelNative.nativeSetEnhancedDaemonEndpoint("", "")
         UnbezelNative.nativeShutdown()
         ++engineGeneration
@@ -659,7 +672,75 @@ class UnbezelService : Service(), UnbezelCallback {
                         advertisePersonal()
                     }
                 }
+                "relay_uri_exported" -> {
+                    val uri = event.optString("uri", "")
+                    if (uri.isNotBlank()) {
+                        runCatching {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(buildOwnClip("Unbezel 跨网配置", uri, sensitive = true))
+                            UnbezelState.emitNotice("ok", "已复制跨网配置链接")
+                        }.onFailure {
+                            UnbezelState.emitNotice("error", "复制跨网配置链接失败")
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    override fun onUspFrameReady(
+        sessionId: Long,
+        frameId: Int,
+        width: Int,
+        height: Int,
+        logicalWidth: Int,
+        logicalHeight: Int,
+    ) {
+        if (initializedRole == null) return
+        if (!uspPullScheduled.compareAndSet(false, true)) return
+        val generation = engineGeneration
+        val expectedEngineId = currentEngineId
+        uspFrameExecutor.execute {
+            uspPullScheduled.set(false)
+            if (initializedRole == null || generation != engineGeneration || currentEngineId != expectedEngineId) {
+                return@execute
+            }
+            var buf = uspRgbaBuffer
+            var seq = UnbezelNative.nativeCopyLatestUspFrame(buf, uspMetaOut)
+            if (seq < 0L) {
+                val needed = (-seq).coerceAtMost(64L * 1024L * 1024L).toInt()
+                if (needed <= 0) return@execute
+                buf = ByteBuffer.allocateDirect(needed)
+                uspRgbaBuffer = buf
+                seq = UnbezelNative.nativeCopyLatestUspFrame(buf, uspMetaOut)
+            }
+            if (seq <= 0L || seq == lastUspFrameSeq || buf == null) return@execute
+            val frameW = uspMetaOut[1]
+            val frameH = uspMetaOut[2]
+            val logicalW = uspMetaOut[3].takeIf { it > 0 } ?: frameW
+            val logicalH = uspMetaOut[4].takeIf { it > 0 } ?: frameH
+            val byteLen = uspMetaOut[6]
+            if (frameW <= 0 || frameH <= 0 || byteLen < frameW * frameH * 4) return@execute
+            val bmp = runCatching {
+                buf.position(0)
+                buf.limit(frameW * frameH * 4)
+                Bitmap.createBitmap(frameW, frameH, Bitmap.Config.ARGB_8888).apply {
+                    copyPixelsFromBuffer(buf)
+                }
+            }.getOrNull() ?: return@execute
+            lastUspFrameSeq = seq
+            val route = UnbezelState.snapshot.value.remote.viewTarget ?: return@execute
+            if (generation != engineGeneration || currentEngineId != expectedEngineId) return@execute
+            UnbezelState.setRemoteScreenshot(
+                RemoteScreenshotFrame(
+                    bitmap = bmp,
+                    route = route,
+                    frameSeq = seq,
+                    isUspLive = true,
+                    logicalWidth = logicalW,
+                    logicalHeight = logicalH,
+                ),
+            )
         }
     }
 

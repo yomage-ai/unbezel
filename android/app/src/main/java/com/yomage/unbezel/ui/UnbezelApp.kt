@@ -61,6 +61,7 @@ import com.yomage.unbezel.MainActivity
 import com.yomage.unbezel.MobileActions
 import com.yomage.unbezel.OtpSyncManager
 import com.yomage.unbezel.TableUploads
+import com.yomage.unbezel.UnbezelNative
 import com.yomage.unbezel.UnbezelService
 import com.yomage.unbezel.UnbezelState
 import kotlinx.coroutines.delay
@@ -259,10 +260,17 @@ fun UnbezelApp(
         }
     }
 
+    val exitRemote: () -> Unit = {
+        UnbezelNative.nativeReleaseAllInput()
+        MobileActions.stopRemoteStream()
+        screen = AppScreen.MAIN
+    }
+
     BackHandler(enabled = screen != AppScreen.MAIN) {
-        screen = when (screen) {
-            AppScreen.LOGS -> AppScreen.SETTINGS
-            AppScreen.SETTINGS, AppScreen.REMOTE, AppScreen.MAIN -> AppScreen.MAIN
+        when (screen) {
+            AppScreen.LOGS -> screen = AppScreen.SETTINGS
+            AppScreen.REMOTE -> exitRemote()
+            AppScreen.SETTINGS, AppScreen.MAIN -> screen = AppScreen.MAIN
         }
     }
 
@@ -375,10 +383,10 @@ fun UnbezelApp(
                                 sendFilePickerLauncher.launch(arrayOf("*/*"))
                             }
                         },
-                        onViewScreen = { route ->
-                            if (MobileActions.selectViewTarget(route)) {
+                        onViewScreen = { member ->
+                            val target = member.route ?: member.fingerprint
+                            if (MobileActions.switchWorkspaceTarget(target = target)) {
                                 screen = AppScreen.REMOTE
-                                MobileActions.requestScreenshot()
                             }
                         },
                         onShowMessage = showMessage,
@@ -418,7 +426,8 @@ fun UnbezelApp(
                 AppScreen.REMOTE -> RemoteScreen(
                     snapshot = snapshot,
                     screenshot = remoteScreenshot,
-                    onBack = { screen = AppScreen.MAIN },
+                    isTablet = isTablet,
+                    onBack = exitRemote,
                 )
                 AppScreen.SETTINGS -> SettingsScreen(
                     snapshot = snapshot,

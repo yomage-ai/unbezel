@@ -14,7 +14,7 @@ use std::{
 
 use jni::{
     JNIEnv,
-    objects::{JByteArray, JClass, JObject, JString},
+    objects::{JByteArray, JByteBuffer, JClass, JIntArray, JObject, JString},
     sys::{jboolean, jfloat, jint, jlong, jstring},
 };
 use serde_json::json;
@@ -648,6 +648,212 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRecordLog(
     }
     if let Ok(eng) = current_engine() {
         eng.record_host_log(&level_s, &subsystem_s, &msg_s);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCopyLatestUspFrame(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    out_buffer: JByteBuffer<'_>,
+    meta_out: JIntArray<'_>,
+) -> jlong {
+    let Ok(eng) = current_engine() else {
+        return 0;
+    };
+    let Some(frame) = eng.latest_usp_frame() else {
+        return 0;
+    };
+    let byte_len = frame.rgba.len();
+    if !meta_out.is_null()
+        && let Ok(len) = env.get_array_length(&meta_out)
+        && len >= 5
+    {
+        let mut meta = [
+            frame.frame_id.cast_signed(),
+            frame.width.cast_signed(),
+            frame.height.cast_signed(),
+            frame.logical_width.cast_signed(),
+            frame.logical_height.cast_signed(),
+            frame.display_index.cast_signed(),
+            i32::try_from(byte_len).unwrap_or(i32::MAX),
+        ];
+        let count = (len as usize).min(meta.len());
+        let _ = env.set_int_array_region(&meta_out, 0, &meta[..count]);
+        let _ = &mut meta;
+    }
+    let neg_len = -i64::try_from(byte_len).unwrap_or(i64::MAX);
+    if out_buffer.is_null() {
+        return neg_len;
+    }
+    let Ok(cap) = env.get_direct_buffer_capacity(&out_buffer) else {
+        return neg_len;
+    };
+    if cap < byte_len {
+        return neg_len;
+    }
+    let Ok(ptr) = env.get_direct_buffer_address(&out_buffer) else {
+        return 0;
+    };
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: JNI guarantees `ptr` points to a valid direct ByteBuffer with at least `cap >= byte_len` writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(frame.rgba.as_ptr(), ptr, byte_len);
+    }
+    frame.seq.cast_signed()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetRemoteControl(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route: JString<'_>,
+    keyboard_capture: jboolean,
+) {
+    let route_opt = if route.is_null() {
+        None
+    } else {
+        env.get_string(&route)
+            .ok()
+            .map(String::from)
+            .filter(|s| !s.is_empty())
+    };
+    if let Ok(eng) = current_engine() {
+        let _ = eng.set_remote_control(route_opt.as_deref(), keyboard_capture != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendPointerMove(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route: JString<'_>,
+    normalized_x: jfloat,
+    normalized_y: jfloat,
+) {
+    if route.is_null() {
+        return;
+    }
+    let Ok(route_s) = env.get_string(&route) else {
+        return;
+    };
+    let route_str: String = route_s.into();
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_pointer_move(&route_str, normalized_x, normalized_y);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendMouseButton(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route: JString<'_>,
+    normalized_x: jfloat,
+    normalized_y: jfloat,
+    button: jint,
+    down: jboolean,
+) {
+    if route.is_null() {
+        return;
+    }
+    let Ok(route_s) = env.get_string(&route) else {
+        return;
+    };
+    let route_str: String = route_s.into();
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_mouse_button(
+            &route_str,
+            normalized_x,
+            normalized_y,
+            button.clamp(0, 4) as u8,
+            down != 0,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendScroll(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route: JString<'_>,
+    normalized_x: jfloat,
+    normalized_y: jfloat,
+    dx: jfloat,
+    dy: jfloat,
+) {
+    if route.is_null() {
+        return;
+    }
+    let Ok(route_s) = env.get_string(&route) else {
+        return;
+    };
+    let route_str: String = route_s.into();
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_scroll(&route_str, normalized_x, normalized_y, dx, dy);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendKey(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route: JString<'_>,
+    code: JString<'_>,
+    down: jboolean,
+) {
+    if route.is_null() || code.is_null() {
+        return;
+    }
+    let (Ok(route_s), Ok(code_s)) = (env.get_string(&route), env.get_string(&code)) else {
+        return;
+    };
+    let route_str: String = route_s.into();
+    let code_str: String = code_s.into();
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_key(&route_str, &code_str, down != 0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendHotkey(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route: JString<'_>,
+    modifiers_csv: JString<'_>,
+    key: JString<'_>,
+) {
+    if route.is_null() || key.is_null() {
+        return;
+    }
+    let (Ok(route_s), Ok(key_s)) = (env.get_string(&route), env.get_string(&key)) else {
+        return;
+    };
+    let route_str: String = route_s.into();
+    let key_str: String = key_s.into();
+    let mods_raw: String = if modifiers_csv.is_null() {
+        String::new()
+    } else {
+        env.get_string(&modifiers_csv).map_or_default(Into::into)
+    };
+    let mods: Vec<&str> = mods_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Ok(eng) = current_engine() {
+        let _ = eng.send_remote_hotkey(&route_str, &mods, &key_str);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeReleaseAllInput(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    if let Ok(eng) = current_engine() {
+        let _ = eng.release_all_remote_input();
     }
 }
 

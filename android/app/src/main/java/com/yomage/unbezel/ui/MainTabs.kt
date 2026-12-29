@@ -39,7 +39,7 @@ import com.yomage.unbezel.MainActivity
 
 /** The desktop's workspaces, in the same order and with the same names. */
 enum class MainTab(val index: Int, val label: String, val icon: ImageVector) {
-    DEVICES(MainActivity.TAB_DEVICES, "设备", Icons.Rounded.DesktopWindows),
+    DEVICES(MainActivity.TAB_DEVICES, "工作空间", Icons.Rounded.DesktopWindows),
     TABLE(MainActivity.TAB_TABLE, "共享茶几", Icons.Rounded.Layers),
     TRANSFERS(MainActivity.TAB_TRANSFERS, "传输记录", Icons.Rounded.Inbox),
 }

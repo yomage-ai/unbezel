@@ -169,6 +169,11 @@ enum CurtainBackend {
 
 impl CurtainBackend {
     fn teardown(&mut self) {
+        #[cfg(not(any(target_os = "macos", target_os = "windows", test)))]
+        {
+            let _ = self;
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows", test))]
         match self {
             #[cfg(target_os = "macos")]
             Self::Mac(c) => c.teardown(),
@@ -254,11 +259,12 @@ impl PrivacyCurtainGuard {
             CurtainBackend::Win(win_curtain)
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        let backend: CurtainBackend = {
+        {
             let _ = (hint, on_escape);
             return Err("privacy curtain is only supported on macOS and Windows".to_owned());
-        };
+        }
 
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         Ok(Self {
             backend: Some(backend),
             escaped_by_user,

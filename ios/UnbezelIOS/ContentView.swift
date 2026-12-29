@@ -82,6 +82,17 @@ struct ContentView: View {
                     .presentationDetents([.medium, .large])
             }
         }
+        .overlay(alignment: .top) {
+            if let notice = store.activeNotice {
+                UnbezelNoticeBanner(notice: notice) {
+                    store.dismissNotice()
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: store.activeNotice?.id)
     }
 
     /// Whatever a page announces is already in view while that page is open.
@@ -115,6 +126,17 @@ struct ContentView: View {
             Text("\(store.deviceFormFactor) · v\(store.currentAppVersion)")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+            if store.snapshot.relay.enabled {
+                HStack(spacing: 5) {
+                    Image(systemName: "globe")
+                        .font(.caption2)
+                        .foregroundStyle(relayStateColor(store.snapshot.relay.state))
+                    Text("跨网：\(store.snapshot.relay.statusLabel)")
+                        .font(.caption2)
+                        .foregroundStyle(UnbezelPalette.secondary)
+                        .lineLimit(1)
+                }
+            }
             if store.hasUpdateNotice, let release = store.availableRelease {
                 Button {
                     store.showUpdateSheet = true
@@ -134,14 +156,79 @@ struct ContentView: View {
 
 // MARK: - Settings
 
+private func relayStateColor(_ state: String) -> Color {
+    switch state {
+    case "connected", "online", "ready":
+        return UnbezelPalette.ok
+    case "connecting", "standby":
+        return unbezelCobalt
+    case "error", "auth_failed":
+        return UnbezelPalette.warn
+    default:
+        return UnbezelPalette.secondary
+    }
+}
+
+struct UnbezelNoticeBanner: View {
+    let notice: UiNotice
+    let onDismiss: () -> Void
+
+    private var tint: Color {
+        switch notice.level {
+        case "ok": return UnbezelPalette.ok
+        case "warn": return UnbezelPalette.warn
+        case "error": return UnbezelPalette.error
+        default: return unbezelCobalt
+        }
+    }
+
+    private var icon: String {
+        switch notice.level {
+        case "ok": return "checkmark.circle.fill"
+        case "warn": return "exclamationmark.triangle.fill"
+        case "error": return "xmark.octagon.fill"
+        default: return "info.circle.fill"
+        }
+    }
+
+    var body: some View {
+        Button(action: onDismiss) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.subheadline)
+                    .foregroundStyle(tint)
+                Text(notice.message)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(UnbezelPalette.ink)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(3)
+                Spacer(minLength: 4)
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(UnbezelPalette.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: 520, minHeight: 44)
+            .background(UnbezelPalette.surface, in: RoundedRectangle(cornerRadius: 14))
+            .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(tint.opacity(0.35)) }
+            .shadow(color: Color(hex: 0x0F172A).opacity(0.12), radius: 10, y: 4)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(notice.message)
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject private var store: UnbezelStore
     @State private var showSmsOtpSetup = false
     @State private var shortcutsLaunchError: String?
+    @State private var leavingSpace = false
 
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
+                RelaySettingsCard()
                 capabilitiesCard
                 smsOtpGuideCard
                 appVersionCard
@@ -158,7 +245,39 @@ struct SettingsView: View {
                 NavigationLink {
                     LogsView()
                 } label: {
-                    Label("运行日志", systemImage: "terminal").unbezelCard()
+                    HStack(spacing: 10) {
+                        Label("网络与日志", systemImage: "network")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(UnbezelPalette.ink)
+                        Spacer()
+                        Text(networkDiagSummary)
+                            .font(.caption)
+                            .foregroundStyle(UnbezelPalette.secondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(UnbezelPalette.secondary)
+                    }
+                    .frame(minHeight: 44)
+                    .unbezelCard()
+                }
+                .buttonStyle(.plain)
+                if store.snapshot.personal.joined {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("个人空间")
+                            .font(.headline)
+                        Text("退出后本机将停止与其他个人设备同步，已接收的本地文件会保留。")
+                            .font(.caption)
+                            .foregroundStyle(UnbezelPalette.secondary)
+                        Button(role: .destructive) {
+                            leavingSpace = true
+                        } label: {
+                            Text("本机退出个人空间")
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .unbezelCard()
                 }
             }
             .padding(14)
@@ -173,6 +292,20 @@ struct SettingsView: View {
                 .environmentObject(store)
                 .presentationDetents([.large])
         }
+        .alert("本机退出个人空间？", isPresented: $leavingSpace) {
+            Button("退出", role: .destructive) { store.dispatchAction("leave_space") }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(store.snapshot.personal.leaveSpaceWarning)
+        }
+    }
+
+    private var networkDiagSummary: String {
+        let reachableCount = store.snapshot.personal.members.filter(\.reachable).count
+        if reachableCount > 0 {
+            return "\(reachableCount) 台可达 · \(store.logs.count) 条日志"
+        }
+        return "\(store.logs.count) 条日志"
     }
 
     private var capabilitiesCard: some View {
@@ -327,35 +460,540 @@ struct SettingsView: View {
 
 }
 
-// MARK: - Logs
+// MARK: - Cross-WAN Relay Settings
+
+private struct RelaySettingsCard: View {
+    @EnvironmentObject private var store: UnbezelStore
+
+    @State private var modeDraft: String = "custom"
+    @State private var nodeNameDraft: String = ""
+    @State private var controlAddrDraft: String = ""
+    @State private var tlsPinDraft: String = ""
+    @State private var bearerTokenDraft: String = ""
+    @State private var showEnablePrivacyConfirm = false
+    @State private var showImportSheet = false
+    @State private var showSecurityInfo = false
+    @State private var hydrated = false
+    @State private var lastSyncedMode: String = ""
+    @State private var lastSyncedNodeName: String = ""
+    @State private var lastSyncedControlAddr: String = ""
+    @State private var lastSyncedTlsPin: String = ""
+
+    private var relay: RelayUiSnapshot { store.snapshot.relay }
+
+    private var hasUnsavedTextEdits: Bool {
+        modeDraft != relay.mode
+            || nodeNameDraft.trimmingCharacters(in: .whitespacesAndNewlines) != relay.nodeName
+            || controlAddrDraft.trimmingCharacters(in: .whitespacesAndNewlines) != relay.controlAddr
+            || tlsPinDraft.trimmingCharacters(in: .whitespacesAndNewlines) != relay.tlsSha256Pin
+            || !bearerTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Label("跨网连接", systemImage: "globe")
+                    .font(.headline)
+                Spacer(minLength: 6)
+                Text(relay.statusLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(relayStateColor(relay.state))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(relayStateColor(relay.state).opacity(0.12), in: Capsule())
+            }
+
+            Toggle(
+                isOn: Binding(
+                    get: { relay.enabled },
+                    set: { newValue in
+                        if newValue && !relay.enabled {
+                            showEnablePrivacyConfirm = true
+                        } else if !newValue {
+                            saveConfig(enabled: false)
+                        }
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("启用跨网连接")
+                        .font(.subheadline.weight(.semibold))
+                    Text("跨网恢复已配对个人设备连接，绝不混入附近设备。")
+                        .font(.caption)
+                        .foregroundStyle(UnbezelPalette.secondary)
+                }
+            }
+            .frame(minHeight: 44)
+
+            Picker("连接方式", selection: $modeDraft) {
+                Text("自建中继节点").tag("custom")
+                Text("官方云服务（即将开放）").tag("official")
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: modeDraft) { newMode in
+                if hydrated && newMode != relay.mode {
+                    saveConfig(enabled: relay.enabled, modeOverride: newMode)
+                }
+            }
+
+            if modeDraft == "official" {
+                Text("官方云服务即将开放。目前请切换至「自建中继节点」，并填写或一键导入 unbezel-relay:// 配置链接。")
+                    .font(.caption)
+                    .foregroundStyle(UnbezelPalette.secondary)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(UnbezelPalette.muted, in: RoundedRectangle(cornerRadius: 10))
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        showImportSheet = true
+                    } label: {
+                        Label("导入链接", systemImage: "link.badge.plus")
+                    }
+                    .buttonStyle(ActionButtonStyle())
+
+                    Button {
+                        store.exportRelayUri()
+                    } label: {
+                        Label("复制链接", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(ActionButtonStyle())
+                    .disabled(relay.controlAddr.isEmpty && controlAddrDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    relayField(title: "节点名称（可选）", placeholder: "例如：家中中继", text: $nodeNameDraft, monospaced: false)
+                    relayField(title: "控制地址", placeholder: "relay.example.com:443", text: $controlAddrDraft, monospaced: true)
+                    relayField(title: "TLS SHA-256 指纹（可选）", placeholder: "64 位十六进制指纹", text: $tlsPinDraft, monospaced: true)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("访问令牌")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(UnbezelPalette.secondary)
+                            Spacer()
+                            if relay.hasToken {
+                                Button("清除已保存令牌") {
+                                    bearerTokenDraft = ""
+                                    saveConfig(enabled: relay.enabled, clearToken: true)
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(UnbezelPalette.warn)
+                            }
+                        }
+                        SecureField(
+                            relay.hasToken ? "已保存访问令牌（留空保持不变）" : "输入 Bearer Token",
+                            text: $bearerTokenDraft
+                        )
+                        .font(.system(.subheadline, design: .monospaced))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                        .background(UnbezelPalette.muted, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(UnbezelPalette.borderStrong) }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        saveConfig(enabled: relay.enabled)
+                    } label: {
+                        Text(hasUnsavedTextEdits ? "保存配置" : "已保存")
+                    }
+                    .buttonStyle(ActionButtonStyle(primary: hasUnsavedTextEdits))
+
+                    Button {
+                        let addr = controlAddrDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let pin = tlsPinDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let tok = bearerTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        store.testRelayConnection(
+                            controlAddr: addr.isEmpty ? nil : addr,
+                            tlsSha256Pin: pin.isEmpty ? nil : pin,
+                            bearerToken: tok.isEmpty ? nil : tok
+                        )
+                    } label: {
+                        HStack(spacing: 6) {
+                            if relay.probing {
+                                ProgressView().controlSize(.small)
+                                Text("探测中…")
+                            } else {
+                                Image(systemName: "waveform.path.ecg")
+                                Text("检测连通性")
+                            }
+                        }
+                    }
+                    .buttonStyle(ActionButtonStyle())
+                    .disabled(relay.probing)
+                }
+
+                probeStatusStrip
+            }
+
+            Divider()
+
+            VStack(spacing: 6) {
+                relayPolicyToggle(
+                    title: "按需接通",
+                    subtitle: "空闲时仅维持轻量在线心跳，进入画面或发文件时再自动建链",
+                    isOn: Binding(
+                        get: { relay.onDemandOnly },
+                        set: { saveConfig(enabled: relay.enabled, onDemandOnlyOverride: $0) }
+                    )
+                )
+                relayPolicyToggle(
+                    title: "跨网剪贴板",
+                    subtitle: "允许跨网同步个人设备剪贴板（默认关闭）",
+                    isOn: Binding(
+                        get: { relay.syncClipboardOverWan },
+                        set: { saveConfig(enabled: relay.enabled, syncClipboardOverride: $0) }
+                    )
+                )
+                relayPolicyToggle(
+                    title: "回局域网自动切回直连",
+                    subtitle: "回到同一局域网且无活跃输入时自动无感升级回局域网直连",
+                    isOn: Binding(
+                        get: { relay.autoUpgradeLan },
+                        set: { saveConfig(enabled: relay.enabled, autoUpgradeLanOverride: $0) }
+                    )
+                )
+                relayPolicyToggle(
+                    title: "P2P 跨网直连",
+                    subtitle: "优先通过 UDP 打洞建立端到端直连，不可达时无感回退中继转发",
+                    isOn: Binding(
+                        get: { relay.enableP2p },
+                        set: { saveConfig(enabled: relay.enabled, enableP2pOverride: $0) }
+                    )
+                )
+            }
+
+            DisclosureGroup("安全与隐私说明", isExpanded: $showSecurityInfo) {
+                Text("跨网通道全程使用端到端 mTLS 1.3 加密，中继节点无法解密你的剪贴板、文件或屏幕画面。访问令牌单独存储在隔离安全目录中，绝不写入运行日志或诊断信息；中继不可用时不影响局域网直连功能。")
+                    .font(.caption)
+                    .foregroundStyle(UnbezelPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(UnbezelPalette.secondary)
+        }
+        .unbezelCard()
+        .onAppear { syncDraftsFromSnapshot(force: true) }
+        .onChange(of: store.snapshot.relay) { _ in syncDraftsFromSnapshot(force: false) }
+        .alert("启用跨网连接？", isPresented: $showEnablePrivacyConfirm) {
+            Button("确认启用") { saveConfig(enabled: true) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("开启后，仅已配对且未暂停的个人设备可通过加密跨网通道恢复连接，不会出现在附近设备中。跨网剪贴板与远程操控各自遵循独立开关与授权；访问令牌仅保存在本机安全目录，绝不写入日志。")
+        }
+        .sheet(isPresented: $showImportSheet) {
+            ImportRelayUriSheet { uri in
+                store.importRelayUri(uri)
+            }
+            .presentationDetents([.medium])
+        }
+    }
+
+    @ViewBuilder
+    private var probeStatusStrip: some View {
+        let probe = relay.lastProbe
+        let errText = probe?.error ?? relay.error
+        if probe != nil || relay.tlsRttMs != nil || relay.udpRttMs != nil || (errText != nil && !errText!.isEmpty) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    if let probe {
+                        let tlsText = probe.tlsRttMs.map { String(format: "TLS %.0fms", $0) } ?? (probe.tlsOk ? "TLS 正常" : "TLS 失败")
+                        statusPill(tlsText, ok: probe.tlsOk)
+                        statusPill(probe.authOk ? "鉴权通过" : "鉴权失败", ok: probe.authOk)
+                        let udpText = probe.udpRttMs.map { String(format: "UDP %.0fms", $0) } ?? (probe.udpOk ? "UDP 正常" : "UDP 失败")
+                        statusPill(udpText, ok: probe.udpOk)
+                    } else {
+                        if let tls = relay.tlsRttMs {
+                            statusPill(String(format: "TLS %.0fms", tls), ok: true)
+                        }
+                        if let udp = relay.udpRttMs {
+                            statusPill(String(format: "UDP %.0fms", udp), ok: true)
+                        }
+                        if relay.onlinePeerCount > 0 {
+                            statusPill("在线对端 \(relay.onlinePeerCount)", ok: true)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                if let errText, !errText.isEmpty {
+                    Text(errText)
+                        .font(.caption)
+                        .foregroundStyle(UnbezelPalette.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(UnbezelPalette.muted, in: RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
+    private func statusPill(_ text: String, ok: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.caption2)
+            Text(text)
+                .font(.caption2.weight(.semibold))
+                .lineLimit(1)
+        }
+        .foregroundStyle(ok ? UnbezelPalette.ok : UnbezelPalette.warn)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background((ok ? UnbezelPalette.okSoft : UnbezelPalette.warnSoft), in: Capsule())
+    }
+
+    private func relayField(title: String, placeholder: String, text: Binding<String>, monospaced: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(UnbezelPalette.secondary)
+            TextField(placeholder, text: text)
+                .font(monospaced ? .system(.subheadline, design: .monospaced) : .subheadline)
+                .textInputAutocapitalization(monospaced ? .never : .sentences)
+                .autocorrectionDisabled(monospaced)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .background(UnbezelPalette.muted, in: RoundedRectangle(cornerRadius: 10))
+                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(UnbezelPalette.borderStrong) }
+        }
+    }
+
+    private func relayPolicyToggle(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(UnbezelPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(minHeight: 44)
+    }
+
+    private func syncDraftsFromSnapshot(force: Bool) {
+        if force || !hydrated {
+            modeDraft = relay.mode.isEmpty ? "custom" : relay.mode
+            nodeNameDraft = relay.nodeName
+            controlAddrDraft = relay.controlAddr
+            tlsPinDraft = relay.tlsSha256Pin
+            lastSyncedMode = modeDraft
+            lastSyncedNodeName = relay.nodeName
+            lastSyncedControlAddr = relay.controlAddr
+            lastSyncedTlsPin = relay.tlsSha256Pin
+            hydrated = true
+            return
+        }
+        let nextMode = relay.mode.isEmpty ? "custom" : relay.mode
+        if nextMode != lastSyncedMode {
+            modeDraft = nextMode
+            lastSyncedMode = nextMode
+        }
+        if relay.nodeName != lastSyncedNodeName {
+            nodeNameDraft = relay.nodeName
+            lastSyncedNodeName = relay.nodeName
+        }
+        if relay.controlAddr != lastSyncedControlAddr {
+            controlAddrDraft = relay.controlAddr
+            lastSyncedControlAddr = relay.controlAddr
+        }
+        if relay.tlsSha256Pin != lastSyncedTlsPin {
+            tlsPinDraft = relay.tlsSha256Pin
+            lastSyncedTlsPin = relay.tlsSha256Pin
+        }
+    }
+
+    private func saveConfig(
+        enabled: Bool,
+        modeOverride: String? = nil,
+        clearToken: Bool = false,
+        onDemandOnlyOverride: Bool? = nil,
+        syncClipboardOverride: Bool? = nil,
+        autoUpgradeLanOverride: Bool? = nil,
+        enableP2pOverride: Bool? = nil
+    ) {
+        let tokenToSend = bearerTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok = store.saveRelayConfig(
+            enabled: enabled,
+            mode: modeOverride ?? modeDraft,
+            controlAddr: controlAddrDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            tlsSha256Pin: tlsPinDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            nodeName: nodeNameDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+            bearerToken: clearToken ? nil : (tokenToSend.isEmpty ? nil : tokenToSend),
+            clearToken: clearToken,
+            onDemandOnly: onDemandOnlyOverride ?? relay.onDemandOnly,
+            syncClipboardOverWan: syncClipboardOverride ?? relay.syncClipboardOverWan,
+            autoUpgradeLan: autoUpgradeLanOverride ?? relay.autoUpgradeLan,
+            enableP2p: enableP2pOverride ?? relay.enableP2p
+        )
+        if ok {
+            bearerTokenDraft = ""
+        }
+    }
+}
+
+private struct ImportRelayUriSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var uriText: String = ""
+    let onImport: (String) -> Bool
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("粘贴其他设备导出的 unbezel-relay:// 跨网配置链接，将自动填入控制地址、证书指纹与访问令牌。")
+                    .font(.subheadline)
+                    .foregroundStyle(UnbezelPalette.secondary)
+
+                TextField("unbezel-relay://...", text: $uriText, axis: .vertical)
+                    .lineLimit(3...6)
+                    .font(.system(.subheadline, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .padding(12)
+                    .background(UnbezelPalette.muted, in: RoundedRectangle(cornerRadius: 12))
+                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(UnbezelPalette.borderStrong) }
+
+                HStack(spacing: 10) {
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            uriText = clip.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    } label: {
+                        Label("粘贴剪贴板", systemImage: "doc.on.clipboard")
+                    }
+                    .buttonStyle(ActionButtonStyle())
+
+                    Button {
+                        if onImport(uriText) {
+                            dismiss()
+                        }
+                    } label: {
+                        Text("导入配置")
+                    }
+                    .buttonStyle(ActionButtonStyle(primary: true))
+                    .disabled(uriText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding()
+            .background(UnbezelPalette.surface)
+            .navigationTitle("导入跨网配置链接")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+            }
+        }
+        .tint(unbezelCobalt)
+    }
+}
+
+// MARK: - Network Diagnostics & Logs
 
 private struct LogsView: View {
     @EnvironmentObject private var store: UnbezelStore
     @State private var copied = false
 
+    private var relay: RelayUiSnapshot { store.snapshot.relay }
+    private var members: [PersonalMemberUi] { store.snapshot.personal.members }
+
     var body: some View {
-        List(store.logs) { entry in
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(entry.timestamp)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
-                    Text(entry.level.uppercased())
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(colorForLevel(entry.level))
+        List {
+            Section("跨网中继状态") {
+                LabeledContent("状态", value: relay.statusLabel)
+                LabeledContent("模式", value: relay.mode == "official" ? "官方云服务" : "自建中继节点")
+                if !relay.controlAddr.isEmpty {
+                    LabeledContent("控制地址") {
+                        Text(relay.controlAddr).font(.caption.monospaced())
+                    }
                 }
-                Text(entry.message)
-                    .font(.caption)
-                    .textSelection(.enabled)
+                if let tls = relay.tlsRttMs {
+                    LabeledContent("TLS 延迟", value: String(format: "%.0f ms", tls))
+                }
+                if let udp = relay.udpRttMs {
+                    LabeledContent("UDP 延迟", value: String(format: "%.0f ms", udp))
+                }
+                if relay.enabled {
+                    LabeledContent("跨网在线对端", value: "\(relay.onlinePeerCount) 台")
+                }
+                if let err = relay.error, !err.isEmpty {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(UnbezelPalette.warn)
+                }
             }
-            .padding(.vertical, 2)
+
+            Section("设备连接路径与延迟") {
+                if members.isEmpty {
+                    Text("尚未加入个人空间或暂无其他设备")
+                        .font(.caption)
+                        .foregroundStyle(UnbezelPalette.secondary)
+                } else {
+                    ForEach(members) { member in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Image(systemName: iconForPlatformKind(member.platformKind))
+                                    .foregroundStyle(member.reachable ? unbezelCobalt : UnbezelPalette.secondary)
+                                Text(member.displayName)
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                Text(member.statusText)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(member.online ? UnbezelPalette.ok : UnbezelPalette.secondary)
+                            }
+                            HStack(spacing: 8) {
+                                Text(pathSummary(for: member))
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(UnbezelPalette.secondary)
+                                Spacer()
+                                if let rtt = member.rttMs, !member.connectionPathLabel.contains("ms") {
+                                    Text(String(format: "%.0f ms", rtt))
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(unbezelCobalt)
+                                }
+                            }
+                            if let wanErr = member.wanError, !wanErr.isEmpty {
+                                Text(wanErr)
+                                    .font(.caption2)
+                                    .foregroundStyle(UnbezelPalette.warn)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+
+            Section("运行日志") {
+                ForEach(store.logs) { entry in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(entry.timestamp)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                            Text(entry.level.uppercased())
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(colorForLevel(entry.level))
+                        }
+                        Text(entry.message)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
         }
-        .navigationTitle("运行日志")
+        .navigationTitle("网络与日志")
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button(copied ? "已复制" : "复制日志") {
-                    UIPasteboard.general.string = store.exportLogsText()
+                    PasteboardCoordinator.shared.writeLocal(text: store.exportLogsText(), sensitive: false)
                     copied = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                         copied = false
@@ -363,6 +1001,16 @@ private struct LogsView: View {
                 }
             }
         }
+    }
+
+    private func pathSummary(for member: PersonalMemberUi) -> String {
+        if !member.connectionPathLabel.isEmpty {
+            return member.connectionPathLabel
+        }
+        if !member.connectionPath.isEmpty {
+            return member.connectionPath
+        }
+        return member.wanReachable ? "跨网待机（按需接通）" : member.statusText
     }
 
     private func colorForLevel(_ level: String) -> Color {

@@ -1,7 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The stage shows and selects, the rows act. Without a choice the first online device is shown
+/// The stage shows and selects, the rows act. Without a choice the first reachable device is shown
 /// selected, but a file or screen target is only set by pressing that device's own button.
 struct DevicesView: View {
     @EnvironmentObject private var store: UnbezelStore
@@ -9,16 +9,21 @@ struct DevicesView: View {
     @State private var addingDevice = false
     @State private var updatePlan: UpdatePlanUi?
     @State private var removing: PersonalMemberUi?
-    @State private var leaving = false
     @State private var viewingScreen = false
     @State private var pickingFile = false
     /// Fixed when the button is pressed, before the system picker covers the app.
     @State private var fileRecipient: String?
+    @State private var pendingFileMemberFingerprint: String?
     @State private var recipientChanged = false
 
     private var personal: PersonalUiSnapshot { store.snapshot.personal }
+    private var orderedMembers: [PersonalMemberUi] {
+        let reachable = personal.members.filter(\.reachable)
+        let unreachable = personal.members.filter { !$0.reachable }
+        return reachable + unreachable
+    }
     private var selected: PersonalMemberUi? {
-        personal.members.first { $0.fingerprint == chosen } ?? personal.members.first { $0.route != nil }
+        orderedMembers.first { $0.fingerprint == chosen } ?? orderedMembers.first { $0.reachable }
     }
 
     var body: some View {
@@ -50,6 +55,22 @@ struct DevicesView: View {
                 addingDevice = false
                 viewingScreen = false
             }
+            .onChange(of: personal.members) { members in
+                guard let pendingFp = pendingFileMemberFingerprint else { return }
+                guard let member = members.first(where: { $0.fingerprint == pendingFp }) else {
+                    pendingFileMemberFingerprint = nil
+                    return
+                }
+                if let route = member.route {
+                    pendingFileMemberFingerprint = nil
+                    if store.dispatchAction("select_file_target", ["route": route]) {
+                        fileRecipient = route
+                        pickingFile = true
+                    }
+                } else if !member.reachable || member.paused {
+                    pendingFileMemberFingerprint = nil
+                }
+            }
     }
 
     private var page: some View {
@@ -64,13 +85,6 @@ struct DevicesView: View {
                     NearbyPeers(onPaired: {}).unbezelCard()
                 }
                 ThisDeviceRow()
-                if personal.joined {
-                    Button("本机退出个人空间") { leaving = true }
-                        .font(.subheadline)
-                        .foregroundStyle(UnbezelPalette.secondary)
-                        .frame(minHeight: 44)
-                        .padding(.horizontal, 8)
-                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
@@ -89,10 +103,6 @@ struct DevicesView: View {
             }
             ToolbarItem(placement: .topBarTrailing) { SettingsLink() }
         }
-        .alert("本机退出个人空间？", isPresented: $leaving) {
-            Button("退出", role: .destructive) { store.dispatchAction("leave_space") }
-            Button("取消", role: .cancel) {}
-        } message: { Text(personal.leaveSpaceWarning) }
     }
 
     private var blockedNotice: some View {
@@ -113,18 +123,46 @@ struct DevicesView: View {
 
     @ViewBuilder
     private var stage: some View {
-        let thisDevice = StageScreen(key: nil, name: "本机", kind: "mobile")
+        let thisDevice = StageScreen(
+            key: nil,
+            name: "本机",
+            kind: "mobile",
+            isWanStandby: false,
+            isScreenOff: false,
+            isStreaming: false
+        )
         if personal.joined {
             DeviceStage(
-                screens: personal.members.filter { $0.route != nil }
-                    .map { StageScreen(key: $0.fingerprint, name: $0.displayName, kind: $0.platformKind) } + [thisDevice],
+                screens: orderedMembers.filter(\.reachable).map {
+                    StageScreen(
+                        key: $0.fingerprint,
+                        name: $0.displayName,
+                        kind: $0.platformKind,
+                        isWanStandby: !$0.online && $0.wanReachable,
+                        isScreenOff: $0.screenOff,
+                        isStreaming: $0.streaming
+                    )
+                } + [thisDevice],
                 selectedKey: selected?.fingerprint,
                 hint: nil,
-                onSelect: { chosen = $0 }
+                onSelect: {
+                    chosen = $0
+                    pendingFileMemberFingerprint = nil
+                }
             )
         } else {
             DeviceStage(
-                screens: [StageScreen(key: nil, name: "你的电脑", kind: "windows"), thisDevice],
+                screens: [
+                    StageScreen(
+                        key: nil,
+                        name: "你的电脑",
+                        kind: "windows",
+                        isWanStandby: false,
+                        isScreenOff: false,
+                        isStreaming: false
+                    ),
+                    thisDevice,
+                ],
                 selectedKey: nil,
                 hint: "在同一局域网的电脑、手机或平板上打开 Unbezel",
                 onSelect: { _ in }
@@ -171,15 +209,18 @@ struct DevicesView: View {
                     .foregroundStyle(UnbezelPalette.secondary)
             }
             VStack(spacing: 4) {
-                ForEach(personal.members) { member in
+                ForEach(orderedMembers) { member in
                     let active = member.id == selected?.id
                     MemberRow(
                         member: member,
                         active: active,
-                        onSelect: { chosen = member.id },
+                        onSelect: {
+                            chosen = member.id
+                            pendingFileMemberFingerprint = nil
+                        },
                         onRemove: { removing = member }
                     )
-                    if active, let route = member.route { actions(route) }
+                    if active && member.reachable { actions(for: member) }
                 }
             }
             if personal.pairing { WaitingRow(text: "等待另一台设备确认…") }
@@ -193,22 +234,54 @@ struct DevicesView: View {
         .unbezelCard()
     }
 
-    private func actions(_ route: String) -> some View {
-        HStack(spacing: 8) {
+    private func actions(for member: PersonalMemberUi) -> some View {
+        let viewLabel = member.viewActionLabel.isEmpty ? "进入画面" : member.viewActionLabel
+        let isReturning = viewLabel == "回到画面"
+        return HStack(spacing: 8) {
             Button {
-                guard store.dispatchAction("select_file_target", ["route": route]) else { return }
-                fileRecipient = route
-                pickingFile = true
-            } label: { Label("发文件", systemImage: "arrow.up") }
-                .buttonStyle(ActionButtonStyle(primary: true))
+                if let route = member.route {
+                    guard store.dispatchAction("select_file_target", ["route": route]) else { return }
+                    fileRecipient = route
+                    pickingFile = true
+                } else if member.wanReachable {
+                    pendingFileMemberFingerprint = member.fingerprint
+                    store.connectWanPeer(fingerprint: member.fingerprint, openStream: false)
+                    store.showNotice(level: "info", message: "正在接通「\(member.displayName)」，接通后将打开文件选择器")
+                }
+            } label: {
+                if pendingFileMemberFingerprint == member.fingerprint {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("接通中…")
+                    }
+                } else {
+                    Label("发文件", systemImage: "arrow.up")
+                }
+            }
+            .buttonStyle(ActionButtonStyle(primary: !isReturning))
+
             Button {
-                guard store.dispatchAction("select_view_target", ["route": route]) else { return }
-                store.refreshRemoteScreenshot()
-                viewingScreen = true
-            } label: { Label("看画面", systemImage: "eye") }
-                .buttonStyle(ActionButtonStyle())
+                openRemote(for: member, isReturning: isReturning)
+            } label: {
+                Label(viewLabel, systemImage: isReturning ? "play.display" : "display")
+            }
+            .buttonStyle(ActionButtonStyle(primary: isReturning))
         }
         .padding(.vertical, 4)
+    }
+
+    private func openRemote(for member: PersonalMemberUi, isReturning: Bool) {
+        if isReturning,
+           store.snapshot.remote.stream.active,
+           let route = member.route,
+           store.snapshot.remote.viewTarget == route {
+            viewingScreen = true
+            return
+        }
+        let target = member.route ?? member.fingerprint
+        if store.switchWorkspaceTarget(target) {
+            viewingScreen = true
+        }
     }
 
     private func send(_ result: Result<[URL], Error>) {
@@ -301,24 +374,59 @@ private struct MemberRow: View {
     let onSelect: () -> Void
     let onRemove: () -> Void
 
+    private var isWanStandby: Bool {
+        !member.online && member.wanReachable && !member.paused
+    }
+
+    private var statusColor: Color {
+        if member.paused { return UnbezelPalette.secondary }
+        if member.streaming || member.wanConnecting { return unbezelCobalt }
+        if member.online && !member.screenOff { return UnbezelPalette.ok }
+        return UnbezelPalette.secondary
+    }
+
+    private var connectionDetailLine: String {
+        if !member.connectionPathLabel.isEmpty {
+            if let rtt = member.rttMs, !member.connectionPathLabel.contains("ms") {
+                return "\(member.connectionPathLabel) · \(Int(round(rtt))) ms"
+            }
+            return member.connectionPathLabel
+        }
+        if isWanStandby {
+            return "跨网待机 · 按需接通"
+        }
+        return member.statusText
+    }
+
     var body: some View {
         HStack(spacing: 0) {
             Button(action: onSelect) {
                 HStack(spacing: 12) {
                     IconBadge(
                         icon: iconForPlatformKind(member.platformKind),
-                        tint: member.online ? unbezelCobalt : UnbezelPalette.secondary,
-                        fill: active ? UnbezelPalette.surface : (member.online ? UnbezelPalette.wash : UnbezelPalette.muted)
+                        tint: member.reachable && !member.paused ? unbezelCobalt : UnbezelPalette.secondary,
+                        fill: active
+                            ? UnbezelPalette.surface
+                            : (member.reachable && !member.paused ? UnbezelPalette.wash : UnbezelPalette.muted)
                     )
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(member.displayName)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(member.online ? UnbezelPalette.ink : UnbezelPalette.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(member.displayName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(member.reachable && !member.paused ? UnbezelPalette.ink : UnbezelPalette.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            if member.streaming {
+                                rowBadge("画面中", tint: unbezelCobalt, fill: UnbezelPalette.wash)
+                            } else if isWanStandby {
+                                rowBadge("跨网待机", tint: UnbezelPalette.secondary, fill: UnbezelPalette.muted)
+                            } else if member.online && member.screenOff && !member.paused {
+                                rowBadge("已息屏", tint: UnbezelPalette.secondary, fill: UnbezelPalette.muted)
+                            }
+                        }
                         Text("\(member.statusText) · \(member.platformLabel)")
                             .font(.caption)
-                            .foregroundStyle(member.online && !member.paused ? UnbezelPalette.ok : UnbezelPalette.secondary)
+                            .foregroundStyle(statusColor)
                     }
                     Spacer(minLength: 0)
                 }
@@ -329,7 +437,10 @@ private struct MemberRow: View {
             .buttonStyle(.plain)
             .accessibilityAddTraits(active ? .isSelected : [])
             Menu {
-                Section("配对码 \(member.code)") {
+                Section("\(connectionDetailLine) · 配对码 \(member.code)") {
+                    if let wanErr = member.wanError, !wanErr.isEmpty {
+                        Text(wanErr)
+                    }
                     Button(member.paused ? "恢复连接" : "暂停连接") {
                         store.dispatchAction("pause_member", ["fingerprint": member.id, "paused": !member.paused])
                     }
@@ -344,6 +455,16 @@ private struct MemberRow: View {
             .accessibilityLabel("管理" + member.displayName)
         }
         .background(active ? UnbezelPalette.wash : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func rowBadge(_ title: String, tint: Color, fill: Color) -> some View {
+        Text(title)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(fill, in: Capsule())
+            .fixedSize()
     }
 }
 
@@ -508,6 +629,9 @@ private struct StageScreen: Identifiable {
     let key: String?
     let name: String
     let kind: String
+    let isWanStandby: Bool
+    let isScreenOff: Bool
+    let isStreaming: Bool
 
     var id: String { key ?? "local:\(name)" }
 
@@ -568,6 +692,7 @@ private struct DeviceStage: View {
             Button { onSelect(key) } label: { glass(screen, selected: key == selectedKey) }
                 .buttonStyle(.plain)
                 .accessibilityLabel(screen.name)
+                .accessibilityValue(screen.isWanStandby ? "跨网待机" : (screen.isScreenOff ? "已息屏" : "在线"))
                 .accessibilityAddTraits(key == selectedKey ? .isSelected : [])
         } else {
             glass(screen, selected: false)
@@ -585,6 +710,32 @@ private struct DeviceStage: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             ))
+            .overlay {
+                if screen.isScreenOff {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color(hex: 0x0F131C).opacity(0.55))
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if screen.isStreaming {
+                    Circle()
+                        .fill(StagePalette.ok)
+                        .frame(width: 7, height: 7)
+                        .overlay { Circle().strokeBorder(Color.white.opacity(0.9), lineWidth: 1) }
+                        .padding(6)
+                } else if screen.isScreenOff {
+                    Image(systemName: "moon.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.85))
+                        .padding(6)
+                } else if screen.isWanStandby {
+                    Circle()
+                        .fill(Color.white.opacity(0.85))
+                        .frame(width: 6, height: 6)
+                        .overlay { Circle().strokeBorder(unbezelCobalt.opacity(0.85), lineWidth: 1) }
+                        .padding(6)
+                }
+            }
             .overlay(alignment: .bottomLeading) {
                 Text(screen.name)
                     .font(.system(size: 10, weight: .semibold))

@@ -30,6 +30,56 @@ data class MobileUiSnapshot(
     val files: FilesUiSnapshot = FilesUiSnapshot(),
     val remote: RemoteUiSnapshot = RemoteUiSnapshot(),
     val table: CoffeeTableUiSnapshot = CoffeeTableUiSnapshot(),
+    val relay: RelayUiSnapshot = RelayUiSnapshot(),
+    @SerialName("workspace_switcher") val workspaceSwitcher: List<WorkspaceSwitcherItemUi> = emptyList(),
+)
+
+@Serializable
+data class RelayProbeUi(
+    @SerialName("tls_ok") val tlsOk: Boolean = false,
+    @SerialName("auth_ok") val authOk: Boolean = false,
+    @SerialName("udp_ok") val udpOk: Boolean = false,
+    @SerialName("tls_rtt_ms") val tlsRttMs: Double? = null,
+    @SerialName("udp_rtt_ms") val udpRttMs: Double? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class RelayUiSnapshot(
+    val enabled: Boolean = false,
+    val mode: String = "custom",
+    @SerialName("control_addr") val controlAddr: String = "",
+    @SerialName("tls_sha256_pin") val tlsSha256Pin: String = "",
+    @SerialName("node_name") val nodeName: String = "",
+    @SerialName("has_token") val hasToken: Boolean = false,
+    @SerialName("on_demand_only") val onDemandOnly: Boolean = true,
+    @SerialName("sync_clipboard_over_wan") val syncClipboardOverWan: Boolean = false,
+    @SerialName("auto_upgrade_lan") val autoUpgradeLan: Boolean = true,
+    @SerialName("enable_p2p") val enableP2p: Boolean = true,
+    val state: String = "disabled",
+    @SerialName("status_label") val statusLabel: String = "未启用",
+    @SerialName("tls_rtt_ms") val tlsRttMs: Double? = null,
+    @SerialName("udp_rtt_ms") val udpRttMs: Double? = null,
+    val error: String? = null,
+    @SerialName("online_peer_count") val onlinePeerCount: Int = 0,
+    val probing: Boolean = false,
+    @SerialName("last_probe") val lastProbe: RelayProbeUi? = null,
+)
+
+@Serializable
+data class WorkspaceSwitcherItemUi(
+    val fingerprint: String = "",
+    val route: String? = null,
+    @SerialName("target_key") val targetKey: String = "",
+    @SerialName("display_name") val displayName: String = "",
+    @SerialName("platform_kind") val platformKind: String = "other",
+    @SerialName("status_text") val statusText: String = "",
+    @SerialName("connection_path_label") val connectionPathLabel: String = "",
+    val online: Boolean = false,
+    @SerialName("wan_reachable") val wanReachable: Boolean = false,
+    @SerialName("screen_off") val screenOff: Boolean = false,
+    val input: Boolean = false,
+    val active: Boolean = false,
 )
 
 @Serializable
@@ -93,6 +143,17 @@ data class PersonalMemberUi(
     val online: Boolean = false,
     val route: String? = null,
     @SerialName("peer_id") val peerId: String? = null,
+    @SerialName("connection_path") val connectionPath: String = "",
+    @SerialName("connection_path_label") val connectionPathLabel: String = "",
+    @SerialName("rtt_ms") val rttMs: Double? = null,
+    @SerialName("wan_reachable") val wanReachable: Boolean = false,
+    @SerialName("wan_connecting") val wanConnecting: Boolean = false,
+    @SerialName("wan_error") val wanError: String? = null,
+    val reachable: Boolean = false,
+    @SerialName("screen_off") val screenOff: Boolean = false,
+    @SerialName("monitor_count") val monitorCount: Int = 1,
+    val streaming: Boolean = false,
+    @SerialName("view_action_label") val viewActionLabel: String = "进入画面",
 )
 
 @Serializable
@@ -162,6 +223,28 @@ data class ReceivedFileUi(
 )
 
 @Serializable
+data class RemoteStreamUiSnapshot(
+    val active: Boolean = false,
+    @SerialName("session_id") val sessionId: Long = 0L,
+    val connecting: Boolean = false,
+    val waking: Boolean = false,
+    @SerialName("transition_label") val transitionLabel: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val fps: Float = 0f,
+    @SerialName("rtt_ms") val rttMs: Float = 0f,
+    @SerialName("bitrate_kbps") val bitrateKbps: Int = 0,
+    val transport: String = "",
+    val mode: String = "hybrid",
+    val codec: String = "",
+    @SerialName("display_index") val displayIndex: Int = 0,
+    @SerialName("audio_active") val audioActive: Boolean = false,
+    @SerialName("audio_muted") val audioMuted: Boolean = true,
+    @SerialName("adaptive_resolution") val adaptiveResolution: Boolean = false,
+    @SerialName("pointer_mode") val pointerMode: String = "direct",
+)
+
+@Serializable
 data class RemoteUiSnapshot(
     @SerialName("view_target") val viewTarget: String? = null,
     @SerialName("view_target_label") val viewTargetLabel: String = "暂无在线设备",
@@ -176,6 +259,11 @@ data class RemoteUiSnapshot(
     @SerialName("logical_height") val logicalHeight: Float = 0f,
     @SerialName("frame_seq") val frameSeq: Long = 0L,
     @SerialName("request_seq") val requestSeq: Long = 0L,
+    @SerialName("control_status_label") val controlStatusLabel: String = "仅查看",
+    @SerialName("view_target_fingerprint") val viewTargetFingerprint: String? = null,
+    @SerialName("target_screen_off") val targetScreenOff: Boolean = false,
+    @SerialName("monitor_count") val monitorCount: Int = 1,
+    val stream: RemoteStreamUiSnapshot = RemoteStreamUiSnapshot(),
 )
 
 @Serializable
@@ -425,6 +513,118 @@ object MobileActions {
             "frame_seq" to frameSeq,
             "text" to text,
         )
+
+    fun saveRelayConfig(
+        enabled: Boolean,
+        mode: String = "custom",
+        controlAddr: String = "",
+        tlsSha256Pin: String = "",
+        nodeName: String = "",
+        bearerToken: String? = null,
+        clearToken: Boolean = false,
+        onDemandOnly: Boolean = true,
+        syncClipboardOverWan: Boolean = false,
+        autoUpgradeLan: Boolean = true,
+        enableP2p: Boolean = true,
+    ): Boolean = dispatch(
+        "save_relay_config",
+        "enabled" to enabled,
+        "mode" to mode,
+        "control_addr" to controlAddr,
+        "tls_sha256_pin" to tlsSha256Pin,
+        "node_name" to nodeName,
+        "bearer_token" to bearerToken,
+        "clear_token" to clearToken,
+        "on_demand_only" to onDemandOnly,
+        "sync_clipboard_over_wan" to syncClipboardOverWan,
+        "auto_upgrade_lan" to autoUpgradeLan,
+        "enable_p2p" to enableP2p,
+    )
+
+    fun importRelayUri(uri: String): Boolean = dispatch("import_relay_uri", "uri" to uri)
+
+    fun exportRelayUri(): Boolean = dispatch("export_relay_uri")
+
+    fun testRelayConnection(
+        controlAddr: String? = null,
+        tlsSha256Pin: String? = null,
+        bearerToken: String? = null,
+    ): Boolean = dispatch(
+        "test_relay_connection",
+        "control_addr" to controlAddr,
+        "tls_sha256_pin" to tlsSha256Pin,
+        "bearer_token" to bearerToken,
+    )
+
+    fun connectWanPeer(fingerprint: String, openStream: Boolean = true): Boolean =
+        dispatch("connect_wan_peer", "fingerprint" to fingerprint, "open_stream" to openStream)
+
+    fun startRemoteStream(
+        route: String? = null,
+        mode: String? = null,
+        maxWidth: Int? = null,
+        targetFps: Int? = null,
+        displayIndex: Int? = null,
+        enableAudio: Boolean? = null,
+    ): Boolean = dispatch(
+        "start_remote_stream",
+        "route" to route,
+        "mode" to mode,
+        "max_width" to maxWidth,
+        "target_fps" to targetFps,
+        "display_index" to displayIndex,
+        "enable_audio" to enableAudio,
+    )
+
+    fun stopRemoteStream(): Boolean = dispatch("stop_remote_stream")
+
+    fun setStreamAudioMuted(muted: Boolean): Boolean =
+        dispatch("set_stream_audio_muted", "muted" to muted)
+
+    fun setAdaptiveDisplay(
+        enabled: Boolean,
+        width: Int = 0,
+        height: Int = 0,
+        scaleFactor: Float = 1f,
+        displayIndex: Int = 0,
+    ): Boolean = dispatch(
+        "set_adaptive_display",
+        "enabled" to enabled,
+        "width" to width,
+        "height" to height,
+        "scale_factor" to scaleFactor,
+        "display_index" to displayIndex,
+    )
+
+    fun wakeRemoteDisplay(target: String? = null, openStream: Boolean = true): Boolean =
+        dispatch("wake_remote_display", "target" to target, "open_stream" to openStream)
+
+    fun switchWorkspaceTarget(
+        target: String,
+        mode: String? = null,
+        maxWidth: Int? = null,
+        targetFps: Int? = null,
+        displayIndex: Int? = null,
+        enableAudio: Boolean? = null,
+    ): Boolean = dispatch(
+        "switch_workspace_target",
+        "target" to target,
+        "mode" to mode,
+        "max_width" to maxWidth,
+        "target_fps" to targetFps,
+        "display_index" to displayIndex,
+        "enable_audio" to enableAudio,
+    )
+
+    fun setPointerMode(mode: String): Boolean = dispatch("set_pointer_mode", "mode" to mode)
+
+    fun setRemoteControl(route: String?, keyboardCapture: Boolean): Boolean =
+        dispatch("set_remote_control", "route" to route, "keyboard_capture" to keyboardCapture)
+
+    fun remoteHotkey(route: String, modifiers: List<String>, key: String): Boolean =
+        dispatch("remote_hotkey", "route" to route, "modifiers" to modifiers, "key" to key)
+
+    fun remoteReleaseAllInput(): Boolean = dispatch("remote_release_all_input")
 
     fun tableSelectCircle(circleId: String): Boolean =
         dispatch("table_select_circle", "circle_id" to circleId)

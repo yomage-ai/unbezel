@@ -33,7 +33,7 @@ enum UnbezelPalette {
 
 /// The remote screen is the one dark surface, like the desktop's remote window stage.
 enum StagePalette {
-    static let background = Color(hex: 0x131722)
+    static let background = Color(hex: 0x0F131C)
     static let control = Color(hex: 0x1E2534)
     static let border = Color(hex: 0x2F384E)
     static let muted = Color(hex: 0x94A3B8)

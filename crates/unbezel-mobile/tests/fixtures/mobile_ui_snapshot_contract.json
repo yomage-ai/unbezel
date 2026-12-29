@@ -46,7 +46,18 @@
         "input": true,
         "online": true,
         "route": "route-mac",
-        "peer_id": "mac-studio"
+        "peer_id": "mac-studio",
+        "connection_path": "",
+        "connection_path_label": "",
+        "rtt_ms": null,
+        "wan_reachable": false,
+        "wan_connecting": false,
+        "wan_error": null,
+        "reachable": true,
+        "screen_off": false,
+        "monitor_count": 1,
+        "streaming": false,
+        "view_action_label": "回到画面"
       }
     ],
     "online_targets": [
@@ -126,7 +137,31 @@
     "logical_width": 1440.0,
     "logical_height": 900.0,
     "frame_seq": 1,
-    "request_seq": 2
+    "request_seq": 2,
+    "control_status_label": "可控制",
+    "view_target_fingerprint": "FP-MAC",
+    "target_screen_off": false,
+    "monitor_count": 1,
+    "stream": {
+      "active": false,
+      "session_id": 0,
+      "connecting": false,
+      "waking": false,
+      "transition_label": "",
+      "width": 0,
+      "height": 0,
+      "fps": 0.0,
+      "rtt_ms": 0.0,
+      "bitrate_kbps": 0,
+      "transport": "",
+      "mode": "hybrid",
+      "codec": "",
+      "display_index": 0,
+      "audio_active": false,
+      "audio_muted": true,
+      "adaptive_resolution": false,
+      "pointer_mode": "direct"
+    }
   },
   "table": {
     "loaded": true,
@@ -211,5 +246,41 @@
     "all_preview_keys": [
       "card-1"
     ]
-  }
+  },
+  "relay": {
+    "enabled": false,
+    "mode": "custom",
+    "control_addr": "",
+    "tls_sha256_pin": "",
+    "node_name": "",
+    "has_token": false,
+    "on_demand_only": true,
+    "sync_clipboard_over_wan": false,
+    "auto_upgrade_lan": true,
+    "enable_p2p": true,
+    "state": "disabled",
+    "status_label": "未启用",
+    "tls_rtt_ms": null,
+    "udp_rtt_ms": null,
+    "error": null,
+    "online_peer_count": 0,
+    "probing": false,
+    "last_probe": null
+  },
+  "workspace_switcher": [
+    {
+      "fingerprint": "FP-MAC",
+      "route": "route-mac",
+      "target_key": "route-mac",
+      "display_name": "Mac Studio",
+      "platform_kind": "mac",
+      "status_text": "在线",
+      "connection_path_label": "",
+      "online": true,
+      "wan_reachable": false,
+      "screen_off": false,
+      "input": true,
+      "active": true
+    }
+  ]
 }
