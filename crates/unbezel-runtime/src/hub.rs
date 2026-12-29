@@ -72,11 +72,11 @@ use crate::{
     },
     usp_stream::{
         IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PeerQuicMediaInbox,
-        PreboundUbr3Relay, PreparedRemoteOffer, RemoteOfferParams, StartedLocalStream,
-        StreamTelemetrySnapshot, USP_RELAY_QUIC_FALLBACK_PREFIX, UdpBindPolicy, UspCaptureMode,
-        UspCursorUpdate, UspDecodedFrame, UspStreamManager, UspStreamMode, UspStreamRequest,
-        WAN_RELAY_DEFAULT_MAX_WIDTH, build_peer_quic_fallback, prepare_ubr3_media_socket,
-        usp_quic_fallback_hint,
+        PreboundUbr3Relay, PreparedRemoteOffer, RelayOffers, RelaySetup, RemoteOfferParams,
+        StartedLocalStream, StreamTelemetrySnapshot, USP_RELAY_QUIC_FALLBACK_PREFIX,
+        UdpBindPolicy, UspCaptureMode, UspCursorUpdate, UspDecodedFrame, UspStreamManager,
+        UspStreamMode, UspStreamRequest, WAN_RELAY_DEFAULT_MAX_WIDTH, announce_quic_fallback,
+        build_peer_quic_fallback, prepare_ubr3_media_socket,
     },
 };
 
@@ -1911,7 +1911,7 @@ enum PeerWireEvent {
     RelayedSenderMediaReady {
         peer_id: DeviceId,
         conn_gen: u64,
-        session_id: u64,
+        setup: RelaySetup,
         udp_port: u16,
         offer_bytes: Vec<u8>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
@@ -1976,7 +1976,7 @@ struct ConnectedPeer {
     control: PeerControlTx,
     quic_media_inbox: PeerQuicMediaInbox,
     quic_fallback_offer_sessions: HashSet<u64>,
-    stopped_incoming_offers: HashSet<u64>,
+    relay_offers: RelayOffers,
     entry_warp: EntryWarpTracker,
     last_pointer_rx_at: Option<Instant>,
     last_activity: Instant,
@@ -2812,7 +2812,7 @@ impl DeskHubRuntime {
                 control,
                 quic_media_inbox,
                 quic_fallback_offer_sessions: HashSet::new(),
-                stopped_incoming_offers: HashSet::new(),
+                relay_offers: RelayOffers::default(),
                 entry_warp: EntryWarpTracker::default(),
                 last_pointer_rx_at: None,
                 last_activity: now,
@@ -3444,7 +3444,7 @@ impl DeskHubRuntime {
                 return;
             }
             peer.last_activity = Instant::now();
-            peer.entry_warp.allows_motion()
+            peer.entry_warp.allows_input()
         };
         self.flight.inc_datagrams_rx_by(merged as u64);
         if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
@@ -3477,7 +3477,7 @@ impl DeskHubRuntime {
                 .map(|prev| now.saturating_duration_since(prev).as_millis() as u64);
             peer.last_pointer_rx_at = Some(now);
             peer.last_activity = now;
-            (gap, peer.entry_warp.allows_motion())
+            (gap, peer.entry_warp.allows_input())
         };
         self.flight.inc_datagrams_rx_by(merged as u64);
         self.flight.record_pointer_rx(merged, gap_ms);
@@ -3631,7 +3631,7 @@ impl DeskHubRuntime {
             PeerWireEvent::RelayedSenderMediaReady {
                 peer_id,
                 conn_gen,
-                session_id,
+                setup,
                 udp_port,
                 offer_bytes,
                 prebound_ubr3,
@@ -3640,7 +3640,7 @@ impl DeskHubRuntime {
                 self.finish_relayed_sender_offer(
                     &peer_id,
                     conn_gen,
-                    session_id,
+                    setup,
                     udp_port,
                     offer_bytes,
                     prebound_ubr3,
@@ -4999,19 +4999,23 @@ impl DeskHubRuntime {
                 self.handle_start_usp_stream(target, request, reply);
             }
             HubCommand::StopUspStream { session_id, reason } => {
-                self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
-                self.in_flight_relayed_offer = None;
-                self.usp_prewarm_pending_nonce = None;
                 let msg = reason.unwrap_or_else(|| "viewer stopped stream".to_owned());
-                if let Some(pending) = self.pending_usp_cap_start.take() {
-                    let _ = pending.reply.send(Err(msg.clone()));
-                    let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
-                        request_id: pending.request.request_id,
-                        session_id: 0,
-                        target: Some(pending.peer_id),
-                        reason: msg.clone(),
-                        is_error: false,
-                    });
+                // Capability and relay preparation have no assigned session ID yet.
+                // A stop addressed to an older viewer must not cancel either one.
+                if session_id.is_none() {
+                    self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
+                    self.in_flight_relayed_offer = None;
+                    self.usp_prewarm_pending_nonce = None;
+                    if let Some(pending) = self.pending_usp_cap_start.take() {
+                        let _ = pending.reply.send(Err(msg.clone()));
+                        let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                            request_id: pending.request.request_id,
+                            session_id: 0,
+                            target: Some(pending.peer_id),
+                            reason: msg.clone(),
+                            is_error: false,
+                        });
+                    }
                 }
                 self.clear_usp_viewer_matching(None, session_id);
                 if let Some((peer_id, sid)) = self.usp_streams.stop_viewer_stream(session_id, &msg)
@@ -5290,7 +5294,7 @@ impl DeskHubRuntime {
                         .last_pointer_rx_at
                         .map(|prev| now.saturating_duration_since(prev).as_millis() as u64);
                     peer.last_pointer_rx_at = Some(now);
-                    (gap, peer.entry_warp.allows_motion())
+                    (gap, peer.entry_warp.allows_input())
                 }) else {
                     return;
                 };
@@ -5313,7 +5317,7 @@ impl DeskHubRuntime {
                 match decision {
                     WarpDecision::Accept => {
                         self.flight.record_pointer_rx(1, None);
-                        if self.authorize_remote_input(peer_id, true) {
+                        if self.authorize_entry(peer_id) {
                             self.warp_desktop(x_px, y_px);
                         }
                     }
@@ -5331,7 +5335,7 @@ impl DeskHubRuntime {
                 let allows_motion = self
                     .peers
                     .get(peer_id)
-                    .is_some_and(|peer| peer.entry_warp.allows_motion());
+                    .is_some_and(|peer| peer.entry_warp.allows_input());
                 if !allows_motion || !self.authorize_input_event(peer_id, true) {
                     return;
                 }
@@ -5387,27 +5391,15 @@ impl DeskHubRuntime {
                 {
                     return;
                 }
-                let (decision, allows_motion) = {
-                    let Some(peer) = self.peers.get_mut(peer_id) else {
-                        return;
-                    };
-                    let decision = peer.entry_warp.observe_entry(generation as u32);
-                    (decision, peer.entry_warp.allows_motion())
+                let Some(peer) = self.peers.get_mut(peer_id) else {
+                    return;
                 };
-                match decision {
-                    WarpDecision::Accept => {
-                        if self.authorize_remote_input(peer_id, true) {
-                            self.warp_desktop(entry_x_px, entry_y_px);
-                        }
-                    }
-                    WarpDecision::Duplicate | WarpDecision::Stale if allows_motion => {
-                        // A matching or newer Lane-1 PointerWarp arrived ahead of this reliable
-                        // Lane-0 FocusEnter (common over WAN relay links). Keep the newer cursor
-                        // position, and ensure the control lease is held so any immediately
-                        // following Lane-0 MouseButton/Key event is never dropped.
-                        let _ = self.authorize_remote_input(peer_id, true);
-                    }
-                    WarpDecision::Duplicate | WarpDecision::Stale => {}
+                // A companion warp already attempted the grant. A late copy
+                // must never evict a subsequent holder or undo a local revoke.
+                if peer.entry_warp.observe_entry(generation as u32) == WarpDecision::Accept
+                    && self.authorize_entry(peer_id)
+                {
+                    self.warp_desktop(entry_x_px, entry_y_px);
                 }
             }
             ControlMessage::FocusLeave { generation, .. } => {
@@ -5427,12 +5419,10 @@ impl DeskHubRuntime {
                 }
             }
             ControlMessage::ReleaseAllInputs => {
-                // `ReleaseAllInputs` is also emitted mid-session during Physical <-> Slide handoffs
-                // without ending the remote session, so release held inputs/lease without tearing
-                // down privacy curtain or locking the screen (`FocusLeave` / `StreamStop` handles
-                // true session termination).
+                // Physical/slide handoffs clear held inputs on the same lease.
+                // FocusLeave ends the lease separately.
                 if self.controlling_peer.as_ref() == Some(peer_id) {
-                    self.release_control_lease_internal(false, false);
+                    let _ = self.injector.release_all();
                 }
             }
             ControlMessage::Key { code, state } => {
@@ -5768,10 +5758,7 @@ impl DeskHubRuntime {
                     now_ms,
                 });
                 if let Some(peer) = self.peers.get_mut(peer_id) {
-                    if peer.stopped_incoming_offers.len() >= 16 {
-                        peer.stopped_incoming_offers.clear();
-                    }
-                    peer.stopped_incoming_offers.insert(session_id);
+                    peer.relay_offers.cancel(session_id);
                 }
                 self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
                 self.usp_streams
@@ -5792,9 +5779,9 @@ impl DeskHubRuntime {
                     device: peer_id.clone(),
                     now_ms,
                 });
-                self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
-                self.usp_streams
-                    .handle_incoming_rejected(peer_id, session_id, reason);
+                if self.usp_streams.handle_incoming_rejected(peer_id, session_id, reason) {
+                    self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
+                }
             }
             ControlMessage::ScreenActive(active) => self.peer_screen_active(peer_id, active),
             ControlMessage::ControlBusy {
@@ -6904,22 +6891,17 @@ impl DeskHubRuntime {
                         },
                     );
                 }
-                if quic_fallback_only {
-                    let _ = self.enqueue_control(
+                let announced = if quic_fallback_only {
+                    announce_quic_fallback(session_id, |msg| self.enqueue_control(&peer_id, msg))
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = announced.and_then(|()| {
+                    self.enqueue_control(
                         &peer_id,
-                        ControlMessage::TableSyncRequest {
-                            circle_id: usp_quic_fallback_hint(session_id),
-                        },
-                    );
-                }
-                if let Err(e) = self.enqueue_control(
-                    &peer_id,
-                    ControlMessage::StreamOffer {
-                        session_id,
-                        udp_port,
-                        offer_bytes,
-                    },
-                ) {
+                        ControlMessage::StreamOffer { session_id, udp_port, offer_bytes },
+                    )
+                }) {
                     self.active_usp_viewer = None;
                     self.usp_prewarm_session = None;
                     self.usp_prewarm_retreat_deadline = None;
@@ -6986,13 +6968,11 @@ impl DeskHubRuntime {
         if peer.session.via_relay() {
             let conn_gen = peer.conn_gen;
             let viewer_fp = peer.session.remote_fingerprint();
-            let viewer_forced_quic = self
-                .peers
-                .get_mut(peer_id)
-                .is_some_and(|p| p.quic_fallback_offer_sessions.remove(&session_id));
-            if let Some(p) = self.peers.get_mut(peer_id) {
-                p.stopped_incoming_offers.remove(&session_id);
-            }
+            let Some(peer) = self.peers.get_mut(peer_id) else {
+                return;
+            };
+            let viewer_forced_quic = peer.quic_fallback_offer_sessions.remove(&session_id);
+            let setup = peer.relay_offers.begin(session_id);
             let local_fp = self.local_full_fingerprint();
             let wan_relay_control = self.config.wan_relay_control.clone();
             if !viewer_forced_quic
@@ -7017,7 +6997,7 @@ impl DeskHubRuntime {
                     let _ = wire_tx.send(PeerWireEvent::RelayedSenderMediaReady {
                         peer_id: peer_id_task,
                         conn_gen,
-                        session_id,
+                        setup,
                         udp_port,
                         offer_bytes,
                         prebound_ubr3,
@@ -7025,18 +7005,16 @@ impl DeskHubRuntime {
                     });
                 });
             } else {
-                if !viewer_forced_quic {
-                    let _ = self.enqueue_control(
-                        peer_id,
-                        ControlMessage::TableSyncRequest {
-                            circle_id: usp_quic_fallback_hint(session_id),
-                        },
-                    );
+                if !viewer_forced_quic
+                    && announce_quic_fallback(session_id, |msg| self.enqueue_control(peer_id, msg))
+                        .is_err()
+                {
+                    return;
                 }
                 self.finish_relayed_sender_offer(
                     peer_id,
                     conn_gen,
-                    session_id,
+                    setup,
                     udp_port,
                     offer_bytes,
                     None,
@@ -7086,7 +7064,7 @@ impl DeskHubRuntime {
         &mut self,
         peer_id: &DeviceId,
         conn_gen: u64,
-        session_id: u64,
+        setup: RelaySetup,
         udp_port: u16,
         offer_bytes: Vec<u8>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
@@ -7099,9 +7077,10 @@ impl DeskHubRuntime {
         else {
             return;
         };
-        if peer.stopped_incoming_offers.remove(&session_id) {
+        if !peer.relay_offers.complete(setup) {
             return;
         }
+        let session_id = setup.session_id;
         // Re-verify permissions in case they were revoked while async relay setup was in flight.
         let effective_policy = self.effective_agent_policy_for(peer_id);
         if !self.config.allow_agent || !effective_policy.screenshot {
@@ -7123,12 +7102,9 @@ impl DeskHubRuntime {
                     "sender UBR3 media setup failed for relayed peer `{peer_id}` ({err}); falling back to QUIC datagrams"
                 ),
             );
-            let _ = self.enqueue_control(
-                peer_id,
-                ControlMessage::TableSyncRequest {
-                    circle_id: usp_quic_fallback_hint(session_id),
-                },
-            );
+            if announce_quic_fallback(session_id, |msg| self.enqueue_control(peer_id, msg)).is_err() {
+                return;
+            }
         }
         let Some(peer) = self.peers.get(peer_id) else {
             return;
@@ -7462,8 +7438,8 @@ impl DeskHubRuntime {
                     .is_none_or(|p| now.saturating_duration_since(p.last_activity) > timeout_dur),
             };
             if controller_silent {
-                let _ = self.injector.release_all();
-                let silent_id = self.controlling_peer.take();
+                let silent_id = self.controlling_peer.clone();
+                self.release_control_lease_internal(true, true);
                 self.flight.record_event(
                     now_ms,
                     FlightEventKind::DeadMansSwitch,
@@ -7471,10 +7447,6 @@ impl DeskHubRuntime {
                     "released all held local inputs after controller silence",
                 );
                 if let Some(id) = silent_id {
-                    if !self.is_peer_streaming_outgoing(&id) {
-                        self.restore_display_profiles_for_peer(Some(&id));
-                        self.teardown_privacy_curtain_for_peer(Some(&id), true);
-                    }
                     let _ = self.notify_tx.send(HubNotification::Warning(format!(
                         "controlling peer `{id}` went silent; released all held local inputs"
                     )));
@@ -8423,6 +8395,9 @@ impl DeskHubRuntime {
         allow_lock_on_disconnect: bool,
     ) {
         let prev_holder = self.controlling_peer.take();
+        if let Some(peer) = prev_holder.as_ref().and_then(|id| self.peers.get_mut(id)) {
+            peer.entry_warp.retire_active();
+        }
         self.controlling_peer_label = None;
         self.controlling_lease_acquired_ms = 0;
         self.controlling_last_input_at = None;
@@ -8440,18 +8415,29 @@ impl DeskHubRuntime {
         self.sync_host_control_status();
     }
 
+    fn authorize_entry(&mut self, peer_id: &DeviceId) -> bool {
+        if self.authorize_remote_input(peer_id, true) {
+            return true;
+        }
+        // A busy/denied generation cannot spring to life when the holder leaves.
+        if let Some(peer) = self.peers.get_mut(peer_id) {
+            peer.entry_warp.retire_active();
+        }
+        false
+    }
+
     fn authorize_input_event(&mut self, peer_id: &DeviceId, legacy_acquire: bool) -> bool {
-        // Signed links require an explicit FocusEnter or entry warp. Delayed
-        // ordinary events must never evict the new controller.
+        // Ordinary events can initiate control only between legacy unsigned
+        // connections. Once an entry/leave was seen, require a fresh entry.
         if self.controlling_peer.as_ref() != Some(peer_id) {
-            let signed = |id: &DeviceId| {
-                self.peers
-                    .get(id)
-                    .is_some_and(|peer| peer.session.personal_link().is_some())
+            let requires_entry = |id: &DeviceId| {
+                self.peers.get(id).is_none_or(|peer| {
+                    peer.session.personal_link().is_some() || peer.entry_warp.has_generation()
+                })
             };
             if !legacy_acquire
-                || signed(peer_id)
-                || self.controlling_peer.as_ref().is_some_and(signed)
+                || requires_entry(peer_id)
+                || self.controlling_peer.as_ref().is_some_and(requires_entry)
             {
                 return false;
             }
@@ -10372,6 +10358,49 @@ mod tests {
     use super::*;
     use crate::split_platform_bundle;
 
+    #[tokio::test]
+    async fn usp_stale_control_does_not_cancel_preparation_or_clear_active_viewer() {
+        let device = make_device("viewer", Platform::MacOs, 640, 360, 14.0);
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HubConfig::new(Edge::Right, dir.path().to_owned());
+        let (mut hub, _client, _cmd, _wire, _notify) =
+            DeskHubRuntime::build(device, services, cfg).unwrap();
+        let peer = DeviceId::new("sender");
+        hub.active_usp_viewer = Some((peer.clone(), 1));
+        hub.handle_incoming_control(
+            &peer,
+            1,
+            ControlMessage::StreamRejected { session_id: 1, reason: "late".into() },
+        ).await;
+        assert_eq!(hub.active_usp_viewer, Some((peer.clone(), 1)));
+
+        let (reply, mut response) = oneshot::channel();
+        hub.pending_usp_cap_start = Some(PendingUspCapStart {
+            peer_id: peer.clone(),
+            conn_gen: 1,
+            request: UspStreamRequest::default(),
+            reply,
+            deadline: Instant::now() + Duration::from_secs(1),
+        });
+        let stop = |session_id| HubCommand::StopUspStream { session_id, reason: None };
+        hub.handle_command(stop(Some(1))).await;
+        assert!(hub.active_usp_viewer.is_none());
+        assert_eq!(response.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        hub.handle_command(stop(None)).await;
+        assert!(response.try_recv().unwrap().is_err());
+
+        let nonce = hub.relayed_offer_nonce;
+        hub.in_flight_relayed_offer = Some((peer.clone(), nonce));
+        hub.handle_command(stop(Some(1))).await;
+        assert_eq!(hub.in_flight_relayed_offer, Some((peer, nonce)));
+        assert_eq!(hub.relayed_offer_nonce, nonce);
+        hub.handle_command(stop(None)).await;
+        assert!(hub.in_flight_relayed_offer.is_none());
+        assert_ne!(hub.relayed_offer_nonce, nonce);
+    }
+
     #[test]
     fn top_drag_keeps_the_deep_center_and_accepts_the_whole_top_edge() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -11330,6 +11359,7 @@ mod tests {
         .unwrap()
     }
 
+    mod focus_contract;
     mod mesh;
 
     #[tokio::test]
@@ -13110,7 +13140,7 @@ mod tests {
             "Esc×3 must release all injected keys"
         );
         assert!(
-            !rt.peers[&dev_ctrl.id].entry_warp.allows_motion(),
+            !rt.peers[&dev_ctrl.id].entry_warp.allows_input(),
             "Esc×3 must immediately block buffered in-flight pointer datagrams"
         );
         assert!(rt.active_privacy_curtain.is_none());

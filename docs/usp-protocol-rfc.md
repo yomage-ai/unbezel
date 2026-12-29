@@ -261,6 +261,11 @@ All variants encode into a fixed 16-byte Little-Endian envelope (`kind: u8`, `su
 | `4` | `Pause` | `0` | `reason_code` | `0` | `0` | `0` |
 | `5` | `Resume` | `request_keyframe` (0/1) | `resume_epoch` (`0..=15`) | `0` | `0` | `0` |
 | `6` | `KeyEpochRotate` | `next_epoch` (`0..=15`) | `0` | `effective_frame_id` (`u24`) | `0` | `0` |
+| `7` | `ResolutionChange` | `0` | source scale × 100 (0 keeps previous) | width in pixels | height in pixels | `effective_frame_id` (`u24`) |
+
+Receivers order display changes by the wrapping 24-bit effective frame ID, breaking ties with the wrapping 16-bit packet sequence. Duplicate or older announcements cannot roll back size or DPI. On a scale-only change, the viewer can update the logical size of its last frame even if no more media arrives. A pixel resize invalidates that frame, including a round trip to the original dimensions. Receivers send immediate SACK feedback so an idle desktop can confirm the change.
+
+Senders retry the current configuration during feedback polling until a SACK covers either of its last two successful attempts. A new configuration replaces the retry history. The initial delay is 250 ms and doubles up to 2 s. A delivery ACK does not establish that the new canvas is ready. Only a valid keyframe can seed a resized canvas. See the [display and decoder models](../formal/usp/README.md#第六阶段动态分辨率dpi-与异步解码).
 
 - **Path MTU Probing:** Senders probe the canonical ladder `[1200, 1452, 4096, 8952]` bytes (`MTU_PROBE_LADDER`) by appending zero-padding after byte 16 of `MtuProbe` so the total UDP payload equals `probe_mtu` (with IP `DF` bit set where supported). Receivers reply with `MtuProbeReply` (unpadded 16B) echoing `probe_id` and `acked_mtu`. Failure at higher steps falls back safely to `1452` or `1200` bytes.
 
@@ -304,6 +309,10 @@ Session setup runs over Unbezel's existing authenticated `unbezel/1` QUIC high-p
        |  === Direct Raw UDP (0-RTT AEAD Media Plane) ===> | (or QuicDatagramFallback)
        |  <== FeedbackAck (28B) + ControlSync (16B) ====== |
 ```
+
+The viewer matches responses by peer and session ID. A duplicate accept for the active viewer is idempotent. An accept for a superseded session triggers a stop for that session only. A rejection can resolve only a pending offer.
+
+For relayed peers, UBR3 and the QUIC backup share a transport tag. When a side needs the other to use QUIC, it must enqueue the fallback hint on the ordered control channel before sending the offer or accept. Failure to enqueue aborts negotiation. Each peer tracks only the latest outstanding relay setup. Replacing or cancelling it invalidates late completions. The local QUIC inbox checks reader ownership under the queue lock before dequeue, including after wakeup. See the [session and relay models](../formal/usp/README.md#第四阶段会话生命周期与传输切换).
 
 - **`StreamMode` Options:**
   - `HybridAdaptive` *(default)*: Static-idle `0 B`, `BlitOp` scroll moves, lossless 4:4:4 `YCoCg-R` for sharp text/UI, hardware `VideoSlice` for sustained motion with automatic 1-frame 4:4:4 settle refinement.

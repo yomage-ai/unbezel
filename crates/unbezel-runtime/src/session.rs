@@ -1218,7 +1218,7 @@ impl LivePeerRuntime {
     fn handle_incoming_datagram(&mut self, frame: DatagramFrame) {
         match frame {
             DatagramFrame::PointerDelta { dx, dy, .. } => {
-                if !self.entry_warp.allows_motion() {
+                if !self.entry_warp.allows_input() {
                     return;
                 }
                 let _ = self.injector.move_delta(dx, dy);
@@ -1230,7 +1230,7 @@ impl LivePeerRuntime {
                 let _ = self.injector.warp_absolute(x_px, y_px);
             }
             DatagramFrame::Scroll { dx, dy, .. } => {
-                if !self.entry_warp.allows_motion() {
+                if !self.entry_warp.allows_input() {
                     return;
                 }
                 let _ = self.injector.scroll(dx, dy);
@@ -1284,10 +1284,14 @@ impl LivePeerRuntime {
                 let _ = self.injector.release_all();
             }
             ControlMessage::Key { code, state } => {
-                let _ = self.injector.key(code, state);
+                if self.entry_warp.allows_input() {
+                    let _ = self.injector.key(code, state);
+                }
             }
             ControlMessage::MouseButton { button, state } => {
-                let _ = self.injector.mouse_button(button, state);
+                if self.entry_warp.allows_input() {
+                    let _ = self.injector.mouse_button(button, state);
+                }
             }
             ControlMessage::ForegroundAppChanged { device, app_name } => {
                 self.dispatch_engine(EngineInput::SetForegroundApp { device, app_name });
@@ -1880,6 +1884,7 @@ impl LivePeerRuntime {
         if has_held && self.agent_lease_until.is_none_or(|until| now >= until) {
             let timeout_dur = Duration::from_millis(self.config.engine_config.heartbeat_timeout_ms);
             if now.saturating_duration_since(self.last_remote_activity) > timeout_dur {
+                self.entry_warp.retire_active();
                 let _ = self.injector.release_all();
                 let _ = self.notify_tx.send(RuntimeNotification::Warning(
                     "remote peer went silent while local inputs were held; released all synthetic inputs"
@@ -2278,8 +2283,7 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn live_peer_runtime_modifier_sync_releases_only_drifted_modifiers() {
+    async fn live_input_pair() -> (QuicNode, QuicNode, MockPlatform, LivePeerHandle, PeerSession) {
         let local_dev = DeviceInfo::new(
             DeviceId::new("sess-local"),
             "sess-local",
@@ -2321,7 +2325,49 @@ mod tests {
         cfg.poll_local_clipboard = false;
         let handle = LivePeerRuntime::spawn(local_dev, ls.unwrap().unwrap(), bundle, cfg).unwrap();
 
-        let rs = rs.unwrap();
+        (local_node, remote_node, mock, handle, rs.unwrap())
+    }
+
+    #[tokio::test]
+    async fn live_peer_input_requires_reentry_after_leave() {
+        use unbezel_platform::mock::InjectedAction;
+        use unbezel_proto::{ButtonState, MouseButton};
+
+        let (_local, _remote, mock, handle, rs) = live_input_pair().await;
+        let target = rs.remote_device().id.clone();
+        let enter = |generation| ControlMessage::FocusEnter {
+            target: target.clone(),
+            generation,
+            entry_x_px: 10.0,
+            entry_y_px: 20.0,
+        };
+        for message in [
+            enter(1),
+            ControlMessage::FocusLeave { target: target.clone(), generation: 2 },
+            enter(1),
+            ControlMessage::Key { code: KeyCode::KeyA, state: KeyState::Down },
+            ControlMessage::MouseButton { button: MouseButton::Left, state: ButtonState::Down },
+            enter(3),
+            ControlMessage::Key { code: KeyCode::KeyZ, state: KeyState::Down },
+        ] {
+            rs.send_control(&message).await.unwrap();
+        }
+        // KeyZ is an ordered marker that the receiver consumed the whole trace.
+        time::timeout(Duration::from_secs(3), async {
+            while !mock.held_keys().contains(&KeyCode::KeyZ) {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert!(!mock.injected_actions().iter().any(|action| matches!(
+            action,
+            InjectedAction::Key(KeyCode::KeyA, _) | InjectedAction::MouseButton(..)
+        )));
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn live_peer_runtime_modifier_sync_releases_only_drifted_modifiers() {
+        let (local_node, remote_node, mock, handle, rs) = live_input_pair().await;
         for code in [KeyCode::ShiftLeft, KeyCode::MetaLeft, KeyCode::KeyZ] {
             rs.send_control(&ControlMessage::Key {
                 code,

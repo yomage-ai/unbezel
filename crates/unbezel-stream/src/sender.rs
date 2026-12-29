@@ -55,6 +55,16 @@ const AUDIO_WIRE_SLICE_ID: u8 = 14;
 /// Dedicated 4-bit wire `slice_id` domain tag for hardware `PacketType::CursorShape` packets.
 const CURSOR_WIRE_SLICE_ID: u8 = 15;
 
+/// A successful datagram send is not a delivery confirmation. Keep one
+/// deadline for the latest configuration, including failed local sends.
+#[derive(Clone, Copy, Debug)]
+struct ResolutionRetry {
+    deadline_us: u64,
+    interval_us: u64,
+    // A valid SACK may cross the next retry on high-latency links.
+    attempts: [Option<u16>; 2],
+}
+
 /// Unified USP v1 media sender supporting `HybridAdaptive`, `UltraLowLatencyVideo`, and
 /// `SharpDesktop` modes over encrypted UDP or QUIC datagrams.
 pub struct UspSender {
@@ -86,6 +96,7 @@ pub struct UspSender {
     source_scale_x100: u16,
     resolution_changed_ever: bool,
     pending_resolution_sync: bool,
+    resolution_retry: Option<ResolutionRetry>,
     shutdown_called: bool,
 
     // Decoupled low-latency audio track state (zero steady-state alloc):
@@ -249,6 +260,7 @@ impl UspSender {
             source_scale_x100: 100,
             resolution_changed_ever: false,
             pending_resolution_sync: false,
+            resolution_retry: None,
             shutdown_called: false,
             audio_codec_tag: AudioCodecTag::ImaAdpcm,
             audio_pcm_codec: Pcm16AudioCodec,
@@ -743,6 +755,7 @@ impl UspSender {
 
         self.source_scale_x100 = new_scale_x100;
         self.resolution_changed_ever = true;
+        self.resolution_retry = None;
         self.pending_resolution_sync = true;
         let _ = self.emit_resolution_change_sync(self.next_frame_id);
         Ok(true)
@@ -773,7 +786,21 @@ impl UspSender {
             0,
             now_us as u32,
         );
-        send_usp_packet(self.transport.as_ref(), &hdr, &payload)?;
+        let result = send_usp_packet(self.transport.as_ref(), &hdr, &payload);
+        let interval_us = self.resolution_retry.map_or(250_000, |retry| {
+            (retry.interval_us * 2).min(2_000_000)
+        });
+        let mut attempts = self.resolution_retry.map_or([None; 2], |retry| retry.attempts);
+        // A failed send does not consume seq. A later media packet may use it.
+        if result.is_ok() {
+            attempts = [Some(seq), attempts[0]];
+        }
+        self.resolution_retry = Some(ResolutionRetry {
+            deadline_us: now_us.saturating_add(interval_us),
+            interval_us,
+            attempts,
+        });
+        result?;
         self.next_packet_seq = seq.wrapping_add(1);
         self.packets_sent += 1;
         self.payload_bytes_sent += CONTROL_SYNC_LEN as u64;
@@ -1035,6 +1062,9 @@ impl UspSender {
             let Ok(hdr) = decode_header(bytes) else {
                 continue;
             };
+            if hdr.stream_id != self.config.stream_id {
+                continue;
+            }
             let payload = &bytes[HEADER_LEN..];
             match hdr.packet_type {
                 PacketType::FeedbackAck => {
@@ -1056,6 +1086,11 @@ impl UspSender {
         }
         std::mem::swap(&mut drained, &mut self.rx_batch);
         let _ = n;
+        // Process any queued ACK before expiring the timer. The capture loop
+        // polls feedback even when idle and sends no visual frames.
+        if self.resolution_retry.is_some_and(|retry| now_us >= retry.deadline_us) {
+            let _ = self.emit_resolution_change_sync(self.next_frame_id);
+        }
         Ok(processed)
     }
 
@@ -1887,6 +1922,11 @@ impl UspSender {
     }
 
     fn handle_feedback_ack(&mut self, ack: FeedbackAck, now_us: u64) {
+        if self.resolution_retry.is_some_and(|retry| {
+            retry.attempts.into_iter().flatten().any(|seq| ack.is_acked(seq))
+        }) {
+            self.resolution_retry = None;
+        }
         // 1. Feed exact SACK bitmap sequence observations into the sender's Gilbert-Elliott tracker.
         {
             let high = ack.highest_packet_seq;
@@ -2233,6 +2273,8 @@ fn copy_view_to_bgra(frame: HybridFrameView<'_>, dst: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    mod display;
+
     use super::*;
     use unbezel_stream_proto::MAX_FRAME_ID;
     use unbezel_stream_transport::{

@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use unbezel_stream_core::{
@@ -188,6 +189,16 @@ struct VideoMeta {
     is_keyframe: bool,
 }
 
+// Retire the resize stamp on frame progress, never on wall clock alone.
+const RESOLUTION_HISTORY_FRAMES: i32 = 4096;
+
+// A decoder can outlive its receiver. A local ticket must not alias a reused
+// 24-bit frame ID, even across a flush or two sessions with identical timestamps.
+fn next_decode_ticket() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 enum VideoFeedOutcome {
     Decoded(DecodedFrame),
     Queued,
@@ -226,9 +237,9 @@ pub struct UspReceiver {
     // Oversized multi-block video reassembly & video gap detection:
     pending_video_blocks: Vec<PendingVideoBlock>,
     last_video_block_fid: Option<u32>,
-    /// The decoder tags output with the first block ID. Keep the final
-    /// block ID as well so only actual output advances the desktop chain.
-    pending_video_meta: VecDeque<VideoMeta>,
+    /// Each local decode ticket owns the original first and final wire IDs.
+    /// Only a matching output can advance the desktop chain.
+    pending_video_meta: VecDeque<(u64, VideoMeta)>,
     /// Tracks whether `compositor` has been seeded by either a hybrid keyframe or a decoded video
     /// frame (prevents applying partial `SettleRefine` tiles onto an all-black uninitialized canvas).
     compositor_has_base: bool,
@@ -239,15 +250,15 @@ pub struct UspReceiver {
     /// pre-resize `BlitOp`s can never corrupt the resized canvas. Cleared as soon as a post-resize
     /// frame is applied so 24-bit `frame_id` wraparound after ~4.6h can never drop fresh frames.
     min_resolution_frame_id: Option<u32>,
-    /// Tracks `(effective_frame_id, received_at)` of the latest accepted resolution change to
-    /// reject reordered older `ControlSync::ResolutionChange` packets without rewinding dimensions.
-    /// Automatically expires after 4096 applied frames or 60s to prevent 24-bit wraparound.
-    last_resolution_change_fid: Option<(u32, Instant)>,
+    /// Ordered by 24-bit effective frame, then 16-bit packet sequence.
+    /// A size inferred from video has no sequence and may still receive DPI.
+    last_resolution_change: Option<(u32, Option<u16>)>,
     /// Set after resizing `compositor` until a clean Hybrid Keyframe or Video IDR at the new
     /// resolution seeds the framebuffer.
     awaiting_resolution_keyframe: bool,
     /// Number of mid-stream resolution changes applied by this receiver.
     resolution_changes_applied: u64,
+    last_pixel_resize: u64,
 
     // Low-latency audio track + adaptive jitter buffer + A/V sync tracker:
     audio_pcm_codec: Pcm16AudioCodec,
@@ -405,9 +416,10 @@ impl UspReceiver {
             compositor_has_base: false,
             source_scale_x100: 100,
             min_resolution_frame_id: None,
-            last_resolution_change_fid: None,
+            last_resolution_change: None,
             awaiting_resolution_keyframe: false,
             resolution_changes_applied: 0,
+            last_pixel_resize: 0,
             audio_pcm_codec: Pcm16AudioCodec,
             audio_adpcm_codec: ImaAdpcmAudioCodec::new(),
             audio_jitter: AudioJitterBuffer::new(AudioJitterConfig::default()),
@@ -492,10 +504,18 @@ impl UspReceiver {
         f32::from(self.source_scale_x100) / 100.0
     }
 
-    /// Returns the number of mid-stream resolution changes applied by this receiver.
+    /// Counts actual mid-stream changes to pixel dimensions or source DPI.
     #[inline]
     pub const fn resolution_changes_applied(&self) -> u64 {
         self.resolution_changes_applied
+    }
+
+    /// Whether a previously displayed frame can be presented again at the
+    /// current DPI. Pass its snapshot of [`Self::resolution_changes_applied`].
+    /// Even a round trip to the original size invalidates the old pixels.
+    #[inline]
+    pub const fn can_reuse_pixels(&self, revision: u64) -> bool {
+        revision >= self.last_pixel_resize && revision <= self.resolution_changes_applied
     }
 
     /// Explicitly reconfigures the receiver for a new source resolution / DPI scale factor,
@@ -528,7 +548,7 @@ impl UspReceiver {
             return Ok(false);
         }
         let effective_fid = self.desktop.next.unwrap_or(0);
-        self.apply_resolution_change(width, height, scale_x100, effective_fid, false)?;
+        self.apply_resolution_change(width, height, scale_x100, effective_fid, None)?;
         Ok(true)
     }
 
@@ -854,8 +874,10 @@ impl UspReceiver {
                     u32::from(height),
                     scale_factor_x100,
                     effective_frame_id,
-                    true,
+                    Some(hdr.packet_seq),
                 )?;
+                // An idle desktop may have no following media to elicit a SACK.
+                self.maybe_send_periodic_feedback(true)?;
             }
             _ => {}
         }
@@ -1290,11 +1312,11 @@ impl UspReceiver {
         {
             self.min_resolution_frame_id = None;
         }
-        if let Some((last_res_fid, received_at)) = self.last_resolution_change_fid
-            && (frame_id_diff(applied_fid, last_res_fid) > 4096
-                || received_at.elapsed() >= Duration::from_secs(60))
+        // Idle time alone cannot advance the serial number space.
+        if let Some((fid, _)) = self.last_resolution_change
+            && frame_id_diff(applied_fid, fid) > RESOLUTION_HISTORY_FRAMES
         {
-            self.last_resolution_change_fid = None;
+            self.last_resolution_change = None;
         }
     }
 
@@ -1313,33 +1335,48 @@ impl UspReceiver {
         height: u32,
         scale_factor_x100: u16,
         effective_frame_id: u32,
-        from_wire: bool,
+        packet_seq: Option<u16>,
     ) -> StreamResult<()> {
-        if from_wire {
-            if self.desktop.stale(effective_frame_id)
-                && (width != self.config.width || height != self.config.height)
-            {
-                return Ok(());
-            }
-            if let Some((last_res_fid, received_at)) = self.last_resolution_change_fid {
-                if received_at.elapsed() >= Duration::from_secs(60) {
-                    self.last_resolution_change_fid = None;
-                } else if frame_id_diff(effective_frame_id, last_res_fid) < 0 {
-                    // Ignore reordered older `ControlSync::ResolutionChange` packets so
-                    // framebuffer dimensions and scale factor can never rewind.
+        let from_wire = packet_seq.is_some();
+        let same_size = (width, height) == self.resolution();
+        if let Some(seq) = packet_seq {
+            if let Some((fid, previous)) = self.last_resolution_change {
+                let order = frame_id_diff(effective_frame_id, fid);
+                if order < 0
+                    || (order == 0
+                        && previous
+                            .is_some_and(|prev| unbezel_stream_core::seq_diff(seq, prev) <= 0))
+                {
                     return Ok(());
                 }
             }
-            self.last_resolution_change_fid = Some((effective_frame_id, Instant::now()));
+            if self.desktop.stale(effective_frame_id) {
+                // A control can trail its first keyframe. Only a matching
+                // size may supply missing DPI within the reorder horizon.
+                if self.desktop.next.is_some_and(|next| {
+                    frame_id_diff(next, effective_frame_id) > RESOLUTION_HISTORY_FRAMES + 1
+                }) {
+                    return Ok(());
+                }
+                if !same_size {
+                    // A shrink may have fit inside the old canvas without
+                    // triggering a tile error. Ask for a fresh size + keyframe.
+                    self.mark_hybrid_desynced();
+                    return Ok(());
+                }
+            }
+            self.last_resolution_change = Some((effective_frame_id, Some(seq)));
         } else {
             self.min_resolution_frame_id = None;
-            self.last_resolution_change_fid = None;
+            self.last_resolution_change = None;
         }
 
-        if scale_factor_x100 > 0 {
+        let scale_changed = scale_factor_x100 > 0 && self.source_scale_x100 != scale_factor_x100;
+        if scale_changed {
             self.source_scale_x100 = scale_factor_x100;
         }
-        if width == self.config.width && height == self.config.height {
+        if same_size {
+            self.resolution_changes_applied += u64::from(scale_changed);
             if from_wire && (self.hybrid_desynced || self.awaiting_resolution_keyframe) {
                 if self
                     .min_resolution_frame_id
@@ -1370,6 +1407,7 @@ impl UspReceiver {
         self.config.width = width;
         self.config.height = height;
         self.resolution_changes_applied += 1;
+        self.last_pixel_resize = self.resolution_changes_applied;
 
         if let Some(dec) = self.video_decoder.as_mut() {
             let _ = dec.flush();
@@ -1630,19 +1668,23 @@ impl UspReceiver {
         let slice_count = sm.max_slice_id.saturating_add(1);
         let can_split_slices =
             slice_count > 1 && has_complete_slice_bounds(&sm, slice_count, completed.data_k);
+        let ticket = next_decode_ticket();
         let outcome = if can_split_slices {
-            self.decode_single_block_multi_slice(completed, sm, codec, slice_count)?
+            self.decode_single_block_multi_slice(completed, sm, codec, slice_count, ticket)?
         } else {
-            self.decode_single_block_full_frame(completed, sm, codec)?
+            self.decode_single_block_full_frame(completed, sm, codec, ticket)?
         };
 
         self.handle_video_feed_outcome(
-            completed.frame_id,
-            completed.frame_id,
-            completed.capture_ts_us,
-            completed.recovered_symbols,
-            sm.is_ltr || sm.is_keyframe,
-            sm.is_keyframe,
+            ticket,
+            VideoMeta {
+                frame_id: completed.frame_id,
+                end_fid: completed.frame_id,
+                capture_ts_us: completed.capture_ts_us,
+                recovered_symbols: completed.recovered_symbols,
+                is_ltr_anchor: sm.is_ltr || sm.is_keyframe,
+                is_keyframe: sm.is_keyframe,
+            },
             outcome,
         );
         Ok(())
@@ -1654,6 +1696,7 @@ impl UspReceiver {
         sm: SlotMeta,
         codec: unbezel_stream_hw::VideoCodec,
         slice_count: u8,
+        ticket: u64,
     ) -> StreamResult<VideoFeedOutcome> {
         if self.video_decoder.is_none() {
             return Err(StreamError::MissingVideoDecoder);
@@ -1701,7 +1744,7 @@ impl UspReceiver {
                 }
             }
             let slice = EncodedSlice {
-                frame_id: u64::from(completed.frame_id),
+                frame_id: ticket,
                 slice_id: s as u8,
                 slice_count,
                 codec,
@@ -1744,6 +1787,7 @@ impl UspReceiver {
         completed: CompletedFrame,
         sm: SlotMeta,
         codec: unbezel_stream_hw::VideoCodec,
+        ticket: u64,
     ) -> StreamResult<VideoFeedOutcome> {
         const SYNTH_SLICE_PREFIX: [u8; 8] = [0, 0, 0, 1, b'U', b'Z', b'S', b'Y'];
         if self.video_decoder.is_none() {
@@ -1787,7 +1831,7 @@ impl UspReceiver {
                         total_len
                     };
                     let slice = EncodedSlice {
-                        frame_id: u64::from(completed.frame_id),
+                        frame_id: ticket,
                         slice_id: idx as u8,
                         slice_count: count as u8,
                         codec,
@@ -1823,7 +1867,7 @@ impl UspReceiver {
         }
 
         let slice = EncodedSlice {
-            frame_id: u64::from(completed.frame_id),
+            frame_id: ticket,
             slice_id: 0,
             slice_count: 1,
             codec,
@@ -1930,6 +1974,7 @@ impl UspReceiver {
         }
 
         let mut decoded_out: Option<DecodedFrame> = None;
+        let ticket = next_decode_ticket();
         let mut slice_idx = 0u8;
         self.frame_scratch.clear();
         for (i, block) in chain.iter().enumerate() {
@@ -1937,7 +1982,7 @@ impl UspReceiver {
             let flush_slice = block.end_of_slice || i + 1 == chain.len();
             if flush_slice {
                 let slice = EncodedSlice {
-                    frame_id: u64::from(first.frame_id),
+                    frame_id: ticket,
                     slice_id: slice_idx,
                     slice_count,
                     codec,
@@ -1974,26 +2019,24 @@ impl UspReceiver {
             None => VideoFeedOutcome::Queued,
         };
         self.handle_video_feed_outcome(
-            first.frame_id,
-            last.frame_id,
-            first.capture_ts_us,
-            total_recovered,
-            is_ltr || is_keyframe,
-            is_keyframe,
+            ticket,
+            VideoMeta {
+                frame_id: first.frame_id,
+                end_fid: last.frame_id,
+                capture_ts_us: first.capture_ts_us,
+                recovered_symbols: total_recovered,
+                is_ltr_anchor: is_ltr || is_keyframe,
+                is_keyframe,
+            },
             outcome,
         );
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_video_feed_outcome(
         &mut self,
-        frame_id: u32,
-        video_end_fid: u32,
-        capture_ts_us: u32,
-        recovered_symbols: usize,
-        is_ltr_anchor: bool,
-        is_keyframe: bool,
+        ticket: u64,
+        meta: VideoMeta,
         outcome: VideoFeedOutcome,
     ) {
         if matches!(outcome, VideoFeedOutcome::RecoveredError) {
@@ -2002,30 +2045,26 @@ impl UspReceiver {
         if self.pending_video_meta.len() >= 32 {
             self.pending_video_meta.pop_front();
         }
-        self.pending_video_meta.push_back(VideoMeta {
-            frame_id,
-            end_fid: video_end_fid,
-            capture_ts_us,
-            recovered_symbols,
-            is_ltr_anchor,
-            is_keyframe,
-        });
+        self.pending_video_meta.push_back((ticket, meta));
         if let VideoFeedOutcome::Decoded(decoded) = outcome {
             self.accept_video_output(decoded);
         }
     }
 
-    fn accept_video_output(&mut self, decoded: DecodedFrame) {
+    fn accept_video_output(&mut self, mut decoded: DecodedFrame) {
         // Never borrow another output's metadata after a flush/resize or
         // if an old asynchronous frame completes after a newer keyframe.
         let Some(pos) = self
             .pending_video_meta
             .iter()
-            .position(|m| u64::from(m.frame_id) == decoded.frame_id)
+            .position(|(ticket, _)| *ticket == decoded.frame_id)
         else {
             return;
         };
-        if let Some(meta) = self.pending_video_meta.remove(pos) {
+        if let Some((_, meta)) = self.pending_video_meta.remove(pos) {
+            // Tickets are private to the decoder boundary. Keep the public
+            // output and LTR feedback in the original wire frame space.
+            decoded.frame_id = u64::from(meta.frame_id);
             self.finish_decoded_video_frame(meta, decoded);
         }
     }
@@ -2078,70 +2117,52 @@ impl UspReceiver {
             self.mark_hybrid_desynced();
             return;
         }
+        // Validate geometry before committing the watermark or advertising an
+        // LTR. Only a newer keyframe can recover a missing size announcement.
+        let matches_size = is_ctu_padded_dimensions(
+            decoded.width,
+            decoded.height,
+            self.config.width,
+            self.config.height,
+        );
+        if !matches_size {
+            let conflicts = self
+                .last_resolution_change
+                .is_some_and(|(fid, _)| frame_id_diff(frame_id, fid) <= 0);
+            if !is_keyframe || conflicts || decoded.width == 0 || decoded.height == 0 {
+                self.last_ltr_frame_id = None;
+                self.mark_hybrid_desynced();
+                return;
+            }
+            if let Some(comp) = self.compositor.as_mut()
+                && comp.resize(decoded.width, decoded.height).is_err()
+            {
+                self.last_ltr_frame_id = None;
+                self.mark_hybrid_desynced();
+                return;
+            }
+            self.discard_old_visual_frames();
+            self.config.width = decoded.width;
+            self.config.height = decoded.height;
+            self.resolution_changes_applied += 1;
+            self.last_pixel_resize = self.resolution_changes_applied;
+            self.last_resolution_change = Some((frame_id, None));
+            // The bitstream cannot tell us the source DPI.
+            self.keyframe_requested_pending = true;
+        }
         self.advance_hybrid_watermark_after_video(end_fid);
         if is_ltr_anchor {
             self.last_ltr_frame_id = Some(frame_id);
             self.last_ltr_slot_id = 0;
         }
-
-        // Recover cleanly when UDP `ControlSync::ResolutionChange` was dropped on a shrink (or
-        // non-CTU-padded grow) in `HybridAdaptive`: resize the compositor immediately to match the
-        // decoded bitstream dimensions and request a keyframe so the sender re-announces exact
-        // scale/dimensions without leaving stale ghost strips on screen.
-        let mut inferred_hybrid_resize = false;
-        if self.config.mode == StreamMode::HybridAdaptive
-            && decoded.width > 0
-            && decoded.height > 0
-            && !is_ctu_padded_dimensions(
-                decoded.width,
-                decoded.height,
-                self.config.width,
-                self.config.height,
-            )
-            && let Some(comp) = self.compositor.as_mut()
-            && comp.resize(decoded.width, decoded.height).is_ok()
-        {
-            self.discard_old_visual_frames();
-            self.config.width = decoded.width;
-            self.config.height = decoded.height;
-            self.resolution_changes_applied += 1;
-            self.compositor_has_base = false;
-            self.last_resolution_change_fid = Some((frame_id, Instant::now()));
-            self.keyframe_requested_pending = true;
-            if !is_keyframe {
-                self.mark_hybrid_desynced();
-                return;
-            }
-            inferred_hybrid_resize = true;
-        }
-
         if is_keyframe {
             self.hybrid_desynced = false;
-            if self.config.mode == StreamMode::UltraLowLatencyVideo
-                && (decoded.width != self.config.width || decoded.height != self.config.height)
-            {
-                self.config.width = decoded.width;
-                self.config.height = decoded.height;
-                self.resolution_changes_applied += 1;
-                self.last_resolution_change_fid = Some((frame_id, Instant::now()));
-            }
-            if decoded.width >= self.config.width && decoded.height >= self.config.height {
-                self.awaiting_resolution_keyframe = false;
-                self.note_post_resize_frame_applied(frame_id);
-            }
-            if self.config.mode == StreamMode::HybridAdaptive
-                && !inferred_hybrid_resize
-                && let Some(comp) = self.compositor.as_mut()
-            {
+            self.awaiting_resolution_keyframe = false;
+            if matches_size && let Some(comp) = self.compositor.as_mut() {
                 comp.reset_tile_history();
             }
-        } else if !inferred_hybrid_resize
-            && !self.awaiting_resolution_keyframe
-            && decoded.width >= self.config.width
-            && decoded.height >= self.config.height
-        {
-            self.note_post_resize_frame_applied(frame_id);
         }
+        self.note_post_resize_frame_applied(frame_id);
 
         if self.config.mode == StreamMode::HybridAdaptive && self.compositor.is_some() {
             self.compositor_has_base = false;
@@ -2390,6 +2411,8 @@ fn has_complete_slice_bounds(sm: &SlotMeta, slice_count: u8, data_k: u8) -> bool
 
 #[cfg(test)]
 mod tests {
+    mod display;
+
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
     use unbezel_stream_core::FecEncoder;
@@ -2934,11 +2957,14 @@ mod tests {
         };
         rx.handle_video_feed_outcome(
             0xff_fffe,
-            0xff_ffff,
-            100,
-            0,
-            true,
-            true,
+            VideoMeta {
+                frame_id: 0xff_fffe,
+                end_fid: 0xff_ffff,
+                capture_ts_us: 100,
+                recovered_symbols: 0,
+                is_ltr_anchor: true,
+                is_keyframe: true,
+            },
             VideoFeedOutcome::Queued,
         );
         assert_eq!(
@@ -2958,7 +2984,18 @@ mod tests {
             payload: make_solid_tile_payload_at(0, 0, 64, 64, green),
         })
         .unwrap();
-        rx.handle_video_feed_outcome(1, 3, 300, 0, true, true, VideoFeedOutcome::Queued);
+        rx.handle_video_feed_outcome(
+            1,
+            VideoMeta {
+                frame_id: 1,
+                end_fid: 3,
+                capture_ts_us: 300,
+                recovered_symbols: 0,
+                is_ltr_anchor: true,
+                is_keyframe: true,
+            },
+            VideoFeedOutcome::Queued,
+        );
         rx.accept_video_output(dec.build_frame(0xff_fffe, 100));
         assert_eq!(rx.desktop.next, Some(1));
         assert!(rx.deferred_video_surface.is_none());
@@ -4241,7 +4278,8 @@ mod tests {
         .unwrap();
 
         // 1. Apply wire ResolutionChange at fid=10 -> min_resolution_frame_id armed.
-        rx.apply_resolution_change(256, 192, 150, 10, true).unwrap();
+        rx.apply_resolution_change(256, 192, 150, 10, Some(1))
+            .unwrap();
         assert_eq!(rx.min_resolution_frame_id, Some(10));
 
         // 2. Post-resize keyframe at fid=10 applies and MUST clear min_resolution_frame_id.

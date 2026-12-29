@@ -2008,6 +2008,10 @@ impl DeskEngine {
                     .record_manual_cross_edge(edge.opposite(), now_ms);
                 self.exit_all_slides(true, effects);
             }
+            // A standalone viewer owns input while the edge focus is already local.
+            if self.remote_window_target.is_some() {
+                self.release_remote_window_control(effects);
+            }
             if !self.focus.is_remote() {
                 return;
             }
@@ -2960,17 +2964,12 @@ impl DeskEngine {
         self.clear_edge_approach(effects);
 
         if !self.can_demote_slide_to_physical(&target) {
-            // Guaranteed key/button release safety on any failed handoff.
-            if self.remote_window_target.as_ref() == Some(&target) {
-                self.release_remote_window_inputs(&target, effects);
-            }
-            if active_slide_edge.is_some()
-                && (!self.is_peer_connected(&target)
-                    || self.layout.is_asleep(&target)
-                    || self.layout.is_blocked(&target)
-                    || self.layout.is_blocked(&self.local_device))
-            {
+            // The viewer may have closed already. End this target's capture
+            // even if only its physical capability changed during the handoff.
+            if active_slide_edge.is_some() {
                 self.exit_all_slides(false, effects);
+            } else if self.remote_window_target.as_ref() == Some(&target) {
+                self.release_remote_window_control(effects);
             }
             effects.push(EngineEffect::DiagnosticWarning(format!(
                 "cannot demote `{target}` from SlideScreen to Physical (unavailable or portable mode)"
@@ -3412,6 +3411,7 @@ impl DeskEngine {
         if !locked {
             if self.remote_window_relative_lock {
                 self.remote_window_relative_lock = false;
+                self.last_escape_down_ms = None;
                 if let Some(prev) = self.remote_window_target.clone() {
                     self.release_remote_window_inputs(&prev, effects);
                 }
@@ -3457,15 +3457,14 @@ impl DeskEngine {
 
         if self.remote_window_kb_capture != keyboard_capture {
             if !keyboard_capture {
+                // Relative capture ends with the keyboard. An ordinary viewer
+                // drag, however, can continue while keyboard passthrough is off.
+                if self.remote_window_relative_lock {
+                    self.handle_set_remote_window_relative_lock(None, false, now_ms, effects);
+                    return;
+                }
                 let _ = self.release_remote_window_keys(&next, effects);
                 self.last_escape_down_ms = None;
-                if self.remote_window_relative_lock {
-                    self.remote_window_relative_lock = false;
-                    effects.push(EngineEffect::ReleaseLocalInput {
-                        warp_x_px: self.cursor_x_px,
-                        warp_y_px: self.cursor_y_px,
-                    });
-                }
             }
             self.remote_window_kb_capture = keyboard_capture;
             effects.push(EngineEffect::SetKeyboardPassthrough {

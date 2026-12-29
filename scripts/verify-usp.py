@@ -14,6 +14,9 @@ MODEL = ROOT / "formal" / "usp"
 OUT = ROOT / "target" / "usp-verification"
 PHASE2 = OUT / "phase2"
 PHASE3 = OUT / "phase3"
+PHASE4 = OUT / "phase4"
+PHASE5 = OUT / "phase5"
+PHASE6 = OUT / "phase6"
 URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
 SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
@@ -40,7 +43,22 @@ MODELS = {
     "Ring": (5, {"reuse": "WithinWindow", "reversal": "Fresh"}),
     "Ltr": (6, {"implicit": "Explicit", "cut": "Current", "fallback": "Current",
                 "external": "Current"}),
+    "MediaInbox": (11, {"try": "OnlyCurrent", "timed": "OnlyCurrent"}),
+    "Session": (13, {"duplicate": "NoSelfStop"}),
+    "RelayOffer": (3, {"superseded": "LatestOnly", "forgotten": "LatestOnly",
+                       "unannounced": "AgreedTransport"}),
+    "ControlLease": (9, {"key": "FreshGrant", "button": "FreshGrant", "echo": "FreshGrant",
+                         "motion": "FreshGrant", "handoff": "Handoff", "busy": "Exclusive",
+                         "timeout": "Metadata"}),
+    "InputFocus": (6, {"local": "LocalWins", "unlock": "UnlockClean", "failed": "LocalWins"}),
+    "Resolution": (5, {"size": "Current", "dpi": "Current", "scale": "Visible", "idle": "Idle"}),
+    "ResolutionRetry": (5, {"once": "Recovery", "latest": "Recovery"}),
+    "DecodeEpoch": (6, {"resize": "Current", "error": "Current", "warm": "Current",
+                         "delta": "Geometry"}),
 }
+DISPLAY_MODELS = ("Resolution", "ResolutionRetry", "DecodeEpoch")
+FOCUS_MODELS = ("ControlLease", "InputFocus")
+RUNTIME_MODELS = ("MediaInbox", "Session", "RelayOffer")
 
 
 def check(jar, model, mode, prop=None):
@@ -61,7 +79,8 @@ def check(jar, model, mode, prop=None):
             cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             timeout=120,
         )
-        dest = PHASE3 if model == "Ltr" else PHASE2
+        dest = (PHASE6 if model in DISPLAY_MODELS else PHASE5 if model in FOCUS_MODELS
+                else PHASE4 if model in RUNTIME_MODELS else PHASE3 if model == "Ltr" else PHASE2)
         log = OUT / f"{mode}.log" if model == "Desktop" else dest / f"{model}-{mode}.log"
         log.write_text(result.stdout, encoding="utf-8")
         if result.returncode != code or expected not in result.stdout:
@@ -83,10 +102,13 @@ def check(jar, model, mode, prop=None):
             if not rows:
                 raise SystemExit("TLC exported no decision edges")
             generated, distinct = map(int, stats.groups())
-            # Fec and Feedback export one row per state. Ring and Ltr export
-            # each edge, excluding respectively one and two initial states.
+            # The runtime models and Ring export each edge from one initial
+            # state. Ltr and ControlLease have two initial states. Fec and Feedback export states.
             expected_rows = {"Fec": distinct, "Feedback": distinct, "Ring": generated - 1,
-                             "Ltr": generated - 2}.get(model)
+                             "Ltr": generated - 2, "ControlLease": generated - 2,
+                             "InputFocus": generated - 1}.get(model)
+            if model in RUNTIME_MODELS or model in DISPLAY_MODELS:
+                expected_rows = generated - 1
             if expected_rows is not None and len(rows) != expected_rows:
                 raise SystemExit(f"Incomplete {model} export: {len(rows)} of {expected_rows}")
             table = OUT / "transitions.txt" if model == "Desktop" else dest / f"{model}.txt"
@@ -94,9 +116,9 @@ def check(jar, model, mode, prop=None):
             return table, len(rows)
 
 
-def replay(target, test, env, messages):
+def replay(target, test, env, messages, package="unbezel-stream"):
     result = subprocess.run(
-        ["cargo", "test", "--locked", "-p", "unbezel-stream", *target, test,
+        ["cargo", "test", "--locked", "-p", package, *target, test,
          "--", "--ignored", "--exact", "--nocapture"],
         cwd=ROOT, env={**os.environ, **env}, stdout=subprocess.PIPE, text=True,
     )
@@ -110,6 +132,9 @@ def replay(target, test, env, messages):
 def main():
     PHASE2.mkdir(parents=True, exist_ok=True)
     PHASE3.mkdir(parents=True, exist_ok=True)
+    PHASE4.mkdir(parents=True, exist_ok=True)
+    PHASE5.mkdir(parents=True, exist_ok=True)
+    PHASE6.mkdir(parents=True, exist_ok=True)
     jar = tools()
     tables = {}
     for model, (_, controls) in MODELS.items():
@@ -118,19 +143,45 @@ def main():
         tables[model] = check(jar, model, "fixed")
     desktop, count = tables.pop("Desktop")
     ltr, ltr_count = tables.pop("Ltr")
+    runtime = {name: tables.pop(name)[1] for name in RUNTIME_MODELS}
+    lease, lease_count = tables.pop("ControlLease")
+    focus, focus_count = tables.pop("InputFocus")
+    display = {name: tables.pop(name)[1] for name in DISPLAY_MODELS}
     replay(["--lib"], "desktop::tests::tlc_transitions", {"USP_TLC_TABLE": str(desktop)},
            [f"Checked {count} TLC decisions against DesktopCommit"])
     replay(["--test", "fec_contract"], "tlc_fec_contracts", {"USP_TLC_DIR": str(PHASE2)},
            [f"Checked {n} TLC cases for {model}" for model, (_, n) in tables.items()])
     replay(["--test", "ltr_contract"], "tlc_ltr_transitions", {"USP_LTR_TABLE": str(ltr)},
            [f"Checked {ltr_count} TLC cases for Ltr"])
+    replay(["--lib"], "usp_stream::contracts::tlc_session_transitions",
+           {"USP_SESSION_DIR": str(PHASE4)},
+           [f"Checked {n} TLC cases for {model}" for model, n in runtime.items()],
+           package="unbezel-runtime")
+    replay(["--test", "input_focus"], "tlc_input_focus", {"USP_FOCUS_TABLE": str(focus)},
+           [f"Checked {focus_count} TLC cases for InputFocus"], package="unbezel-core")
+    replay(["--lib"], "hub::tests::focus_contract::tlc_control_lease",
+           {"USP_LEASE_TABLE": str(lease)}, [f"Checked {lease_count} TLC cases for ControlLease"],
+           package="unbezel-runtime")
+    replay(["--lib"], "receiver::tests::display::tlc_display", {"USP_DISPLAY_DIR": str(PHASE6)},
+           [f"Checked {display[model]} TLC cases for {model}" for model in ("Resolution", "DecodeEpoch")])
+    replay(["--lib"], "sender::tests::display::tlc_resolution_retry",
+           {"USP_DISPLAY_DIR": str(PHASE6)},
+           [f"Checked {display['ResolutionRetry']} TLC cases for ResolutionRetry"])
+    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-core", "--test", "input_focus"],
+                   cwd=ROOT, check=True)
+    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-runtime", "--lib",
+                    "--", "usp_stream::contracts::", "hub::tests::usp_stale_control_",
+                    "hub::tests::focus_contract::", "session::tests::live_peer_input_",
+                    "usp_stream::tests::mid_stream_reconfigure_sender_resolution_"],
+                   cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-stream-core",
                     "--test", "fec_and_proptest", "--test", "fec_certificate",
                     "--test", "zero_alloc", "--", "--nocapture"], cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-stream", "--lib",
                     "--test", "desktop_commit", "--test", "fec_contract",
                     "--test", "ltr_contract"], cwd=ROOT, check=True)
-    total = count + ltr_count + sum(n for _, n in tables.values())
+    total = (count + ltr_count + lease_count + focus_count
+             + sum(n for _, n in tables.values()) + sum(runtime.values()) + sum(display.values()))
     print(f"USP verification passed ({len(MODELS)} models, {total} Rust replay cases)")
 
 

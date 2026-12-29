@@ -292,10 +292,21 @@ impl EntryWarpTracker {
         true
     }
 
-    /// Returns `false` when the peer has completed its most recent focus generation (`FocusLeave`)
-    /// and has not yet entered a newer generation, preventing late Lane-1 `PointerDelta` or
-    /// `Scroll` frames from moving the cursor or reacquiring control.
-    pub(crate) const fn allows_motion(&self) -> bool {
+    pub(crate) const fn has_generation(&self) -> bool {
+        self.active_gen.is_some() || self.completed_gen.is_some()
+    }
+
+    /// Close the active generation on takeover or timeout. Legacy connections
+    /// that never sent an entry must still be able to initiate ordinary input.
+    pub(crate) const fn retire_active(&mut self) {
+        if self.active_gen.is_some() {
+            self.force_revoke();
+        }
+    }
+
+    /// Ungenerated input is valid before the first entry (legacy), or while
+    /// the latest generation is active. A completed generation stays closed.
+    pub(crate) const fn allows_input(&self) -> bool {
         self.active_gen.is_some() || self.completed_gen.is_none()
     }
 
@@ -506,18 +517,18 @@ mod tests {
     fn entry_warp_tracker_handles_all_arrival_orders_leave_and_reentry() {
         // Order 1: Lane-1 PointerWarp first -> delayed Lane-2 FocusEnter -> duplicate skipped.
         let mut t = EntryWarpTracker::default();
-        assert!(t.allows_motion());
+        assert!(t.allows_input());
         assert_eq!(t.observe_entry(1), WarpDecision::Accept);
-        assert!(t.allows_motion());
+        assert!(t.allows_input());
         assert_eq!(t.observe_entry(1), WarpDecision::Duplicate);
         // Leave gen 1 -> motion blocked until newer generation enters:
         assert!(t.observe_leave(1));
-        assert!(!t.allows_motion());
+        assert!(!t.allows_input());
         assert_eq!(t.observe_entry(1), WarpDecision::Duplicate);
-        assert!(!t.allows_motion());
+        assert!(!t.allows_input());
         // Rapid re-entry gen 3 -> accepted and motion allowed again:
         assert_eq!(t.observe_entry(3), WarpDecision::Accept);
-        assert!(t.allows_motion());
+        assert!(t.allows_input());
         // Old stale warp seq 2 rejected as Stale:
         assert_eq!(t.observe_entry(2), WarpDecision::Stale);
 
@@ -525,9 +536,9 @@ mod tests {
         let mut t2 = EntryWarpTracker::default();
         assert_eq!(t2.observe_entry(1), WarpDecision::Accept);
         assert!(t2.observe_leave(1));
-        assert!(!t2.allows_motion());
+        assert!(!t2.allows_input());
         assert_eq!(t2.observe_entry(1), WarpDecision::Duplicate);
-        assert!(!t2.allows_motion());
+        assert!(!t2.allows_input());
 
         // Order 3: Rapid re-entry where newer PointerWarp(3) overtakes stale FocusLeave(1):
         // stale FocusLeave(1) MUST return false and keep gen 3 active!
@@ -538,21 +549,21 @@ mod tests {
             !t3.observe_leave(1),
             "obsolete FocusLeave(1) must not tear down active gen 3"
         );
-        assert!(t3.allows_motion(), "gen 3 must remain active");
+        assert!(t3.allows_input(), "gen 3 must remain active");
         assert_eq!(t3.observe_entry(3), WarpDecision::Duplicate);
-        assert!(t3.allows_motion());
+        assert!(t3.allows_input());
         assert!(t3.observe_leave(3), "matching FocusLeave(3) releases gen 3");
-        assert!(!t3.allows_motion());
+        assert!(!t3.allows_input());
 
         // Order 4: FocusLeave(5) arrives before any delayed PointerWarp(5):
         let mut t4 = EntryWarpTracker::default();
         assert!(t4.observe_leave(5));
-        assert!(!t4.allows_motion());
+        assert!(!t4.allows_input());
         assert_eq!(t4.observe_entry(5), WarpDecision::Duplicate);
-        assert!(!t4.allows_motion());
+        assert!(!t4.allows_input());
         assert_eq!(t4.observe_entry(4), WarpDecision::Stale);
         assert_eq!(t4.observe_entry(7), WarpDecision::Accept);
-        assert!(t4.allows_motion());
+        assert!(t4.allows_input());
     }
 
     #[test]

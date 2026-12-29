@@ -19,6 +19,8 @@
 | 保存状态用 `storage::write_atomic`，移动文件用 `storage::rename`。Windows 上杀毒软件会短暂占用文件，直接改名会失败 | [clippy.toml](clippy.toml) |
 | 本机数据的路径从 `storage::data_dir` 取，隔离实例才不会碰到用户的数据（合理例外需在白名单登记原因） | [static_invariants.rs](crates/unbezel-core/tests/static_invariants.rs) 的路径隔离门禁与白名单检查，`instance.py doctor` 检查控制文件和收件目录 |
 | 任何事件顺序下，失去焦点的设备都不残留按键 | [focus_properties.rs](crates/unbezel-core/tests/focus_properties.rs) |
+| 同一设备在实体跨屏与远程画面之间交接时，松开键鼠并保留租约。已结束或被拒绝的控制代不得凭迟到输入重新取得控制权 | [ControlLease.tla](formal/usp/ControlLease.tla)、[InputFocus.tla](formal/usp/InputFocus.tla) 与 [Rust 重放](scripts/verify-usp.py) |
+| 同帧显示配置按包序号判新旧。解码器清空或复用后，旧回调不得占用新提交或推进画面 | [Resolution.tla](formal/usp/Resolution.tla)、[ResolutionRetry.tla](formal/usp/ResolutionRetry.tla)、[DecodeEpoch.tla](formal/usp/DecodeEpoch.tla) 与 [Rust 重放](scripts/verify-usp.py) |
 | 只有系统拖放能唤出茶几，按住鼠标选文字不能 | [hub.rs](crates/unbezel-runtime/src/hub.rs) 的手势测试，[drag.rs](crates/unbezel-platform/src/win/drag.rs) 用真实的 `DoDragDrop` 核对系统窗口类名 |
 | clippy 和测试在 Windows、macOS 上通过后才能发版 | [release.yml](.github/workflows/release.yml) 的 Windows 与 macOS 检查门禁 |
 | 后台 UDP 响应/中继线程计数必须在 `send_to` 前以 `Release` 递增（失败回滚）并以 `Acquire` 读取，测试等待就绪用有界轮询而非固定短 sleep | [nat.rs](crates/unbezel-stream-transport/src/nat.rs)、[relay.rs](crates/unbezel-stream-transport/src/relay.rs)、[ubr3_relay.rs](crates/unbezel-stream-transport/src/ubr3_relay.rs) |

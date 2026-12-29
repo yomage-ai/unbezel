@@ -68,6 +68,9 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+mod contracts;
+
 fn codec_mode_label(codec: CodecMode) -> &'static str {
     match codec {
         CodecMode::H264 => "H264",
@@ -164,8 +167,48 @@ const PEER_QUIC_MEDIA_QUEUE_CAPACITY: usize = 512;
 /// `QuicDatagramFallback` for a given `session_id` (ignored harmlessly by older peers).
 pub(crate) const USP_RELAY_QUIC_FALLBACK_PREFIX: &str = "__unbezel_usp_quic_fallback_v1__:";
 
-pub(crate) fn usp_quic_fallback_hint(session_id: u64) -> String {
-    format!("{USP_RELAY_QUIC_FALLBACK_PREFIX}{session_id}")
+/// Only the latest preparation on this peer connection can install a sender.
+/// The local generation also distinguishes repeated offers with the same wire ID.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RelaySetup {
+    pub(crate) session_id: u64,
+    generation: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct RelayOffers {
+    generation: u64,
+    pending: Option<RelaySetup>,
+}
+
+impl RelayOffers {
+    pub(crate) fn begin(&mut self, session_id: u64) -> RelaySetup {
+        self.generation = self.generation.wrapping_add(1);
+        let setup = RelaySetup { session_id, generation: self.generation };
+        self.pending = Some(setup);
+        setup
+    }
+
+    pub(crate) fn cancel(&mut self, id: u64) {
+        if self.pending.is_some_and(|offer| offer.session_id == id) {
+            self.pending = None;
+        }
+    }
+
+    pub(crate) fn complete(&mut self, setup: RelaySetup) -> bool {
+        self.pending.take_if(|pending| *pending == setup).is_some()
+    }
+}
+
+/// Both UBR3 and QUIC use the same wire transport tag. The ordered hint
+/// must be queued successfully before the corresponding offer or accept.
+pub(crate) fn announce_quic_fallback(
+    session_id: u64,
+    send: impl FnOnce(ControlMessage) -> Result<(), String>,
+) -> Result<(), String> {
+    send(ControlMessage::TableSyncRequest {
+        circle_id: format!("{USP_RELAY_QUIC_FALLBACK_PREFIX}{session_id}"),
+    })
 }
 
 /// Pre-validated `UBR3` `"media"` circuit socket ready to attach to a [`Ubr3MediaTransport`].
@@ -228,6 +271,16 @@ struct PeerQuicInboxState {
     epoch: u64,
     active: bool,
     closed_permanently: bool,
+}
+
+impl PeerQuicInboxState {
+    fn pop(&mut self, epoch: u64) -> Result<Option<Bytes>, TransportError> {
+        // Activation, ownership check and dequeue all use the same mutex.
+        if self.closed_permanently || !self.active || self.epoch != epoch {
+            return Err(TransportError::Closed);
+        }
+        Ok(self.queue.pop_front())
+    }
 }
 
 /// Per-peer demultiplexed QUIC datagram inbox fed by `hub.rs`'s single `recv_raw_datagram` loop
@@ -310,13 +363,7 @@ impl PeerQuicMediaInbox {
         let Ok(mut guard) = self.state.lock() else {
             return Err(TransportError::Closed);
         };
-        if let Some(dgram) = guard.queue.pop_front() {
-            return Ok(Some(dgram));
-        }
-        if guard.closed_permanently || !guard.active || guard.epoch != epoch {
-            return Err(TransportError::Closed);
-        }
-        Ok(None)
+        guard.pop(epoch)
     }
 
     fn pop_timeout(&self, epoch: u64, timeout: Duration) -> Result<Option<Bytes>, TransportError> {
@@ -325,23 +372,17 @@ impl PeerQuicMediaInbox {
             return Err(TransportError::Closed);
         };
         loop {
-            if let Some(dgram) = guard.queue.pop_front() {
+            if let Some(dgram) = guard.pop(epoch)? {
                 return Ok(Some(dgram));
-            }
-            if guard.closed_permanently || !guard.active || guard.epoch != epoch {
-                return Err(TransportError::Closed);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let Ok((next_guard, wait_res)) = self.not_empty.wait_timeout(guard, remaining) else {
+            let Ok((next_guard, _)) = self.not_empty.wait_timeout(guard, remaining) else {
                 return Err(TransportError::Closed);
             };
             guard = next_guard;
-            if wait_res.timed_out() && guard.queue.is_empty() {
-                return Ok(None);
-            }
         }
     }
 }
@@ -1859,7 +1900,7 @@ impl UspStreamManager {
 
     /// Handles an incoming `ControlMessage::StreamAccept` on the viewer peer.
     ///
-    /// Returns `Ok(true)` when accepted and streaming, `Ok(false)` if stale (caller should
+    /// Returns `Ok(true)` when accepted or already streaming, `Ok(false)` if stale (caller should
     /// send `StreamStop`), or `Err(reason)` if local receiver startup failed (caller should send
     /// `StreamStop`).
     #[allow(clippy::too_many_lines)]
@@ -1875,7 +1916,11 @@ impl UspStreamManager {
             .as_ref()
             .is_some_and(|p| p.session_id == session_id && p.peer_id == *peer_id);
         if !matches_pending {
-            return Ok(false);
+            // The hub sends StreamStop for Ok(false). A repeated accept for the
+            // live viewer must neither stop it nor start a second worker.
+            return Ok(self.active_viewer.as_ref().is_some_and(|v| {
+                v.session_id == session_id && v.target.as_ref() == Some(peer_id)
+            }));
         }
         let mut pending = self.pending_viewer.take().expect("checked pending");
 
@@ -2187,7 +2232,7 @@ impl UspStreamManager {
         peer_id: &DeviceId,
         session_id: u64,
         reason: String,
-    ) {
+    ) -> bool {
         if self
             .pending_viewer
             .as_ref()
@@ -2195,7 +2240,9 @@ impl UspStreamManager {
             && let Some(pending) = self.pending_viewer.take()
         {
             self.fail_pending_viewer(pending, reason);
+            return true;
         }
+        false
     }
 
     /// Handles an incoming `ControlMessage::StreamStop` from a remote peer (either side).
@@ -3867,10 +3914,13 @@ fn run_remote_sender_lifecycle<F>(
             }
             Some(ubr3)
         } else {
-            if quic_fallback.is_some() {
-                let _ = send_control(ControlMessage::TableSyncRequest {
-                    circle_id: usp_quic_fallback_hint(session_id),
-                });
+            if let Some(backup) = &quic_fallback
+                && let Err(err) = announce_quic_fallback(session_id, &*send_control)
+            {
+                let _ = capture.stop();
+                backup.shutdown();
+                reject(format!("quic_fallback_announcement_failed: {err}"));
+                return;
             }
             quic_fallback
         }
@@ -4709,10 +4759,13 @@ fn run_external_encoded_sender_lifecycle(
             }
             Some(ubr3)
         } else {
-            if quic_fallback.is_some() {
-                let _ = send_control(ControlMessage::TableSyncRequest {
-                    circle_id: usp_quic_fallback_hint(session_id),
-                });
+            if let Some(backup) = &quic_fallback
+                && let Err(err) = announce_quic_fallback(session_id, &*send_control)
+            {
+                stream_handle.stop();
+                backup.shutdown();
+                reject(format!("quic_fallback_announcement_failed: {err}"));
+                return;
             }
             quic_fallback
         }
@@ -5286,6 +5339,15 @@ impl RgbaFramePool {
     }
 }
 
+/// Retain only the shared pixel buffer and its identity for idle DPI changes.
+struct PresentedPixels {
+    revision: u64,
+    frame_id: u32,
+    width: u32,
+    height: u32,
+    rgba: Arc<[u8]>,
+}
+
 struct ReceiverWorkerArgs {
     request_id: u64,
     session_id: u64,
@@ -5414,6 +5476,37 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     startup_offer_to_accept_ms: args.offer_to_accept_ms,
                     startup_first_frame_ms: first_frame_ms,
                 }
+            };
+
+            let mut last_pixels = None;
+            let present = |rx: &UspReceiver, pixels: &PresentedPixels, telemetry| {
+                let (logical_width, logical_height) = if rx.resolution_changes_applied() > 0 {
+                    let scale = rx.source_scale_factor().max(0.5);
+                    (
+                        ((pixels.width as f32) / scale).round().max(1.0) as u32,
+                        ((pixels.height as f32) / scale).round().max(1.0) as u32,
+                    )
+                } else {
+                    (args.logical_width, args.logical_height)
+                };
+                args.notify_tx
+                    .send(HubNotification::UspStreamFrame(UspDecodedFrame {
+                        request_id: args.request_id,
+                        session_id,
+                        source: args.target.clone(),
+                        frame_id: pixels.frame_id,
+                        width: pixels.width,
+                        height: pixels.height,
+                        logical_width,
+                        logical_height,
+                        display_index: args.display_index,
+                        logical_origin_x: args.logical_origin_x,
+                        logical_origin_y: args.logical_origin_y,
+                        rgba: Arc::clone(&pixels.rgba),
+                        bgra: Arc::clone(&pixels.rgba),
+                        telemetry,
+                    }))
+                    .is_ok()
             };
 
             while !args.stop.load(Ordering::Acquire) {
@@ -5730,40 +5823,17 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     0,
                                     push_hist,
                                 );
-                                let bgra_alias = Arc::clone(&rgba);
-                                let (eff_logical_w, eff_logical_h) =
-                                    if receiver.resolution_changes_applied() > 0 {
-                                        let scale = receiver.source_scale_factor().max(0.5);
-                                        (
-                                            ((width as f32) / scale).round().max(1.0) as u32,
-                                            ((height as f32) / scale).round().max(1.0) as u32,
-                                        )
-                                    } else {
-                                        (args.logical_width, args.logical_height)
-                                    };
-                                let decoded = UspDecodedFrame {
-                                    request_id: args.request_id,
-                                    session_id,
-                                    source: args.target.clone(),
+                                let pixels = PresentedPixels {
+                                    revision: receiver.resolution_changes_applied(),
                                     frame_id,
                                     width,
                                     height,
-                                    logical_width: eff_logical_w,
-                                    logical_height: eff_logical_h,
-                                    display_index: args.display_index,
-                                    logical_origin_x: args.logical_origin_x,
-                                    logical_origin_y: args.logical_origin_y,
                                     rgba,
-                                    bgra: bgra_alias,
-                                    telemetry,
                                 };
-                                if args
-                                    .notify_tx
-                                    .send(HubNotification::UspStreamFrame(decoded))
-                                    .is_err()
-                                {
+                                if !present(&receiver, &pixels, telemetry) {
                                     break;
                                 }
+                                last_pixels = Some(pixels);
                                 last_telemetry_at = Instant::now();
                             }
                         }
@@ -5810,7 +5880,15 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     last_muted = cur_muted;
                 }
 
-                if last_telemetry_at.elapsed() >= TELEMETRY_INTERVAL {
+                // A retried DPI announcement can arrive after the final visual
+                // frame. Reuse its pixels without recording another decoded frame.
+                if last_pixels.as_ref().is_some_and(|p| !receiver.can_reuse_pixels(p.revision)) {
+                    last_pixels = None;
+                }
+                let refresh = last_pixels.as_mut().filter(|p| {
+                    p.revision != receiver.resolution_changes_applied()
+                });
+                if refresh.is_some() || last_telemetry_at.elapsed() >= TELEMETRY_INTERVAL {
                     let dt = window_start.elapsed();
                     if dt >= Duration::from_millis(250) {
                         let secs = dt.as_secs_f32().max(0.001);
@@ -5869,7 +5947,12 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         0,
                         push_hist,
                     );
-                    if args
+                    if let Some(pixels) = refresh {
+                        pixels.revision = receiver.resolution_changes_applied();
+                        if !present(&receiver, pixels, telemetry) {
+                            break;
+                        }
+                    } else if args
                         .notify_tx
                         .send(HubNotification::UspStreamTelemetry {
                             request_id: args.request_id,
@@ -7052,6 +7135,90 @@ mod tests {
     }
 
     #[test]
+    fn mid_stream_reconfigure_sender_resolution_idle_dpi_refreshes_last_pixels() {
+        use unbezel_stream::{HybridFrameView, HybridPixelFormat};
+        use unbezel_stream_transport::InMemoryQuicDatagramPair;
+
+        let (client, peer) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let wire = |end| {
+            Arc::new(QuicDatagramFallback::new(
+                end,
+                QuicDatagramConfig::default(),
+                None,
+            ))
+        };
+        let mode = StreamMode::SharpDesktop;
+        let mut sender = UspSender::with_transport(
+            SenderConfig::new(64, 64, 60, mode),
+            wire(client),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut cfg = ReceiverConfig::new(64, 64, 60, mode);
+        cfg.max_symbol_bytes = 1500;
+        cfg.reassembler_slots = 8;
+        let receiver = UspReceiver::with_transport(cfg, wire(peer), None).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (notify_tx, mut events) = mpsc::unbounded_channel();
+        let worker = spawn_receiver_worker(ReceiverWorkerArgs {
+            request_id: 1,
+            session_id: 1,
+            target: None,
+            mode,
+            codec_label: "desktop".to_owned(),
+            transport_kind: TransportKind::QuicDatagram,
+            logical_width: 64,
+            logical_height: 64,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            target_fps: 60,
+            audio_enabled: false,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_sink: None,
+            receiver,
+            rtt_us: Arc::new(AtomicU64::new(0)),
+            offer_started_at: Instant::now(),
+            accept_received_at: Instant::now(),
+            offer_to_accept_ms: 0,
+            receiver_decoder_setup_ms: 0,
+            decoder_cache_slot: None,
+            diag: Arc::new(UspDiagnosticsRegistry::new()),
+            log_store: None,
+            stop: Arc::clone(&stop),
+            active_workers: Arc::new(AtomicUsize::new(0)),
+            notify_tx,
+        })
+        .unwrap();
+        let mut next = || {
+            let end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end {
+                if let Ok(HubNotification::UspStreamFrame(frame)) = events.try_recv() {
+                    return Some(frame);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            None
+        };
+        let pixels = vec![123; 64 * 64 * 4];
+        let view = HybridFrameView::new(&pixels, 64, 64, HybridPixelFormat::Bgra8).unwrap();
+        sender.send_desktop_frame(view, &[], 42).unwrap();
+        let first = next();
+        // The only packet after the last image is a scale announcement.
+        sender.reconfigure_resolution(64, 64, Some(1.25)).unwrap();
+        let second = next();
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+        let first = first.expect("no initial image");
+        let second = second.expect("no DPI update while idle");
+        assert_eq!((first.logical_width, first.logical_height), (64, 64));
+        assert_eq!((second.logical_width, second.logical_height), (51, 51));
+        assert_eq!(first.frame_id, second.frame_id);
+        assert!(Arc::ptr_eq(&first.rgba, &second.rgba));
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn mid_stream_reconfigure_sender_resolution_updates_viewer_dimensions_live() {
         let (viewer_tx, mut viewer_rx) = mpsc::unbounded_channel();
@@ -7158,6 +7325,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(saw_initial, "must decode initial 640x360 frame before resize");
+
+        // A DPI-only change must reach the viewer before any pixel resize.
+        *pending_resize.lock().unwrap() = Some((640, 360, Some(2.0)));
+        let dpi_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(HubNotification::UspStreamFrame(frame)) = viewer_rx.try_recv()
+                && (frame.width, frame.height) == (640, 360)
+                && (frame.logical_width, frame.logical_height) == (320, 180)
+            {
+                break;
+            }
+            assert!(Instant::now() < dpi_deadline, "viewer missed DPI-only update");
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         // Trigger live mid-stream resolution + DPI reconfiguration to 800x450 @ 2.0x.
         *pending_resize.lock().unwrap() = Some((800, 450, Some(2.0)));
