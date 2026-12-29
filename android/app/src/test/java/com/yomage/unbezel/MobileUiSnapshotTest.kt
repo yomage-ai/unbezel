@@ -56,8 +56,9 @@ class MobileUiSnapshotTest {
         assertTrue(snap.remote.frameSeq > 0L)
         assertEquals("可控制", snap.remote.controlStatusLabel)
         assertEquals("FP-MAC", snap.remote.viewTargetFingerprint)
-        assertEquals("hybrid", snap.remote.stream.mode)
+        assertEquals("sharp", snap.remote.stream.mode)
         assertEquals("direct", snap.remote.stream.pointerMode)
+        assertFalse(snap.remote.stream.audioSupported)
         assertTrue(snap.remote.stream.audioMuted)
         assertFalse(snap.relay.enabled)
         assertEquals("未启用", snap.relay.statusLabel)
@@ -156,12 +157,82 @@ class MobileUiSnapshotTest {
         assertTrue(detector.onEscapePressed(1750L))
         assertFalse(detector.onEscapePressed(1800L))
 
-        // Hardware key mapping covers modifiers, navigation, and function keys
+        // Hardware key mapping covers modifiers, navigation, punctuation, and function keys
         assertEquals("KeyA", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_A))
         assertEquals("Escape", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_ESCAPE))
         assertEquals("Space", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_SPACE))
         assertEquals("ControlLeft", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_CTRL_LEFT))
         assertEquals("MetaLeft", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_META_LEFT))
         assertEquals("F12", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_F12))
+        assertEquals("Minus", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_MINUS))
+        assertEquals("Equal", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_EQUALS))
+        assertEquals("BracketLeft", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_LEFT_BRACKET))
+        assertEquals("BracketRight", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_RIGHT_BRACKET))
+        assertEquals("Backslash", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_BACKSLASH))
+        assertEquals("Semicolon", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_SEMICOLON))
+        assertEquals("Quote", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_APOSTROPHE))
+        assertEquals("Grave", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_GRAVE))
+        assertEquals("Comma", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_COMMA))
+        assertEquals("Period", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_PERIOD))
+        assertEquals("Slash", RemoteInputHelpers.mapAndroidKeyCodeToCanonical(KeyEvent.KEYCODE_SLASH))
+
+        // Frame-gated control locks input until a confirmed frame for the current route/session arrives
+        val bmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        assertFalse(
+            RemoteInputHelpers.canControlRemote(
+                activeRoute = "route-mac",
+                viewOnly = false,
+                interactive = true,
+                streamConnecting = false,
+                streamWaking = false,
+                streamSessionId = 7L,
+                frame = null,
+                remoteFrameSeq = 1L,
+            ),
+        )
+        val wrongSessionFrame = RemoteScreenshotFrame(
+            bitmap = bmp,
+            route = "route-mac",
+            frameSeq = 1L,
+            isUspLive = true,
+            sessionId = 6L,
+        )
+        assertFalse(
+            RemoteInputHelpers.canControlRemote(
+                activeRoute = "route-mac",
+                viewOnly = false,
+                interactive = true,
+                streamConnecting = false,
+                streamWaking = false,
+                streamSessionId = 7L,
+                frame = wrongSessionFrame,
+                remoteFrameSeq = 1L,
+            ),
+        )
+        val validLiveFrame = wrongSessionFrame.copy(sessionId = 7L)
+        assertTrue(
+            RemoteInputHelpers.canControlRemote(
+                activeRoute = "route-mac",
+                viewOnly = false,
+                interactive = true,
+                streamConnecting = false,
+                streamWaking = false,
+                streamSessionId = 7L,
+                frame = validLiveFrame,
+                remoteFrameSeq = 1L,
+            ),
+        )
+        assertFalse(
+            RemoteInputHelpers.canControlRemote(
+                activeRoute = "route-mac",
+                viewOnly = true,
+                interactive = true,
+                streamConnecting = false,
+                streamWaking = false,
+                streamSessionId = 7L,
+                frame = validLiveFrame,
+                remoteFrameSeq = 1L,
+            ),
+        )
     }
 }

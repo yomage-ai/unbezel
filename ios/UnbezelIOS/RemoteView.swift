@@ -124,7 +124,8 @@ struct RemoteView: View {
         }
         .onChange(of: canInteract) { interactive in
             if !interactive {
-                releaseLocalStickyState(sendReleaseToCore: false)
+                typing = false
+                releaseLocalStickyState(sendReleaseToCore: true)
             }
             syncRemoteControlLease()
         }
@@ -276,14 +277,16 @@ struct RemoteView: View {
             Button {
                 store.setStreamAudioMuted(!stream.audioMuted)
             } label: {
-                Image(systemName: stream.audioMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                let mutedOrUnsupported = !stream.audioSupported || stream.audioMuted
+                Image(systemName: mutedOrUnsupported ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(stream.audioMuted ? StagePalette.muted : Color.white)
+                    .foregroundStyle(mutedOrUnsupported ? StagePalette.muted.opacity(stream.audioSupported ? 1.0 : 0.45) : Color.white)
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(stream.audioMuted ? "开启远端声音" : "静音")
+            .disabled(!stream.audioSupported)
+            .accessibilityLabel(!stream.audioSupported ? "移动端暂不支持远端声音" : (stream.audioMuted ? "开启远端声音" : "静音"))
 
             Button {
                 showQualityPopover = true
@@ -311,8 +314,8 @@ struct RemoteView: View {
                         let baseSize = (viewportSize.width > 10 && viewportSize.height > 10)
                             ? viewportSize
                             : UIScreen.main.bounds.size
-                        let w = UInt32(max(round(baseSize.width * scale), 320))
-                        let h = UInt32(max(round(baseSize.height * scale), 320))
+                        let w = UInt32(max(round(baseSize.width), 320))
+                        let h = UInt32(max(round(baseSize.height), 320))
                         store.setAdaptiveDisplay(
                             enabled: enabled,
                             width: w,
@@ -326,7 +329,7 @@ struct RemoteView: View {
                             route: remote.viewTarget,
                             mode: mode,
                             displayIndex: stream.displayIndex,
-                            enableAudio: !stream.audioMuted
+                            enableAudio: stream.audioSupported && !stream.audioMuted
                         )
                     },
                     onSelectDisplay: { idx in
@@ -840,7 +843,7 @@ struct RemoteView: View {
             route: remote.viewTarget,
             mode: stream.mode,
             displayIndex: idx,
-            enableAudio: !stream.audioMuted
+            enableAudio: stream.audioSupported && !stream.audioMuted
         )
     }
 
@@ -1022,22 +1025,27 @@ private struct RemoteQualityPopover: View {
                     let baseSize = (viewportSize.width > 10 && viewportSize.height > 10)
                         ? viewportSize
                         : UIScreen.main.bounds.size
-                    let pxW = Int(max(round(baseSize.width * scale), 320))
-                    let pxH = Int(max(round(baseSize.height * scale), 320))
-                    Text("开启后向远端协商贴近本机视口（\(pxW)×\(pxH) @\(Int(scale))x）的安全显示模式；断开远控后自动还原。")
+                    let logicalW = Int(max(round(baseSize.width), 320))
+                    let logicalH = Int(max(round(baseSize.height), 320))
+                    Text("开启后向远端协商贴近本机逻辑视口（\(logicalW)×\(logicalH) pt @\(Int(round(scale)))x）的安全显示模式；断开远控后自动还原。")
                 }
 
                 Section("串流模式") {
                     Picker(
                         "画质偏好",
                         selection: Binding(
-                            get: { stream.mode.isEmpty ? "hybrid" : stream.mode },
+                            get: {
+                                switch stream.mode {
+                                case "", "lossless": return "sharp"
+                                default: return stream.mode
+                                }
+                            },
                             set: { onSelectMode($0) }
                         )
                     ) {
-                        Text("智能混合（推荐）").tag("hybrid")
+                        Text("清晰桌面（推荐）").tag("sharp")
+                        Text("智能混合").tag("hybrid")
                         Text("流畅视频").tag("video")
-                        Text("清晰无损").tag("lossless")
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
@@ -1063,14 +1071,20 @@ private struct RemoteQualityPopover: View {
                 }
 
                 Section("音频与兜底操作") {
-                    Button {
-                        onToggleAudio()
-                    } label: {
-                        Label(
-                            stream.audioMuted ? "开启远端声音" : "静音远端声音",
-                            systemImage: stream.audioMuted ? "speaker.wave.2.fill" : "speaker.slash.fill"
-                        )
-                        .frame(minHeight: 44)
+                    if stream.audioSupported {
+                        Button {
+                            onToggleAudio()
+                        } label: {
+                            Label(
+                                stream.audioMuted ? "开启远端声音" : "静音远端声音",
+                                systemImage: stream.audioMuted ? "speaker.wave.2.fill" : "speaker.slash.fill"
+                            )
+                            .frame(minHeight: 44)
+                        }
+                    } else {
+                        Label("远端声音（移动端暂不支持）", systemImage: "speaker.slash.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(minHeight: 44)
                     }
 
                     if remote.targetScreenOff {
@@ -1262,7 +1276,13 @@ private struct RemoteInputSurfaceView: UIViewRepresentable {
 }
 
 private final class RemoteInputUIView: UIView {
-    var isInteractive = false
+    var isInteractive = false {
+        didSet {
+            if oldValue && !isInteractive {
+                clearAllLocalInputState()
+            }
+        }
+    }
     var isTrackpadMode = false
     var rightClickMode = false
     var loupeModeToggle = false
@@ -1336,7 +1356,7 @@ private final class RemoteInputUIView: UIView {
     }
 
     func syncFirstResponderState() {
-        if isTyping {
+        if isTyping || !isInteractive {
             if isFirstResponder {
                 releaseAllHeldHardwareKeys()
                 _ = resignFirstResponder()
@@ -1346,12 +1366,25 @@ private final class RemoteInputUIView: UIView {
         }
     }
 
+    private func clearAllLocalInputState() {
+        releaseAllHeldHardwareKeys()
+        releaseIndirectButtonIfHeld()
+        cancelDirectTouchState()
+        didHandleSecondaryInTouches = false
+        lastEscapeTimestamp = 0
+        lastDirectTapTime = 0
+        lastDirectTapPoint = .zero
+        directMaxFingerCount = 0
+        directMovedDistance = 0
+        if isFirstResponder {
+            _ = resignFirstResponder()
+        }
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil {
-            releaseAllHeldHardwareKeys()
-            releaseIndirectButtonIfHeld()
-            cancelDirectTouchState()
+            clearAllLocalInputState()
         } else {
             syncFirstResponderState()
         }
@@ -1882,6 +1915,17 @@ private final class RemoteInputUIView: UIView {
         case .keyboardDeleteOrBackspace: return "Backspace"
         case .keyboardTab: return "Tab"
         case .keyboardSpacebar: return "Space"
+        case .keyboardHyphen, .keypadHyphen: return "Minus"
+        case .keyboardEqualSign, .keypadEqualSign: return "Equal"
+        case .keyboardOpenBracket: return "BracketLeft"
+        case .keyboardCloseBracket: return "BracketRight"
+        case .keyboardBackslash: return "Backslash"
+        case .keyboardSemicolon: return "Semicolon"
+        case .keyboardQuote: return "Quote"
+        case .keyboardGraveAccentAndTilde: return "Grave"
+        case .keyboardComma, .keypadComma: return "Comma"
+        case .keyboardPeriod, .keypadPeriod: return "Period"
+        case .keyboardSlash, .keypadSlash: return "Slash"
         case .keyboardDeleteForward: return "Delete"
         case .keyboardInsert: return "Insert"
         case .keyboardHome: return "Home"

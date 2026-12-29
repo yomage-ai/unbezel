@@ -437,9 +437,10 @@ struct RemoteStreamUiSnapshot: Decodable, Equatable {
     var rttMs: Float = 0
     var bitrateKbps: UInt32 = 0
     var transport: String = ""
-    var mode: String = "hybrid"
+    var mode: String = "sharp"
     var codec: String = ""
     var displayIndex: UInt32 = 0
+    var audioSupported: Bool = false
     var audioActive: Bool = false
     var audioMuted: Bool = true
     var adaptiveResolution: Bool = false
@@ -452,6 +453,7 @@ struct RemoteStreamUiSnapshot: Decodable, Equatable {
         case rttMs = "rtt_ms"
         case bitrateKbps = "bitrate_kbps"
         case displayIndex = "display_index"
+        case audioSupported = "audio_supported"
         case audioActive = "audio_active"
         case audioMuted = "audio_muted"
         case adaptiveResolution = "adaptive_resolution"
@@ -473,9 +475,10 @@ struct RemoteStreamUiSnapshot: Decodable, Equatable {
         rttMs = try c.decodeIfPresent(Float.self, forKey: .rttMs) ?? 0
         bitrateKbps = try c.decodeIfPresent(UInt32.self, forKey: .bitrateKbps) ?? 0
         transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? ""
-        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "hybrid"
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "sharp"
         codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? ""
         displayIndex = try c.decodeIfPresent(UInt32.self, forKey: .displayIndex) ?? 0
+        audioSupported = try c.decodeIfPresent(Bool.self, forKey: .audioSupported) ?? false
         audioActive = try c.decodeIfPresent(Bool.self, forKey: .audioActive) ?? false
         audioMuted = try c.decodeIfPresent(Bool.self, forKey: .audioMuted) ?? true
         adaptiveResolution = try c.decodeIfPresent(Bool.self, forKey: .adaptiveResolution) ?? false
@@ -891,17 +894,23 @@ final class UnbezelStore: ObservableObject {
     var canShare: Bool { snapshot.personal.canShare }
 
     var canInteractWithRemote: Bool {
-        guard snapshot.remote.interactive,
-              let target = snapshot.remote.viewTarget,
+        let remote = snapshot.remote
+        guard remote.interactive,
+              !remote.viewOnly,
+              !remote.stream.connecting,
+              !remote.stream.waking,
+              let target = remote.viewTarget,
               remoteScreenshot != nil,
               remoteScreenshotRoute == target,
-              snapshot.remote.frameSeq > 0 else {
+              remote.frameSeq > 0 else {
             return false
         }
         if remoteScreenshotIsUspLive {
-            return true
+            return remote.stream.sessionId == 0
+                || remoteScreenshotSessionId == 0
+                || remoteScreenshotSessionId == remote.stream.sessionId
         }
-        return remoteScreenshotFrameSeq == snapshot.remote.frameSeq
+        return remoteScreenshotFrameSeq == remote.frameSeq
     }
 
     var activeRemoteFrameSeq: UInt64 {
@@ -1133,7 +1142,11 @@ final class UnbezelStore: ObservableObject {
             pendingUspFrame = nil
         }
         let streamBusy = next.remote.stream.active || next.remote.stream.connecting || next.remote.stream.waking
-        if remoteScreenshot != nil && remoteScreenshotRoute != next.remote.viewTarget {
+        let sessionMismatch = remoteScreenshotIsUspLive
+            && next.remote.stream.sessionId > 0
+            && remoteScreenshotSessionId > 0
+            && remoteScreenshotSessionId != next.remote.stream.sessionId
+        if remoteScreenshot != nil && (remoteScreenshotRoute != next.remote.viewTarget || sessionMismatch) {
             clearRemoteImage()
         } else if !next.remote.hasFrame && !next.remote.isLoading && !streamBusy {
             clearRemoteImage()

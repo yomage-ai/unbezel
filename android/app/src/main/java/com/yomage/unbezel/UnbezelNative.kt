@@ -114,7 +114,7 @@ object UnbezelNative {
      * Copies the latest decoded RGBA8 USP frame into [outBuffer] (must be a direct ByteBuffer).
      * Returns positive monotonic sequence on copy, `0` when no frame is ready, or `-requiredBytes`
      * when [outBuffer] is null or smaller than the frame.
-     * [metaOut] receives `[frameId, width, height, logicalWidth, logicalHeight, displayIndex, byteLen]`.
+     * [metaOut] receives `[frameId, width, height, logicalWidth, logicalHeight, displayIndex, byteLen, sessionIdLo, sessionIdHi]`.
      */
     external fun nativeCopyLatestUspFrame(outBuffer: java.nio.ByteBuffer?, metaOut: IntArray): Long
 

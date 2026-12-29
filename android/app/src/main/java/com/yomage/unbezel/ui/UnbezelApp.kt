@@ -342,7 +342,7 @@ fun UnbezelApp(
             AppScreen.REMOTE -> Unit
             AppScreen.SETTINGS -> PageHeader(title = "设置", leading = { backTo(AppScreen.MAIN) })
             AppScreen.LOGS -> PageHeader(
-                title = "运行日志",
+                title = "网络与日志",
                 leading = { backTo(AppScreen.SETTINGS) },
                 actions = {
                     TextButton(
@@ -560,7 +560,7 @@ fun UnbezelApp(
                     onOpenLogs = { screen = AppScreen.LOGS },
                     onShowMessage = showMessage,
                 )
-                AppScreen.LOGS -> LogsScreen(logs = logs)
+                AppScreen.LOGS -> LogsScreen(snapshot = snapshot, logs = logs)
             }
         }
     }

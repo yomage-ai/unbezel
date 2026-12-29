@@ -1147,13 +1147,98 @@ async fn fast_remote_input_tracks_and_releases_held_keys_with_zero_stuck_keys() 
     controller.client.release_all_remote_input().unwrap();
     assert_eq!(controller.client.fast_input.held_key_count(), 0);
 
-    // Key parser sanity check.
+    // First key press after release_all must be delivered cleanly (SetRemoteWindowControl barrier
+    // prevents PlatformEvent::Key from racing ahead of keyboard_capture activation).
+    controller
+        .client
+        .send_remote_key(&route, KeyCode::KeyA, true)
+        .unwrap();
+    controller
+        .client
+        .send_remote_key(&route, KeyCode::KeyA, false)
+        .unwrap();
+    timeout(PATIENCE, async {
+        loop {
+            let received = target.mock.injected_actions();
+            if received.iter().any(|a| {
+                matches!(
+                    a,
+                    unbezel_platform::mock::InjectedAction::Key(
+                        KeyCode::KeyA,
+                        unbezel_proto::KeyState::Down
+                    )
+                )
+            }) && received.iter().any(|a| {
+                matches!(
+                    a,
+                    unbezel_platform::mock::InjectedAction::Key(
+                        KeyCode::KeyA,
+                        unbezel_proto::KeyState::Up
+                    )
+                )
+            }) {
+                break;
+            }
+            time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("first KeyDown/KeyUp after control activation must not be dropped by dual-channel race");
+
+    // Hotkey clears tracked held keys in FastInputController so sticky modifiers never desync.
+    controller
+        .client
+        .send_remote_key(&route, KeyCode::ControlLeft, true)
+        .unwrap();
+    assert_eq!(controller.client.fast_input.held_key_count(), 1);
+    controller
+        .client
+        .send_remote_hotkey(&route, vec![KeyCode::ControlLeft], KeyCode::KeyC)
+        .unwrap();
+    assert_eq!(controller.client.fast_input.held_key_count(), 0);
+}
+
+#[test]
+fn mobile_punctuation_key_parsing_and_stream_mode_coercion() {
     assert_eq!(parse_key_code("Escape"), Some(KeyCode::Escape));
     assert_eq!(parse_key_code("Cmd"), Some(KeyCode::MetaLeft));
     assert_eq!(parse_key_code("Ctrl"), Some(KeyCode::ControlLeft));
+    for name in [
+        "Minus",
+        "Equal",
+        "BracketLeft",
+        "BracketRight",
+        "Backslash",
+        "Semicolon",
+        "Quote",
+        "Comma",
+        "Period",
+        "Slash",
+        "Grave",
+    ] {
+        let parsed = parse_key_code(name).unwrap_or_else(|| panic!("punctuation {name} must parse"));
+        assert_eq!(key_code_to_canonical_name(parsed), name);
+    }
     assert_eq!(mouse_button_from_code(1), MouseButton::Right);
+
+    // Stream mode defaults to SharpDesktop, maps "lossless" -> SharpDesktop, and coerces
+    // video-dependent modes to SharpDesktop when no mobile HW video decoder exists.
+    assert_eq!(parse_stream_mode(None), crate::UspStreamMode::SharpDesktop);
     assert_eq!(
         parse_stream_mode(Some("sharp")),
         crate::UspStreamMode::SharpDesktop
     );
+    assert_eq!(
+        parse_stream_mode(Some("lossless")),
+        crate::UspStreamMode::SharpDesktop
+    );
+    assert_eq!(
+        coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::HybridAdaptive, false),
+        crate::UspStreamMode::SharpDesktop
+    );
+    assert_eq!(
+        coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::UltraLowLatencyVideo, false),
+        crate::UspStreamMode::SharpDesktop
+    );
+    assert!(!mobile_audio_playback_supported());
 }

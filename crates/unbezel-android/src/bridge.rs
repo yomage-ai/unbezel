@@ -191,7 +191,7 @@ impl MobileHostSink for AndroidHostSink {
     }
 
     fn on_key(&self, code: KeyCode, down: bool) {
-        let name = format!("{code:?}");
+        let name = unbezel_runtime::mobile_space::key_code_to_canonical_name(code);
         if let Ok(mut env) = self.jvm.attach_current_thread_permanently() {
             let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
                 let j_name = env.new_string(&name)?;

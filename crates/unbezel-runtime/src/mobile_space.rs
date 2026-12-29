@@ -3,8 +3,9 @@
 mod input;
 
 pub use input::{
-    LatestUspCursor, LatestUspFrame, UspFrameCallback, mouse_button_from_code, parse_key_code,
-    parse_stream_mode,
+    LatestUspCursor, LatestUspFrame, UspFrameCallback, coerce_mobile_stream_mode_for_caps,
+    key_code_to_canonical_name, mobile_audio_playback_supported, mobile_has_hw_video_decoder,
+    mouse_button_from_code, parse_key_code, parse_stream_mode,
 };
 
 use input::{FastInputController, FastRouteInfo};
@@ -481,6 +482,8 @@ impl MobileSpace {
             last_probe: None,
             active_stream: None,
             pending_stream: None,
+            pending_wake: None,
+            deferred_p2p_ready: HashMap::new(),
             active_adaptive_display: None,
             latest_frame: Arc::clone(&latest_frame),
             latest_cursor: Arc::clone(&latest_cursor),
@@ -737,6 +740,7 @@ struct Route {
     monitor_count: usize,
     logical_width: f32,
     logical_height: f32,
+    connected_at: Instant,
 }
 struct ActiveStreamState {
     request_id: u64,
@@ -744,6 +748,10 @@ struct ActiveStreamState {
     route: String,
     fingerprint: String,
     device_id: DeviceId,
+    generation: u64,
+    request: UspStreamRequest,
+    usp_retry_deadline: Option<Instant>,
+    usp_retry_attempts: u32,
     audio_muted: bool,
     display_index: u32,
     first_frame_seen: bool,
@@ -752,6 +760,15 @@ struct ActiveStreamState {
 struct PendingStreamConnect {
     fingerprint: String,
     request: UspStreamRequest,
+    expires_at: Instant,
+}
+struct PendingWake {
+    fingerprint: String,
+    route: Option<String>,
+    open_stream: bool,
+    waiting_for_connect: bool,
+    wake_retry_deadline: Option<Instant>,
+    next_retry_at: Option<Instant>,
     expires_at: Instant,
 }
 struct ActiveAdaptiveDisplay {
@@ -831,6 +848,8 @@ struct Actor {
     last_probe: Option<RelayProbeReport>,
     active_stream: Option<ActiveStreamState>,
     pending_stream: Option<PendingStreamConnect>,
+    pending_wake: Option<PendingWake>,
+    deferred_p2p_ready: HashMap<String, (DeviceId, SocketAddr)>,
     active_adaptive_display: Option<ActiveAdaptiveDisplay>,
     latest_frame: Arc<Mutex<Option<LatestUspFrame>>>,
     latest_cursor: Arc<Mutex<LatestUspCursor>>,
@@ -1322,8 +1341,12 @@ impl Actor {
                     Ok(session)
                         if self.space.allows(&session.peer_key()) && !session.is_closed() =>
                     {
+                        let peer_fp = session.peer_key();
+                        if lan_upgrade && self.peer_has_active_session(&peer_fp) {
+                            session.close("deferred lan upgrade during active stream");
+                            return;
+                        }
                         if let Some(addr) = dial_addr {
-                            let peer_fp = session.peer_key();
                             self.record_peer_addr(&peer_fp, addr);
                         }
                         self.tables.attach(session.clone());
@@ -1359,11 +1382,64 @@ impl Actor {
                     Ok(session_id) => {
                         if let Some(stream) = self.active_stream.as_mut() {
                             stream.session_id = Some(session_id);
+                            stream.usp_retry_deadline = None;
                         }
                     }
                     Err(reason) => {
+                        let now = Instant::now();
+                        let should_retry = reason.contains("platform_unsupported")
+                            && self.route(&route).is_ok()
+                            && self
+                                .active_stream
+                                .as_ref()
+                                .and_then(|s| s.usp_retry_deadline)
+                                .is_some_and(|deadline| now < deadline);
+                        if should_retry {
+                            self.next += 1;
+                            let next_request_id = self.next;
+                            let Some(stream) = self.active_stream.as_mut() else {
+                                return;
+                            };
+                            stream.request_id = next_request_id;
+                            stream.usp_retry_attempts = stream.usp_retry_attempts.saturating_add(1);
+                            let mut next_req = stream.request;
+                            next_req.request_id = next_request_id;
+                            let device_id = stream.device_id.clone();
+                            let generation = stream.generation;
+                            let attempt = stream.usp_retry_attempts;
+                            let delay_ms = match attempt {
+                                1 => 120,
+                                2 => 200,
+                                3 => 300,
+                                _ => 400,
+                            };
+                            let remaining = stream
+                                .usp_retry_deadline
+                                .map_or(Duration::ZERO, |d| d.saturating_duration_since(now));
+                            let sleep_dur = Duration::from_millis(delay_ms).min(remaining);
+                            let client = self
+                                .hub
+                                .client()
+                                .for_connection(device_id.clone(), generation);
+                            let route_owned = route.clone();
+                            let fp_owned = fingerprint.clone();
+                            self.jobs.spawn(async move {
+                                if !sleep_dur.is_zero() {
+                                    time::sleep(sleep_dur).await;
+                                }
+                                let result = client.start_usp_stream(Some(device_id), next_req).await;
+                                Job::StreamStart {
+                                    request_id: next_request_id,
+                                    route: route_owned,
+                                    fingerprint: fp_owned,
+                                    result,
+                                }
+                            });
+                            return;
+                        }
                         self.active_stream = None;
                         self.clear_latest_frame();
+                        self.flush_deferred_p2p_upgrades();
                         let still_online = self.route(&route).is_ok();
                         (self.emit)(json!({
                             "type": "personal",
@@ -1440,6 +1516,48 @@ impl Actor {
             }));
             self.snapshot();
         }
+        let now_wake = Instant::now();
+        if self
+            .pending_wake
+            .as_ref()
+            .is_some_and(|w| w.expires_at <= now_wake)
+            && let Some(expired) = self.pending_wake.take()
+        {
+            (self.emit)(json!({
+                "type": "personal",
+                "event": "wake_result",
+                "route": expired.route,
+                "fingerprint": expired.fingerprint,
+                "ok": false,
+                "awake": false,
+                "screen_locked": false,
+                "open_stream": false,
+                "message": "唤醒远端屏幕超时，请在设备端亮屏后重试",
+            }));
+            self.snapshot();
+        } else if let Some(wake) = self.pending_wake.as_mut()
+            && !wake.waiting_for_connect
+            && wake.next_retry_at.is_some_and(|t| t <= now_wake)
+        {
+            wake.next_retry_at = None;
+            let fp = wake.fingerprint.clone();
+            let open_stream = wake.open_stream;
+            if let Some((device_id, generation)) = self
+                .peers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&fp))
+                .map(|(_, r)| (r.id.clone(), r.generation))
+            {
+                let _ = self
+                    .hub
+                    .client()
+                    .for_connection(device_id.clone(), generation)
+                    .wake_remote_display(device_id, open_stream);
+            }
+        }
+        if !self.deferred_p2p_ready.is_empty() {
+            self.flush_deferred_p2p_upgrades();
+        }
         if !self.space.has_history() || self.space.is_blocked() {
             return;
         }
@@ -1452,13 +1570,9 @@ impl Actor {
                 continue;
             };
             if let Some(existing) = self.peers.get(&fp) {
-                let streaming_this = self
-                    .active_stream
-                    .as_ref()
-                    .is_some_and(|s| s.fingerprint.eq_ignore_ascii_case(&fp));
                 if self.relay_config.auto_upgrade_lan
                     && existing.connection_path.is_wan()
-                    && !streaming_this
+                    && !self.peer_has_active_session(&fp)
                 {
                     let retry = self.lan_upgrade_retries.entry(fp.clone()).or_insert(Retry {
                         next: Some(now),
@@ -1641,6 +1755,40 @@ impl Actor {
         }
     }
 
+    fn peer_has_active_session(&self, fp: &str) -> bool {
+        let streaming = self
+            .active_stream
+            .as_ref()
+            .is_some_and(|s| s.fingerprint.eq_ignore_ascii_case(fp));
+        let controlling = self
+            .peers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(fp))
+            .is_some_and(|(_, r)| self.fast_input.is_controlling_peer(&r.id));
+        streaming || controlling
+    }
+
+    fn flush_deferred_p2p_upgrades(&mut self) {
+        let candidates: Vec<(String, DeviceId, SocketAddr)> = self
+            .deferred_p2p_ready
+            .iter()
+            .filter(|(fp, _)| !self.peer_has_active_session(fp))
+            .map(|(fp, (id, udp))| (fp.clone(), id.clone(), *udp))
+            .collect();
+        for (fp, peer_id, udp_addr) in candidates {
+            self.deferred_p2p_ready.remove(&fp);
+            if let Some(route) = self
+                .peers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(&fp))
+                .map(|(_, r)| r)
+                && matches!(route.connection_path, ConnectionPath::Relay { .. })
+            {
+                let _ = self.relay.client.notify_p2p_ready(peer_id, fp, udp_addr);
+            }
+        }
+    }
+
     fn stop_active_stream(&mut self, reason: &str) {
         self.fast_input.release_all();
         self.restore_adaptive_display_if_active();
@@ -1673,6 +1821,10 @@ impl Actor {
                 "fallback_png": false,
             }));
         }
+        if self.pending_wake.as_ref().is_some_and(|w| w.open_stream) {
+            self.pending_wake = None;
+        }
+        self.flush_deferred_p2p_upgrades();
     }
 
     fn start_stream_for_route(
@@ -1680,7 +1832,7 @@ impl Actor {
         route_key: &str,
         mut req: UspStreamRequest,
     ) -> Result<()> {
-        let (fp, device_id, generation, screen_off) = self
+        let (fp, device_id, generation, screen_off, connected_at) = self
             .peers
             .iter()
             .find(|(fp, r)| r.key == route_key && self.space.allows(fp))
@@ -1690,6 +1842,7 @@ impl Actor {
                     r.id.clone(),
                     r.generation,
                     r.screen_off,
+                    r.connected_at,
                 )
             })
             .ok_or_else(|| "目标已离线或已重新连接，请重新选择".to_owned())?;
@@ -1700,6 +1853,8 @@ impl Actor {
         req.request_id = request_id;
         let display_index = req.display_index;
         let audio_muted = !req.enable_audio;
+        let probe_window = connected_at + Duration::from_millis(2_500);
+        let usp_retry_deadline = (Instant::now() < probe_window).then_some(probe_window);
 
         self.active_stream = Some(ActiveStreamState {
             request_id,
@@ -1707,6 +1862,10 @@ impl Actor {
             route: route_key.to_owned(),
             fingerprint: fp.clone(),
             device_id: device_id.clone(),
+            generation,
+            request: req,
+            usp_retry_deadline,
+            usp_retry_attempts: 0,
             audio_muted,
             display_index,
             first_frame_seen: false,
@@ -1796,6 +1955,31 @@ impl Actor {
                     session.close("admission expired");
                     return;
                 }
+                let already_connected = self
+                    .peers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case(&fp));
+                if via_p2p && already_connected && self.peer_has_active_session(&fp) {
+                    if let Some((_, route)) = self
+                        .peers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&fp))
+                        && let ConnectionPath::Relay { udp_addr, .. } = route.connection_path
+                    {
+                        self.deferred_p2p_ready
+                            .insert(fp.clone(), (route.id.clone(), udp_addr));
+                    }
+                    self.logs.record(
+                        "info",
+                        "wan_relay",
+                        format!(
+                            "当前存在活跃画面或远控会话，已延后 P2P 直连切换以避免中断: {}",
+                            session.remote_device().name
+                        ),
+                    );
+                    session.close("deferred p2p upgrade during active mobile stream");
+                    return;
+                }
                 self.logs.record(
                     "info",
                     "wan_relay",
@@ -1819,12 +2003,14 @@ impl Actor {
                 error,
             } => {
                 let fp = fingerprint.to_ascii_lowercase();
+                let mut handled = false;
                 if self
                     .pending_stream
                     .as_ref()
                     .is_some_and(|p| p.fingerprint == fp)
                 {
                     self.pending_stream = None;
+                    handled = true;
                     (self.emit)(json!({
                         "type": "personal",
                         "event": "stream_stopped",
@@ -1835,7 +2021,27 @@ impl Actor {
                         "is_error": true,
                         "fallback_png": false,
                     }));
-                } else if manual {
+                }
+                if self
+                    .pending_wake
+                    .as_ref()
+                    .is_some_and(|w| w.fingerprint == fp)
+                {
+                    self.pending_wake = None;
+                    handled = true;
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "wake_result",
+                        "route": Value::Null,
+                        "fingerprint": fp,
+                        "ok": false,
+                        "awake": false,
+                        "screen_locked": false,
+                        "open_stream": false,
+                        "message": error,
+                    }));
+                }
+                if !handled && manual {
                     self.error(&error);
                 }
                 self.snapshot();
@@ -1903,6 +2109,7 @@ impl Actor {
         let route_key = format!("{fp}/{}", self.next);
         let is_wan = peer.connection_path.is_wan();
         let peer_id = peer.device.id.clone();
+        let connected_at = Instant::now();
         self.peers.insert(
             fp.clone(),
             Route {
@@ -1917,6 +2124,7 @@ impl Actor {
                 monitor_count: peer.monitors.len().max(1),
                 logical_width: lw,
                 logical_height: lh,
+                connected_at,
             },
         );
         if is_wan && !self.relay_config.sync_clipboard_over_wan {
@@ -1927,17 +2135,69 @@ impl Actor {
                 .hub
                 .client()
                 .for_connection(peer_id.clone(), generation)
-                .set_peer_policy(peer_id, policy);
+                .set_peer_policy(peer_id.clone(), policy);
         }
         self.prune();
 
-        // Fulfill any pending on-demand WAN stream/switch request immediately on connect.
+        if self.resume_pending_wake_on_connect(&fp_lower, &route_key, peer_id, generation, connected_at) {
+            return;
+        }
+        self.resume_pending_stream_on_connect(&fp_lower, &route_key);
+    }
+
+    fn resume_pending_wake_on_connect(
+        &mut self,
+        fp_lower: &str,
+        route_key: &str,
+        peer_id: DeviceId,
+        generation: u64,
+        connected_at: Instant,
+    ) -> bool {
+        let matches = self
+            .pending_wake
+            .as_ref()
+            .is_some_and(|w| w.waiting_for_connect && w.fingerprint == fp_lower);
+        if !matches {
+            return false;
+        }
+        let Some(wake) = self.pending_wake.as_mut() else {
+            return false;
+        };
+        wake.waiting_for_connect = false;
+        wake.route = Some(route_key.to_owned());
+        wake.wake_retry_deadline = Some(connected_at + Duration::from_millis(2_500));
+        wake.next_retry_at = None;
+        wake.expires_at = connected_at + Duration::from_secs(12);
+        let open_stream = wake.open_stream;
+        if let Err(err) = self
+            .hub
+            .client()
+            .for_connection(peer_id.clone(), generation)
+            .wake_remote_display(peer_id, open_stream)
+        {
+            self.pending_wake = None;
+            (self.emit)(json!({
+                "type": "personal",
+                "event": "wake_result",
+                "route": route_key,
+                "fingerprint": fp_lower,
+                "ok": false,
+                "awake": false,
+                "screen_locked": false,
+                "open_stream": false,
+                "message": err,
+            }));
+        }
+        true
+    }
+
+    fn resume_pending_stream_on_connect(&mut self, fp_lower: &str, route_key: &str) {
         if self
             .pending_stream
             .as_ref()
             .is_some_and(|p| p.fingerprint == fp_lower)
             && let Some(pending) = self.pending_stream.take()
-            && let Err(err) = self.start_stream_for_route(&route_key, pending.request)
+            && let Err(err) = self.start_stream_for_route(route_key, pending.request)
         {
             (self.emit)(json!({
                 "type": "personal",
@@ -1967,6 +2227,7 @@ impl Actor {
                     .collect();
                 self.peers.retain(|_, r| r.id != device_id);
                 for fp in removed_fps {
+                    self.deferred_p2p_ready.remove(&fp);
                     let _ = self.relay.client.mark_peer_disconnected(fp);
                 }
                 if self
@@ -2020,7 +2281,11 @@ impl Actor {
                     .map(|(_, r)| r)
                     && let ConnectionPath::Relay { udp_addr, .. } = route.connection_path
                 {
-                    let _ = self.relay.client.notify_p2p_ready(peer_id, fp, udp_addr);
+                    if self.peer_has_active_session(&fp) {
+                        self.deferred_p2p_ready.insert(fp, (peer_id, udp_addr));
+                    } else {
+                        let _ = self.relay.client.notify_p2p_ready(peer_id, fp, udp_addr);
+                    }
                 }
                 return;
             }
@@ -2030,6 +2295,22 @@ impl Actor {
                 relay_udp_addr,
                 signal,
             } => {
+                let fp = full_fingerprint_hex.to_ascii_lowercase();
+                if let unbezel_proto::WanP2pSignal::Offer { attempt_id, .. } = &*signal
+                    && self.peer_has_active_session(&fp)
+                {
+                    if let Some(udp_addr) = relay_udp_addr {
+                        self.deferred_p2p_ready.insert(fp, (from.clone(), udp_addr));
+                    }
+                    let _ = self.hub.client().send_wan_p2p_signal(
+                        from,
+                        unbezel_proto::WanP2pSignal::Reject {
+                            attempt_id: *attempt_id,
+                            reason: "active mobile stream/control session".to_owned(),
+                        },
+                    );
+                    return;
+                }
                 let _ = self.relay.client.handle_p2p_signal(
                     from,
                     full_fingerprint_hex,
@@ -2053,6 +2334,7 @@ impl Actor {
                     return;
                 }
                 stream.session_id = Some(session_id);
+                stream.usp_retry_deadline = None;
                 let route = stream.route.clone();
                 let fp = stream.fingerprint.clone();
                 let audio_muted = stream.audio_muted;
@@ -2071,6 +2353,7 @@ impl Actor {
                     "width": width,
                     "height": height,
                     "mode": mode_str,
+                    "audio_supported": mobile_audio_playback_supported(),
                     "audio_muted": audio_muted,
                     "display_index": display_index,
                 }));
@@ -2178,7 +2461,8 @@ impl Actor {
                     "transport": telemetry.transport_label(),
                     "mode": telemetry.mode_label,
                     "codec": telemetry.codec_label,
-                    "audio_active": telemetry.audio_active,
+                    "audio_supported": mobile_audio_playback_supported(),
+                    "audio_active": telemetry.audio_active && mobile_audio_playback_supported(),
                     "audio_muted": stream.audio_muted,
                 }));
                 return;
@@ -2191,15 +2475,29 @@ impl Actor {
                 ..
             } => {
                 let matches = self.active_stream.as_ref().is_some_and(|s| {
-                    s.request_id == request_id || s.session_id == Some(session_id)
+                    s.request_id == request_id
+                        || (session_id != 0 && s.session_id == Some(session_id))
                 });
                 if !matches {
+                    return;
+                }
+                if is_error
+                    && session_id == 0
+                    && reason.contains("platform_unsupported")
+                    && self
+                        .active_stream
+                        .as_ref()
+                        .and_then(|s| s.usp_retry_deadline)
+                        .is_some_and(|deadline| Instant::now() < deadline)
+                {
+                    // Let `Job::StreamStart` retry while the async USP capability probe finishes.
                     return;
                 }
                 let stream = self.active_stream.take().expect("checked");
                 self.fast_input.release_all();
                 self.restore_adaptive_display_if_active();
                 self.clear_latest_frame();
+                self.flush_deferred_p2p_upgrades();
                 let still_online = self.route(&stream.route).is_ok();
                 (self.emit)(json!({
                     "type": "personal",
@@ -2213,15 +2511,71 @@ impl Actor {
                 }));
             }
             HubNotification::WakeDisplayResult { device_id, result } => {
-                if let Some(route) = self.peers.values().find(|r| r.id == device_id) {
+                let peer_info = self
+                    .peers
+                    .iter()
+                    .find(|(_, r)| r.id == device_id)
+                    .map(|(fp, r)| (fp.to_ascii_lowercase(), r.key.clone()));
+                let Some((fp_lower, route_key)) = peer_info else {
+                    return;
+                };
+                if !result.awake
+                    && result
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("platform_unsupported"))
+                    && let Some(wake) = self.pending_wake.as_mut()
+                    && wake.fingerprint == fp_lower
+                    && wake
+                        .wake_retry_deadline
+                        .is_some_and(|deadline| Instant::now() < deadline)
+                {
+                    wake.next_retry_at = Some(Instant::now() + Duration::from_millis(200));
+                    return;
+                }
+                let pending = self
+                    .pending_wake
+                    .as_ref()
+                    .is_some_and(|w| w.fingerprint == fp_lower)
+                    .then(|| self.pending_wake.take())
+                    .flatten();
+                let ok = result.awake && result.error.is_none();
+                if ok
+                    && let Some((_, route)) = self
+                        .peers
+                        .iter_mut()
+                        .find(|(_, r)| r.id == device_id)
+                {
+                    route.screen_off = false;
+                }
+                let should_open_stream =
+                    ok && pending.as_ref().is_some_and(|w| w.open_stream);
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "wake_result",
+                    "route": route_key,
+                    "fingerprint": fp_lower,
+                    "ok": ok,
+                    "awake": result.awake,
+                    "screen_locked": result.screen_locked,
+                    "open_stream": should_open_stream,
+                    "message": result.error,
+                }));
+                if should_open_stream
+                    && let Err(err) = self.start_stream_for_route(
+                        &route_key,
+                        build_usp_request(None, None, None, None, None),
+                    )
+                {
                     (self.emit)(json!({
                         "type": "personal",
-                        "event": "wake_result",
-                        "route": route.key,
-                        "ok": result.awake && result.error.is_none(),
-                        "awake": result.awake,
-                        "screen_locked": result.screen_locked,
-                        "message": result.error,
+                        "event": "stream_stopped",
+                        "route": route_key,
+                        "fingerprint": fp_lower,
+                        "session_id": 0,
+                        "reason": err,
+                        "is_error": true,
+                        "fallback_png": false,
                     }));
                 }
                 return;
@@ -2749,11 +3103,16 @@ impl Actor {
             }
             Request::SetStreamAudioMuted { muted } => {
                 if let Some(stream) = self.active_stream.as_mut() {
-                    stream.audio_muted = muted;
+                    let effective_muted = if mobile_audio_playback_supported() {
+                        muted
+                    } else {
+                        true
+                    };
+                    stream.audio_muted = effective_muted;
                     let _ = self
                         .hub
                         .client()
-                        .set_usp_audio_muted(stream.session_id, muted);
+                        .set_usp_audio_muted(stream.session_id, effective_muted);
                 }
             }
             Request::SetAdaptiveDisplay {
@@ -2792,25 +3151,78 @@ impl Actor {
                 target,
                 open_stream,
             } => {
-                let (device_id, generation, route_key) = self
+                let trimmed = target.trim();
+                let online = self
                     .peers
                     .iter()
                     .find(|(fp, r)| {
                         self.space.allows(fp)
-                            && (r.key == target || fp.eq_ignore_ascii_case(&target))
+                            && (r.key == trimmed || fp.eq_ignore_ascii_case(trimmed))
                     })
-                    .map(|(_, r)| (r.id.clone(), r.generation, r.key.clone()))
-                    .ok_or_else(|| "目标已离线或已重新连接，请重新选择".to_owned())?;
-                self.hub
-                    .client()
-                    .for_connection(device_id.clone(), generation)
-                    .wake_remote_display(device_id, open_stream)?;
-                (self.emit)(json!({
-                    "type": "personal",
-                    "event": "stream_connecting",
-                    "route": route_key,
-                    "waking": true,
-                }));
+                    .map(|(fp, r)| {
+                        (
+                            fp.to_ascii_lowercase(),
+                            r.id.clone(),
+                            r.generation,
+                            r.key.clone(),
+                            r.connected_at,
+                        )
+                    });
+                if let Some((fp_lower, device_id, generation, route_key, connected_at)) = online {
+                    let now = Instant::now();
+                    let probe_window = connected_at + Duration::from_millis(2_500);
+                    self.pending_wake = Some(PendingWake {
+                        fingerprint: fp_lower.clone(),
+                        route: Some(route_key.clone()),
+                        open_stream,
+                        waiting_for_connect: false,
+                        wake_retry_deadline: (now < probe_window).then_some(probe_window),
+                        next_retry_at: None,
+                        expires_at: now + Duration::from_secs(12),
+                    });
+                    self.hub
+                        .client()
+                        .for_connection(device_id.clone(), generation)
+                        .wake_remote_display(device_id, open_stream)?;
+                    if open_stream {
+                        (self.emit)(json!({
+                            "type": "personal",
+                            "event": "stream_connecting",
+                            "fingerprint": fp_lower,
+                            "route": route_key,
+                            "waking": true,
+                        }));
+                    }
+                } else {
+                    let fp_lower = trimmed.to_ascii_lowercase();
+                    let is_wan_target = self.space.allows(&fp_lower)
+                        && self.wan_peers.contains_key(&fp_lower);
+                    if !is_wan_target {
+                        return Err("目标已离线或已重新连接，请重新选择".into());
+                    }
+                    if open_stream {
+                        self.stop_active_stream("waking wan workspace");
+                    }
+                    self.pending_wake = Some(PendingWake {
+                        fingerprint: fp_lower.clone(),
+                        route: None,
+                        open_stream,
+                        waiting_for_connect: true,
+                        wake_retry_deadline: None,
+                        next_retry_at: None,
+                        expires_at: Instant::now() + Duration::from_secs(20),
+                    });
+                    if open_stream {
+                        (self.emit)(json!({
+                            "type": "personal",
+                            "event": "stream_connecting",
+                            "fingerprint": fp_lower,
+                            "route": Value::Null,
+                            "waking": true,
+                        }));
+                    }
+                    self.relay.client.dial_peer(fp_lower, true)?;
+                }
             }
             Request::SwitchWorkspaceTarget {
                 target,
@@ -2865,8 +3277,12 @@ impl Actor {
                 target,
                 keyboard_capture,
             } => {
+                let clearing = target.is_none();
                 self.fast_input
                     .set_remote_control(target.as_deref(), keyboard_capture)?;
+                if clearing {
+                    self.flush_deferred_p2p_upgrades();
+                }
             }
             Request::RemotePointerMove {
                 target,
@@ -2926,6 +3342,7 @@ impl Actor {
             }
             Request::RemoteReleaseAllInput => {
                 self.fast_input.release_all();
+                self.flush_deferred_p2p_upgrades();
                 return Ok(());
             }
             request => self.task(request)?,
@@ -3014,13 +3431,17 @@ fn build_usp_request(
     display_index: Option<u32>,
     enable_audio: Option<bool>,
 ) -> UspStreamRequest {
+    let requested_mode = parse_stream_mode(mode);
+    let effective_mode =
+        coerce_mobile_stream_mode_for_caps(requested_mode, mobile_has_hw_video_decoder());
+    let effective_audio = mobile_audio_playback_supported() && enable_audio.unwrap_or(false);
     UspStreamRequest {
         request_id: 0,
-        mode: parse_stream_mode(mode),
+        mode: effective_mode,
         max_width: max_width.unwrap_or(1920).clamp(640, 3840),
         target_fps: target_fps.unwrap_or(60).clamp(15, 120),
         display_index: display_index.unwrap_or(0).min(15),
-        enable_audio: enable_audio.unwrap_or(false),
+        enable_audio: effective_audio,
     }
 }
 

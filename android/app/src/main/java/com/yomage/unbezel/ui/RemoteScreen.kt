@@ -96,6 +96,7 @@ import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -137,6 +138,7 @@ fun RemoteScreen(
     val stream = remote.stream
     val lifecycleOwner = LocalLifecycleOwner.current
     val density = LocalDensity.current
+    val config = LocalConfiguration.current
 
     var rightClickMode by remember { mutableStateOf(false) }
     var dragLock by remember { mutableStateOf(false) }
@@ -162,6 +164,7 @@ fun RemoteScreen(
 
     val stageFocusRequester = remember { FocusRequester() }
     val doubleEscape = remember { RemoteInputHelpers.DoubleEscapeDetector() }
+    val heldHardwareKeys = remember { mutableSetOf<String>() }
     var switcherHighlightIdx by remember { mutableIntStateOf(-1) }
 
     val trackpadMode = stream.pointerMode == "trackpad"
@@ -169,17 +172,64 @@ fun RemoteScreen(
     val activeSwitcher = snapshot.workspaceSwitcher.firstOrNull { it.active }
     val isMacTarget = activeSwitcher?.platformKind == "mac"
 
-    val displayFrame = screenshot?.takeIf { it.route == activeRoute }
+    val displayFrame = screenshot?.takeIf { frame ->
+        frame.route == activeRoute && (
+            !frame.isUspLive ||
+                stream.sessionId == 0L ||
+                frame.sessionId == 0L ||
+                frame.sessionId == stream.sessionId
+            )
+    }
     val confirmedPngFrame = displayFrame?.takeIf {
         !it.isUspLive &&
             remote.interactive &&
             remote.frameSeq > 0L &&
             it.frameSeq == remote.frameSeq
     }
-    val liveControllable = activeRoute != null && !remote.viewOnly && (stream.active || remote.interactive)
-    val canControl = liveControllable && (stream.active || confirmedPngFrame != null || displayFrame != null)
+    // Lock interactive input until at least one confirmed frame for the current route/session arrives.
+    val canControl = RemoteInputHelpers.canControlRemote(
+        activeRoute = activeRoute,
+        viewOnly = remote.viewOnly,
+        interactive = remote.interactive,
+        streamConnecting = stream.connecting,
+        streamWaking = stream.waking,
+        streamSessionId = stream.sessionId,
+        frame = displayFrame,
+        remoteFrameSeq = remote.frameSeq,
+    )
+
+    val releaseStickyModifiersOnly: () -> Unit = {
+        val route = activeRoute
+        if (stickyCtrl) {
+            stickyCtrl = false
+            route?.let { UnbezelNative.nativeSendKey(it, "ControlLeft", false) }
+        }
+        if (stickyAlt) {
+            stickyAlt = false
+            route?.let { UnbezelNative.nativeSendKey(it, "AltLeft", false) }
+        }
+        if (stickyMeta) {
+            stickyMeta = false
+            route?.let { UnbezelNative.nativeSendKey(it, "MetaLeft", false) }
+        }
+    }
+
+    val releaseHeldKeysAndStickyModifiers: () -> Unit = {
+        val route = activeRoute
+        if (heldHardwareKeys.isNotEmpty()) {
+            val keys = heldHardwareKeys.toList()
+            heldHardwareKeys.clear()
+            if (route != null) {
+                for (code in keys) {
+                    UnbezelNative.nativeSendKey(route, code, false)
+                }
+            }
+        }
+        releaseStickyModifiersOnly()
+    }
 
     val releaseAllAndClearModifiers: () -> Unit = {
+        heldHardwareKeys.clear()
         stickyCtrl = false
         stickyAlt = false
         stickyMeta = false
@@ -191,6 +241,7 @@ fun RemoteScreen(
     // Zero stuck keys: unconditionally release held keys/buttons on exit or app background.
     DisposableEffect(Unit) {
         onDispose {
+            heldHardwareKeys.clear()
             UnbezelNative.nativeReleaseAllInput()
         }
     }
@@ -211,6 +262,27 @@ fun RemoteScreen(
         }
     }
 
+    // Release active drag-lock LMB immediately when switching out of virtual trackpad mode.
+    LaunchedEffect(trackpadMode) {
+        if (!trackpadMode && dragLock) {
+            activeRoute?.let { route ->
+                UnbezelNative.nativeSendMouseButton(route, cursorX, cursorY, 0, false)
+            }
+            dragLock = false
+        }
+    }
+
+    // Immediately release all input whenever control is revoked or downgraded to view-only.
+    LaunchedEffect(canControl, remote.viewOnly) {
+        if (!canControl || remote.viewOnly) {
+            typing = false
+            releaseAllAndClearModifiers()
+            UnbezelNative.nativeSetRemoteControl(null, keyboardCapture = false)
+        } else if (activeRoute != null) {
+            UnbezelNative.nativeSetRemoteControl(activeRoute, keyboardCapture = isTablet && !typing)
+        }
+    }
+
     // Reset transient UI state when switching targets.
     LaunchedEffect(activeRoute) {
         textInput = ""
@@ -218,8 +290,10 @@ fun RemoteScreen(
         releaseAllAndClearModifiers()
         doubleEscape.reset()
         switcherHighlightIdx = -1
-        if (activeRoute != null && !remote.viewOnly) {
+        if (activeRoute != null && canControl) {
             UnbezelNative.nativeSetRemoteControl(activeRoute, keyboardCapture = isTablet)
+        } else {
+            UnbezelNative.nativeSetRemoteControl(null, keyboardCapture = false)
         }
     }
 
@@ -308,10 +382,8 @@ fun RemoteScreen(
                 UnbezelNative.nativeSendKey(route, key, true)
                 UnbezelNative.nativeSendKey(route, key, false)
             } else {
+                releaseStickyModifiersOnly()
                 UnbezelNative.nativeSendHotkey(route, mods.joinToString(","), key)
-                stickyCtrl = false
-                stickyAlt = false
-                stickyMeta = false
             }
         }
     }
@@ -319,6 +391,7 @@ fun RemoteScreen(
     val dispatchHotkey: (List<String>, String) -> Unit = { mods, key ->
         val route = activeRoute
         if (route != null && canControl) {
+            releaseStickyModifiersOnly()
             UnbezelNative.nativeSendHotkey(route, mods.joinToString(","), key)
         }
     }
@@ -368,11 +441,19 @@ fun RemoteScreen(
                     }
                 }
 
-                // Forward physical hardware keyboard events when IME text box is closed.
-                if (!typing && canControl && activeRoute != null) {
-                    val canonical = RemoteInputHelpers.mapAndroidKeyCodeToCanonical(native.keyCode)
-                    if (canonical != null) {
-                        UnbezelNative.nativeSendKey(activeRoute, canonical, isDown)
+                // Forward physical hardware keyboard events when IME text box is closed,
+                // while always letting KeyUp release any key tracked in heldHardwareKeys.
+                val canonical = RemoteInputHelpers.mapAndroidKeyCodeToCanonical(native.keyCode)
+                if (canonical != null) {
+                    if (isUp && heldHardwareKeys.remove(canonical)) {
+                        activeRoute?.let { route ->
+                            UnbezelNative.nativeSendKey(route, canonical, false)
+                        }
+                        return@onPreviewKeyEvent true
+                    }
+                    if (!typing && canControl && activeRoute != null && isDown) {
+                        heldHardwareKeys.add(canonical)
+                        UnbezelNative.nativeSendKey(activeRoute, canonical, true)
                         return@onPreviewKeyEvent true
                     }
                 }
@@ -494,11 +575,17 @@ fun RemoteScreen(
             if (stream.active) {
                 IconButton(
                     onClick = { MobileActions.setStreamAudioMuted(!stream.audioMuted) },
+                    enabled = stream.audioSupported,
                 ) {
+                    val mutedOrUnsupported = !stream.audioSupported || stream.audioMuted
                     Icon(
-                        imageVector = if (stream.audioMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                        contentDescription = if (stream.audioMuted) "取消静音" else "静音",
-                        tint = if (stream.audioMuted) StageColors.muted else StageColors.text,
+                        imageVector = if (mutedOrUnsupported) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = when {
+                            !stream.audioSupported -> "移动端暂不支持远端音频"
+                            stream.audioMuted -> "取消静音"
+                            else -> "静音"
+                        },
+                        tint = if (mutedOrUnsupported) StageColors.muted.copy(alpha = if (stream.audioSupported) 1f else 0.45f) else StageColors.text,
                     )
                 }
             }
@@ -551,59 +638,86 @@ fun RemoteScreen(
                         .onSizeChanged { canvasPxSize = it }
                         // Hardware Mouse hover / buttons / wheel scroll (tablets & Chromebooks)
                         .pointerInput(activeRoute, canControl) {
-                            awaitPointerEventScope {
-                                var prevButtons = 0
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val route = activeRoute ?: continue
-                                    if (!canControl || size.width <= 0 || size.height <= 0) continue
-                                    val change = event.changes.firstOrNull() ?: continue
-                                    if (change.type != PointerType.Mouse) continue
-
-                                    val nx = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                    val ny = (change.position.y / size.height.toFloat()).coerceIn(0f, 1f)
-                                    cursorX = nx
-                                    cursorY = ny
-
-                                    when (event.type) {
-                                        PointerEventType.Move, PointerEventType.Enter -> {
-                                            UnbezelNative.nativeSendPointerMove(route, nx, ny)
+                            var prevButtons = 0
+                            var lastMouseX = cursorX
+                            var lastMouseY = cursorY
+                            val releaseHeldMouseButtons: () -> Unit = {
+                                if (prevButtons != 0) {
+                                    val route = activeRoute
+                                    if (route != null) {
+                                        for (btnIdx in 0..4) {
+                                            if ((prevButtons and (1 shl btnIdx)) != 0) {
+                                                UnbezelNative.nativeSendMouseButton(route, lastMouseX, lastMouseY, btnIdx, false)
+                                            }
                                         }
-                                        PointerEventType.Scroll -> {
-                                            val delta = change.scrollDelta
-                                            if (delta != Offset.Zero) {
-                                                UnbezelNative.nativeSendScroll(
-                                                    route,
-                                                    nx,
-                                                    ny,
-                                                    -delta.x * 3f,
-                                                    -delta.y * 3f,
-                                                )
+                                    }
+                                    prevButtons = 0
+                                }
+                            }
+                            try {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val route = activeRoute
+                                        if (route == null || !canControl || size.width <= 0 || size.height <= 0) {
+                                            releaseHeldMouseButtons()
+                                            continue
+                                        }
+                                        val change = event.changes.firstOrNull() ?: continue
+                                        if (change.type != PointerType.Mouse) continue
+
+                                        val nx = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                        val ny = (change.position.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                        cursorX = nx
+                                        cursorY = ny
+                                        lastMouseX = nx
+                                        lastMouseY = ny
+
+                                        when (event.type) {
+                                            PointerEventType.Move, PointerEventType.Enter -> {
+                                                UnbezelNative.nativeSendPointerMove(route, nx, ny)
+                                            }
+                                            PointerEventType.Exit -> {
+                                                releaseHeldMouseButtons()
+                                            }
+                                            PointerEventType.Scroll -> {
+                                                val delta = change.scrollDelta
+                                                if (delta != Offset.Zero) {
+                                                    UnbezelNative.nativeSendScroll(
+                                                        route,
+                                                        nx,
+                                                        ny,
+                                                        -delta.x * 3f,
+                                                        -delta.y * 3f,
+                                                    )
+                                                    change.consume()
+                                                }
+                                            }
+                                            PointerEventType.Press, PointerEventType.Release -> {
+                                                val mask = (if (event.buttons.isPrimaryPressed) 1 else 0) or
+                                                    (if (event.buttons.isSecondaryPressed) 2 else 0) or
+                                                    (if (event.buttons.isTertiaryPressed) 4 else 0) or
+                                                    (if (event.buttons.isBackPressed) 8 else 0) or
+                                                    (if (event.buttons.isForwardPressed) 16 else 0)
+                                                val diff = mask xor prevButtons
+                                                for (btnIdx in 0..4) {
+                                                    val bit = 1 shl btnIdx
+                                                    if ((diff and bit) != 0) {
+                                                        val down = (mask and bit) != 0
+                                                        UnbezelNative.nativeSendMouseButton(route, nx, ny, btnIdx, down)
+                                                    }
+                                                }
+                                                prevButtons = mask
                                                 change.consume()
                                             }
                                         }
-                                        PointerEventType.Press, PointerEventType.Release -> {
-                                            val mask = (if (event.buttons.isPrimaryPressed) 1 else 0) or
-                                                (if (event.buttons.isSecondaryPressed) 2 else 0) or
-                                                (if (event.buttons.isTertiaryPressed) 4 else 0) or
-                                                (if (event.buttons.isBackPressed) 8 else 0) or
-                                                (if (event.buttons.isForwardPressed) 16 else 0)
-                                            val diff = mask xor prevButtons
-                                            for (btnIdx in 0..4) {
-                                                val bit = 1 shl btnIdx
-                                                if ((diff and bit) != 0) {
-                                                    val down = (mask and bit) != 0
-                                                    UnbezelNative.nativeSendMouseButton(route, nx, ny, btnIdx, down)
-                                                }
-                                            }
-                                            prevButtons = mask
-                                            change.consume()
-                                        }
                                     }
                                 }
+                            } finally {
+                                releaseHeldMouseButtons()
                             }
                         }
-                        // Touch gestures: Direct Touch (`直接触控`) vs Virtual Trackpad (`虚拟触控板`) + Precision Loupe (`精准放大镜`)
+                        // Touch gestures: Direct Touch (`直接触控`, with press-move-release drag) vs Virtual Trackpad (`虚拟触控板`) + Precision Loupe (`精准放大镜`)
                         .pointerInput(activeRoute, canControl, trackpadMode, rightClickMode, loupeEnabled, dragLock, confirmedPngFrame) {
                             awaitEachGesture {
                                 val firstDown = awaitFirstDown(requireUnconsumed = false)
@@ -618,6 +732,14 @@ fun RemoteScreen(
                                 var lastSinglePos = downPos
                                 var lastTwoFingerMid: Offset? = null
                                 var longPressLoupeStarted = false
+                                var directDragButtonDown: Int? = null
+                                val releaseDirectDrag: (Float, Float) -> Unit = { rx, ry ->
+                                    val btn = directDragButtonDown
+                                    if (btn != null) {
+                                        directDragButtonDown = null
+                                        UnbezelNative.nativeSendMouseButton(route, rx, ry, btn, false)
+                                    }
+                                }
 
                                 if (loupeEnabled && !trackpadMode) {
                                     loupeNormX = (downPos.x / size.width.toFloat()).coerceIn(0f, 1f)
@@ -625,95 +747,122 @@ fun RemoteScreen(
                                     loupeActive = true
                                 }
 
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val activePointers = event.changes.filter { it.pressed }
-                                    if (activePointers.size > maxPointers) {
-                                        maxPointers = activePointers.size
-                                    }
-                                    if (activePointers.isEmpty()) {
-                                        // Gesture ended: classify tap vs drag vs loupe precision release
-                                        val elapsed = SystemClock.elapsedRealtime() - downTime
-                                        if (longPressLoupeStarted || (loupeEnabled && !trackpadMode)) {
-                                            loupeActive = false
-                                            sendClickAt(loupeNormX, loupeNormY, if (rightClickMode) 1 else 0, 1)
-                                        } else if (maxPointers >= 2 && movedDistance < 24f && elapsed < 360L) {
-                                            // Two-finger tap => Right click
-                                            val tx = if (trackpadMode) cursorX else (downPos.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                            val ty = if (trackpadMode) cursorY else (downPos.y / size.height.toFloat()).coerceIn(0f, 1f)
-                                            sendClickAt(tx, ty, 1, 1)
-                                        } else if (maxPointers == 1 && movedDistance < 18f && elapsed < 350L) {
-                                            // Single tap => Left click (or right click when toggle active)
-                                            val tx = if (trackpadMode) cursorX else (downPos.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                            val ty = if (trackpadMode) cursorY else (downPos.y / size.height.toFloat()).coerceIn(0f, 1f)
-                                            sendClickAt(tx, ty, if (rightClickMode) 1 else 0, 1)
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val activePointers = event.changes.filter { it.pressed }
+                                        if (activePointers.size > maxPointers) {
+                                            maxPointers = activePointers.size
                                         }
-                                        break
-                                    }
-
-                                    if (activePointers.size >= 2) {
-                                        loupeActive = false
-                                        val mid = Offset(
-                                            (activePointers[0].position.x + activePointers[1].position.x) / 2f,
-                                            (activePointers[0].position.y + activePointers[1].position.y) / 2f,
-                                        )
-                                        val prev = lastTwoFingerMid
-                                        if (prev != null) {
-                                            val dx = mid.x - prev.x
-                                            val dy = mid.y - prev.y
-                                            movedDistance += hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                                            if (kotlin.math.abs(dx) > 0.5f || kotlin.math.abs(dy) > 0.5f) {
-                                                val sx = if (trackpadMode) cursorX else (mid.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                                val sy = if (trackpadMode) cursorY else (mid.y / size.height.toFloat()).coerceIn(0f, 1f)
-                                                sendScrollAt(sx, sy, dx / 22f, dy / 22f)
+                                        if (activePointers.isEmpty()) {
+                                            val endPos = event.changes.firstOrNull()?.position ?: lastSinglePos
+                                            val endNx = (endPos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                            val endNy = (endPos.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                            val elapsed = SystemClock.elapsedRealtime() - downTime
+                                            if (directDragButtonDown != null) {
+                                                UnbezelNative.nativeSendPointerMove(route, endNx, endNy)
+                                                releaseDirectDrag(endNx, endNy)
+                                            } else if (longPressLoupeStarted || (loupeEnabled && !trackpadMode)) {
+                                                loupeActive = false
+                                                sendClickAt(loupeNormX, loupeNormY, if (rightClickMode) 1 else 0, 1)
+                                            } else if (maxPointers >= 2 && movedDistance < 24f && elapsed < 360L) {
+                                                // Two-finger tap => Right click
+                                                val tx = if (trackpadMode) cursorX else (downPos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                                val ty = if (trackpadMode) cursorY else (downPos.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                                sendClickAt(tx, ty, 1, 1)
+                                            } else if (maxPointers == 1 && movedDistance < 18f && elapsed < 350L) {
+                                                // Single tap => Left click (or right click when toggle active)
+                                                val tx = if (trackpadMode) cursorX else (downPos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                                val ty = if (trackpadMode) cursorY else (downPos.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                                sendClickAt(tx, ty, if (rightClickMode) 1 else 0, 1)
                                             }
-                                        }
-                                        lastTwoFingerMid = mid
-                                        activePointers.forEach { it.consume() }
-                                    } else {
-                                        lastTwoFingerMid = null
-                                        val p = activePointers[0]
-                                        val dx = p.position.x - lastSinglePos.x
-                                        val dy = p.position.y - lastSinglePos.y
-                                        movedDistance += hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                                        lastSinglePos = p.position
-
-                                        val elapsed = SystemClock.elapsedRealtime() - downTime
-                                        if (!trackpadMode && !longPressLoupeStarted && movedDistance < 14f && elapsed >= 380L) {
-                                            longPressLoupeStarted = true
-                                            loupeActive = true
+                                            break
                                         }
 
-                                        if (trackpadMode) {
-                                            val (nx, ny) = RemoteInputHelpers.applyTrackpadDelta(
-                                                cursorX = cursorX,
-                                                cursorY = cursorY,
-                                                dxPx = dx,
-                                                dyPx = dy,
-                                                viewportWidthPx = size.width.toFloat(),
-                                                viewportHeightPx = size.height.toFloat(),
+                                        if (activePointers.size >= 2) {
+                                            loupeActive = false
+                                            if (directDragButtonDown != null) {
+                                                val curNx = (lastSinglePos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                                val curNy = (lastSinglePos.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                                releaseDirectDrag(curNx, curNy)
+                                            }
+                                            val mid = Offset(
+                                                (activePointers[0].position.x + activePointers[1].position.x) / 2f,
+                                                (activePointers[0].position.y + activePointers[1].position.y) / 2f,
                                             )
-                                            cursorX = nx
-                                            cursorY = ny
-                                            loupeNormX = nx
-                                            loupeNormY = ny
-                                            UnbezelNative.nativeSendPointerMove(route, nx, ny)
-                                        } else if (loupeActive) {
-                                            val nx = (p.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                            val ny = (p.position.y / size.height.toFloat()).coerceIn(0f, 1f)
-                                            loupeNormX = nx
-                                            loupeNormY = ny
-                                            cursorX = nx
-                                            cursorY = ny
-                                            UnbezelNative.nativeSendPointerMove(route, nx, ny)
-                                        } else if (movedDistance >= 14f) {
-                                            val nx = (p.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                                            val ny = (p.position.y / size.height.toFloat()).coerceIn(0f, 1f)
-                                            cursorX = nx
-                                            cursorY = ny
-                                            UnbezelNative.nativeSendPointerMove(route, nx, ny)
+                                            val prev = lastTwoFingerMid
+                                            if (prev != null) {
+                                                val dx = mid.x - prev.x
+                                                val dy = mid.y - prev.y
+                                                movedDistance += hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                                if (kotlin.math.abs(dx) > 0.5f || kotlin.math.abs(dy) > 0.5f) {
+                                                    val sx = if (trackpadMode) cursorX else (mid.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                                    val sy = if (trackpadMode) cursorY else (mid.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                                    sendScrollAt(sx, sy, dx / 22f, dy / 22f)
+                                                }
+                                            }
+                                            lastTwoFingerMid = mid
+                                            activePointers.forEach { it.consume() }
+                                        } else {
+                                            lastTwoFingerMid = null
+                                            val p = activePointers[0]
+                                            val dx = p.position.x - lastSinglePos.x
+                                            val dy = p.position.y - lastSinglePos.y
+                                            movedDistance += hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                            lastSinglePos = p.position
+
+                                            val elapsed = SystemClock.elapsedRealtime() - downTime
+                                            if (!trackpadMode && !longPressLoupeStarted && directDragButtonDown == null && movedDistance < 14f && elapsed >= 380L) {
+                                                longPressLoupeStarted = true
+                                                loupeActive = true
+                                            }
+
+                                            if (trackpadMode) {
+                                                val (nx, ny) = RemoteInputHelpers.applyTrackpadDelta(
+                                                    cursorX = cursorX,
+                                                    cursorY = cursorY,
+                                                    dxPx = dx,
+                                                    dyPx = dy,
+                                                    viewportWidthPx = size.width.toFloat(),
+                                                    viewportHeightPx = size.height.toFloat(),
+                                                )
+                                                cursorX = nx
+                                                cursorY = ny
+                                                loupeNormX = nx
+                                                loupeNormY = ny
+                                                UnbezelNative.nativeSendPointerMove(route, nx, ny)
+                                            } else if (loupeActive) {
+                                                val nx = (p.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                                val ny = (p.position.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                                loupeNormX = nx
+                                                loupeNormY = ny
+                                                cursorX = nx
+                                                cursorY = ny
+                                                UnbezelNative.nativeSendPointerMove(route, nx, ny)
+                                            } else if (movedDistance >= 14f) {
+                                                val nx = (p.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                                val ny = (p.position.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                                if (directDragButtonDown == null) {
+                                                    val startNx = (downPos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                                    val startNy = (downPos.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                                    val btn = if (rightClickMode) 1 else 0
+                                                    directDragButtonDown = btn
+                                                    UnbezelNative.nativeSendPointerMove(route, startNx, startNy)
+                                                    UnbezelNative.nativeSendMouseButton(route, startNx, startNy, btn, true)
+                                                }
+                                                cursorX = nx
+                                                cursorY = ny
+                                                UnbezelNative.nativeSendPointerMove(route, nx, ny)
+                                            }
+                                            p.consume()
                                         }
-                                        p.consume()
+                                    }
+                                } finally {
+                                    loupeActive = false
+                                    if (directDragButtonDown != null) {
+                                        val nx = (lastSinglePos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                        val ny = (lastSinglePos.y / size.height.toFloat()).coerceIn(0f, 1f)
+                                        releaseDirectDrag(nx, ny)
                                     }
                                 }
                             }
@@ -903,6 +1052,12 @@ fun RemoteScreen(
                     enabled = canControl,
                     on = trackpadMode,
                 ) {
+                    if (trackpadMode && dragLock) {
+                        activeRoute?.let { route ->
+                            UnbezelNative.nativeSendMouseButton(route, cursorX, cursorY, 0, false)
+                        }
+                        dragLock = false
+                    }
                     val next = if (trackpadMode) "direct" else "trackpad"
                     MobileActions.setPointerMode(next)
                 }
@@ -960,6 +1115,12 @@ fun RemoteScreen(
                     enabled = canControl || typing,
                     on = typing,
                 ) {
+                    releaseHeldKeysAndStickyModifiers()
+                    UnbezelNative.nativeReleaseAllInput()
+                    UnbezelNative.nativeSetRemoteControl(
+                        activeRoute.takeIf { canControl },
+                        keyboardCapture = false,
+                    )
                     typing = !typing
                 }
             }
@@ -1007,13 +1168,22 @@ fun RemoteScreen(
                         checked = stream.adaptiveResolution,
                         enabled = remote.canPreview,
                         onCheckedChange = { enabled ->
-                            val targetW = stagePxSize.width.coerceAtLeast(1080)
-                            val targetH = stagePxSize.height.coerceAtLeast(720)
+                            val scale = density.density.coerceAtLeast(1f)
+                            val logicalW = if (stagePxSize.width > 10) {
+                                (stagePxSize.width / scale).roundToInt()
+                            } else {
+                                config.screenWidthDp
+                            }.coerceAtLeast(320)
+                            val logicalH = if (stagePxSize.height > 10) {
+                                (stagePxSize.height / scale).roundToInt()
+                            } else {
+                                config.screenHeightDp
+                            }.coerceAtLeast(320)
                             MobileActions.setAdaptiveDisplay(
                                 enabled = enabled,
-                                width = targetW,
-                                height = targetH,
-                                scaleFactor = density.density,
+                                width = logicalW,
+                                height = logicalH,
+                                scaleFactor = scale,
                                 displayIndex = stream.displayIndex,
                             )
                         },
@@ -1032,13 +1202,17 @@ fun RemoteScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val currentMode = when (stream.mode) {
+                        "", "lossless" -> "sharp"
+                        else -> stream.mode
+                    }
                     val modes = listOf(
-                        "hybrid" to "混合清晰",
+                        "sharp" to "清晰桌面",
+                        "hybrid" to "智能混合",
                         "video" to "流畅视频",
-                        "lossless" to "无损细节",
                     )
                     modes.forEach { (id, label) ->
-                        val active = stream.mode == id
+                        val active = currentMode == id
                         Button(
                             onClick = {
                                 MobileActions.startRemoteStream(
@@ -1058,6 +1232,38 @@ fun RemoteScreen(
                             Text(label, maxLines = 1, fontWeight = FontWeight.SemiBold)
                         }
                     }
+                }
+
+                // Honest remote audio availability row
+                HorizontalDivider(color = UnbezelColors.border)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "远端声音",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = UnbezelColors.ink,
+                        )
+                        Text(
+                            text = if (stream.audioSupported) {
+                                if (stream.audioMuted) "已静音，开启后在本机播放远端音频。" else "正在播放远端音频。"
+                            } else {
+                                "移动端暂不支持远端音频播放。"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = UnbezelColors.muted,
+                        )
+                    }
+                    Switch(
+                        checked = stream.audioSupported && !stream.audioMuted,
+                        enabled = stream.audioSupported && stream.active,
+                        onCheckedChange = { unmuted ->
+                            MobileActions.setStreamAudioMuted(!unmuted)
+                        },
+                    )
                 }
 
                 // Multi-display picker

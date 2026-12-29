@@ -74,6 +74,7 @@ import com.yomage.unbezel.PendingInvitationUi
 import com.yomage.unbezel.PersonalMemberUi
 import com.yomage.unbezel.PersonalUiSnapshot
 import com.yomage.unbezel.UpdatePlanUi
+import kotlin.math.roundToInt
 
 /**
  * The stage shows and selects, the rows act. Without a choice the first online device is shown
@@ -94,10 +95,10 @@ fun DevicesScreen(
     val personal = snapshot.personal
     var pairingPeer by remember { mutableStateOf<NearbyPeerUi?>(null) }
     var removeMember by remember { mutableStateOf<PersonalMemberUi?>(null) }
-    var showLeaveDialog by remember { mutableStateOf(false) }
     var showAddDevice by remember { mutableStateOf(false) }
     var showUpdatePlan by remember { mutableStateOf<UpdatePlanUi?>(null) }
     var chosen by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingFileMemberFingerprint by remember { mutableStateOf<String?>(null) }
 
     val selected = personal.members.firstOrNull { it.fingerprint == chosen }
         ?: personal.members.firstOrNull { it.reachable }
@@ -110,6 +111,17 @@ fun DevicesScreen(
     // The invitation is answered on this page, so the sheet must not cover it.
     LaunchedEffect(personal.pending?.token) {
         if (personal.pending != null) showAddDevice = false
+    }
+    // Auto-open the file picker once an on-demand WAN dial completes.
+    LaunchedEffect(personal.members, pendingFileMemberFingerprint) {
+        val pendingFp = pendingFileMemberFingerprint ?: return@LaunchedEffect
+        val member = personal.members.firstOrNull { it.fingerprint == pendingFp }
+        if (member == null || !member.reachable || member.paused) {
+            pendingFileMemberFingerprint = null
+        } else if (member.route != null) {
+            pendingFileMemberFingerprint = null
+            onSendFile(member.route)
+        }
     }
     val thisDevice = StageScreen(key = null, name = "本机", kind = "mobile")
 
@@ -182,10 +194,23 @@ fun DevicesScreen(
                 MyDevicesCard(
                     personal = personal,
                     selected = selected,
-                    onSelect = { chosen = it.fingerprint },
+                    pendingFileMemberFingerprint = pendingFileMemberFingerprint,
+                    onSelect = {
+                        chosen = it.fingerprint
+                        pendingFileMemberFingerprint = null
+                    },
                     onAddDevice = { showAddDevice = true },
                     onOpenUpdates = { showUpdatePlan = it },
-                    onSendFile = onSendFile,
+                    onSendFile = { member ->
+                        val route = member.route
+                        if (route != null) {
+                            onSendFile(route)
+                        } else if (member.wanReachable) {
+                            pendingFileMemberFingerprint = member.fingerprint
+                            MobileActions.connectWanPeer(member.fingerprint, openStream = false)
+                            onShowMessage("正在接通「${member.displayName}」，接通后将打开文件选择器")
+                        }
+                    },
                     onViewScreen = onViewScreen,
                     onRequestRemove = { removeMember = it },
                 )
@@ -200,14 +225,6 @@ fun DevicesScreen(
 
         item(key = "this_device") {
             ThisDeviceRow(deviceName, snapshot.fingerprint, onCopyCode = copyCode)
-        }
-        if (personal.joined) {
-            item(key = "leave") {
-                TextButton(
-                    onClick = { showLeaveDialog = true },
-                    colors = ButtonDefaults.textButtonColors(contentColor = UnbezelColors.muted),
-                ) { Text("本机退出个人空间") }
-            }
         }
     }
 
@@ -268,26 +285,6 @@ fun DevicesScreen(
             },
             dismissButton = {
                 TextButton(onClick = { removeMember = null }) { Text("取消") }
-            },
-        )
-    }
-
-    if (showLeaveDialog) {
-        AlertDialog(
-            onDismissRequest = { showLeaveDialog = false },
-            title = { Text("本机退出个人空间？") },
-            text = { Text(snapshot.personal.leaveSpaceWarning) },
-            confirmButton = {
-                Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = UnbezelColors.err),
-                    onClick = {
-                        showLeaveDialog = false
-                        MobileActions.leaveSpace()
-                    },
-                ) { Text("退出") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showLeaveDialog = false }) { Text("取消") }
             },
         )
     }
@@ -401,10 +398,11 @@ private fun PairingCode(code: String) {
 private fun MyDevicesCard(
     personal: PersonalUiSnapshot,
     selected: PersonalMemberUi?,
+    pendingFileMemberFingerprint: String?,
     onSelect: (PersonalMemberUi) -> Unit,
     onAddDevice: () -> Unit,
     onOpenUpdates: (UpdatePlanUi) -> Unit,
-    onSendFile: (route: String) -> Unit,
+    onSendFile: (member: PersonalMemberUi) -> Unit,
     onViewScreen: (member: PersonalMemberUi) -> Unit,
     onRequestRemove: (PersonalMemberUi) -> Unit,
 ) {
@@ -466,39 +464,28 @@ private fun MyDevicesCard(
                 key(member.fingerprint) {
                     val active = member.fingerprint == selected?.fingerprint
                     MemberRow(member, active, onSelect = { onSelect(member) }, onRemove = { onRequestRemove(member) })
-                    val route = member.route
                     val viewLabel = member.viewActionLabel.ifBlank { if (member.streaming) "回到画面" else "进入画面" }
                     if (active && member.reachable) {
+                        val dialingForFile = pendingFileMemberFingerprint == member.fingerprint
                         Row(
                             modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (route != null) {
-                                ActionButton(
-                                    label = "发文件",
-                                    icon = Icons.Rounded.ArrowUpward,
-                                    primary = !member.streaming,
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    onSendFile(route)
-                                }
-                                ActionButton(
-                                    label = viewLabel,
-                                    icon = Icons.Rounded.Visibility,
-                                    primary = member.streaming,
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    onViewScreen(member)
-                                }
-                            } else {
-                                ActionButton(
-                                    label = viewLabel,
-                                    icon = Icons.Rounded.Visibility,
-                                    primary = true,
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    onViewScreen(member)
-                                }
+                            ActionButton(
+                                label = if (dialingForFile) "接通中…" else "发文件",
+                                icon = Icons.Rounded.ArrowUpward,
+                                primary = !member.streaming,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                onSendFile(member)
+                            }
+                            ActionButton(
+                                label = viewLabel,
+                                icon = Icons.Rounded.Visibility,
+                                primary = member.streaming,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                onViewScreen(member)
                             }
                         }
                     }
@@ -594,8 +581,10 @@ private fun MemberRow(
                     val pathLine = buildString {
                         if (member.connectionPathLabel.isNotBlank()) append(member.connectionPathLabel)
                         member.rttMs?.let { rtt ->
-                            if (isNotEmpty()) append(" · ")
-                            append("${rtt.toInt()} ms")
+                            if (!member.connectionPathLabel.contains("ms", ignoreCase = true)) {
+                                if (isNotEmpty()) append(" · ")
+                                append("${rtt.roundToInt()} ms")
+                            }
                         }
                     }
                     Text(

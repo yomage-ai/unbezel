@@ -1,10 +1,39 @@
 package com.yomage.unbezel.ui
 
 import android.view.KeyEvent
+import com.yomage.unbezel.RemoteScreenshotFrame
 
 /** Pure helpers for low-latency remote trackpad, hardware keyboard, and escape chord handling. */
 internal object RemoteInputHelpers {
     const val DOUBLE_ESCAPE_WINDOW_MS = 400L
+
+    /**
+     * Enforces DESIGN.md frame-gated remote control: interactive input stays locked until the
+     * current target route has delivered a confirmed frame for the active session (live USP or
+     * PNG fallback) and is neither connecting nor waking.
+     */
+    fun canControlRemote(
+        activeRoute: String?,
+        viewOnly: Boolean,
+        interactive: Boolean,
+        streamConnecting: Boolean,
+        streamWaking: Boolean,
+        streamSessionId: Long,
+        frame: RemoteScreenshotFrame?,
+        remoteFrameSeq: Long,
+    ): Boolean {
+        if (activeRoute == null || viewOnly || !interactive || streamConnecting || streamWaking) {
+            return false
+        }
+        if (frame == null || frame.route != activeRoute || remoteFrameSeq <= 0L) {
+            return false
+        }
+        return if (frame.isUspLive) {
+            streamSessionId == 0L || frame.sessionId == 0L || frame.sessionId == streamSessionId
+        } else {
+            frame.frameSeq == remoteFrameSeq
+        }
+    }
 
     /**
      * Applies relative touch drag deltas in viewport pixels to normalized `(0..1)` remote cursor
@@ -92,17 +121,17 @@ internal object RemoteInputHelpers {
         KeyEvent.KEYCODE_FORWARD_DEL -> "Delete"
         KeyEvent.KEYCODE_TAB -> "Tab"
         KeyEvent.KEYCODE_SPACE -> "Space"
-        KeyEvent.KEYCODE_MINUS -> "Minus"
-        KeyEvent.KEYCODE_EQUALS -> "Equal"
+        KeyEvent.KEYCODE_MINUS, KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> "Minus"
+        KeyEvent.KEYCODE_EQUALS, KeyEvent.KEYCODE_NUMPAD_EQUALS -> "Equal"
         KeyEvent.KEYCODE_LEFT_BRACKET -> "BracketLeft"
         KeyEvent.KEYCODE_RIGHT_BRACKET -> "BracketRight"
         KeyEvent.KEYCODE_BACKSLASH -> "Backslash"
         KeyEvent.KEYCODE_SEMICOLON -> "Semicolon"
         KeyEvent.KEYCODE_APOSTROPHE -> "Quote"
         KeyEvent.KEYCODE_GRAVE -> "Grave"
-        KeyEvent.KEYCODE_COMMA -> "Comma"
-        KeyEvent.KEYCODE_PERIOD -> "Period"
-        KeyEvent.KEYCODE_SLASH -> "Slash"
+        KeyEvent.KEYCODE_COMMA, KeyEvent.KEYCODE_NUMPAD_COMMA -> "Comma"
+        KeyEvent.KEYCODE_PERIOD, KeyEvent.KEYCODE_NUMPAD_DOT -> "Period"
+        KeyEvent.KEYCODE_SLASH, KeyEvent.KEYCODE_NUMPAD_DIVIDE -> "Slash"
         KeyEvent.KEYCODE_CAPS_LOCK -> "CapsLock"
         KeyEvent.KEYCODE_DPAD_UP -> "ArrowUp"
         KeyEvent.KEYCODE_DPAD_DOWN -> "ArrowDown"

@@ -122,6 +122,7 @@ fun SettingsScreen(
     var permTick by remember { mutableIntStateOf(0) }
     var otpEnabled by remember { mutableStateOf(OtpSyncManager.isEnabled(context)) }
     var deviceInfoExpanded by remember { mutableStateOf(false) }
+    var showLeaveDialog by remember { mutableStateOf(false) }
     var showManualPairDialog by remember { mutableStateOf(false) }
     var manualPortInput by remember { mutableStateOf("") }
     var manualCodeInput by remember { mutableStateOf("") }
@@ -520,9 +521,14 @@ fun SettingsScreen(
                     val memberPathRows = snapshot.personal.members
                         .filter { it.reachable || it.connectionPathLabel.isNotBlank() }
                         .map { m ->
+                            val base = m.connectionPathLabel.ifBlank { m.statusText }
                             val detail = buildString {
-                                append(m.connectionPathLabel.ifBlank { m.statusText })
-                                m.rttMs?.let { append(" · ${it.roundToInt()} ms") }
+                                append(base)
+                                m.rttMs?.let { rtt ->
+                                    if (!base.contains("ms", ignoreCase = true)) {
+                                        append(" · ${rtt.roundToInt()} ms")
+                                    }
+                                }
                             }
                             Triple(m.displayName, detail, true)
                         }
@@ -563,6 +569,7 @@ fun SettingsScreen(
         }
 
         item(key = "logs_entry") {
+            val reachableCount = snapshot.personal.members.count { it.reachable }
             UnbezelCard {
                 Row(
                     modifier = Modifier
@@ -572,11 +579,63 @@ fun SettingsScreen(
                 ) {
                     Icon(Icons.Rounded.Terminal, contentDescription = null, tint = UnbezelColors.cobalt, modifier = Modifier.size(20.dp))
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("运行日志", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), color = UnbezelColors.ink, modifier = Modifier.weight(1f))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("网络与日志", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), color = UnbezelColors.ink)
+                        Text(
+                            text = if (reachableCount > 0) "$reachableCount 台设备可达 · 中继状态与运行日志" else "跨网路径诊断与运行日志",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = UnbezelColors.muted,
+                        )
+                    }
                     Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = UnbezelColors.muted)
                 }
             }
         }
+
+        if (snapshot.personal.joined) {
+            item(key = "leave_space") {
+                UnbezelCard {
+                    Text(
+                        text = "个人空间",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = UnbezelColors.ink,
+                    )
+                    Text(
+                        text = "退出后本机将停止与其他个人设备同步，已接收的本地文件会保留。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = UnbezelColors.muted,
+                    )
+                    OutlinedButton(
+                        onClick = { showLeaveDialog = true },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = UnbezelColors.err),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        Text("本机退出个人空间", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+
+    if (showLeaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showLeaveDialog = false },
+            title = { Text("本机退出个人空间？") },
+            text = { Text(snapshot.personal.leaveSpaceWarning) },
+            confirmButton = {
+                Button(
+                    colors = ButtonDefaults.buttonColors(containerColor = UnbezelColors.err),
+                    onClick = {
+                        showLeaveDialog = false
+                        MobileActions.leaveSpace()
+                    },
+                ) { Text("退出") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showLeaveDialog = false }) { Text("取消") }
+            },
+        )
     }
 
     if (showManualPairDialog) {
@@ -703,9 +762,9 @@ private fun WanRelaySettingsCard(
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = when (relay.state) {
-                        "connected" -> UnbezelColors.okText
-                        "error" -> UnbezelColors.err
-                        "connecting" -> UnbezelColors.cobalt
+                        "ready", "connected", "online" -> UnbezelColors.okText
+                        "error", "auth_failed", "udp_blocked" -> UnbezelColors.err
+                        "connecting", "standby" -> UnbezelColors.cobalt
                         else -> UnbezelColors.muted
                     },
                 )
@@ -762,12 +821,12 @@ private fun WanRelaySettingsCard(
             }
         }
 
-        // Mode switcher: Self-hosted vs Official
+        // Mode switcher: Self-hosted vs Official (aligned with DESIGN.md)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            listOf("custom" to "自建中继", "official" to "官方中继").forEach { (id, label) ->
+            listOf("custom" to "自建中继节点", "official" to "官方云服务（即将开放）").forEach { (id, label) ->
                 val active = mode == id
                 Button(
                     onClick = { mode = id },
@@ -776,72 +835,88 @@ private fun WanRelaySettingsCard(
                         containerColor = if (active) UnbezelColors.cobalt else UnbezelColors.cardAlt,
                         contentColor = if (active) Color.White else UnbezelColors.ink,
                     ),
+                    contentPadding = PaddingValues(horizontal = 8.dp),
                     modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                ) { Text(label, fontWeight = FontWeight.SemiBold) }
+                ) { Text(label, fontWeight = FontWeight.SemiBold, maxLines = 1) }
             }
         }
 
-        OutlinedTextField(
-            value = controlAddr,
-            onValueChange = { controlAddr = it },
-            label = { Text("中继节点地址（host:port）") },
-            placeholder = { Text("relay.example.com:443") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = tlsPin,
-            onValueChange = { tlsPin = it },
-            label = { Text("TLS 证书 SHA-256 指纹（可选）") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = bearerToken,
-            onValueChange = { bearerToken = it },
-            label = { Text(if (relay.hasToken) "访问令牌（已保存，留空保持不变）" else "访问令牌（Bearer Token）") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Button(
-                onClick = {
-                    saveCurrent(
-                        relay.enabled,
-                        relay.onDemandOnly,
-                        relay.syncClipboardOverWan,
-                        relay.autoUpgradeLan,
-                        relay.enableP2p,
-                    )
-                    onShowMessage("已保存跨网连接配置")
-                },
+        if (mode == "official") {
+            Surface(
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-            ) { Text("保存配置", fontWeight = FontWeight.SemiBold) }
-
-            OutlinedButton(
-                onClick = {
-                    MobileActions.testRelayConnection(
-                        controlAddr = controlAddr.trim().takeIf { it.isNotEmpty() },
-                        tlsSha256Pin = tlsPin.trim().takeIf { it.isNotEmpty() },
-                        bearerToken = bearerToken.trim().takeIf { it.isNotEmpty() },
-                    )
-                },
-                enabled = !relay.probing && controlAddr.isNotBlank(),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                color = UnbezelColors.cardAlt,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                if (relay.probing) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("检测中…")
-                } else {
-                    Text("检测连通性")
+                Text(
+                    text = "官方云服务即将开放。目前请切换至「自建中继节点」，并填写或一键导入 unbezel-relay:// 配置链接。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = UnbezelColors.muted,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        } else {
+            OutlinedTextField(
+                value = controlAddr,
+                onValueChange = { controlAddr = it },
+                label = { Text("中继节点地址（host:port）") },
+                placeholder = { Text("relay.example.com:443") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = tlsPin,
+                onValueChange = { tlsPin = it },
+                label = { Text("TLS 证书 SHA-256 指纹（可选）") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = bearerToken,
+                onValueChange = { bearerToken = it },
+                label = { Text(if (relay.hasToken) "访问令牌（已保存，留空保持不变）" else "访问令牌（Bearer Token）") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = {
+                        saveCurrent(
+                            relay.enabled,
+                            relay.onDemandOnly,
+                            relay.syncClipboardOverWan,
+                            relay.autoUpgradeLan,
+                            relay.enableP2p,
+                        )
+                        onShowMessage("已保存跨网连接配置")
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) { Text("保存配置", fontWeight = FontWeight.SemiBold) }
+
+                OutlinedButton(
+                    onClick = {
+                        MobileActions.testRelayConnection(
+                            controlAddr = controlAddr.trim().takeIf { it.isNotEmpty() },
+                            tlsSha256Pin = tlsPin.trim().takeIf { it.isNotEmpty() },
+                            bearerToken = bearerToken.trim().takeIf { it.isNotEmpty() },
+                        )
+                    },
+                    enabled = !relay.probing && controlAddr.isNotBlank(),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    if (relay.probing) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("检测中…")
+                    } else {
+                        Text("检测连通性")
+                    }
                 }
             }
         }
@@ -1042,58 +1117,143 @@ private fun SettingsSwitchRow(
 }
 
 @Composable
-fun LogsScreen(logs: List<LogEntryItem>) {
-    if (logs.isEmpty()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(UnbezelColors.canvasBg)
-                .padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Text("暂无运行日志", style = MaterialTheme.typography.bodyMedium, color = UnbezelColors.muted)
-        }
-        return
-    }
+fun LogsScreen(snapshot: MobileUiSnapshot, logs: List<LogEntryItem>) {
+    val relay = snapshot.relay
+    val members = snapshot.personal.members
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(UnbezelColors.canvasBg),
         contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
+        item(key = "relay_diag") {
             UnbezelCard {
-                logs.forEachIndexed { idx, entry ->
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = entry.timestamp,
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                color = UnbezelColors.muted,
-                            )
-                            val levelColor = when (entry.level.lowercase(Locale.US)) {
-                                "ok" -> UnbezelColors.okText
-                                "warn" -> UnbezelColors.warnText
-                                "error" -> UnbezelColors.err
-                                else -> UnbezelColors.cobalt
+                Text(
+                    text = "跨网中继状态",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = UnbezelColors.ink,
+                )
+                val relayRows = buildList {
+                    add("状态" to relay.statusLabel.ifBlank { if (relay.enabled) "已启用" else "未启用" })
+                    add("模式" to if (relay.mode == "official") "官方云服务（即将开放）" else "自建中继节点")
+                    if (relay.controlAddr.isNotBlank()) add("控制地址" to relay.controlAddr)
+                    relay.tlsRttMs?.let { add("TLS 延迟" to "${it.roundToInt()} ms") }
+                    relay.udpRttMs?.let { add("UDP 延迟" to "${it.roundToInt()} ms") }
+                    if (relay.enabled) add("跨网在线对端" to "${relay.onlinePeerCount} 台")
+                }
+                relayRows.forEachIndexed { idx, (label, value) ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(label, style = MaterialTheme.typography.bodySmall, color = UnbezelColors.muted, modifier = Modifier.weight(1f))
+                        Text(
+                            text = value,
+                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                            color = UnbezelColors.ink,
+                        )
+                    }
+                    if (idx < relayRows.lastIndex) HorizontalDivider(color = UnbezelColors.border)
+                }
+                if (!relay.error.isNullOrBlank()) {
+                    Text(relay.error, style = MaterialTheme.typography.bodySmall, color = UnbezelColors.err)
+                }
+            }
+        }
+
+        item(key = "member_paths") {
+            UnbezelCard {
+                Text(
+                    text = "设备连接路径与延迟",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = UnbezelColors.ink,
+                )
+                if (members.isEmpty()) {
+                    Text("尚未加入个人空间或暂无其他设备", style = MaterialTheme.typography.bodySmall, color = UnbezelColors.muted)
+                } else {
+                    members.forEachIndexed { idx, member ->
+                        val base = member.connectionPathLabel.ifBlank {
+                            if (member.wanReachable && !member.online) "跨网待机（按需接通）" else member.statusText
+                        }
+                        val detail = buildString {
+                            append(base)
+                            member.rttMs?.let { rtt ->
+                                if (!base.contains("ms", ignoreCase = true)) {
+                                    append(" · ${rtt.roundToInt()} ms")
+                                }
+                            }
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = member.displayName,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = UnbezelColors.ink,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = member.statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (member.online) UnbezelColors.okText else UnbezelColors.muted,
+                                )
                             }
                             Text(
-                                text = entry.level.uppercase(Locale.US),
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                                color = levelColor,
+                                text = detail,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = UnbezelColors.muted,
                             )
+                            if (!member.wanError.isNullOrBlank()) {
+                                Text(member.wanError, style = MaterialTheme.typography.bodySmall, color = UnbezelColors.warnText)
+                            }
                         }
-                        SelectionContainer {
-                            Text(
-                                text = entry.message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = UnbezelColors.ink,
-                            )
-                        }
+                        if (idx < members.lastIndex) HorizontalDivider(color = UnbezelColors.border)
                     }
-                    if (idx < logs.lastIndex) HorizontalDivider(color = UnbezelColors.border)
+                }
+            }
+        }
+
+        item(key = "runtime_logs") {
+            UnbezelCard {
+                Text(
+                    text = "运行日志",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = UnbezelColors.ink,
+                )
+                if (logs.isEmpty()) {
+                    Text("暂无运行日志", style = MaterialTheme.typography.bodySmall, color = UnbezelColors.muted)
+                } else {
+                    logs.forEachIndexed { idx, entry ->
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = entry.timestamp,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = UnbezelColors.muted,
+                                )
+                                val levelColor = when (entry.level.lowercase(Locale.US)) {
+                                    "ok" -> UnbezelColors.okText
+                                    "warn" -> UnbezelColors.warnText
+                                    "error" -> UnbezelColors.err
+                                    else -> UnbezelColors.cobalt
+                                }
+                                Text(
+                                    text = entry.level.uppercase(Locale.US),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = levelColor,
+                                )
+                            }
+                            SelectionContainer {
+                                Text(
+                                    text = entry.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = UnbezelColors.ink,
+                                )
+                            }
+                        }
+                        if (idx < logs.lastIndex) HorizontalDivider(color = UnbezelColors.border)
+                    }
                 }
             }
         }

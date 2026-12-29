@@ -535,7 +535,15 @@ fn default_pointer_mode() -> String {
 }
 
 fn default_stream_mode() -> String {
-    "hybrid".to_owned()
+    "sharp".to_owned()
+}
+
+fn normalize_stream_mode_label(raw: &str) -> &'static str {
+    match raw.trim() {
+        "video" | "ultra_low_latency_video" | "UltraLowLatencyVideo" => "video",
+        "hybrid" | "hybrid_adaptive" | "HybridAdaptive" => "hybrid",
+        _ => "sharp",
+    }
 }
 
 fn default_one_usize() -> usize {
@@ -825,6 +833,7 @@ pub struct RemoteStreamUiSnapshot {
     pub mode: String,
     pub codec: String,
     pub display_index: u32,
+    pub audio_supported: bool,
     pub audio_active: bool,
     pub audio_muted: bool,
     pub adaptive_resolution: bool,
@@ -849,6 +858,7 @@ impl Default for RemoteStreamUiSnapshot {
             mode: default_stream_mode(),
             codec: String::new(),
             display_index: 0,
+            audio_supported: false,
             audio_active: false,
             audio_muted: true,
             adaptive_resolution: false,
@@ -2333,12 +2343,23 @@ impl MobileUiStore {
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as u32;
                 if let Some(mode) = event.get("mode").and_then(Value::as_str) {
-                    mode.clone_into(&mut self.stream.mode);
+                    normalize_stream_mode_label(mode).clone_into(&mut self.stream.mode);
                 }
-                self.stream.audio_muted = event
-                    .get("audio_muted")
+                self.stream.audio_supported = event
+                    .get("audio_supported")
                     .and_then(Value::as_bool)
-                    .unwrap_or(self.stream.audio_muted);
+                    .unwrap_or(false);
+                self.stream.audio_muted = if self.stream.audio_supported {
+                    event
+                        .get("audio_muted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(self.stream.audio_muted)
+                } else {
+                    true
+                };
+                if !self.stream.audio_supported {
+                    self.stream.audio_active = false;
+                }
                 self.stream.display_index = event
                     .get("display_index")
                     .and_then(Value::as_u64)
@@ -2411,14 +2432,23 @@ impl MobileUiStore {
                 if let Some(c) = event.get("codec").and_then(Value::as_str) {
                     c.clone_into(&mut self.stream.codec);
                 }
-                self.stream.audio_active = event
-                    .get("audio_active")
+                self.stream.audio_supported = event
+                    .get("audio_supported")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                self.stream.audio_muted = event
-                    .get("audio_muted")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(self.stream.audio_muted);
+                    .unwrap_or(self.stream.audio_supported);
+                self.stream.audio_active = self.stream.audio_supported
+                    && event
+                        .get("audio_active")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                self.stream.audio_muted = if self.stream.audio_supported {
+                    event
+                        .get("audio_muted")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(self.stream.audio_muted)
+                } else {
+                    true
+                };
                 (true, sidebands)
             }
             "stream_stopped" => {
@@ -2448,11 +2478,24 @@ impl MobileUiStore {
             }
             "wake_result" => {
                 let route = event.get("route").and_then(Value::as_str);
-                if route != self.view_target.as_deref() {
-                    return (false, sidebands);
-                }
+                let fp = event.get("fingerprint").and_then(Value::as_str);
+                let matches_viewer = (route.is_some() && route == self.view_target.as_deref())
+                    || (fp.is_some()
+                        && self
+                            .view_target_fingerprint
+                            .as_deref()
+                            .is_some_and(|v| fp.is_some_and(|f| v.eq_ignore_ascii_case(f))))
+                    || self.stream.waking;
                 let ok = event.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                self.stream.waking = false;
+                let open_stream = event
+                    .get("open_stream")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if matches_viewer {
+                    self.stream.waking = false;
+                    self.stream.connecting = false;
+                    self.remote_loading = false;
+                }
                 if !ok {
                     let msg = event
                         .get("message")
@@ -2460,13 +2503,20 @@ impl MobileUiStore {
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or("未能唤醒屏幕，请在设备端亮屏后重试")
                         .to_owned();
-                    self.remote_error = Some(msg.clone());
+                    if matches_viewer {
+                        self.remote_error = Some(msg.clone());
+                    }
                     sidebands.push(MobileSidebandEvent::Notice {
                         level: "warn".to_owned(),
                         message: msg,
                     });
+                } else if !open_stream {
+                    sidebands.push(MobileSidebandEvent::Notice {
+                        level: "ok".to_owned(),
+                        message: "已唤醒远端屏幕".to_owned(),
+                    });
                 }
-                (true, sidebands)
+                (matches_viewer, sidebands)
             }
             "display_profile" => {
                 let ok = event.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -4039,13 +4089,19 @@ impl MobileUiStore {
                 self.stream.connecting = true;
                 self.stream.waking = waking;
                 self.remote_loading = true;
-                if let Some(ref m) = mode {
-                    self.stream.mode.clone_from(m);
+                let normalized_mode = mode.as_deref().map(normalize_stream_mode_label);
+                if let Some(m) = normalized_mode {
+                    m.clone_into(&mut self.stream.mode);
                 }
                 if let Some(d) = display_index {
                     self.stream.display_index = d;
                 }
-                if let Some(audio) = enable_audio {
+                let effective_audio = if self.stream.audio_supported {
+                    enable_audio
+                } else {
+                    Some(false)
+                };
+                if let Some(audio) = effective_audio {
                     self.stream.audio_muted = !audio;
                 }
                 out.sidebands.push(MobileSidebandEvent::ClearRemoteFrame);
@@ -4053,11 +4109,11 @@ impl MobileUiStore {
                 out.forward_request = Some(json!({
                     "action": "start_remote_stream",
                     "target": target,
-                    "mode": mode,
+                    "mode": normalized_mode,
                     "max_width": max_width,
                     "target_fps": target_fps,
                     "display_index": display_index,
-                    "enable_audio": enable_audio,
+                    "enable_audio": effective_audio,
                 }));
             }
             MobileAction::StopRemoteStream => {
@@ -4071,6 +4127,14 @@ impl MobileUiStore {
                 out.forward_request = Some(json!({ "action": "stop_remote_stream" }));
             }
             MobileAction::SetStreamAudioMuted { muted } => {
+                if !self.stream.audio_supported {
+                    self.stream.audio_muted = true;
+                    out.sidebands.push(MobileSidebandEvent::Notice {
+                        level: "info".to_owned(),
+                        message: "移动端暂不支持远端音频播放".to_owned(),
+                    });
+                    return out;
+                }
                 self.stream.audio_muted = muted;
                 out.snapshot_changed = true;
                 out.forward_request = Some(json!({
@@ -4110,13 +4174,29 @@ impl MobileUiStore {
                 else {
                     return out;
                 };
-                self.stream.waking = true;
-                self.remote_loading = true;
-                self.remote_error = None;
-                out.snapshot_changed = true;
+                let trimmed = target_key.trim();
+                let member = self.members.iter().find(|m| {
+                    !m.paused
+                        && (m.route.as_deref() == Some(trimmed)
+                            || m.fingerprint.eq_ignore_ascii_case(trimmed))
+                        && (m.route.is_some() || m.wan_reachable)
+                });
+                if open_stream {
+                    if let Some(m) = member {
+                        self.view_target.clone_from(&m.route);
+                        self.view_target_fingerprint = Some(m.fingerprint.clone());
+                    }
+                    self.clear_remote_frame_only();
+                    self.stream.connecting = true;
+                    self.stream.waking = true;
+                    self.remote_loading = true;
+                    self.remote_error = None;
+                    out.sidebands.push(MobileSidebandEvent::ClearRemoteFrame);
+                    out.snapshot_changed = true;
+                }
                 out.forward_request = Some(json!({
                     "action": "wake_remote_display",
-                    "target": target_key,
+                    "target": trimmed,
                     "open_stream": open_stream,
                 }));
             }
@@ -4155,13 +4235,19 @@ impl MobileUiStore {
                 self.stream.connecting = true;
                 self.stream.waking = screen_off;
                 self.remote_loading = true;
-                if let Some(ref m) = mode {
-                    self.stream.mode.clone_from(m);
+                let normalized_mode = mode.as_deref().map(normalize_stream_mode_label);
+                if let Some(m) = normalized_mode {
+                    m.clone_into(&mut self.stream.mode);
                 }
                 if let Some(d) = display_index {
                     self.stream.display_index = d;
                 }
-                if let Some(audio) = enable_audio {
+                let effective_audio = if self.stream.audio_supported {
+                    enable_audio
+                } else {
+                    Some(false)
+                };
+                if let Some(audio) = effective_audio {
                     self.stream.audio_muted = !audio;
                 }
                 out.sidebands.push(MobileSidebandEvent::ClearRemoteFrame);
@@ -4169,11 +4255,11 @@ impl MobileUiStore {
                 out.forward_request = Some(json!({
                     "action": "switch_workspace_target",
                     "target": trimmed,
-                    "mode": mode,
+                    "mode": normalized_mode,
                     "max_width": max_width,
                     "target_fps": target_fps,
                     "display_index": display_index,
-                    "enable_audio": enable_audio,
+                    "enable_audio": effective_audio,
                 }));
             }
             MobileAction::SetPointerMode { mode } => {
@@ -5581,12 +5667,115 @@ mod tests {
 
         let adaptive = store.prepare_action(MobileAction::SetAdaptiveDisplay {
             enabled: true,
-            width: 2360,
-            height: 1640,
+            width: 1180,
+            height: 820,
             scale_factor: 2.0,
             display_index: 0,
         });
         assert_eq!(adaptive.forward_request.unwrap()["action"], "set_adaptive_display");
         assert!(store.snapshot().remote.stream.adaptive_resolution);
+    }
+
+    #[test]
+    fn wake_remote_display_always_clears_spinner_and_audio_honesty_is_enforced() {
+        let mut store = MobileUiStore::new(MobileUiConfig::android(), "SELF-FP".into());
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "roster",
+            "joined": true,
+            "blocked": false,
+            "pairing": false,
+            "remaining": 0,
+            "pending": null,
+            "updates": null,
+            "members": [{
+                "fingerprint": "fp-sleep",
+                "name": "Unbezel (Studio)",
+                "platform": "macos",
+                "code": "1111-2222",
+                "paused": false,
+                "input": true,
+                "route": "fp-sleep/1",
+                "id": "studio",
+                "connection_path": "lan",
+                "rtt_ms": 2.0,
+                "wan_reachable": false,
+                "screen_off": true,
+                "monitor_count": 1
+            }]
+        }));
+
+        // Default stream mode must be "sharp" and audio_supported false.
+        let init = store.snapshot();
+        assert_eq!(init.remote.stream.mode, "sharp");
+        assert!(!init.remote.stream.audio_supported);
+        assert!(init.remote.stream.audio_muted);
+
+        // Legacy "lossless" mode normalizes to "sharp".
+        let start = store.prepare_action(MobileAction::StartRemoteStream {
+            route: Some("fp-sleep/1".into()),
+            mode: Some("lossless".into()),
+            max_width: None,
+            target_fps: None,
+            display_index: None,
+            enable_audio: Some(true),
+        });
+        let fwd = start.forward_request.unwrap();
+        assert_eq!(fwd["mode"], "sharp");
+        assert_eq!(fwd["enable_audio"], false);
+        assert_eq!(store.snapshot().remote.stream.mode, "sharp");
+        assert!(store.snapshot().remote.stream.audio_muted);
+
+        // Toggling audio when audio_supported == false refuses cleanly and stays muted.
+        let mute_toggle = store.prepare_action(MobileAction::SetStreamAudioMuted { muted: false });
+        assert!(mute_toggle.forward_request.is_none());
+        assert!(store.snapshot().remote.stream.audio_muted);
+
+        // WakeRemoteDisplay + failed wake_result must clear waking, connecting, AND remote_loading.
+        store.prepare_action(MobileAction::WakeRemoteDisplay {
+            target: Some("fp-sleep/1".into()),
+            open_stream: true,
+        });
+        assert!(store.snapshot().remote.stream.waking);
+        assert!(store.snapshot().remote.stream.connecting);
+        assert!(store.snapshot().remote.is_loading);
+
+        let (changed, sidebands) = store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "wake_result",
+            "route": "fp-sleep/1",
+            "fingerprint": "fp-sleep",
+            "ok": false,
+            "awake": false,
+            "open_stream": false,
+            "message": "未能唤醒屏幕"
+        }));
+        assert!(changed);
+        assert!(!sidebands.is_empty());
+        let after_err = store.snapshot();
+        assert!(!after_err.remote.stream.waking);
+        assert!(!after_err.remote.stream.connecting);
+        assert!(!after_err.remote.is_loading);
+        assert_eq!(after_err.remote.error.as_deref(), Some("未能唤醒屏幕"));
+
+        // Successful wake_result also clears connecting/waking/loading rather than hanging forever.
+        store.prepare_action(MobileAction::WakeRemoteDisplay {
+            target: Some("fp-sleep/1".into()),
+            open_stream: true,
+        });
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "wake_result",
+            "route": "fp-sleep/1",
+            "fingerprint": "fp-sleep",
+            "ok": true,
+            "awake": true,
+            "open_stream": false,
+            "message": null
+        }));
+        let after_ok = store.snapshot();
+        assert!(!after_ok.remote.stream.waking);
+        assert!(!after_ok.remote.stream.connecting);
+        assert!(!after_ok.remote.is_loading);
     }
 }

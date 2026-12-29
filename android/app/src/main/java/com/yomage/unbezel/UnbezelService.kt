@@ -121,10 +121,19 @@ class UnbezelService : Service(), UnbezelCallback {
     private val uspFrameExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "unbezel-usp-frame").apply { isDaemon = true }
     }
+    private data class PendingUspFrame(
+        val bitmap: Bitmap,
+        val seq: Long,
+        val sessionId: Long,
+        val logicalWidth: Int,
+        val logicalHeight: Int,
+    )
+
     private val uspPullScheduled = AtomicBoolean(false)
     private var uspRgbaBuffer: ByteBuffer? = null
-    private val uspMetaOut = IntArray(7)
+    private val uspMetaOut = IntArray(9)
     @Volatile private var lastUspFrameSeq: Long = 0L
+    @Volatile private var pendingUspFrame: PendingUspFrame? = null
     private var nsdManager: NsdDiscoveryManager? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var smsInboxObserver: OtpSyncManager.SmsInboxObserver? = null
@@ -354,6 +363,7 @@ class UnbezelService : Service(), UnbezelCallback {
         lastUpdateReport = null
         enhancedTouchDown = false
         lastUspFrameSeq = 0L
+        pendingUspFrame = null
         UnbezelNative.nativeReleaseAllInput()
         UnbezelNative.nativeSetEnhancedDaemonEndpoint("", "")
         UnbezelNative.nativeShutdown()
@@ -587,8 +597,13 @@ class UnbezelService : Service(), UnbezelCallback {
                     runCatching {
                         MobileJson.decodeFromString(MobileUiSnapshot.serializer(), snapObj.toString())
                     }.onSuccess { snap ->
+                        val prevTarget = UnbezelState.snapshot.value.remote.viewTarget
                         if (UnbezelState.updateSnapshot(snap)) {
                             refreshNotification(snap.notificationText)
+                            if (snap.remote.viewTarget != prevTarget && prevTarget != null) {
+                                pendingUspFrame = null
+                            }
+                            promotePendingUspFrameIfReady(snap)
                         }
                     }
                 }
@@ -618,7 +633,10 @@ class UnbezelService : Service(), UnbezelCallback {
                         }
                     }
                 }
-                "clear_remote_frame" -> UnbezelState.setRemoteScreenshot(null)
+                "clear_remote_frame" -> {
+                    pendingUspFrame = null
+                    UnbezelState.setRemoteScreenshot(null)
+                }
                 "table_preview" -> {
                     val key = event.optString("key", "")
                     val b64 = event.optString("image_base64", "")
@@ -688,6 +706,37 @@ class UnbezelService : Service(), UnbezelCallback {
         }
     }
 
+    private fun promotePendingUspFrameIfReady(snap: MobileUiSnapshot) {
+        val pending = pendingUspFrame ?: return
+        val remote = snap.remote
+        val streamBusy = remote.stream.active || remote.stream.connecting || remote.stream.waking
+        val sessionMismatch = remote.stream.sessionId > 0L &&
+            pending.sessionId > 0L &&
+            remote.stream.sessionId != pending.sessionId
+        if (!streamBusy || sessionMismatch) {
+            pendingUspFrame = null
+            return
+        }
+        val target = remote.viewTarget ?: return
+        pendingUspFrame = null
+        if (UnbezelState.remoteScreenshot.value == null) {
+            if (pending.seq > lastUspFrameSeq) {
+                lastUspFrameSeq = pending.seq
+            }
+            UnbezelState.setRemoteScreenshot(
+                RemoteScreenshotFrame(
+                    bitmap = pending.bitmap,
+                    route = target,
+                    frameSeq = pending.seq,
+                    isUspLive = true,
+                    logicalWidth = pending.logicalWidth,
+                    logicalHeight = pending.logicalHeight,
+                    sessionId = pending.sessionId,
+                ),
+            )
+        }
+    }
+
     override fun onUspFrameReady(
         sessionId: Long,
         frameId: Int,
@@ -700,47 +749,79 @@ class UnbezelService : Service(), UnbezelCallback {
         if (!uspPullScheduled.compareAndSet(false, true)) return
         val generation = engineGeneration
         val expectedEngineId = currentEngineId
-        uspFrameExecutor.execute {
-            uspPullScheduled.set(false)
-            if (initializedRole == null || generation != engineGeneration || currentEngineId != expectedEngineId) {
-                return@execute
-            }
-            var buf = uspRgbaBuffer
-            var seq = UnbezelNative.nativeCopyLatestUspFrame(buf, uspMetaOut)
-            if (seq < 0L) {
-                val needed = (-seq).coerceAtMost(64L * 1024L * 1024L).toInt()
-                if (needed <= 0) return@execute
-                buf = ByteBuffer.allocateDirect(needed)
-                uspRgbaBuffer = buf
-                seq = UnbezelNative.nativeCopyLatestUspFrame(buf, uspMetaOut)
-            }
-            if (seq <= 0L || seq == lastUspFrameSeq || buf == null) return@execute
-            val frameW = uspMetaOut[1]
-            val frameH = uspMetaOut[2]
-            val logicalW = uspMetaOut[3].takeIf { it > 0 } ?: frameW
-            val logicalH = uspMetaOut[4].takeIf { it > 0 } ?: frameH
-            val byteLen = uspMetaOut[6]
-            if (frameW <= 0 || frameH <= 0 || byteLen < frameW * frameH * 4) return@execute
-            val bmp = runCatching {
-                buf.position(0)
-                buf.limit(frameW * frameH * 4)
-                Bitmap.createBitmap(frameW, frameH, Bitmap.Config.ARGB_8888).apply {
-                    copyPixelsFromBuffer(buf)
+        runCatching {
+            uspFrameExecutor.execute {
+                uspPullScheduled.set(false)
+                if (initializedRole == null || generation != engineGeneration || currentEngineId != expectedEngineId) {
+                    return@execute
                 }
-            }.getOrNull() ?: return@execute
-            lastUspFrameSeq = seq
-            val route = UnbezelState.snapshot.value.remote.viewTarget ?: return@execute
-            if (generation != engineGeneration || currentEngineId != expectedEngineId) return@execute
-            UnbezelState.setRemoteScreenshot(
-                RemoteScreenshotFrame(
-                    bitmap = bmp,
-                    route = route,
-                    frameSeq = seq,
-                    isUspLive = true,
-                    logicalWidth = logicalW,
-                    logicalHeight = logicalH,
-                ),
-            )
+                var buf = uspRgbaBuffer
+                var seq = UnbezelNative.nativeCopyLatestUspFrame(buf, uspMetaOut)
+                if (seq < 0L) {
+                    val needed = (-seq).coerceAtMost(64L * 1024L * 1024L).toInt()
+                    if (needed <= 0) return@execute
+                    buf = ByteBuffer.allocateDirect(needed)
+                    uspRgbaBuffer = buf
+                    seq = UnbezelNative.nativeCopyLatestUspFrame(buf, uspMetaOut)
+                }
+                if (seq <= 0L || seq == lastUspFrameSeq || buf == null) return@execute
+                val frameW = uspMetaOut[1]
+                val frameH = uspMetaOut[2]
+                val logicalW = uspMetaOut[3].takeIf { it > 0 } ?: frameW
+                val logicalH = uspMetaOut[4].takeIf { it > 0 } ?: frameH
+                val byteLen = uspMetaOut[6]
+                val frameSessionId = (uspMetaOut[7].toLong() and 0xFFFF_FFFFL) or (uspMetaOut[8].toLong() shl 32)
+                if (frameW <= 0 || frameH <= 0 || byteLen < frameW * frameH * 4) return@execute
+
+                // Reject stale frames from a superseded stream session before decoding.
+                val preRemote = UnbezelState.snapshot.value.remote
+                if (preRemote.stream.sessionId > 0L && frameSessionId > 0L && frameSessionId != preRemote.stream.sessionId) {
+                    return@execute
+                }
+
+                val bmp = runCatching {
+                    buf.position(0)
+                    buf.limit(frameW * frameH * 4)
+                    Bitmap.createBitmap(frameW, frameH, Bitmap.Config.ARGB_8888).apply {
+                        copyPixelsFromBuffer(buf)
+                    }
+                }.getOrNull() ?: return@execute
+
+                if (generation != engineGeneration || currentEngineId != expectedEngineId) return@execute
+                val remote = UnbezelState.snapshot.value.remote
+                if (remote.stream.sessionId > 0L && frameSessionId > 0L && frameSessionId != remote.stream.sessionId) {
+                    return@execute
+                }
+                val route = remote.viewTarget
+                if (route != null) {
+                    // Only advance lastUspFrameSeq once viewTarget & session are verified,
+                    // preventing frame 1 drops on static desktops or cross-session bleed.
+                    lastUspFrameSeq = seq
+                    pendingUspFrame = null
+                    UnbezelState.setRemoteScreenshot(
+                        RemoteScreenshotFrame(
+                            bitmap = bmp,
+                            route = route,
+                            frameSeq = seq,
+                            isUspLive = true,
+                            logicalWidth = logicalW,
+                            logicalHeight = logicalH,
+                            sessionId = frameSessionId,
+                        ),
+                    )
+                } else if (remote.stream.active || remote.stream.connecting || remote.stream.waking) {
+                    // Buffer frame 1 until the authoritative ui_snapshot attaches viewTarget.
+                    pendingUspFrame = PendingUspFrame(
+                        bitmap = bmp,
+                        seq = seq,
+                        sessionId = frameSessionId,
+                        logicalWidth = logicalW,
+                        logicalHeight = logicalH,
+                    )
+                }
+            }
+        }.onFailure {
+            uspPullScheduled.set(false)
         }
     }
 

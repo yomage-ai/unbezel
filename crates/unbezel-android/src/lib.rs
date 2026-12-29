@@ -669,7 +669,9 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCopyLatestUsp
         && let Ok(len) = env.get_array_length(&meta_out)
         && len >= 5
     {
-        let mut meta = [
+        let session_lo = (frame.session_id & 0xFFFF_FFFF) as u32;
+        let session_hi = (frame.session_id >> 32) as u32;
+        let meta = [
             frame.frame_id.cast_signed(),
             frame.width.cast_signed(),
             frame.height.cast_signed(),
@@ -677,10 +679,11 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCopyLatestUsp
             frame.logical_height.cast_signed(),
             frame.display_index.cast_signed(),
             i32::try_from(byte_len).unwrap_or(i32::MAX),
+            session_lo.cast_signed(),
+            session_hi.cast_signed(),
         ];
         let count = (len as usize).min(meta.len());
         let _ = env.set_int_array_region(&meta_out, 0, &meta[..count]);
-        let _ = &mut meta;
     }
     let neg_len = -i64::try_from(byte_len).unwrap_or(i64::MAX);
     if out_buffer.is_null() {
