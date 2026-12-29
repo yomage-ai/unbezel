@@ -91,6 +91,7 @@ impl UnbezelApp {
                 crate::DIALOG_ADD_DEVICE,
                 crate::DIALOG_CREATE_CIRCLE,
                 crate::DIALOG_UPDATE,
+                crate::DIALOG_REMOVE_PERSONAL,
                 crate::desk::INBOUND_DIALOG,
                 crate::table_drawer::DIALOG_WITHDRAW_ITEM,
             ]

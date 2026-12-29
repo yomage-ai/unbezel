@@ -30,20 +30,14 @@ impl Desk {
             )
         };
         let local = device("Mac", Platform::MacOs);
-        let remote = HubPeerSnapshot {
-            generation: 0,
-            layout_conflict: false,
-            screen_off: false,
-            monitors: Vec::new(),
-            device: device("Studio", Platform::Windows),
-            fingerprint: "A123".into(),
-            origin_x_mm: local.display.physical_width_mm,
-            origin_y_mm: 0.,
-            rtt_ms: 2.4,
-            remote_addr: String::new(),
-            connected: true,
-            connection_path: unbezel_transport::ConnectionPath::default(),
-        };
+        let mut remote = crate::state::test_hub_peer(
+            device("Studio", Platform::Windows),
+            "A123",
+            local.display.physical_width_mm,
+            0.,
+            true,
+        );
+        remote.rtt_ms = 2.4;
         app.active_tab = NavTab::Desk;
         app.apply_snapshot(AppSnapshot {
             local_device: Some(local),
@@ -218,7 +212,7 @@ fn overlapping_screen_waits_for_confirmation_and_stale_drags_are_discarded() {
 }
 
 #[test]
-fn dark_screen_keeps_its_place_without_offering_a_way_in() {
+fn dark_screen_keeps_its_place_and_double_click_triggers_remote_wake() {
     for (w, h) in [(920., 620.), (1180., 780.)] {
         let mut desk = Desk::new();
         desk.surface = cpui::Offscreen::new(w, h, 1.).unwrap();
@@ -237,17 +231,30 @@ fn dark_screen_keeps_its_place_without_offering_a_way_in() {
         };
         assert!(missing(&desk, "切换键鼠到 Studio"));
         assert!(missing(&desk, "鼠标暂时无法滑入"));
-        assert!(!missing(&desk, "Windows  ·  已息屏"));
+        assert!(!missing(&desk, "已息屏"));
 
-        // Asking anyway explains why nothing happens.
+        // Double-clicking an asleep screen dispatches P1 Remote Display Wake immediately
+        // instead of blocking with a dead-end warning toast.
         let (x, y) = desk.center(CANVAS);
         desk.click((x + 70., y));
         desk.click((x + 70., y));
         desk.render();
-        assert!(!missing(&desk, "「Studio」已息屏"));
-        assert!(desk.commands.try_recv().is_err());
+        let mut saw_wake = false;
+        while let Ok(cmd) = desk.commands.try_recv() {
+            if matches!(
+                cmd,
+                UiCommand::WakeRemoteDisplay { ref device_id, slide_in: true } if device_id == "Studio"
+            ) {
+                saw_wake = true;
+            }
+        }
+        assert!(saw_wake, "double-clicking asleep screen must emit WakeRemoteDisplay");
+        assert_eq!(
+            desk.app.slide_viewport.viewer.transition_phase,
+            crate::remote_viewer::RemoteTransitionPhase::WakingDisplay
+        );
 
-        // It can still be arranged, and the way in returns when it wakes.
+        // It can still be arranged, and the normal way in returns when it wakes.
         desk.center("取消选中");
         desk.app.snap.connected_peers[0].screen_off = false;
         desk.render();
@@ -740,7 +747,7 @@ fn permission_changes_are_explicit_and_secondary_pages_have_a_way_back() {
     desk.click(desk.center("终端与 SSH 主机"));
     desk.render();
     assert_eq!(desk.app.active_tab, NavTab::Terminal);
-    desk.click(desk.center("设备"));
+    desk.click(desk.center("工作空间"));
     assert_eq!(desk.app.active_tab, NavTab::Desk);
     desk.click(desk.center("传输记录"));
     assert_eq!(desk.app.active_tab, NavTab::Share);
@@ -883,7 +890,7 @@ fn roster_counts_local_and_skips_unrelated_peers_and_resumes_by_identity() {
             paused: true,
         });
     desk.render();
-    desk.center("共 2 台，1 台在线");
+    desk.center("共 2 台，1 台可达");
     desk.center("已暂停");
     desk.click(desk.center("恢复连接"));
     assert!(
@@ -895,7 +902,10 @@ fn roster_counts_local_and_skips_unrelated_peers_and_resumes_by_identity() {
     desk.app.snap.connected_peers[0].fingerprint = fp;
     desk.surface = cpui::Offscreen::new(1180., 780., 1.).unwrap();
     desk.render();
-    desk.center("共 2 台，2 台在线");
+    desk.center("共 2 台，2 台可达");
+    // 「移除设备」 is tucked inside the row 「更多操作」 menu and requires explicit confirmation.
+    desk.click(desk.center("更多操作"));
+    desk.render();
     desk.click(desk.center("移除设备"));
     desk.render();
     assert!(desk.commands.try_recv().is_err());
@@ -1167,12 +1177,14 @@ fn open_popups_and_removal_dialogs_block_file_drops_to_underlying_devices() {
         "open device menu must block file drops"
     );
 
-    // 3. "移除设备" and "退出个人空间" confirmation dialogs block drops.
-    for trigger in ["移除设备", "退出个人空间"] {
+    // 3. "移除设备" confirmation dialog (via row 更多操作) blocks file drops.
+    {
         let mut desk = Desk::new();
         desk.render();
         let row_pt = desk.center("发文件");
-        desk.click(desk.center(trigger));
+        desk.click(desk.center("更多操作"));
+        desk.render();
+        desk.click(desk.center("移除设备"));
         desk.render();
         desk.ctx.input.pointer = Some(row_pt);
         desk.ctx.input.file_hover = true;
@@ -1182,7 +1194,27 @@ fn open_popups_and_removal_dialogs_block_file_drops_to_underlying_devices() {
         desk.render();
         assert!(
             desk.commands.try_recv().is_err(),
-            "{trigger} confirmation dialog must block file drops"
+            "移除设备 confirmation dialog must block file drops"
+        );
+    }
+    // 4. "退出个人空间" confirmation dialog (in Settings -> General) blocks file drops.
+    {
+        let mut desk = Desk::new();
+        desk.surface = cpui::Offscreen::new(1180., 860., 1.).unwrap();
+        desk.app.active_tab = NavTab::Settings;
+        desk.app.settings_tab = crate::SettingsTab::General;
+        desk.render();
+        desk.click(desk.center("退出个人空间"));
+        desk.render();
+        desk.ctx.input.pointer = Some((460.0, 310.0));
+        desk.ctx.input.file_hover = true;
+        desk.render();
+        desk.ctx.input.file_hover = false;
+        desk.ctx.input.dropped.push("secret.txt".into());
+        desk.render();
+        assert!(
+            desk.commands.try_recv().is_err(),
+            "退出个人空间 confirmation dialog must block file drops"
         );
     }
 }
@@ -1325,7 +1357,7 @@ fn workspace_capsule_stays_centered_across_header_states() {
             .accessibility()
             .nodes
             .iter()
-            .find(|(_, n)| n.label() == Some("设备"))
+            .find(|(_, n)| n.label() == Some("工作空间"))
             .and_then(|(_, n)| n.bounds())
             .unwrap();
         let b = desk
@@ -1365,9 +1397,11 @@ fn workspace_capsule_stays_centered_across_header_states() {
     desk.app.active_tab = NavTab::Desk;
     desk.surface = cpui::Offscreen::new(920., 620., 1.).unwrap();
     desk.render();
-    desk.center("设备");
+    desk.center("工作空间");
     desk.center("共享茶几");
+    desk.center("拉入画面");
     desk.center("收回键鼠   Esc × 2");
+    desk.center("同桌态");
     desk.center("传输记录");
     desk.center("设置");
 }
@@ -1418,7 +1452,7 @@ fn offline_member_wan_states_support_one_click_viewer_retry_and_pause_isolation(
     use crate::state::WanPeerState;
 
     let mut desk = Desk::new();
-    desk.surface = cpui::Offscreen::new(920., 620., 1.).unwrap();
+    desk.surface = cpui::Offscreen::new(1180., 860., 1.).unwrap();
     desk.app.snap.connected_peers.clear();
     desk.app.snap.discovered_peers.clear();
     desk.app.snap.personal_devices = vec![
@@ -1476,9 +1510,33 @@ fn offline_member_wan_states_support_one_click_viewer_retry_and_pause_isolation(
             detail: None,
         },
     );
+    // Sync reachable WAN peers directly into HubPeerSnapshot (as backend::sync_reachable_peers_to_hub does)
+    // so they appear cleanly in the 2D Workspace canvas and unified reachable device list!
+    let mut wan_home = crate::state::test_hub_peer(
+        DeviceInfo::new(
+            DeviceId::new("HomePC"),
+            "HomePC",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        ),
+        "1111111111111111111111111111111111111111111111111111111111111111",
+        344.0,
+        0.0,
+        false,
+    );
+    wan_home.reachable = true;
+    wan_home.physical_capable = false;
+    wan_home.can_demote_to_physical = false;
+    desk.app.snap.connected_peers.push(wan_home);
     desk.render();
 
-    // Verify badges, failure subtitle, and WAN-never-in-nearby invariant.
+    // P1 De-cluttered rows & unified reachability:
+    // - No manual 「连接」 button, no verbose 「跨网中继在线，按需建立安全会话」 subtitle,
+    //   no inline 「可跨网连接」 / 「中继」 / 「P2P」 network badges!
+    // - Reachable WAN peer shows unified 「进入画面」 action and never appears in 「附近设备」.
+    // - Failed offline peer keeps compact 「重试」 + failure detail; paused member stays isolated.
     let texts: Vec<String> = desk
         .ctx
         .accessibility()
@@ -1488,8 +1546,15 @@ fn offline_member_wan_states_support_one_click_viewer_retry_and_pause_isolation(
         .flatten()
         .map(str::to_owned)
         .collect();
-    assert!(texts.iter().any(|l| l == "可跨网连接"), "texts={texts:?}");
-    assert!(texts.iter().any(|l| l == "中继连接中…"), "texts={texts:?}");
+    assert!(texts.iter().any(|l| l == "进入画面"), "texts={texts:?}");
+    assert!(
+        !texts.iter().any(|l| l == "连接"),
+        "manual WAN 「连接」 button must be removed: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|l| l == "可跨网连接" || l.contains("跨网中继在线，按需建立安全会话")),
+        "verbose WAN badges/subtitles must be removed from main rows: {texts:?}"
+    );
     assert!(texts.iter().any(|l| l == "跨网连接失败"), "texts={texts:?}");
     assert!(
         texts.iter().any(|l| l.contains("UDP 路径验证超时")),
@@ -1500,62 +1565,47 @@ fn offline_member_wan_states_support_one_click_viewer_retry_and_pause_isolation(
         !texts.iter().any(|l| l == "手机小窗"),
         "paused Android member must never show WAN connect/viewer button: {texts:?}"
     );
+    assert!(
+        AppSnapshot::peer_path_tooltip(&desk.app.snap.connected_peers[0])
+            .contains("跨网待机 · 按需接通")
+    );
 
-    // 1-click 「远程画面」 sends ConnectPeerViaRelay { open_viewer: true }
-    desk.click(desk.center("远程画面"));
+    // 1-click 「进入画面」 on dormant WAN peer immediately enters ConnectingWorkspace transition
+    // and emits EnterRemoteWorkspace without requiring manual 「连接」!
+    desk.click(desk.center("进入画面"));
+    assert_eq!(
+        desk.app.viewer.transition_phase,
+        crate::remote_viewer::RemoteTransitionPhase::ConnectingWorkspace
+    );
     assert!(matches!(
         desk.commands.try_recv(),
-        Ok(UiCommand::ConnectPeerViaRelay {
-            ref fingerprint,
-            open_viewer: true,
-        }) if fingerprint == "1111111111111111111111111111111111111111111111111111111111111111"
+        Ok(UiCommand::EnterRemoteWorkspace {
+            ref device_id,
+            fingerprint: Some(ref fp),
+            as_window: true,
+        }) if device_id == "HomePC" && fp == "1111111111111111111111111111111111111111111111111111111111111111"
     ));
 
-    // 「连接」 sends ConnectPeerViaRelay { open_viewer: false }
-    desk.click(desk.center("连接"));
-    assert!(matches!(
-        desk.commands.try_recv(),
-        Ok(UiCommand::ConnectPeerViaRelay {
-            ref fingerprint,
-            open_viewer: false,
-        }) if fingerprint == "1111111111111111111111111111111111111111111111111111111111111111"
-    ));
-
-    // 「重试」 on failed member sends ConnectPeerViaRelay { open_viewer: false }
+    // 「重试」 on failed offline member sends EnterRemoteWorkspace cleanly.
     desk.click(desk.center("重试"));
     assert!(matches!(
         desk.commands.try_recv(),
-        Ok(UiCommand::ConnectPeerViaRelay {
-            ref fingerprint,
-            open_viewer: false,
-        }) if fingerprint == "3333333333333333333333333333333333333333333333333333333333333333"
+        Ok(UiCommand::EnterRemoteWorkspace {
+            ref device_id,
+            fingerprint: Some(ref fp),
+            as_window: false,
+        }) if device_id == "StudioBox" && fp == "3333333333333333333333333333333333333333333333333333333333333333"
     ));
 
-    // Connected relayed peer shows 「中继」 pill and 「中继转发 · 42 ms」 + defaults to 「滑入本屏」
-    desk.app.snap.connected_peers.push(HubPeerSnapshot {
-        generation: 1,
-        layout_conflict: false,
-        screen_off: false,
-        monitors: Vec::new(),
-        device: DeviceInfo::new(
-            DeviceId::new("HomePC"),
-            "HomePC",
-            Platform::Windows,
-            DeviceRole::Control,
-            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
-            DeviceCapabilities::desktop_full(),
-        ),
-        fingerprint: "1111111111111111111111111111111111111111111111111111111111111111".into(),
-        origin_x_mm: 344.0,
-        origin_y_mm: 0.0,
-        rtt_ms: 42.0,
-        remote_addr: "168.107.59.157:44780".into(),
-        connected: true,
-        connection_path: unbezel_transport::ConnectionPath::Relay {
-            udp_addr: "168.107.59.157:44780".parse().unwrap(),
-            circuit_id: 7,
-        },
-    });
+    // Once connected via Relay, main row stays de-cluttered (no inline 「中继」/「P2P」 badge);
+    // path + RTT is surfaced via peer_path_tooltip & Settings -> Diagnostics, and WAN defaults to SlideScreen.
+    desk.app.snap.connected_peers[0].connected = true;
+    desk.app.snap.connected_peers[0].rtt_ms = 42.0;
+    desk.app.snap.connected_peers[0].remote_addr = "168.107.59.157:44780".into();
+    desk.app.snap.connected_peers[0].connection_path = unbezel_transport::ConnectionPath::Relay {
+        udp_addr: "168.107.59.157:44780".parse().unwrap(),
+        circuit_id: 7,
+    };
     desk.render();
     let conn_texts: Vec<String> = desk
         .ctx
@@ -1567,38 +1617,23 @@ fn offline_member_wan_states_support_one_click_viewer_retry_and_pause_isolation(
         .map(str::to_owned)
         .collect();
     assert!(
-        conn_texts.iter().any(|l| l == "中继"),
-        "conn_texts={conn_texts:?}"
+        !conn_texts.iter().any(|l| l == "中继" || l == "P2P"),
+        "main row must not show inline 中继/P2P network badges: {conn_texts:?}"
     );
+    assert!(desk.app.snap.is_slide_screen("HomePC"));
     assert!(
-        conn_texts
-            .iter()
-            .any(|l| l.contains("中继转发 · 42 ms") && l.contains("滑入本屏")),
-        "relayed row must display path, RTT, and SlideScreen default: {conn_texts:?}"
+        AppSnapshot::peer_path_tooltip(&desk.app.snap.connected_peers[0])
+            .contains("中继转发 · 42 ms")
     );
 
-    // After seamless P2P NAT hole-punching upgrade to DirectWan, the row switches to 「P2P」
-    // + 「P2P 直连 · 18 ms」 while retaining the 「滑入本屏」 WAN crossing default.
+    // After seamless P2P NAT hole-punching upgrade to DirectWan, tooltip reflects P2P Direct + RTT
+    // while retaining SlideScreen default and clean main row.
     desk.app.snap.connected_peers[0].connection_path = unbezel_transport::ConnectionPath::DirectWan;
     desk.app.snap.connected_peers[0].rtt_ms = 18.0;
     desk.render();
-    let p2p_texts: Vec<String> = desk
-        .ctx
-        .accessibility()
-        .nodes
-        .iter()
-        .flat_map(|(_, n)| [n.label(), n.value()])
-        .flatten()
-        .map(str::to_owned)
-        .collect();
     assert!(
-        p2p_texts.iter().any(|l| l == "P2P") && !p2p_texts.iter().any(|l| l == "中继"),
-        "p2p_texts={p2p_texts:?}"
+        AppSnapshot::peer_path_tooltip(&desk.app.snap.connected_peers[0])
+            .contains("P2P 直连 · 18 ms")
     );
-    assert!(
-        p2p_texts
-            .iter()
-            .any(|l| l.contains("P2P 直连 · 18 ms") && l.contains("滑入本屏")),
-        "DirectWan P2P row must display path, RTT, and SlideScreen default: {p2p_texts:?}"
-    );
+    assert!(desk.app.snap.is_slide_screen("HomePC"));
 }

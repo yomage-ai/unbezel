@@ -12,6 +12,7 @@ mod remote_viewer;
 mod slide_viewport;
 mod stage;
 mod state;
+mod switcher;
 mod table_drag;
 mod table_drawer;
 mod updater;
@@ -29,13 +30,13 @@ use tokio::sync::mpsc as tokio_mpsc;
 use unbezel_proto::{
     CirclePreset, DeviceUpdateStatus, Edge, PermissionPolicy, Platform, UpdateStage,
 };
-use unbezel_runtime::{DiagnosticBundleReport, TraceStatus};
+use unbezel_runtime::{CrossingMode, DiagnosticBundleReport, TraceStatus};
 
 use crate::backend::{
     LaunchOptions, SecretRelayToken, SecretRelayUri, TraySnapshot, UiCommand, UiEventSink,
     UiPushEvent, UiTarget, spawn_backend,
 };
-use crate::config::{DrawerMode, default_inbox_dir};
+use crate::config::{DrawerMode, WorkspaceModePref, default_inbox_dir};
 use crate::control_banner::{
     ControlBannerState, control_banner_window, control_banner_window_options,
     render_control_banner_window, render_inline_host_control_banner,
@@ -45,20 +46,27 @@ use crate::otp_hud::{
     render_otp_hud,
 };
 use crate::remote_viewer::{
-    LiveRefreshRate, RemoteViewerState, build_target_options, is_phone_platform, is_phone_target,
-    phone_target_aspect, render_viewer_window, viewer_window, viewer_window_options,
+    LiveRefreshRate, RemoteTransitionPhase, RemoteViewerState, build_target_options,
+    is_phone_platform, is_phone_target, phone_target_aspect, render_viewer_window, viewer_window,
+    viewer_window_options,
 };
 use crate::slide_viewport::{
-    EdgeGlowState, SlidePhase, SlidePresentation, SlideViewportState, edge_glow_window,
-    edge_glow_window_options, render_edge_glow_window, render_slide_viewport_window,
+    EdgeGlowState, SlidePhase, SlidePresentation, SlideViewportState, edge_glow_portal_window_options,
+    edge_glow_window, render_edge_glow_window, render_slide_viewport_window,
     slide_viewport_window, slide_viewport_window_options,
 };
+#[cfg(test)]
+use crate::slide_viewport::edge_glow_window_options;
 use crate::stage::StageDragState;
 use crate::state::{
     AppSnapshot, CommandResultInfo, DiscoveredPeerInfo, LogEntryInfo, NetDoctorReport,
     PermissionsSnapshot, RelayProbeSnapshot, ToastPayload, command_outcome_label, format_bytes,
     format_rtt_ms, format_time_hms, mime_types_label, parked_status_label, platform_enum_label,
     platform_label,
+};
+use crate::switcher::{
+    SpaceSwitcherState, SwitcherAction, render_space_switcher_window, switcher_window,
+    switcher_window_options,
 };
 use crate::table_drawer::{
     CoffeeTableBoardState, TableDrawerState, drawer_edge_to_str, drawer_window,
@@ -71,6 +79,10 @@ const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/tray/UnbezelT
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/tray/black-32.png");
 
 const MENU_ID_STATUS: &str = "tray_status";
+const MENU_ID_SWITCHER: &str = "tray_switcher";
+const MENU_ID_WORKSPACE_MODE: &str = "tray_workspace_mode";
+const MENU_ID_PULL_SCREEN: &str = "tray_pull_screen";
+const MENU_ID_PEER_PREFIX: &str = "tray_peer:";
 const MENU_ID_SHOW: &str = "tray_show";
 const MENU_ID_TABLE_DRAWER: &str = "tray_table_drawer";
 const MENU_ID_REMOTE_VIEWER: &str = "tray_remote_viewer";
@@ -84,6 +96,7 @@ const DIALOG_ADD_DEVICE: &str = "add_device";
 const DIALOG_PAIR: &str = "pair_confirm";
 const DIALOG_CREATE_CIRCLE: &str = "create_circle";
 const DIALOG_UPDATE: &str = "app_update";
+const DIALOG_REMOVE_PERSONAL: &str = "remove_personal_device";
 
 cpui::actions! {
     enum ToastNav {
@@ -205,9 +218,15 @@ struct UnbezelApp {
     slide_viewport_open_presentation: Option<SlidePresentation>,
     slide_focus_requested: bool,
     edge_glow: EdgeGlowState,
-    edge_glow_open_key: Option<(Edge, usize, Rect)>,
+    edge_glow_open_key: Option<(Edge, usize, Rect, bool)>,
     local_os_monitors: Vec<Rect>,
     local_snapshot_req_id: u64,
+
+    // Global Space Switcher overlay (`Option/Alt + Space`, tray, or header button)
+    switcher: SpaceSwitcherState,
+    switcher_window_open: bool,
+    open_switcher_requested: bool,
+    close_switcher_requested: bool,
 
     // Form inputs & transient UI states
     device_id_input: String,
@@ -257,6 +276,8 @@ struct UnbezelApp {
     open_pair_dialog: bool,
     open_create_circle_dialog: bool,
     open_update_dialog: bool,
+    pending_remove_personal: Option<(String, String)>,
+    open_remove_personal_dialog: bool,
     update_manifest_input: String,
     update_manifest_synced: String,
 
@@ -315,6 +336,8 @@ impl UnbezelApp {
                 minimize_to_tray: true,
                 update_available_version: None,
                 update_in_progress: false,
+                workspace_mode: WorkspaceModePref::Desk,
+                reachable_peers: Vec::new(),
             },
             hide_main_requested: false,
             open_viewer_requested: false,
@@ -336,6 +359,10 @@ impl UnbezelApp {
             edge_glow_open_key: None,
             local_os_monitors: Vec::new(),
             local_snapshot_req_id: 0,
+            switcher: SpaceSwitcherState::default(),
+            switcher_window_open: false,
+            open_switcher_requested: false,
+            close_switcher_requested: false,
             device_id_input: String::new(),
             device_id_synced: String::new(),
             owner_label_input: String::new(),
@@ -377,6 +404,8 @@ impl UnbezelApp {
             open_pair_dialog: false,
             open_create_circle_dialog: false,
             open_update_dialog: false,
+            pending_remove_personal: None,
+            open_remove_personal_dialog: false,
             update_manifest_input: String::new(),
             update_manifest_synced: String::new(),
             relay_mode_choice: RelayModeChoice::Custom,
@@ -455,6 +484,35 @@ impl UnbezelApp {
         }
     }
 
+    fn peer_dock_edge(&self, id: &str) -> Edge {
+        let Some(peer) = self.snap.peer_by_id(id) else {
+            return Edge::Right;
+        };
+        if let Some(slot) = peer.portal_slot {
+            return slot.edge;
+        }
+        if let Some(edge) = peer.seam_edge {
+            return edge;
+        }
+        if let Some(ref local) = self.snap.local_device {
+            let lw = local.display.physical_width_mm;
+            let lh = local.display.physical_height_mm;
+            if peer.origin_x_mm + peer.device.display.physical_width_mm <= 1.0 {
+                return Edge::Left;
+            }
+            if peer.origin_x_mm >= lw - 1.0 {
+                return Edge::Right;
+            }
+            if peer.origin_y_mm + peer.device.display.physical_height_mm <= 1.0 {
+                return Edge::Top;
+            }
+            if peer.origin_y_mm >= lh - 1.0 {
+                return Edge::Bottom;
+            }
+        }
+        Edge::Right
+    }
+
     fn handoff_slide_to_viewer(&mut self) {
         self.send(UiCommand::CancelSlideStreamKeepWarm);
         for cmd in self.slide_viewport.handoff_to_viewer(&mut self.viewer) {
@@ -469,6 +527,286 @@ impl UnbezelApp {
         self.open_viewer_requested = true;
         self.close_viewer_requested = false;
         self.sync_tray_menu();
+    }
+
+    fn handoff_viewer_to_slide(&mut self) {
+        let Some(target) = self.viewer.target.clone() else {
+            return;
+        };
+        let UiTarget::Peer(ref id) = target else {
+            return;
+        };
+        let dock_edge = self.peer_dock_edge(id);
+        let bounds = self.local_monitor_bounds(0);
+        let is_phone = is_phone_target(&self.snap, Some(&target));
+        let presentation = if is_phone {
+            SlidePresentation::PhoneDrawer
+        } else {
+            SlidePresentation::FullDisplay
+        };
+        let phone_aspect = phone_target_aspect(&self.snap, Some(&target), self.viewer.last_frame.as_ref());
+        let anchor_frac = self.phone_anchor_fraction_for_peer(id, dock_edge);
+        let now = Instant::now();
+        self.send(UiCommand::CancelSlideStreamKeepWarm);
+        for cmd in self.slide_viewport.handoff_from_viewer(
+            &mut self.viewer,
+            dock_edge,
+            bounds,
+            0,
+            presentation,
+            phone_aspect,
+            anchor_frac,
+            now,
+        ) {
+            self.send(cmd);
+        }
+        if let Some(cmd) = self.slide_viewport.apply_slide_audio_follow(&self.snap, true) {
+            self.send(cmd);
+        }
+        self.viewer_window_open = false;
+        self.close_viewer_requested = true;
+        self.open_viewer_requested = false;
+        self.slide_focus_requested = !is_phone;
+        self.sync_tray_menu();
+    }
+
+    pub(crate) fn begin_wake_remote_peer(&mut self, id: &str, slide_in: bool) {
+        let target = UiTarget::Peer(id.to_owned());
+        if slide_in {
+            let dock_edge = self.peer_dock_edge(id);
+            let bounds = self.local_monitor_bounds(0);
+            let now = Instant::now();
+            for cmd in self.slide_viewport.begin_connecting_or_waking(
+                target,
+                RemoteTransitionPhase::WakingDisplay,
+                dock_edge,
+                bounds,
+                0,
+                now,
+            ) {
+                self.send(cmd);
+            }
+            self.slide_focus_requested = true;
+        } else {
+            if self.viewer.target.as_ref() != Some(&target) {
+                if let Some(stop_cmd) = self.viewer.select_target(target) {
+                    self.send(stop_cmd);
+                }
+                for cmd in self.viewer.take_pending_control_release() {
+                    self.send(cmd);
+                }
+            }
+            self.viewer.transition_phase = RemoteTransitionPhase::WakingDisplay;
+            self.viewer.last_error = None;
+            self.open_viewer_requested = true;
+            self.close_viewer_requested = false;
+        }
+        self.send(UiCommand::WakeRemoteDisplay {
+            device_id: id.to_owned(),
+            slide_in,
+        });
+    }
+
+    pub(crate) fn enter_remote_workspace(
+        &mut self,
+        id: &str,
+        fingerprint: Option<String>,
+        as_window: bool,
+    ) {
+        let peer_info = self
+            .snap
+            .peer_by_id(id)
+            .map(|p| (p.connected, p.screen_off, p.fingerprint.clone()));
+        let resolved_fp = fingerprint.or_else(|| peer_info.as_ref().map(|(_, _, fp)| fp.clone()));
+
+        if let Some((connected, screen_off, _)) = peer_info {
+            if screen_off {
+                self.begin_wake_remote_peer(id, !as_window);
+                return;
+            }
+            if connected {
+                if as_window {
+                    self.open_remote_viewer(id);
+                } else {
+                    if self.slide_viewport.is_visible()
+                        && self.slide_viewport.active_peer_id() == Some(id)
+                    {
+                        self.slide_focus_requested = true;
+                        return;
+                    }
+                    if self.viewer_window_open
+                        && self.viewer.target == Some(UiTarget::Peer(id.to_owned()))
+                    {
+                        self.handoff_viewer_to_slide();
+                        return;
+                    }
+                    self.send(UiCommand::EnterRemoteWorkspace {
+                        device_id: id.to_owned(),
+                        fingerprint: resolved_fp,
+                        as_window: false,
+                    });
+                }
+                return;
+            }
+        }
+
+        // Dormant WAN-reachable peer: open the lightweight on-demand connecting transition
+        // immediately (`正在接通工作区…`, `按 Esc × 2 取消`) while backend auto-dials!
+        let target = UiTarget::Peer(id.to_owned());
+        if as_window {
+            if self.viewer.target.as_ref() != Some(&target) {
+                if let Some(stop_cmd) = self.viewer.select_target(target) {
+                    self.send(stop_cmd);
+                }
+                for cmd in self.viewer.take_pending_control_release() {
+                    self.send(cmd);
+                }
+            }
+            self.viewer.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
+            self.viewer.last_error = None;
+            self.open_viewer_requested = true;
+            self.close_viewer_requested = false;
+        } else {
+            let dock_edge = self.peer_dock_edge(id);
+            let bounds = self.local_monitor_bounds(0);
+            for cmd in self.slide_viewport.begin_connecting_or_waking(
+                target,
+                RemoteTransitionPhase::ConnectingWorkspace,
+                dock_edge,
+                bounds,
+                0,
+                Instant::now(),
+            ) {
+                self.send(cmd);
+            }
+            self.slide_focus_requested = true;
+        }
+        self.send(UiCommand::EnterRemoteWorkspace {
+            device_id: id.to_owned(),
+            fingerprint: resolved_fp,
+            as_window,
+        });
+    }
+
+    fn retry_remote_entry(&mut self, id: &str, as_window: bool) {
+        let is_asleep = self.snap.peer_by_id(id).is_some_and(|p| p.screen_off);
+        if is_asleep {
+            self.begin_wake_remote_peer(id, !as_window);
+        } else {
+            self.enter_remote_workspace(id, None, as_window);
+        }
+    }
+
+    fn toggle_space_switcher(&mut self) {
+        if self.switcher.open {
+            self.switcher.close();
+            self.close_switcher_requested = true;
+            self.open_switcher_requested = false;
+        } else {
+            self.switcher.open_fresh();
+            self.open_switcher_requested = true;
+            self.close_switcher_requested = false;
+        }
+    }
+
+    fn trigger_pull_or_push_screen(&mut self) {
+        if self.slide_viewport.is_visible() {
+            if let Some(pid) = self.slide_viewport.active_peer_id().map(str::to_owned)
+                && self.snap.can_demote_to_physical(&pid)
+            {
+                for cmd in self.slide_viewport.begin_slide_out(Instant::now()) {
+                    self.send(cmd);
+                }
+                self.send(UiCommand::DemoteSlideToPhysical);
+            }
+            return;
+        }
+        if self.viewer_window_open
+            && let Some(UiTarget::Peer(pid)) = self.viewer.target.clone()
+        {
+            if self.snap.can_demote_to_physical(&pid) {
+                self.send(UiCommand::DemoteSlideToPhysical);
+                for cmd in self.viewer.release_all_control_now() {
+                    self.send(cmd);
+                }
+                if let Some(stop_cmd) = self.viewer.stop_stream() {
+                    self.send(stop_cmd);
+                }
+                self.close_viewer_requested = true;
+                self.sync_tray_menu();
+            } else {
+                self.handoff_viewer_to_slide();
+            }
+            return;
+        }
+        if self.remote_focus_active() {
+            self.send(UiCommand::PromotePhysicalToSlide { edge: None });
+        }
+    }
+
+    fn handle_switcher_action(&mut self, action: SwitcherAction) {
+        match action {
+            SwitcherAction::FocusLocal => {
+                let local_id = self.snap.local_id().to_owned();
+                if !local_id.is_empty() {
+                    self.send(UiCommand::FocusDevice {
+                        device_id: local_id,
+                    });
+                }
+                if self.slide_viewport.is_visible() {
+                    for cmd in self.slide_viewport.begin_slide_out(Instant::now()) {
+                        self.send(cmd);
+                    }
+                }
+                self.close_switcher_requested = true;
+            }
+            SwitcherAction::SlideEnter {
+                device_id,
+                fingerprint,
+            } => {
+                self.enter_remote_workspace(&device_id, fingerprint, false);
+                self.close_switcher_requested = true;
+            }
+            SwitcherAction::OpenWindow {
+                device_id,
+                fingerprint,
+            } => {
+                self.enter_remote_workspace(&device_id, fingerprint, true);
+                self.close_switcher_requested = true;
+            }
+            SwitcherAction::PhysicalFocusOrSlide {
+                device_id,
+                fingerprint,
+                physical_ok,
+            } => {
+                if physical_ok {
+                    self.send(UiCommand::FocusDevice { device_id });
+                } else {
+                    self.enter_remote_workspace(&device_id, fingerprint, false);
+                }
+                self.close_switcher_requested = true;
+            }
+            SwitcherAction::DropFiles { recipient, paths } => {
+                let label = recipient.id.clone();
+                self.send(UiCommand::SendFiles { recipient, paths });
+                self.pending_toasts.push(ToastPayload {
+                    title: format!("已发给 {label}"),
+                    message: String::new(),
+                    level: "ok".to_owned(),
+                    action_tab: None,
+                });
+                self.close_switcher_requested = true;
+            }
+            SwitcherAction::ToggleWorkspaceMode(mode) => {
+                self.snap.workspace_mode = mode;
+                self.send(UiCommand::SetWorkspaceMode {
+                    mode: mode.to_runtime(),
+                });
+            }
+            SwitcherAction::Close => {
+                self.close_switcher_requested = true;
+            }
+        }
     }
 
     fn drain_backend_events(&mut self, app: &mut AppControl<'_>) {
@@ -562,9 +900,15 @@ impl UnbezelApp {
                 }
                 UiPushEvent::EdgeApproach {
                     device_id,
+                    device_name,
                     edge,
                     progress,
+                    start_ratio,
+                    end_ratio,
                     monitor_index,
+                    needs_connect,
+                    target_asleep,
+                    file_drag,
                 } => {
                     let bounds = self.local_monitor_bounds(monitor_index);
                     if progress > 0.0 && !self.slide_viewport.is_visible() {
@@ -585,17 +929,46 @@ impl UnbezelApp {
                     if self.slide_viewport.is_visible() {
                         self.edge_glow.progress = 0.0;
                     } else {
+                        let resolved_name = if device_name.trim().is_empty() {
+                            device_id.clone()
+                        } else {
+                            device_name
+                        };
                         let same_slot = self.edge_glow.placed
                             && self.edge_glow.edge == edge
-                            && self.edge_glow.monitor_index == monitor_index;
+                            && self.edge_glow.monitor_index == monitor_index
+                            && self.edge_glow.has_target_label() != resolved_name.trim().is_empty();
+                        let same_drag_target = file_drag
+                            && self.edge_glow.file_drag
+                            && self.edge_glow.device_id == device_id
+                            && self.edge_glow.edge == edge;
+                        let drag_dwell_since = if same_drag_target {
+                            self.edge_glow.drag_dwell_since
+                        } else {
+                            None
+                        };
+                        let drag_triggered = if same_drag_target {
+                            self.edge_glow.drag_triggered
+                        } else {
+                            false
+                        };
                         self.edge_glow = EdgeGlowState {
+                            device_id: device_id.clone(),
+                            device_name: resolved_name,
                             edge,
                             progress: progress.clamp(0.0, 1.0),
+                            start_ratio,
+                            end_ratio,
+                            needs_connect,
+                            target_asleep,
+                            file_drag,
+                            drag_dwell_since,
+                            drag_triggered,
                             monitor_bounds: bounds,
                             monitor_index,
                             placed: same_slot,
                         };
-                        if progress >= 0.25 {
+                        if progress >= 0.25 && !needs_connect && !target_asleep {
                             let target = UiTarget::Peer(device_id);
                             let viewer_already_streaming = self.viewer.target.as_ref()
                                 == Some(&target)
@@ -621,6 +994,7 @@ impl UnbezelApp {
                     has_chained_parent,
                     monitor_index,
                     cursor_anchor_frac,
+                    needs_connect,
                 } => {
                     self.edge_glow.progress = 0.0;
                     let bounds = self.local_monitor_bounds(monitor_index);
@@ -681,6 +1055,10 @@ impl UnbezelApp {
                     ) {
                         self.send(cmd);
                     }
+                    if needs_connect && self.slide_viewport.viewer.last_frame.is_none() {
+                        self.slide_viewport.viewer.transition_phase =
+                            RemoteTransitionPhase::ConnectingWorkspace;
+                    }
                     self.slide_focus_requested = !is_phone;
                     let had_prewarm_frame = self.slide_viewport.viewer.last_frame.is_some();
                     if had_prewarm_frame {
@@ -721,6 +1099,11 @@ impl UnbezelApp {
                         anchor_frac,
                         now,
                     );
+                    if let Some(cmd) =
+                        self.slide_viewport.apply_slide_audio_follow(&self.snap, true)
+                    {
+                        self.send(cmd);
+                    }
                     self.sync_tray_menu();
                 }
                 UiPushEvent::SlideFocusExited { device_id, edge } => {
@@ -732,6 +1115,155 @@ impl UnbezelApp {
                             self.send(cmd);
                         }
                     }
+                }
+                UiPushEvent::ViewModeHandoff { device_id, to } => {
+                    if to == CrossingMode::Physical
+                        && self.slide_viewport.is_visible()
+                        && self.slide_viewport.active_peer_id() == Some(device_id.as_str())
+                    {
+                        for cmd in self.slide_viewport.begin_slide_out(Instant::now()) {
+                            self.send(cmd);
+                        }
+                    }
+                }
+                UiPushEvent::WakeDisplayRequested {
+                    device_id,
+                    slide_in,
+                } => {
+                    let target = UiTarget::Peer(device_id.clone());
+                    if slide_in {
+                        if !self.slide_viewport.is_visible()
+                            || self.slide_viewport.target.as_ref() != Some(&target)
+                        {
+                            let dock_edge = self.peer_dock_edge(&device_id);
+                            let bounds = self.local_monitor_bounds(0);
+                            for cmd in self.slide_viewport.begin_connecting_or_waking(
+                                target,
+                                RemoteTransitionPhase::WakingDisplay,
+                                dock_edge,
+                                bounds,
+                                0,
+                                Instant::now(),
+                            ) {
+                                self.send(cmd);
+                            }
+                            self.slide_focus_requested = true;
+                        } else {
+                            self.slide_viewport.viewer.transition_phase =
+                                RemoteTransitionPhase::WakingDisplay;
+                        }
+                    } else if self.viewer.target.as_ref() == Some(&target) {
+                        self.viewer.transition_phase = RemoteTransitionPhase::WakingDisplay;
+                    }
+                }
+                UiPushEvent::WakeDisplayResult { device_id, result } => {
+                    let target = UiTarget::Peer(device_id);
+                    if result.awake {
+                        if self.slide_viewport.target.as_ref() == Some(&target)
+                            && self.slide_viewport.viewer.transition_phase
+                                == RemoteTransitionPhase::WakingDisplay
+                        {
+                            self.slide_viewport.viewer.transition_phase =
+                                RemoteTransitionPhase::None;
+                            if !self.slide_viewport.viewer.is_usp_active()
+                                && let Some(cmd) = self.slide_viewport.viewer.start_stream()
+                            {
+                                self.send(cmd);
+                            }
+                        }
+                        if self.viewer.target.as_ref() == Some(&target)
+                            && self.viewer.transition_phase == RemoteTransitionPhase::WakingDisplay
+                        {
+                            self.viewer.transition_phase = RemoteTransitionPhase::None;
+                            if !self.viewer.is_usp_active()
+                                && let Some(cmd) = self.viewer.start_stream()
+                            {
+                                self.send(cmd);
+                            }
+                        }
+                    } else {
+                        let fail = RemoteTransitionPhase::Failed {
+                            title: "未能唤醒屏幕".to_owned(),
+                            detail: "未能唤醒屏幕，请在设备端亮屏后重试".to_owned(),
+                        };
+                        if self.slide_viewport.target.as_ref() == Some(&target) {
+                            self.slide_viewport.viewer.transition_phase = fail.clone();
+                        }
+                        if self.viewer.target.as_ref() == Some(&target) {
+                            self.viewer.transition_phase = fail;
+                        }
+                    }
+                }
+                UiPushEvent::DisplayProfileChanged { is_local, ack } => {
+                    if is_local {
+                        self.snap.local_display_adapted = ack.applied && !ack.restored;
+                    } else if !ack.applied
+                        && let Some(err) = ack.error.filter(|e| !e.trim().is_empty())
+                    {
+                        self.pending_toasts.push(ToastPayload {
+                            title: "未能适配屏幕尺寸".to_owned(),
+                            message: err,
+                            level: "warn".to_owned(),
+                            action_tab: None,
+                        });
+                    }
+                }
+                UiPushEvent::PrivacyCurtainChanged {
+                    device_id,
+                    is_local,
+                    state,
+                } => {
+                    if is_local {
+                        self.snap.local_privacy_curtain = state;
+                    } else {
+                        let active = state.curtain_active;
+                        let target = UiTarget::Peer(device_id);
+                        if self.viewer.target.as_ref() == Some(&target) {
+                            self.viewer.remote_privacy_curtain_active = active;
+                        }
+                        if self.slide_viewport.target.as_ref() == Some(&target) {
+                            self.slide_viewport.viewer.remote_privacy_curtain_active = active;
+                        }
+                    }
+                }
+                UiPushEvent::OnDemandDialFailed {
+                    device_id,
+                    fingerprint,
+                    error,
+                } => {
+                    let fail = RemoteTransitionPhase::Failed {
+                        title: "无法接通工作区".to_owned(),
+                        detail: error,
+                    };
+                    let matches_target = |target: Option<&UiTarget>| {
+                        let Some(UiTarget::Peer(tid)) = target else {
+                            return false;
+                        };
+                        if tid == &device_id {
+                            return true;
+                        }
+                        !fingerprint.is_empty()
+                            && self
+                                .snap
+                                .personal_fingerprint(tid)
+                                .is_some_and(|fp| fp.eq_ignore_ascii_case(&fingerprint))
+                    };
+                    if matches_target(self.slide_viewport.target.as_ref())
+                        && self.slide_viewport.viewer.transition_phase.is_in_progress()
+                    {
+                        self.slide_viewport.viewer.transition_phase = fail.clone();
+                    }
+                    if matches_target(self.viewer.target.as_ref())
+                        && self.viewer.transition_phase.is_in_progress()
+                    {
+                        self.viewer.transition_phase = fail;
+                    }
+                }
+                UiPushEvent::ToggleSpaceSwitcher => {
+                    self.toggle_space_switcher();
+                }
+                UiPushEvent::TriggerPullOrPushScreen => {
+                    self.trigger_pull_or_push_screen();
                 }
                 UiPushEvent::PeerElevatedInputStatus {
                     device_id,
@@ -857,7 +1389,14 @@ impl UnbezelApp {
             }
         }
         if let Some(frame) = latest_viewer_usp_frame {
+            let thumb_peer = match &frame.target {
+                UiTarget::Peer(id) => Some(id.clone()),
+                UiTarget::Local => None,
+            };
             self.viewer.on_usp_frame(frame);
+            if let (Some(pid), Some(decoded)) = (thumb_peer, self.viewer.last_frame.as_ref()) {
+                self.switcher.record_thumbnail(&pid, decoded.bitmap.clone());
+            }
         }
         if let Some(frame) = latest_slide_usp_frame {
             if let Some((ref peer_id, enter_at, edge_ms)) = self.pending_slide_startup
@@ -883,7 +1422,16 @@ impl UnbezelApp {
                 });
                 self.pending_slide_startup = None;
             }
+            let thumb_peer = match &frame.target {
+                UiTarget::Peer(id) => Some(id.clone()),
+                UiTarget::Local => None,
+            };
             self.slide_viewport.on_usp_frame(frame);
+            if let (Some(pid), Some(decoded)) =
+                (thumb_peer, self.slide_viewport.viewer.last_frame.as_ref())
+            {
+                self.switcher.record_thumbnail(&pid, decoded.bitmap.clone());
+            }
         }
         focus_main
     }
@@ -1190,12 +1738,28 @@ impl UnbezelApp {
             "检查更新…".to_owned()
         };
         let viewer_label = if self.active_remote_screen_id().is_some() {
-            "回到远程画面"
+            "回到画面"
         } else {
-            "打开远程画面"
+            "进入画面"
         };
-        let menu = TrayMenu::new()
+        let mode_label = format!("工作模式：{}", snap.workspace_mode.label_zh());
+        let mut menu = TrayMenu::new()
             .item(TrayItem::new(MENU_ID_STATUS, &snap.status_text).disabled(true))
+            .separator()
+            .item(TrayItem::new(MENU_ID_SWITCHER, "切换工作区…"))
+            .item(TrayItem::new(MENU_ID_WORKSPACE_MODE, &mode_label));
+        if self.remote_focus_active() && !self.slide_viewport.is_visible() {
+            menu = menu.item(TrayItem::new(MENU_ID_PULL_SCREEN, "拉入当前画面"));
+        }
+        if !snap.reachable_peers.is_empty() {
+            menu = menu.separator();
+            for (peer_id, label, is_phone) in snap.reachable_peers.iter().take(6) {
+                let prefix = if *is_phone { "手机小窗" } else { "进入画面" };
+                let item_id = format!("{MENU_ID_PEER_PREFIX}{peer_id}");
+                menu = menu.item(TrayItem::new(&item_id, format!("{prefix} · {label}")));
+            }
+        }
+        let menu = menu
             .separator()
             .item(TrayItem::new(MENU_ID_SHOW, "打开主窗口"))
             .item(TrayItem::new(MENU_ID_TABLE_DRAWER, "打开茶几小窗"))
@@ -1219,6 +1783,26 @@ impl UnbezelApp {
                     app.focus_window(Window::MAIN);
                 }
                 TrayEvent::Menu(id) => match id.as_str() {
+                    MENU_ID_SWITCHER => {
+                        self.toggle_space_switcher();
+                    }
+                    MENU_ID_WORKSPACE_MODE => {
+                        let next = self.snap.workspace_mode.toggled();
+                        self.snap.workspace_mode = next;
+                        self.send(UiCommand::SetWorkspaceMode {
+                            mode: next.to_runtime(),
+                        });
+                    }
+                    MENU_ID_PULL_SCREEN => {
+                        self.send(UiCommand::PromotePhysicalToSlide { edge: None });
+                    }
+                    other if other.starts_with(MENU_ID_PEER_PREFIX) => {
+                        if let Some(peer_id) = other.strip_prefix(MENU_ID_PEER_PREFIX)
+                            && !peer_id.is_empty()
+                        {
+                            self.enter_remote_workspace(peer_id, None, false);
+                        }
+                    }
                     MENU_ID_SHOW => {
                         app.focus_window(Window::MAIN);
                     }
@@ -1236,10 +1820,10 @@ impl UnbezelApp {
                             .snap
                             .connected_peers
                             .iter()
-                            .find(|p| p.connected)
+                            .find(|p| p.connected || p.reachable)
                             .map(|p| p.device.id.as_str().to_owned())
                         {
-                            self.open_remote_viewer(&peer_id);
+                            self.enter_remote_workspace(&peer_id, None, true);
                         } else {
                             self.open_viewer_requested = true;
                         }
@@ -1393,7 +1977,7 @@ impl UnbezelApp {
             }
             if let Some(ref tab) = item.action_tab {
                 let (label, action) = match tab.as_str() {
-                    "desk" => ("去设备页", ToastNav::Desk),
+                    "desk" => ("去工作空间", ToastNav::Desk),
                     "table" | "share_table" => ("去共享茶几", ToastNav::Table),
                     "share" => ("去查看", ToastNav::Share),
                     "agent" => ("查看终端", ToastNav::Agent),
@@ -1523,17 +2107,30 @@ impl UnbezelApp {
     }
 
     fn render_reclaim_button(&mut self, ui: &mut Ui<'_>) {
-        if self.remote_focus_active()
+        if !self.remote_focus_active() {
+            return;
+        }
+        if !self.slide_viewport.is_visible()
             && ui
-                .button("收回键鼠   Esc × 2")
-                .icon(IconName::Keyboard)
-                .primary()
+                .button("拉入画面")
+                .icon(IconName::Monitor)
+                .outline()
                 .small()
-                .tooltip(format!(
-                    "键鼠在「{}」，连按两次 Esc 收回",
-                    self.snap.active_focus
-                ))
+                .tooltip("把当前远端屏幕直接拉入本机全屏滑入（Cmd/Ctrl + Shift + S）")
                 .clicked()
+        {
+            self.send(UiCommand::PromotePhysicalToSlide { edge: None });
+        }
+        if ui
+            .button("收回键鼠   Esc × 2")
+            .icon(IconName::Keyboard)
+            .primary()
+            .small()
+            .tooltip(format!(
+                "键鼠在「{}」，连按两次 Esc 收回",
+                self.snap.active_focus
+            ))
+            .clicked()
         {
             self.send(UiCommand::EmergencyEscape);
         }
@@ -1541,7 +2138,28 @@ impl UnbezelApp {
 
     fn render_ac_header_left(&mut self, ui: &mut Ui<'_>) {
         ui.image(wordmark()).size(112, 36);
-        if self.active_tab == NavTab::Table && ui.window_size().0 >= 1060. {
+        // Workspace Mode pill switch (`同桌态` / `随身态`) balanced cleanly on the left side.
+        let mode = self.snap.workspace_mode;
+        let is_portable = mode.is_portable();
+        let mode_tip = if is_portable {
+            "随身态：所有已配置桌面跨屏自动滑入本机屏幕（点击切回同桌态 · Cmd/Ctrl + Shift + M）"
+        } else {
+            "同桌态：局域网邻屏按实体方位跨屏，跨网/滑入设备滑入本机（点击切换随身态 · Cmd/Ctrl + Shift + M）"
+        };
+        let mode_btn = ui.button(mode.label_zh()).small().tooltip(mode_tip);
+        let mode_clicked = if is_portable {
+            mode_btn.primary().clicked()
+        } else {
+            mode_btn.outline().clicked()
+        };
+        if mode_clicked {
+            let next = mode.toggled();
+            self.snap.workspace_mode = next;
+            self.send(UiCommand::SetWorkspaceMode {
+                mode: next.to_runtime(),
+            });
+        }
+        if self.active_tab == NavTab::Table && ui.window_size().0 >= 1140. {
             let visibility = match self.visibility_choice.as_str() {
                 "discoverable" => "可发现",
                 "trusted_only" => "仅已配对",
@@ -1566,7 +2184,7 @@ impl UnbezelApp {
         }
         if matches!(self.active_tab, NavTab::Terminal)
             && ui
-                .button("返回设备")
+                .button("返回工作空间")
                 .icon(IconName::ChevronLeft)
                 .ghost()
                 .small()
@@ -1577,7 +2195,20 @@ impl UnbezelApp {
     }
 
     fn render_ac_header_right(&mut self, ui: &mut Ui<'_>) {
+        let compact_tools = self.active_tab == NavTab::Table || self.remote_focus_active();
         self.render_reclaim_button(ui);
+
+        // Global Space Switcher button (`Option/Alt + Space`) — always crisp icon-only tool
+        if header_tool_button(
+            ui,
+            "切换工作区…",
+            IconName::Search,
+            self.switcher.open,
+            "全局工作区切换器（Option/Alt + Space）",
+            true,
+        ) {
+            self.toggle_space_switcher();
+        }
 
         let parked_count = self.snap.parked_shelf.len();
         let share_tip = if parked_count > 0 {
@@ -1591,7 +2222,7 @@ impl UnbezelApp {
             IconName::Inbox,
             self.active_tab == NavTab::Share,
             &share_tip,
-            self.active_tab == NavTab::Table,
+            compact_tools,
         ) {
             self.active_tab = NavTab::Share;
         }
@@ -1612,7 +2243,7 @@ impl UnbezelApp {
             IconName::Settings,
             self.active_tab == NavTab::Settings,
             settings_tip,
-            self.active_tab == NavTab::Table,
+            compact_tools,
         ) {
             self.active_tab = NavTab::Settings;
         }
@@ -1635,7 +2266,7 @@ impl UnbezelApp {
         };
         // Keep the workspace capsule truly centered via symmetric side columns whenever
         // both sides comfortably fit; fall back to compact spacers at narrow widths with reclaim shown.
-        let symmetric = !(self.remote_focus_active() && ui.window_size().0 < 980.);
+        let symmetric = !(self.remote_focus_active() && ui.window_size().0 < 1080.);
 
         ui.row()
             .w_fill()
@@ -1689,11 +2320,11 @@ impl UnbezelApp {
     }
 
     fn render_workspace_capsule(&mut self, ui: &mut Ui<'_>, capsule_bg: Color) {
-        let connected_count = self
+        let reachable_count = self
             .snap
             .connected_peers
             .iter()
-            .filter(|p| p.connected)
+            .filter(|p| p.connected || p.reachable)
             .count();
         let invites_count = self.snap.pending_circle_invites.len();
         let desk_active = matches!(self.active_tab, NavTab::Desk | NavTab::Terminal);
@@ -1706,12 +2337,16 @@ impl UnbezelApp {
             .bg(capsule_bg)
             .items_center()
             .children(|ui| {
-                let desk_tip = if connected_count > 0 {
-                    format!("设备 · {connected_count} 台在线")
+                let desk_tip = if reachable_count > 0 {
+                    format!("工作空间 · {reachable_count} 台可达")
                 } else {
-                    "设备".to_owned()
+                    "工作空间".to_owned()
                 };
-                let desk_btn = ui.button("设备").icon(IconName::Monitor).small().tooltip(desk_tip);
+                let desk_btn = ui
+                    .button("工作空间")
+                    .icon(IconName::Monitor)
+                    .small()
+                    .tooltip(desk_tip);
                 let desk_clicked = if desk_active {
                     desk_btn.primary().clicked()
                 } else {
@@ -1951,7 +2586,7 @@ impl UnbezelApp {
         // Active controlled-side remote viewing / control banner with one-click disconnect
         if let Some(status) = self.snap.controlled_by.clone() {
             let mut cmds = Vec::new();
-            render_inline_host_control_banner(ui, &status, &mut cmds);
+            render_inline_host_control_banner(ui, &self.snap, &status, &mut cmds);
             for cmd in cmds {
                 self.send(cmd);
             }
@@ -2125,6 +2760,7 @@ impl UnbezelApp {
         self.open_pair_dialog = true;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_device_menu(&mut self, ui: &mut Ui<'_>, id: &str) -> bool {
         let more = ui
             .button("更多操作")
@@ -2135,13 +2771,16 @@ impl UnbezelApp {
             .tooltip("更多操作")
             .response();
         let is_screen_peer = self.snap.screen_peers().any(|p| p.device.id.as_str() == id);
-        let is_slide_peer = self.snap.is_slide_screen(id);
-        let is_phone_peer = self
+        let is_slide_peer = self.snap.is_configured_slide_screen(id);
+        let peer_info = self
             .snap
-            .connected_peers
-            .iter()
-            .find(|p| p.device.id.as_str() == id)
-            .is_some_and(|p| is_phone_platform(p.device.platform));
+            .peer_by_id(id)
+            .map(|p| (p.connected, p.device.platform, p.fingerprint.clone()));
+        let is_connected = peer_info.as_ref().is_some_and(|(c, _, _)| *c);
+        let is_phone_peer = peer_info
+            .as_ref()
+            .is_some_and(|(_, plat, _)| is_phone_platform(*plat));
+        let personal_fp = self.snap.personal_fingerprint(id).map(str::to_owned);
         let remote_label = if self.active_remote_screen_id() == Some(id) {
             if is_phone_peer {
                 "回到小窗"
@@ -2151,15 +2790,15 @@ impl UnbezelApp {
         } else if is_phone_peer {
             "手机小窗"
         } else {
-            "远程画面"
+            "进入画面"
         };
         let open = ui
             .dropdown_menu(&more)
             .children(|ui| {
                 if ui.menu_item(remote_label).clicked() {
-                    self.open_remote_viewer(id);
+                    self.enter_remote_workspace(id, personal_fp.clone(), true);
                 }
-                if ui.menu_item("打开终端").clicked() {
+                if is_connected && ui.menu_item("打开终端").clicked() {
                     if !self.exec_running && self.exec_target_choice != id {
                         self.exec_cmd_input.clear();
                         self.exec_cwd_input.clear();
@@ -2203,10 +2842,23 @@ impl UnbezelApp {
                     }
                 }
                 ui.menu_separator();
-                if ui.menu_item("暂停连接").danger().clicked() {
-                    self.send(UiCommand::DisconnectPeer {
-                        device_id: id.to_owned(),
-                    });
+                if ui.menu_item("暂停连接").clicked() {
+                    if let Some(ref fp) = personal_fp {
+                        self.send(UiCommand::PausePersonal {
+                            fingerprint: fp.clone(),
+                            paused: true,
+                        });
+                    } else {
+                        self.send(UiCommand::DisconnectPeer {
+                            device_id: id.to_owned(),
+                        });
+                    }
+                }
+                if let Some(ref fp) = personal_fp
+                    && ui.menu_item("移除设备").danger().clicked()
+                {
+                    self.pending_remove_personal = Some((fp.clone(), id.to_owned()));
+                    self.open_remove_personal_dialog = true;
                 }
             })
             .is_some();
@@ -2214,6 +2866,43 @@ impl UnbezelApp {
             self.delivery.set_popup_open();
         }
         open
+    }
+
+    pub(crate) fn render_offline_member_menu(
+        &mut self,
+        ui: &mut Ui<'_>,
+        fp: &str,
+        name: &str,
+        paused: bool,
+    ) {
+        let more = ui
+            .button("更多操作")
+            .icon(IconName::More)
+            .icon_only()
+            .ghost()
+            .small()
+            .tooltip("更多操作")
+            .response();
+        let open = ui
+            .dropdown_menu(&more)
+            .children(|ui| {
+                let toggle_label = if paused { "恢复连接" } else { "暂停连接" };
+                if ui.menu_item(toggle_label).clicked() {
+                    self.send(UiCommand::PausePersonal {
+                        fingerprint: fp.to_owned(),
+                        paused: !paused,
+                    });
+                }
+                ui.menu_separator();
+                if ui.menu_item("移除设备").danger().clicked() {
+                    self.pending_remove_personal = Some((fp.to_owned(), name.to_owned()));
+                    self.open_remove_personal_dialog = true;
+                }
+            })
+            .is_some();
+        if open {
+            self.delivery.set_popup_open();
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3925,6 +4614,62 @@ impl UnbezelApp {
                 }
             });
 
+        // Card 2: Privacy Curtain & Lock-on-Disconnect (P3 controlled-side safety)
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::Lock,
+                        brand_wash(&theme),
+                        brand_ink(&theme),
+                    );
+                    ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                        ui.text("被控端隐私与锁屏").text_size(16).font_semibold();
+                        ui.text("本机被远端接入控制时，可保护物理屏幕隐私并在断开后自动锁定。")
+                            .text_sm()
+                            .muted();
+                    });
+                });
+
+                let mut allow_curtain = self.snap.allow_privacy_curtain;
+                if render_pref_switch(
+                    ui,
+                    "远控时开启隐私黑屏",
+                    "允许主控端在接入本机画面时遮挡本机物理屏幕，本机连按 Esc × 3 可随时解除。",
+                    &mut allow_curtain,
+                ) {
+                    self.snap.allow_privacy_curtain = allow_curtain;
+                    self.send(UiCommand::SetPrivacySettings {
+                        allow_privacy_curtain: allow_curtain,
+                        lock_on_remote_disconnect: self.snap.lock_on_remote_disconnect,
+                    });
+                }
+
+                ui.separator();
+
+                let mut lock_on_disc = self.snap.lock_on_remote_disconnect;
+                if render_pref_switch(
+                    ui,
+                    "断开远控后自动锁屏",
+                    "当远端查看或控制会话结束时，自动锁定本机屏幕，防止无人值守设备暴露。",
+                    &mut lock_on_disc,
+                ) {
+                    self.snap.lock_on_remote_disconnect = lock_on_disc;
+                    self.send(UiCommand::SetPrivacySettings {
+                        allow_privacy_curtain: self.snap.allow_privacy_curtain,
+                        lock_on_remote_disconnect: lock_on_disc,
+                    });
+                }
+            });
+
         ui.column()
             .w_fill()
             .p(18)
@@ -4608,7 +5353,7 @@ impl UnbezelApp {
                 if render_pref_switch(
                     ui,
                     "仅在需要时建立跨网连接",
-                    "空闲时仅维持轻量在线心跳，点击「远程画面」或「连接」时再建会话；关闭后会自动连接跨网在线的个人设备。",
+                    "空闲时仅维持轻量在线心跳，点击「进入画面」或推边滑入时自动按需建连；关闭后会自动保持跨网个人设备长连。",
                     &mut on_demand,
                 ) {
                     self.snap.relay.on_demand_only = on_demand;
@@ -4700,6 +5445,7 @@ impl UnbezelApp {
             });
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_crossing(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         ui.column()
@@ -4746,6 +5492,55 @@ impl UnbezelApp {
         ui.column()
             .w_fill()
             .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                            ui.text("默认工作模式").font_semibold();
+                            ui.text("同桌态保留局域网实体跨屏；随身态下所有跨屏自动滑入本机屏幕。")
+                                .text_sm()
+                                .muted();
+                        });
+                        let mut mode = self.snap.workspace_mode;
+                        if ui.segmented(&mut mode).small().children(|s| {
+                            s.item(WorkspaceModePref::Desk, "同桌态");
+                            s.item(WorkspaceModePref::Portable, "随身态");
+                        }) {
+                            self.snap.workspace_mode = mode;
+                            self.send(UiCommand::SetWorkspaceMode {
+                                mode: mode.to_runtime(),
+                            });
+                        }
+                    });
+
+                ui.separator();
+
+                let mut audio_follow = self.snap.slide_audio_follow;
+                if render_pref_switch(
+                    ui,
+                    "滑入时自动跟随声音",
+                    "全屏滑入远端桌面时自动开启远端声音，滑回本机时自动静音；独立窗口与手机小窗保持手动静音状态。",
+                    &mut audio_follow,
+                ) {
+                    self.snap.slide_audio_follow = audio_follow;
+                    self.send(UiCommand::SetSlideAudioFollow {
+                        enabled: audio_follow,
+                    });
+                }
+            });
+
+        ui.column()
+            .w_fill()
+            .p(18)
             .bg(theme.surface)
             .border(1, theme.border)
             .rounded(16)
@@ -4753,17 +5548,29 @@ impl UnbezelApp {
             .children(|ui| {
                 ui.collapsible("跨屏操作与快捷键").children(|ui| {
                     ui.column().gap(6).pt(8).children(|ui| {
-                        ui.text("拖动屏幕贴合边缘后，沿蓝色边缘移动鼠标，或双击屏幕切换焦点。")
+                        ui.text("• Option / Alt + Space：打开全局工作区切换器。")
+                            .text_sm()
+                            .muted();
+                        ui.text("• Cmd / Ctrl + Shift + M：快速切换「同桌态 / 随身态」。")
+                            .text_sm()
+                            .muted();
+                        ui.text("• Cmd / Ctrl + Shift + S：把当前实体跨屏的远端画面拉入本机，或放回原屏。")
+                            .text_sm()
+                            .muted();
+                        ui.text("• 按住 Option / Alt 推边：在同桌态下临时以滑入方式进入实体邻屏。")
                             .text_sm()
                             .muted();
                         ui.text(
-                            "连按两次 Esc 收回键鼠。Mac 与 Windows 会自动转换 Ctrl 和 Cmd，终端保留 Ctrl。",
+                            "• 连按两次 Esc 收回键鼠。Mac 与 Windows 会自动转换 Ctrl 和 Cmd，终端保留 Ctrl。",
                         )
                         .text_sm()
                         .muted();
-                        ui.text("控制 Android 时，右键或 Esc 返回，中键或 Win / Cmd 回到桌面，滚轮滑动。")
+                        ui.text("• 控制 Android 时，右键或 Esc 返回，中键或 Win / Cmd 回到桌面，滚轮滑动。")
                             .text_sm()
                             .muted();
+                        for warn in &self.snap.shortcut_warnings {
+                            ui.alert(warn).warning();
+                        }
                     });
                 });
             });
@@ -4974,6 +5781,42 @@ impl UnbezelApp {
                     });
                 }
             });
+
+        // Card 3: Personal Space Management (`退出个人空间` tucked cleanly into Settings -> General)
+        if self.snap.personal_joined {
+            ui.column()
+                .w_fill()
+                .p(18)
+                .gap(12)
+                .bg(theme.surface)
+                .border(1, theme.border)
+                .rounded(16)
+                .shadow(14, 3, a_card_shadow())
+                .children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(12)
+                        .children(|ui| {
+                            ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                                ui.text("个人空间管理").text_size(16).font_semibold();
+                                ui.text("退出后本机将断开与其他个人设备的自动互连，可随时重新配对加入。")
+                                    .text_sm()
+                                    .muted();
+                            });
+                            if confirm_removal(
+                                ui,
+                                "退出个人空间",
+                                "leave-personal",
+                                "我的设备",
+                                "本机退出后不再自动连接原有个人设备，也不会影响其他设备之间的关系。",
+                            ) {
+                                self.send(UiCommand::LeavePersonal);
+                            }
+                        });
+                });
+        }
     }
     fn render_permissions(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
@@ -5355,12 +6198,26 @@ impl UnbezelApp {
                                 self.settings_tab = SettingsTab::Relay;
                             }
                         });
-                    if self.snap.connected_peers.is_empty() {
-                        ui.text("当前暂无已连接设备。").text_sm().muted();
+                    let diag_peers: Vec<_> = self
+                        .snap
+                        .connected_peers
+                        .iter()
+                        .filter(|p| p.connected || p.reachable)
+                        .collect();
+                    if diag_peers.is_empty() {
+                        ui.text("当前暂无已连接或可达设备。").text_sm().muted();
                     } else {
-                        for peer in self.snap.connected_peers.iter().filter(|p| p.connected) {
-                            let (path_label, relayed) = AppSnapshot::peer_path_info(peer);
-                            let rtt_str = format_rtt_ms(peer.rtt_ms);
+                        for peer in diag_peers {
+                            let (path_label, relayed) = if peer.connected {
+                                AppSnapshot::peer_path_info(peer)
+                            } else {
+                                ("跨网待机 · 按需接通", true)
+                            };
+                            let rtt_str = if peer.connected {
+                                format!("RTT {}", format_rtt_ms(peer.rtt_ms))
+                            } else {
+                                "待机".to_owned()
+                            };
                             ui.row()
                                 .w_fill()
                                 .px(12)
@@ -5377,12 +6234,14 @@ impl UnbezelApp {
                                         .font_semibold()
                                         .truncate()
                                         .tooltip(peer.device.id.as_str());
-                                    if relayed {
+                                    if !peer.connected {
+                                        ui.badge(path_label);
+                                    } else if relayed {
                                         ui.badge(path_label).primary();
                                     } else {
                                         ui.badge(path_label).success();
                                     }
-                                    ui.text(format!("RTT {rtt_str}"))
+                                    ui.text(rtt_str)
                                         .text_sm()
                                         .mono()
                                         .muted();
@@ -5520,6 +6379,9 @@ impl UnbezelApp {
         if std::mem::take(&mut self.open_update_dialog) {
             ui.open_dialog(DIALOG_UPDATE);
         }
+        if std::mem::take(&mut self.open_remove_personal_dialog) {
+            ui.open_dialog(DIALOG_REMOVE_PERSONAL);
+        }
 
         self.render_recipient_dialog(ui);
         self.render_inbound_dialog(ui);
@@ -5527,6 +6389,24 @@ impl UnbezelApp {
         self.render_pair_confirm_dialog(ui);
         self.render_create_circle_dialog(ui);
         self.render_update_dialog(ui);
+        self.render_remove_personal_dialog(ui);
+    }
+
+    fn render_remove_personal_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some((fp, name)) = self.pending_remove_personal.clone() else {
+            return;
+        };
+        if ui
+            .alert_dialog(DIALOG_REMOVE_PERSONAL, format!("确认移除设备「{name}」？"))
+            .description("将从个人空间中移出该设备，之后需重新配对。")
+            .cancel("取消")
+            .confirm("移除设备")
+            .danger()
+            .confirmed()
+        {
+            self.send(UiCommand::RemovePersonal { fingerprint: fp });
+            self.pending_remove_personal = None;
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -6329,10 +7209,12 @@ impl UnbezelApp {
         let glow_win = edge_glow_window();
         let glow_open = app.windows().contains(&glow_win);
         if !self.slide_viewport.is_visible() && self.edge_glow.progress > 0.005 {
+            let has_label = self.edge_glow.has_target_label();
             let desired = (
                 self.edge_glow.edge,
                 self.edge_glow.monitor_index,
                 self.edge_glow.monitor_bounds,
+                has_label,
             );
             if glow_open && self.edge_glow_open_key == Some(desired) {
                 return;
@@ -6341,7 +7223,10 @@ impl UnbezelApp {
                 app.close_window(glow_win);
             }
             self.edge_glow.placed = false;
-            app.open_window(glow_win, edge_glow_window_options(desired.0, desired.2));
+            app.open_window(
+                glow_win,
+                edge_glow_portal_window_options(desired.0, desired.2, desired.3),
+            );
             self.edge_glow_open_key = Some(desired);
         } else if glow_open {
             app.close_window(glow_win);
@@ -6350,6 +7235,27 @@ impl UnbezelApp {
         } else {
             self.edge_glow_open_key = None;
         }
+    }
+
+    fn sync_switcher_window(&mut self, app: &mut AppControl<'_>) {
+        let win = switcher_window();
+        if std::mem::take(&mut self.close_switcher_requested) || !self.switcher.open {
+            if app.windows().contains(&win) {
+                app.close_window(win);
+            }
+            self.switcher.close();
+            self.switcher_window_open = false;
+            return;
+        }
+        if std::mem::take(&mut self.open_switcher_requested) {
+            if app.windows().contains(&win) {
+                app.focus_window(win);
+            } else {
+                app.open_window(win, switcher_window_options(&self.snap));
+                app.focus_window(win);
+            }
+        }
+        self.switcher_window_open = app.windows().contains(&win);
     }
 
     fn sync_slide_viewport_window(&mut self, app: &mut AppControl<'_>) {
@@ -6423,6 +7329,13 @@ impl UnbezelApp {
         if actions.handoff_to_window {
             self.handoff_slide_to_viewer();
             ui.close_window();
+        } else if actions.demote_to_physical {
+            // Slide-out and `UiCommand::DemoteSlideToPhysical` were already emitted by the HUD;
+            // keep remote physical focus lease intact (do NOT send FocusDevice(local)).
+        } else if actions.retry_connect {
+            if let Some(UiTarget::Peer(id)) = self.slide_viewport.target.clone() {
+                self.retry_remote_entry(&id, false);
+            }
         } else if actions.close_viewport {
             let keep_warm_phone = self.slide_viewport.presentation
                 == SlidePresentation::PhoneDrawer
@@ -6465,14 +7378,42 @@ impl UnbezelApp {
 }
 
 impl App for UnbezelApp {
+    #[allow(clippy::too_many_lines)]
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if ui.window() == edge_glow_window() {
             let mut close_glow = false;
-            render_edge_glow_window(ui, &mut self.edge_glow, &mut close_glow);
+            let mut cmds = Vec::new();
+            render_edge_glow_window(ui, &mut self.edge_glow, &mut close_glow, &mut cmds);
+            for cmd in cmds {
+                self.send(cmd);
+            }
             if close_glow {
                 self.edge_glow.progress = 0.0;
                 self.edge_glow.placed = false;
                 self.edge_glow_open_key = None;
+                ui.close_window();
+            }
+            return;
+        }
+        if ui.window() == switcher_window() {
+            let mut cmds = Vec::new();
+            let active_remote = self.active_remote_screen_id().map(str::to_owned);
+            let action = render_space_switcher_window(
+                ui,
+                &self.snap,
+                active_remote.as_deref(),
+                &mut self.switcher,
+                &mut cmds,
+            );
+            for cmd in cmds {
+                self.send(cmd);
+            }
+            if let Some(act) = action {
+                self.handle_switcher_action(act);
+            }
+            if !self.switcher.open || self.close_switcher_requested {
+                self.switcher.close();
+                self.switcher_window_open = false;
                 ui.close_window();
             }
             return;
@@ -6519,6 +7460,37 @@ impl App for UnbezelApp {
             for cmd in cmds {
                 self.send(cmd);
             }
+            if std::mem::take(&mut self.viewer.pending_handoff_to_slide) {
+                self.handoff_viewer_to_slide();
+                ui.close_window();
+            } else if std::mem::take(&mut self.viewer.pending_demote_to_physical) {
+                self.send(UiCommand::DemoteSlideToPhysical);
+                for cmd in self.viewer.release_all_control_now() {
+                    self.send(cmd);
+                }
+                if let Some(stop_cmd) = self.viewer.stop_stream() {
+                    self.send(stop_cmd);
+                }
+                self.viewer_window_open = false;
+                self.sync_tray_menu();
+                ui.close_window();
+            } else if std::mem::take(&mut self.viewer.pending_return_to_local) {
+                self.viewer.transition_phase = RemoteTransitionPhase::None;
+                self.send(UiCommand::EmergencyEscape);
+                for cmd in self.viewer.release_all_control_now() {
+                    self.send(cmd);
+                }
+                if let Some(stop_cmd) = self.viewer.stop_stream() {
+                    self.send(stop_cmd);
+                }
+                self.viewer_window_open = false;
+                self.sync_tray_menu();
+                ui.close_window();
+            } else if std::mem::take(&mut self.viewer.pending_retry_connect)
+                && let Some(UiTarget::Peer(id)) = self.viewer.target.clone()
+            {
+                self.retry_remote_entry(&id, true);
+            }
             return;
         }
         if ui.window() == drawer_window() {
@@ -6560,6 +7532,13 @@ impl App for UnbezelApp {
         if window == edge_glow_window() {
             self.edge_glow.progress = 0.0;
             self.edge_glow_open_key = None;
+            return true;
+        }
+        if window == switcher_window() {
+            self.switcher.close();
+            self.switcher_window_open = false;
+            self.open_switcher_requested = false;
+            self.close_switcher_requested = false;
             return true;
         }
         if window == slide_viewport_window() {
@@ -6694,6 +7673,7 @@ impl App for UnbezelApp {
 
         self.sync_control_banner_window(app);
         self.sync_edge_glow_window(app);
+        self.sync_switcher_window(app);
         self.sync_slide_viewport_window(app);
         self.sync_viewer_window(app);
 
@@ -7386,7 +8366,7 @@ mod tests {
         let light = unbezel_theme();
         assert!(!light.is_dark());
         let slide_bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
-        for window in [
+        for window in vec![
             main_window_options(),
             viewer_window_options(None, "Mac", false),
             viewer_window_options(None, "Mac", true),
@@ -7394,6 +8374,8 @@ mod tests {
             slide_viewport_window_options(slide_bounds, SlidePresentation::FullDisplay),
             slide_viewport_window_options(slide_bounds, SlidePresentation::PhoneDrawer),
             edge_glow_window_options(Edge::Right, slide_bounds),
+            edge_glow_portal_window_options(Edge::Right, slide_bounds, true),
+            switcher_window_options(&AppSnapshot::default()),
         ] {
             assert_eq!(window.appearance, Appearance::Light);
             assert_eq!(window.themes, (light, light));
@@ -7589,30 +8571,21 @@ mod tests {
                     platform: Platform::Ios,
                     paused: false,
                 });
-            app.snap
-                .connected_peers
-                .push(unbezel_runtime::HubPeerSnapshot {
-                    generation: 0,
-                    layout_conflict: false,
-                    screen_off: false,
-                    monitors: Vec::new(),
-                    device: DeviceInfo::new(
-                        DeviceId::new("phone"),
-                        name,
-                        Platform::Ios,
-                        DeviceRole::Pocket,
-                        DisplaySpec::from_diagonal_inches(1170, 2532, 6.1, 1.0),
-                        DeviceCapabilities::desktop_full(),
-                    ),
-                    fingerprint: "1234-1234-1234".into(),
-                    origin_x_mm: 0.0,
-                    origin_y_mm: 0.0,
-                    rtt_ms: 1.0,
-                    remote_addr: String::new(),
-                    connected: true,
-                    connection_path: unbezel_transport::ConnectionPath::default(),
-                });
-            for (tab, label) in [(NavTab::Desk, "发文件"), (NavTab::Desk, "移除设备")] {
+            app.snap.connected_peers.push(crate::state::test_hub_peer(
+                DeviceInfo::new(
+                    DeviceId::new("phone"),
+                    name,
+                    Platform::Ios,
+                    DeviceRole::Pocket,
+                    DisplaySpec::from_diagonal_inches(1170, 2532, 6.1, 1.0),
+                    DeviceCapabilities::desktop_full(),
+                ),
+                "1234-1234-1234",
+                0.0,
+                0.0,
+                true,
+            ));
+            for (tab, label) in [(NavTab::Desk, "发文件"), (NavTab::Desk, "更多操作")] {
                 app.active_tab = tab;
                 let mut ctx = cpui::Context::new(theme);
                 let mut surface = cpui::Offscreen::new(w, h, 1.0).unwrap();
@@ -8062,7 +9035,8 @@ mod tests {
             viewer: RemoteViewerState,
         }
         impl App for ViewerHarness {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
+            #[allow(clippy::too_many_lines)]
+    fn ui(&mut self, ui: &mut Ui<'_>) {
                 let mut cmds = Vec::new();
                 render_viewer_window(ui, &self.snap, &mut self.viewer, &mut cmds);
             }
@@ -8312,7 +9286,7 @@ mod tests {
         let mut vsurf = cpui::Offscreen::new(640.0, 420.0, 1.0).unwrap();
         vctx.frame(&mut vsurf, &mut vh);
         vctx.frame(&mut vsurf, &mut vh);
-        for label in ["控制", "仅看", "画质", "文本输入", "快捷键", "置顶", "全屏"] {
+        for label in ["可控制", "仅查看", "画质", "文本输入", "快捷键", "置顶", "全屏"] {
             let rect = vctx
                 .accessibility()
                 .nodes
@@ -8572,7 +9546,7 @@ mod tests {
             DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect,
         };
         use unbezel_runtime::{
-            HubPeerSnapshot, StreamTelemetrySnapshot, USP_PREWARM_REQUEST_ID, UspStreamMode,
+            StreamTelemetrySnapshot, USP_PREWARM_REQUEST_ID, UspStreamMode,
         };
 
         let (sink, rx) = UiEventSink::new();
@@ -8615,28 +9589,25 @@ mod tests {
                 height: 1080,
             },
         ];
-        app.snap.connected_peers.push(HubPeerSnapshot {
-            device: peer_dev,
-            fingerprint: "aa".repeat(32),
-            origin_x_mm: 400.0,
-            origin_y_mm: 0.0,
-            rtt_ms: 1.0,
-            remote_addr: String::new(),
-            connected: true,
-            generation: 1,
-            layout_conflict: false,
-            screen_off: false,
-            monitors: Vec::new(),
-            connection_path: unbezel_transport::ConnectionPath::default(),
-        });
+        let mut peer_snap =
+            crate::state::test_hub_peer(peer_dev, "aa".repeat(32), 400.0, 0.0, true);
+        peer_snap.generation = 1;
+        peer_snap.rtt_ms = 1.0;
+        app.snap.connected_peers.push(peer_snap);
 
         // 1. EdgeApproach >= 0.25 updates edge glow on monitor 1 and attaches hub pre-warm
         //    without emitting a duplicate StartUspStream command.
         sink.send_event(UiPushEvent::EdgeApproach {
             device_id: "win-peer".into(),
+            device_name: "办公 Windows".into(),
             edge: Edge::Right,
             progress: 0.6,
+            start_ratio: 0.0,
+            end_ratio: 1.0,
             monitor_index: 1,
+            needs_connect: false,
+            target_asleep: false,
+            file_drag: false,
         })
         .unwrap();
         sink.send_event(UiPushEvent::UspStreamStarted {
@@ -8707,6 +9678,7 @@ mod tests {
             has_chained_parent: false,
             monitor_index: 1,
             cursor_anchor_frac: None,
+            needs_connect: false,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
@@ -8843,7 +9815,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn phone_slide_focus_opens_phone_drawer_without_snapshot_grab_and_shows_phone_copy() {
         use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
-        use unbezel_runtime::{HubPeerSnapshot, USP_PREWARM_REQUEST_ID, UspStreamMode};
+        use unbezel_runtime::{USP_PREWARM_REQUEST_ID, UspStreamMode};
 
         let (sink, rx) = UiEventSink::new();
         let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
@@ -8863,8 +9835,8 @@ mod tests {
             DeviceCapabilities::desktop_full(),
         ));
         app.local_os_monitors = vec![Rect::new(0.0, 0.0, 1440.0, 900.0)];
-        app.snap.connected_peers.push(HubPeerSnapshot {
-            device: DeviceInfo::new(
+        let mut phone_peer = crate::state::test_hub_peer(
+            DeviceInfo::new(
                 DeviceId::new("pixel-9"),
                 "Pixel 9",
                 Platform::Android,
@@ -8872,18 +9844,14 @@ mod tests {
                 phone_display,
                 DeviceCapabilities::desktop_full(),
             ),
-            fingerprint: "bb".repeat(32),
-            origin_x_mm: local_display.physical_width_mm,
-            origin_y_mm: (local_h_mm - phone_h_mm).max(0.0),
-            rtt_ms: 1.1,
-            remote_addr: String::new(),
-            connected: true,
-            generation: 1,
-            layout_conflict: false,
-            screen_off: false,
-            monitors: Vec::new(),
-            connection_path: unbezel_transport::ConnectionPath::default(),
-        });
+            "bb".repeat(32),
+            local_display.physical_width_mm,
+            (local_h_mm - phone_h_mm).max(0.0),
+            true,
+        );
+        phone_peer.rtt_ms = 1.1;
+        phone_peer.generation = 1;
+        app.snap.connected_peers.push(phone_peer);
         app.snap.personal_joined = true;
         app.snap
             .personal_devices
@@ -8937,6 +9905,7 @@ mod tests {
             has_chained_parent: false,
             monitor_index: 0,
             cursor_anchor_frac: None,
+            needs_connect: false,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
@@ -8996,9 +9965,15 @@ mod tests {
         ));
         sink.send_event(UiPushEvent::EdgeApproach {
             device_id: "pixel-9".into(),
+            device_name: "Pixel 9".into(),
             edge: Edge::Right,
             progress: 0.0,
+            start_ratio: 0.0,
+            end_ratio: 1.0,
             monitor_index: 0,
+            needs_connect: false,
+            target_asleep: false,
+            file_drag: false,
         })
         .unwrap();
         sink.send_event(UiPushEvent::SlideFocusEntered {
@@ -9009,6 +9984,7 @@ mod tests {
             has_chained_parent: false,
             monitor_index: 0,
             cursor_anchor_frac: None,
+            needs_connect: false,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
@@ -9029,7 +10005,6 @@ mod tests {
     fn relay_settings_footer_chip_diagnostics_and_open_viewer_work_at_1180_and_920() {
         use cpui::accesskit::Role;
         use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
-        use unbezel_runtime::HubPeerSnapshot;
 
         let mut theme = unbezel_theme();
         theme.motion = 0.0;
@@ -9072,12 +10047,8 @@ mod tests {
                     platform: Platform::Windows,
                     paused: false,
                 });
-            snap.connected_peers.push(HubPeerSnapshot {
-                generation: 1,
-                layout_conflict: false,
-                screen_off: false,
-                monitors: Vec::new(),
-                device: DeviceInfo::new(
+            let mut studio_peer = crate::state::test_hub_peer(
+                DeviceInfo::new(
                     DeviceId::new("Studio-Win"),
                     "Studio-Win",
                     Platform::Windows,
@@ -9085,17 +10056,19 @@ mod tests {
                     DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
                     DeviceCapabilities::desktop_full(),
                 ),
-                fingerprint: "b".repeat(64),
-                origin_x_mm: 344.0,
-                origin_y_mm: 0.0,
-                rtt_ms: 42.0,
-                remote_addr: "168.107.59.157:44780".into(),
-                connected: true,
-                connection_path: unbezel_transport::ConnectionPath::Relay {
-                    udp_addr: "168.107.59.157:44780".parse().unwrap(),
-                    circuit_id: 42,
-                },
-            });
+                "b".repeat(64),
+                344.0,
+                0.0,
+                true,
+            );
+            studio_peer.generation = 1;
+            studio_peer.rtt_ms = 42.0;
+            studio_peer.remote_addr = "168.107.59.157:44780".into();
+            studio_peer.connection_path = unbezel_transport::ConnectionPath::Relay {
+                udp_addr: "168.107.59.157:44780".parse().unwrap(),
+                circuit_id: 42,
+            };
+            snap.connected_peers.push(studio_peer);
             app.apply_snapshot(snap);
 
             // Simulate relay_probe event so inline TLS/Auth/UDP RTT capsules render.
@@ -9216,5 +10189,204 @@ mod tests {
             assert!(app.open_viewer_requested);
             assert_eq!(app.viewer.target, Some(UiTarget::Peer("Studio-Win".into())));
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn unified_workspace_p1_to_p3_header_shortcuts_settings_and_transitions_work() {
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+        while cmds.try_recv().is_ok() {}
+
+        let mut studio = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("Studio-Win"),
+                "Studio-Win",
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "aa".repeat(32),
+            350.0,
+            0.0,
+            true,
+        );
+        studio.can_demote_to_physical = true;
+        let mut dormant_wan = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("Office-Mac"),
+                "Office-Mac",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 16.0, 2.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "bb".repeat(32),
+            -350.0,
+            0.0,
+            false,
+        );
+        dormant_wan.reachable = true;
+        let snap = AppSnapshot {
+            local_device: Some(DeviceInfo::new(
+                DeviceId::new("MacBook-Pro"),
+                "MacBook Pro",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1728, 1117, 16.0, 2.0),
+                DeviceCapabilities::desktop_full(),
+            )),
+            active_focus: "Studio-Win".into(),
+            personal_joined: true,
+            personal_devices: vec![
+                unbezel_runtime::personal::PersonalDevice {
+                    name: "Studio-Win".into(),
+                    fingerprint: "aa".repeat(32),
+                    platform: Platform::Windows,
+                    paused: false,
+                },
+                unbezel_runtime::personal::PersonalDevice {
+                    name: "Office-Mac".into(),
+                    fingerprint: "bb".repeat(32),
+                    platform: Platform::MacOs,
+                    paused: false,
+                },
+            ],
+            connected_peers: vec![studio, dormant_wan],
+            ..AppSnapshot::default()
+        };
+        app.apply_snapshot(snap);
+
+        let mut theme = unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surf = cpui::Offscreen::new(1180.0, 860.0, 1.0).unwrap();
+
+        let click_btn = |ctx: &mut cpui::Context, surf: &mut cpui::Offscreen, app: &mut UnbezelApp, label: &str| {
+            let r = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing button {label:?}"));
+            let pt = (r.x0.midpoint(r.x1) as f32, r.y0.midpoint(r.y1) as f32);
+            for down in [false, true, false, false] {
+                ctx.input.pointer = Some(pt);
+                ctx.input.pressed = down && !ctx.input.down;
+                ctx.input.released = !down && ctx.input.down;
+                ctx.input.down = down;
+                ctx.frame(surf, app);
+            }
+        };
+
+        // 1. Header shows 「工作空间」, 「同桌态」 pill, and 「拉入画面」 when physically controlling remote!
+        app.active_tab = NavTab::Desk;
+        ctx.frame(&mut surf, &mut app);
+        ctx.frame(&mut surf, &mut app);
+
+        click_btn(&mut ctx, &mut surf, &mut app, "同桌态");
+        assert_eq!(app.snap.workspace_mode, WorkspaceModePref::Portable);
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(UiCommand::SetWorkspaceMode {
+                mode: unbezel_runtime::WorkspaceMode::Portable
+            })
+        ));
+
+        click_btn(&mut ctx, &mut surf, &mut app, "拉入画面");
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(UiCommand::PromotePhysicalToSlide { edge: None })
+        ));
+
+        // 2. Global shortcut events toggle Space Switcher & pull/push remote screen cleanly.
+        sink.send_event(UiPushEvent::ToggleSpaceSwitcher).unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(app.switcher.open && app.open_switcher_requested);
+        sink.send_event(UiPushEvent::ToggleSpaceSwitcher).unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(!app.switcher.open && app.close_switcher_requested);
+
+        sink.send_event(UiPushEvent::TriggerPullOrPushScreen).unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(UiCommand::PromotePhysicalToSlide { edge: None })
+        ));
+
+        // 3. OnDemandDialFailed & WakeDisplayResult(awake=false) populate exact error transition copy.
+        app.enter_remote_workspace("Office-Mac", Some("bb".repeat(32)), false);
+        assert_eq!(
+            app.slide_viewport.viewer.transition_phase,
+            RemoteTransitionPhase::ConnectingWorkspace
+        );
+        sink.send_event(UiPushEvent::OnDemandDialFailed {
+            device_id: "Office-Mac".into(),
+            fingerprint: "bb".repeat(32),
+            error: "中继握手超时".into(),
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(matches!(
+            app.slide_viewport.viewer.transition_phase,
+            RemoteTransitionPhase::Failed { ref detail, .. } if detail == "中继握手超时"
+        ));
+
+        app.begin_wake_remote_peer("Studio-Win", true);
+        sink.send_event(UiPushEvent::WakeDisplayResult {
+            device_id: "Studio-Win".into(),
+            result: unbezel_proto::WakeDisplayResult {
+                request_id: 1,
+                awake: false,
+                screen_locked: false,
+                error: Some("no display".into()),
+            },
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(matches!(
+            app.slide_viewport.viewer.transition_phase,
+            RemoteTransitionPhase::Failed { ref detail, .. }
+                if detail == "未能唤醒屏幕，请在设备端亮屏后重试"
+        ));
+
+        // 4. Settings tabs render all P1–P3 controls cleanly.
+        let collect_texts = |ctx: &cpui::Context| -> Vec<String> {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .flat_map(|(_, n)| [n.label(), n.value()])
+                .flatten()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        app.active_tab = NavTab::Settings;
+        app.settings_tab = SettingsTab::General;
+        ctx.frame(&mut surf, &mut app);
+        assert!(collect_texts(&ctx).iter().any(|t| t == "退出个人空间"));
+
+        app.settings_tab = SettingsTab::Crossing;
+        ctx.frame(&mut surf, &mut app);
+        let crossing = collect_texts(&ctx);
+        assert!(crossing.iter().any(|t| t == "默认工作模式"));
+        assert!(crossing.iter().any(|t| t == "滑入时自动跟随声音"));
+
+        app.settings_tab = SettingsTab::Access;
+        ctx.frame(&mut surf, &mut app);
+        let access = collect_texts(&ctx);
+        assert!(access.iter().any(|t| t == "远控时开启隐私黑屏"));
+        assert!(access.iter().any(|t| t == "断开远控后自动锁屏"));
+
+        app.settings_tab = SettingsTab::Diagnostics;
+        ctx.frame(&mut surf, &mut app);
+        let diag = collect_texts(&ctx);
+        assert!(diag.iter().any(|t| t == "Office-Mac"));
+        assert!(diag.iter().any(|t| t == "跨网待机 · 按需接通"));
     }
 }

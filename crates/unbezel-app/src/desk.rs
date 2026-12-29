@@ -1,8 +1,6 @@
 //! Device page and inbound pairing. Control focus, layout selection and file delivery are independent.
 use cpui::{Color, ColorStop, CursorIcon, GradientShape, IconName, Painter, Rect, Sizing, Theme, Ui};
 use unbezel_proto::DeviceInfo;
-#[cfg(test)]
-use unbezel_runtime::HubPeerSnapshot;
 
 use crate::{
     UiCommand, UnbezelApp, brand_ink, brand_wash, device_icon, platform_enum_label,
@@ -21,13 +19,14 @@ pub(super) fn personal_notice(ui: &mut Ui<'_>) {
 struct DeskRow<'a> {
     device: &'a DeviceInfo,
     detail: String,
+    status_tooltip: String,
+    status_dot: Color,
     focused: bool,
     selected: bool,
     receiving: bool,
     viewing: bool,
-    slide_screen: bool,
-    relayed: bool,
-    p2p_wan: bool,
+    screen_off: bool,
+    dormant: bool,
 }
 
 pub(super) fn focus_ink(theme: &Theme) -> Color {
@@ -60,47 +59,25 @@ impl DeskRow<'_> {
             });
         ui.column().w_fill().gap(4).children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text(id).font_semibold().truncate().tooltip(id);
-                if self.relayed {
-                    ui.row()
-                        .px(7)
-                        .py(2)
-                        .gap(4)
-                        .rounded(10)
-                        .bg(theme.muted)
-                        .border(1, theme.border)
-                        .items_center()
-                        .children(|ui| {
-                            ui.icon(IconName::Globe)
-                                .size(12)
-                                .text_color(theme.muted_foreground);
-                            ui.text("中继")
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(theme.muted_foreground);
-                        });
-                } else if self.p2p_wan {
-                    ui.row()
-                        .px(7)
-                        .py(2)
-                        .gap(4)
-                        .rounded(10)
-                        .bg(if theme.is_dark() {
-                            Color::hex(0x097449).alpha(0.22)
-                        } else {
-                            Color::hex(0xECFDF3)
-                        })
-                        .items_center()
-                        .children(|ui| {
-                            ui.icon(IconName::Globe)
-                                .size(12)
-                                .text_color(focus_ink(&theme));
-                            ui.text("P2P")
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(focus_ink(&theme));
-                        });
+                // Compact connection status dot carrying path + RTT in hover tooltip
+                let ((), dot_resp) = ui
+                    .row()
+                    .w(8)
+                    .h(8)
+                    .rounded(4)
+                    .bg(self.status_dot)
+                    .children_with_response(|_| {});
+                if !self.status_tooltip.is_empty() {
+                    ui.tooltip(&dot_resp, &self.status_tooltip);
                 }
+                ui.text(id)
+                    .font_semibold()
+                    .truncate()
+                    .tooltip(if self.status_tooltip.is_empty() {
+                        id.to_owned()
+                    } else {
+                        format!("{id} · {}", self.status_tooltip)
+                    });
                 if self.focused {
                     ui.row()
                         .px(8)
@@ -160,15 +137,12 @@ impl DeskRow<'_> {
                                 .text_color(ink);
                         });
                 }
+                if self.screen_off {
+                    ui.badge("已息屏");
+                }
             });
-            let is_phone = crate::remote_viewer::is_phone_platform(self.device.platform);
-            let detail = if self.slide_screen {
-                format!(
-                    "{}  ·  {}  ·  {}",
-                    platform_enum_label(Some(self.device.platform)),
-                    self.detail,
-                    if is_phone { "滑出小窗" } else { "滑入本屏" }
-                )
+            let subtitle = if self.detail.is_empty() {
+                platform_enum_label(Some(self.device.platform)).to_owned()
             } else {
                 format!(
                     "{}  ·  {}",
@@ -176,28 +150,45 @@ impl DeskRow<'_> {
                     self.detail
                 )
             };
-            ui.text(&detail)
+            let full_tip = if self.status_tooltip.is_empty() {
+                format!(
+                    "{subtitle}  ·  {} × {}",
+                    screen.pixel_width, screen.pixel_height
+                )
+            } else if self.dormant {
+                format!("{subtitle}  ·  {}", self.status_tooltip)
+            } else {
+                format!(
+                    "{subtitle}  ·  {}  ·  {} × {}",
+                    self.status_tooltip, screen.pixel_width, screen.pixel_height
+                )
+            };
+            ui.text(&subtitle)
                 .text_sm()
                 .muted()
                 .truncate()
-                .tooltip(format!(
-                    "{detail}  ·  {} × {}",
-                    screen.pixel_width, screen.pixel_height
-                ));
+                .tooltip(full_tip);
         });
     }
 }
 
 impl UnbezelApp {
-    pub(super) fn focus_screen(&self, ui: &mut Ui<'_>, id: &str) {
-        if self
+    pub(super) fn focus_screen(&mut self, _ui: &mut Ui<'_>, id: &str) {
+        if let Some(peer) = self
             .snap
             .connected_peers
             .iter()
-            .any(|p| p.screen_off && p.device.id.as_str() == id)
+            .find(|p| p.device.id.as_str() == id)
+            .cloned()
         {
-            ui.toast(format!("「{id}」已息屏，亮屏后再切换键鼠"));
-            return;
+            if peer.screen_off {
+                self.begin_wake_remote_peer(id, true);
+                return;
+            }
+            if !peer.connected && peer.reachable {
+                self.enter_remote_workspace(id, Some(peer.fingerprint), false);
+                return;
+            }
         }
         self.send(UiCommand::FocusDevice {
             device_id: id.to_owned(),
@@ -215,13 +206,18 @@ impl UnbezelApp {
     }
 
     // Return true to bring the canvas back into view after selecting a row far down the list.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_tab_desk(&mut self, ui: &mut Ui<'_>) -> bool {
         let has_screens = self.snap.screen_peers().next().is_some();
         let mut reveal = false;
         if has_screens {
             self.render_spatial_stage(ui);
         }
-        let connected = self.snap.connected_peers.iter().any(|p| p.connected);
+        let connected = self
+            .snap
+            .connected_peers
+            .iter()
+            .any(|p| p.connected || p.reachable);
         if self.snap.personal_blocked {
             ui.row().w_fill().items_center().children(|ui| {
                 ui.text("名册保存失败，已暂停个人空间连接。").text_sm();
@@ -365,40 +361,34 @@ impl UnbezelApp {
     }
 
     fn personal_header(&mut self, ui: &mut Ui<'_>) {
-        let online = self
+        let reachable_count = self
             .snap
-            .connected_peers
+            .personal_devices
             .iter()
-            .filter(|p| {
-                self.snap
-                    .personal_fingerprint(p.device.id.as_str())
-                    .is_some()
+            .filter(|m| {
+                if m.paused {
+                    return false;
+                }
+                let in_peers = self.snap.connected_peers.iter().any(|p| {
+                    (p.connected || p.reachable)
+                        && p.fingerprint.eq_ignore_ascii_case(&m.fingerprint)
+                });
+                let in_wan = self.snap.wan_peer_state(&m.fingerprint).is_some_and(|w| {
+                    matches!(w.status.as_str(), "reachable" | "connecting")
+                });
+                in_peers || in_wan
             })
             .count()
             + 1;
         ui.text("我的设备").text_size(16).font_semibold();
         ui.text(format!(
-            "共 {} 台，{online} 台在线",
+            "共 {} 台，{reachable_count} 台可达",
             self.snap.personal_devices.len() + 1
         ))
         .ml(8)
         .muted()
         .text_sm();
         ui.spacer();
-        let local = self
-            .snap
-            .local_device
-            .as_ref()
-            .map_or("本机", |d| d.id.as_str());
-        if crate::confirm_removal(
-            ui,
-            "退出个人空间",
-            "leave-personal",
-            local,
-            "本机将停止与个人设备协作。其他设备仍可互联，已下载的文件会保留。",
-        ) {
-            self.send(UiCommand::LeavePersonal);
-        }
         if ui
             .button("添加设备")
             .icon(IconName::Plus)
@@ -410,6 +400,7 @@ impl UnbezelApp {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_connected_devices(&mut self, ui: &mut Ui<'_>, has_screens: bool) -> bool {
         let mut reveal = false;
         let theme = ui.theme();
@@ -446,41 +437,90 @@ impl UnbezelApp {
                 if (has_screens || self.snap.personal_joined)
                     && let Some(local) = self.snap.local_device.clone()
                 {
-                    reveal |= self.desk_row(ui, &local, "本机".into(), false, false);
+                    reveal |= self.desk_row(
+                        ui,
+                        &local,
+                        "本机".into(),
+                        "本机".into(),
+                        Color::hex(0x10B981),
+                        false,
+                        false,
+                        None,
+                    );
                 }
                 if self.snap.personal_joined {
-                    for member in self.snap.personal_devices.clone() {
+                    let members = self.snap.personal_devices.clone();
+                    // Render reachable personal devices first (LAN online + WAN reachable together),
+                    // followed by offline / paused members at the tail.
+                    let mut offline_members = Vec::new();
+                    for member in members {
+                        if member.paused {
+                            offline_members.push(member);
+                            continue;
+                        }
                         if let Some(peer) = self
                             .snap
                             .connected_peers
                             .iter()
                             .find(|p| {
-                                p.connected
-                                    && !member.paused
+                                (p.connected || p.reachable)
                                     && p.fingerprint.eq_ignore_ascii_case(&member.fingerprint)
                             })
                             .cloned()
                         {
-                            let (path_label, relayed) =
-                                crate::state::AppSnapshot::peer_path_info(&peer);
-                            let p2p_wan = peer.connection_path.is_p2p_wan();
-                            let path_with_rtt = if peer.rtt_ms > 0.0 {
-                                format!(
-                                    "{path_label} · {}",
-                                    crate::state::format_rtt_ms(peer.rtt_ms)
-                                )
+                            let dormant = !peer.connected && peer.reachable;
+                            let status_tip = crate::state::AppSnapshot::peer_path_tooltip(&peer);
+                            let dot = if peer.screen_off {
+                                Color::hex(0x94A3B8)
+                            } else if dormant || peer.connection_path.is_relay() {
+                                Color::hex(0x60A5FA)
                             } else {
-                                path_label.to_owned()
+                                Color::hex(0x10B981)
                             };
-                            let state = if peer.screen_off {
-                                format!("已息屏  ·  {path_with_rtt}")
+                            reveal |= self.desk_row(
+                                ui,
+                                &peer.device,
+                                String::new(),
+                                status_tip,
+                                dot,
+                                peer.screen_off,
+                                dormant,
+                                Some(member.fingerprint.as_str()),
+                            );
+                        } else if let Some(wan) = self.snap.wan_peer_state(&member.fingerprint)
+                            && matches!(wan.status.as_str(), "reachable" | "connecting")
+                        {
+                            let status_tip = if wan.status == "connecting" {
+                                "正在接通工作区…".to_owned()
                             } else {
-                                path_with_rtt
+                                "跨网待机 · 按需接通".to_owned()
                             };
-                            reveal |= self.desk_row(ui, &peer.device, state, relayed, p2p_wan);
+                            let synthetic = DeviceInfo::new(
+                                unbezel_proto::DeviceId::new(member.name.as_str()),
+                                member.name.clone(),
+                                member.platform,
+                                unbezel_proto::DeviceRole::Control,
+                                unbezel_proto::DisplaySpec::from_diagonal_inches(
+                                    1920, 1080, 24.0, 1.0,
+                                ),
+                                unbezel_proto::DeviceCapabilities::desktop_full(),
+                            );
+                            reveal |= self.desk_row(
+                                ui,
+                                &synthetic,
+                                String::new(),
+                                status_tip,
+                                Color::hex(0x60A5FA),
+                                false,
+                                true,
+                                Some(member.fingerprint.as_str()),
+                            );
                         } else {
-                            self.offline_member(ui, &member);
+                            offline_members.push(member);
                         }
+                    }
+                    for member in offline_members {
+                        self.offline_member(ui, &member);
                     }
                 }
             });
@@ -488,14 +528,24 @@ impl UnbezelApp {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn offline_member(&self, ui: &mut Ui<'_>, member: &unbezel_runtime::personal::PersonalDevice) {
+    fn offline_member(
+        &mut self,
+        ui: &mut Ui<'_>,
+        member: &unbezel_runtime::personal::PersonalDevice,
+    ) {
         let theme = ui.theme();
         let fp = &member.fingerprint;
         let wan = (!member.paused)
             .then(|| self.snap.wan_peer_state(fp))
-            .flatten();
-        let wan_status = wan.map_or("", |w| w.status.as_str());
-        let is_phone = crate::remote_viewer::is_phone_platform(member.platform);
+            .flatten()
+            .cloned();
+        let wan_failed = wan.as_ref().is_some_and(|w| w.status == "failed");
+        let wan_reason = wan
+            .as_ref()
+            .and_then(|w| w.detail.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("未能接通工作区")
+            .to_owned();
         ui.key(fp, |ui| {
             ui.row()
                 .w_fill()
@@ -508,19 +558,11 @@ impl UnbezelApp {
                     ui.row()
                         .p(9)
                         .rounded(10)
-                        .bg(if wan_status == "reachable" || wan_status == "connecting" {
-                            brand_wash(&theme)
-                        } else {
-                            theme.background
-                        })
+                        .bg(theme.background)
                         .children(|ui| {
-                            ui.icon(device_icon(member.platform)).size(22).text_color(
-                                if wan_status == "reachable" || wan_status == "connecting" {
-                                    brand_ink(&theme)
-                                } else {
-                                    theme.muted_foreground
-                                },
-                            );
+                            ui.icon(device_icon(member.platform))
+                                .size(22)
+                                .text_color(theme.muted_foreground);
                         });
                     ui.column().w_fill().gap(2).children(|ui| {
                         ui.row().gap(8).items_center().children(|ui| {
@@ -530,34 +572,19 @@ impl UnbezelApp {
                                 .tooltip(&member.name);
                             if member.paused {
                                 ui.badge("已暂停").warning();
-                            } else if wan_status == "reachable" {
-                                ui.badge("可跨网连接").primary();
-                            } else if wan_status == "connecting" {
-                                ui.badge("中继连接中…").primary();
-                            } else if wan_status == "failed" {
-                                ui.badge("跨网连接失败").warning();
+                            } else if wan_failed {
+                                ui.badge("跨网连接失败").danger();
                             } else {
                                 ui.badge("离线");
                             }
                         });
                         let subtitle = if member.paused {
                             platform_enum_label(Some(member.platform)).to_owned()
-                        } else if wan_status == "reachable" {
+                        } else if wan_failed {
                             format!(
-                                "{}  ·  跨网中继在线，按需建立安全会话",
+                                "{}  ·  {wan_reason}",
                                 platform_enum_label(Some(member.platform))
                             )
-                        } else if wan_status == "connecting" {
-                            format!(
-                                "{}  ·  正在通过中继节点建立连接…",
-                                platform_enum_label(Some(member.platform))
-                            )
-                        } else if wan_status == "failed" {
-                            let reason = wan
-                                .and_then(|w| w.detail.as_deref())
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("中继握手未完成");
-                            format!("{}  ·  {reason}", platform_enum_label(Some(member.platform)))
                         } else {
                             platform_enum_label(Some(member.platform)).to_owned()
                         };
@@ -567,106 +594,63 @@ impl UnbezelApp {
                             .truncate()
                             .tooltip(&subtitle);
                     });
-                    if !member.paused {
-                        if wan_status == "reachable" {
-                            let viewer_label = if is_phone { "手机小窗" } else { "远程画面" };
-                            let viewer_icon = if is_phone {
-                                IconName::Smartphone
-                            } else {
-                                IconName::Monitor
-                            };
-                            if ui
-                                .button(viewer_label)
-                                .icon(viewer_icon)
-                                .primary()
-                                .small()
-                                .clicked()
-                            {
-                                self.send(UiCommand::ConnectPeerViaRelay {
-                                    fingerprint: fp.clone(),
-                                    open_viewer: true,
-                                });
-                            }
-                            if ui.button("连接").outline().small().clicked() {
-                                self.send(UiCommand::ConnectPeerViaRelay {
-                                    fingerprint: fp.clone(),
-                                    open_viewer: false,
-                                });
-                            }
-                        } else if wan_status == "failed"
-                            && ui.button("重试").outline().small().clicked()
-                        {
-                            self.send(UiCommand::ConnectPeerViaRelay {
+                    if member.paused {
+                        if ui.button("恢复连接").outline().small().clicked() {
+                            self.send(UiCommand::PausePersonal {
                                 fingerprint: fp.clone(),
-                                open_viewer: false,
+                                paused: false,
                             });
                         }
+                    } else if wan_failed && ui.button("重试").outline().small().clicked() {
+                        self.enter_remote_workspace(&member.name, Some(fp.clone()), false);
                     }
-                    if ui
-                        .button(if member.paused {
-                            "恢复连接"
-                        } else {
-                            "暂停连接"
-                        })
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        self.send(UiCommand::PausePersonal {
-                            fingerprint: fp.clone(),
-                            paused: !member.paused,
-                        });
-                    }
-                    self.remove_personal_button(ui, fp, &member.name);
+                    self.render_offline_member_menu(ui, fp, &member.name, member.paused);
                 });
         });
     }
 
-    fn remove_personal_button(&self, ui: &mut Ui<'_>, fp: &str, name: &str) {
-        if crate::confirm_removal(
-            ui,
-            "移除设备",
-            fp,
-            name,
-            "所有个人设备收到变更后都会停止与它协作。再次加入需要双方重新配对。",
-        ) {
-            self.send(UiCommand::RemovePersonal {
-                fingerprint: fp.to_owned(),
-            });
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn desk_row(
         &mut self,
         ui: &mut Ui<'_>,
         device: &DeviceInfo,
         detail: String,
-        relayed: bool,
-        p2p_wan: bool,
+        status_tooltip: String,
+        status_dot: Color,
+        screen_off: bool,
+        dormant: bool,
+        personal_fp: Option<&str>,
     ) -> bool {
         let id = device.id.as_str();
         let theme = ui.theme();
         let receiving = self.delivery.highlights(id);
         let remote = id != self.snap.local_id();
         let can_cross = !remote || self.snap.screen_peers().any(|p| p.device.id.as_str() == id);
-        let recipient = self.snap.file_recipient(id);
+        let recipient = self.snap.file_recipient(id).or_else(|| {
+            dormant.then(|| {
+                personal_fp.map(|fp| crate::state::FileRecipient {
+                    id: id.to_owned(),
+                    fingerprint: fp.to_owned(),
+                })
+            })?
+        });
         let selected = if ui.files_hovering() {
             receiving
         } else {
             self.selected_peer_id.as_deref() == Some(id)
         };
         let viewing = remote && self.active_remote_screen_id() == Some(id);
-        let slide_screen = remote && (relayed || p2p_wan || self.snap.is_slide_screen(id));
         let row = DeskRow {
             device,
             detail,
+            status_tooltip,
+            status_dot,
             focused: self.snap.active_focus == id,
             selected,
             receiving,
             viewing,
-            slide_screen,
-            relayed,
-            p2p_wan,
+            screen_off,
+            dormant,
         };
         ui.key(id, |ui| {
             let bg = if selected {
@@ -694,9 +678,6 @@ impl UnbezelApp {
                     let is_phone = crate::remote_viewer::is_phone_platform(row.device.platform);
                     row.label(ui);
                     if remote {
-                        if remote_screen_action_button(ui, viewing, is_phone) {
-                            self.open_remote_viewer(id);
-                        }
                         if let Some(target) = &recipient
                             && ui.button("发文件").outline().small().clicked()
                         {
@@ -704,8 +685,12 @@ impl UnbezelApp {
                                 recipient: target.clone(),
                             });
                         }
-                        if let Some(fp) = self.snap.personal_fingerprint(id) {
-                            self.remove_personal_button(ui, fp, id);
+                        if remote_screen_action_button(ui, viewing, is_phone) {
+                            self.enter_remote_workspace(
+                                id,
+                                personal_fp.map(str::to_owned),
+                                true,
+                            );
                         }
                         self.render_device_menu(ui, id);
                     }
@@ -750,8 +735,8 @@ fn remote_screen_action_button(ui: &mut Ui<'_>, viewing: bool, is_phone: bool) -
         );
         clicked
     } else {
-        let label = if is_phone { "手机小窗" } else { "远程画面" };
-        ui.button(label).icon(icon).ghost().small().clicked()
+        let label = if is_phone { "手机小窗" } else { "进入画面" };
+        ui.button(label).icon(icon).primary().small().clicked()
     }
 }
 

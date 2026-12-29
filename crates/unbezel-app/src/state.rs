@@ -59,9 +59,9 @@ use serde::{Deserialize, Serialize};
 use unbezel_platform::WindowsElevatedInputStatus;
 use unbezel_proto::{
     APP_VERSION, ActivityRecord, CirclePreset, DeviceInfo, DeviceUpdateStatus, PROTOCOL_VERSION,
-    PermissionPolicy, Platform,
+    PermissionPolicy, Platform, PrivacyCurtainState,
 };
-use unbezel_runtime::{CallerRecord, HubPeerSnapshot, SshHostEntry};
+use unbezel_runtime::{CallerRecord, CrossingMode, HubPeerSnapshot, SshHostEntry};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -392,6 +392,14 @@ pub(crate) struct AppSnapshot {
     pub(crate) connected_peers: Vec<HubPeerSnapshot>,
     pub(crate) peer_fingerprints: HashMap<String, String>,
     pub(crate) slide_screen_peers: Vec<String>,
+    pub(crate) workspace_mode: crate::config::WorkspaceModePref,
+    pub(crate) slide_audio_follow: bool,
+    pub(crate) allow_privacy_curtain: bool,
+    pub(crate) lock_on_remote_disconnect: bool,
+    pub(crate) local_privacy_curtain: PrivacyCurtainState,
+    pub(crate) local_display_adapted: bool,
+    pub(crate) adaptive_resolution_peers: Vec<String>,
+    pub(crate) shortcut_warnings: Vec<String>,
     pub(crate) require_trusted_pairing: bool,
     pub(crate) temp_pairing_remaining_secs: u64,
     pub(crate) permission_policy: PermissionPolicy,
@@ -450,6 +458,14 @@ pub(crate) fn layout_position_overlaps(
         if other.device.id.as_str() == moving_id {
             return false;
         }
+        // Proportional edge portal slots allow multiple SlideScreen peers to share an edge without
+        // physical millimeter overlap rejection.
+        if (moving.portal_slot.is_some() || other.portal_slot.is_some())
+            && moving.crossing_mode == CrossingMode::SlideScreen
+            && other.crossing_mode == CrossingMode::SlideScreen
+        {
+            return false;
+        }
         let ow = other.device.display.physical_width_mm.max(30.0);
         let oh = other.device.display.physical_height_mm.max(30.0);
         overlaps(other.origin_x_mm, other.origin_y_mm, ow, oh)
@@ -500,6 +516,14 @@ impl Default for AppSnapshot {
             connected_peers: Vec::new(),
             peer_fingerprints: HashMap::new(),
             slide_screen_peers: Vec::new(),
+            workspace_mode: crate::config::WorkspaceModePref::Desk,
+            slide_audio_follow: true,
+            allow_privacy_curtain: false,
+            lock_on_remote_disconnect: false,
+            local_privacy_curtain: PrivacyCurtainState::default(),
+            local_display_adapted: false,
+            adaptive_resolution_peers: Vec::new(),
+            shortcut_warnings: Vec::new(),
             require_trusted_pairing: false,
             temp_pairing_remaining_secs: 0,
             permission_policy: PermissionPolicy::default(),
@@ -594,7 +618,9 @@ impl AppSnapshot {
 
     pub(crate) fn file_recipient(&self, id: &str) -> Option<FileRecipient> {
         let peer = self.connected_peers.iter().find(|peer| {
-            peer.connected && peer.device.id.as_str() == id && peer.device.capabilities.edge_shelf
+            (peer.connected || peer.reachable)
+                && peer.device.id.as_str() == id
+                && peer.device.capabilities.edge_shelf
         })?;
         let key = self.peer_fingerprints.get(id).unwrap_or(&peer.fingerprint);
         (!key.is_empty()).then(|| FileRecipient {
@@ -603,7 +629,17 @@ impl AppSnapshot {
         })
     }
 
-    /// Only online personal devices with input support belong to the desk.
+    pub(crate) fn peer_by_id(&self, id: &str) -> Option<&HubPeerSnapshot> {
+        self.connected_peers
+            .iter()
+            .find(|peer| peer.device.id.as_str() == id)
+    }
+
+    pub(crate) fn is_portable_mode(&self) -> bool {
+        self.workspace_mode.is_portable()
+    }
+
+    /// Online or WAN-reachable personal devices with input support belong to the unified 2D workspace.
     pub(crate) fn screen_peers(&self) -> impl Iterator<Item = &HubPeerSnapshot> {
         self.connected_peers
             .iter()
@@ -627,7 +663,7 @@ impl AppSnapshot {
     }
 
     pub(crate) fn is_screen_peer(&self, peer: &HubPeerSnapshot) -> bool {
-        peer.connected
+        (peer.connected || peer.reachable)
             && peer.device.role.accepts_edge_crossing()
             && self
                 .personal_devices
@@ -639,26 +675,51 @@ impl AppSnapshot {
         let peer = self
             .connected_peers
             .iter()
-            .find(|p| p.connected && p.device.id.as_str() == id)?;
+            .find(|p| (p.connected || p.reachable) && p.device.id.as_str() == id)?;
         self.personal_devices
             .iter()
             .find(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&peer.fingerprint))
             .map(|d| d.fingerprint.as_str())
     }
 
-    /// Returns whether the peer identified by `device_id` is configured for virtual edge slide-in
-    /// (relayed WAN peers default to `SlideScreen` so users never accidentally push the cursor
-    /// into an absent remote monitor).
+    /// Returns whether the peer identified by `device_id` is currently using virtual edge slide-in
+    /// under the active workspace mode (Portable mode, WAN peers, dormant reachable peers, and
+    /// portal-slot peers all resolve to `SlideScreen`).
     pub(crate) fn is_slide_screen(&self, device_id: &str) -> bool {
+        let dev = device_id.trim();
+        if dev.is_empty() || dev == self.local_id() {
+            return false;
+        }
+        if self.is_portable_mode() {
+            return true;
+        }
+        if let Some(peer) = self
+            .connected_peers
+            .iter()
+            .find(|p| (p.connected || p.reachable) && p.device.id.as_str() == dev)
+            && (peer.crossing_mode == CrossingMode::SlideScreen
+                || peer.connection_path.is_wan()
+                || (!peer.connected && peer.reachable)
+                || peer.portal_slot.is_some())
+        {
+            return true;
+        }
+        self.is_configured_slide_screen(dev)
+    }
+
+    /// Returns the saved per-peer slide preference ignoring host-level `Portable` override.
+    pub(crate) fn is_configured_slide_screen(&self, device_id: &str) -> bool {
         let dev = device_id.trim();
         if dev.is_empty() {
             return false;
         }
-        if self
-            .connected_peers
-            .iter()
-            .any(|p| p.connected && p.device.id.as_str() == dev && p.connection_path.is_wan())
-        {
+        if self.connected_peers.iter().any(|p| {
+            (p.connected || p.reachable)
+                && p.device.id.as_str() == dev
+                && (p.configured_crossing_mode == CrossingMode::SlideScreen
+                    || p.connection_path.is_wan()
+                    || !p.connected)
+        }) {
             return true;
         }
         if self.slide_screen_peers.is_empty() {
@@ -682,6 +743,59 @@ impl AppSnapshot {
                 && (trimmed.eq_ignore_ascii_case(dev)
                     || fp.is_some_and(|f| trimmed.eq_ignore_ascii_case(f)))
         })
+    }
+
+    /// Returns `true` when `device_id` can be demoted in-place back to physical adjacent crossing
+    /// ("放回原屏"): Desk mode + LAN connected + physical-capable.
+    pub(crate) fn can_demote_to_physical(&self, device_id: &str) -> bool {
+        if self.is_portable_mode() {
+            return false;
+        }
+        self.connected_peers.iter().any(|p| {
+            p.connected
+                && p.device.id.as_str() == device_id
+                && (p.can_demote_to_physical
+                    || (p.physical_capable && !p.connection_path.is_wan()))
+        })
+    }
+
+    /// Returns whether "适配本屏尺寸" is remembered ON for `device_id`.
+    pub(crate) fn is_adaptive_resolution_peer(&self, device_id: &str) -> bool {
+        let dev = device_id.trim();
+        if dev.is_empty() || self.adaptive_resolution_peers.is_empty() {
+            return false;
+        }
+        let fp = self
+            .peer_fingerprints
+            .get(dev)
+            .map(String::as_str)
+            .or_else(|| {
+                self.connected_peers
+                    .iter()
+                    .find(|p| p.device.id.as_str() == dev)
+                    .map(|p| p.fingerprint.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.adaptive_resolution_peers.iter().any(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty()
+                && (trimmed.eq_ignore_ascii_case(dev)
+                    || fp.is_some_and(|f| trimmed.eq_ignore_ascii_case(f)))
+        })
+    }
+
+    /// Formats compact connection path + RTT tooltip/telemetry copy per DESIGN.md.
+    pub(crate) fn peer_path_tooltip(peer: &HubPeerSnapshot) -> String {
+        if !peer.connected && peer.reachable {
+            return "跨网待机 · 按需接通".to_owned();
+        }
+        let (path_label, _) = Self::peer_path_info(peer);
+        if peer.rtt_ms > 0.0 {
+            format!("{path_label} · {}", format_rtt_ms(peer.rtt_ms))
+        } else {
+            path_label.to_owned()
+        }
     }
 
     pub(crate) fn any_update_installing(&self) -> bool {
@@ -873,6 +987,43 @@ pub(crate) fn platform_enum_label(platform: Option<Platform>) -> &'static str {
 }
 
 #[cfg(test)]
+pub(crate) fn test_hub_peer(
+    device: DeviceInfo,
+    fingerprint: impl Into<String>,
+    origin_x_mm: f32,
+    origin_y_mm: f32,
+    connected: bool,
+) -> HubPeerSnapshot {
+    HubPeerSnapshot {
+        generation: 0,
+        layout_conflict: false,
+        screen_off: false,
+        monitors: Vec::new(),
+        device,
+        fingerprint: fingerprint.into(),
+        origin_x_mm,
+        origin_y_mm,
+        rtt_ms: 1.0,
+        remote_addr: String::new(),
+        connected,
+        connection_path: unbezel_transport::ConnectionPath::default(),
+        reachable: connected,
+        availability: if connected {
+            unbezel_runtime::PeerAvailability::Online
+        } else {
+            unbezel_runtime::PeerAvailability::Offline
+        },
+        crossing_mode: CrossingMode::Physical,
+        configured_crossing_mode: CrossingMode::Physical,
+        physical_capable: connected,
+        can_demote_to_physical: connected,
+        portal_slot: None,
+        seam_edge: None,
+        is_bridged: false,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
@@ -897,12 +1048,8 @@ mod tests {
                         paused: id == "restricted",
                     });
             }
-            snap.connected_peers.push(HubPeerSnapshot {
-                generation: 0,
-                layout_conflict: false,
-                screen_off: false,
-                monitors: Vec::new(),
-                device: DeviceInfo::new(
+            snap.connected_peers.push(test_hub_peer(
+                DeviceInfo::new(
                     DeviceId::new(id),
                     id.to_owned(),
                     Platform::Android,
@@ -910,14 +1057,11 @@ mod tests {
                     DisplaySpec::from_diagonal_inches(1920, 1080, 6.0, 1.0),
                     DeviceCapabilities::desktop_full(),
                 ),
-                fingerprint: id.to_owned(),
-                origin_x_mm: 0.0,
-                origin_y_mm: 0.0,
-                rtt_ms: 1.0,
-                remote_addr: String::new(),
-                connected: id != "offline",
-                connection_path: unbezel_transport::ConnectionPath::default(),
-            });
+                id,
+                0.0,
+                0.0,
+                id != "offline",
+            ));
         }
         let visible: Vec<_> = snap.screen_peers().map(|p| p.device.id.as_str()).collect();
         assert_eq!(visible, ["desktop", "android"]);
@@ -993,12 +1137,8 @@ mod tests {
                     platform,
                     paused: false,
                 });
-            snap.connected_peers.push(HubPeerSnapshot {
-                generation: 0,
-                layout_conflict: false,
-                screen_off: false,
-                monitors: Vec::new(),
-                device: DeviceInfo::new(
+            let mut peer = test_hub_peer(
+                DeviceInfo::new(
                     DeviceId::new(id),
                     id,
                     platform,
@@ -1012,14 +1152,13 @@ mod tests {
                     },
                     DeviceCapabilities::desktop_full(),
                 ),
-                fingerprint: fp.to_owned(),
-                origin_x_mm: ox,
-                origin_y_mm: oy,
-                rtt_ms: 4.0,
-                remote_addr: String::new(),
-                connected: true,
-                connection_path: unbezel_transport::ConnectionPath::default(),
-            });
+                fp,
+                ox,
+                oy,
+                true,
+            );
+            peer.rtt_ms = 4.0;
+            snap.connected_peers.push(peer);
         }
 
         // Moving Android to the right or top of Mac must succeed despite invisible Pocket peers.
@@ -1099,12 +1238,8 @@ mod tests {
         assert!(!snap.is_slide_screen("other-device"));
 
         // Relayed WAN peers default to SlideScreen even when not in `slide_screen_peers`.
-        let relayed_peer = HubPeerSnapshot {
-            generation: 1,
-            layout_conflict: false,
-            screen_off: false,
-            monitors: Vec::new(),
-            device: DeviceInfo::new(
+        let mut relayed_peer = test_hub_peer(
+            DeviceInfo::new(
                 DeviceId::new("wan-win"),
                 "wan-win",
                 Platform::Windows,
@@ -1112,17 +1247,21 @@ mod tests {
                 DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
                 DeviceCapabilities::desktop_full(),
             ),
-            fingerprint: "cc".repeat(32),
-            origin_x_mm: 350.0,
-            origin_y_mm: 0.0,
-            rtt_ms: 42.0,
-            remote_addr: "168.107.59.157:44780".into(),
-            connected: true,
-            connection_path: unbezel_transport::ConnectionPath::Relay {
-                udp_addr: "168.107.59.157:44780".parse().unwrap(),
-                circuit_id: 99,
-            },
+            "cc".repeat(32),
+            350.0,
+            0.0,
+            true,
+        );
+        relayed_peer.generation = 1;
+        relayed_peer.rtt_ms = 42.0;
+        relayed_peer.remote_addr = "168.107.59.157:44780".into();
+        relayed_peer.connection_path = unbezel_transport::ConnectionPath::Relay {
+            udp_addr: "168.107.59.157:44780".parse().unwrap(),
+            circuit_id: 99,
         };
+        relayed_peer.crossing_mode = CrossingMode::SlideScreen;
+        relayed_peer.physical_capable = false;
+        relayed_peer.can_demote_to_physical = false;
         assert_eq!(AppSnapshot::peer_path_info(&relayed_peer), ("中继转发", true));
         let mut p2p_peer = relayed_peer.clone();
         p2p_peer.connection_path = unbezel_transport::ConnectionPath::DirectWan;

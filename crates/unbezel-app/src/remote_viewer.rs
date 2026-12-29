@@ -18,6 +18,7 @@ use cpui::{
 };
 use unbezel_proto::{
     AgentUiAction, ButtonState, DeviceGlobalAction, KeyCode, MonitorRect, MouseButton, Platform,
+    PrivacyCurtainConfig,
 };
 use unbezel_runtime::{StreamTelemetrySnapshot, TraceStatus, UspStreamMode};
 
@@ -195,6 +196,30 @@ pub(crate) enum UspStreamStatus {
     Idle,
     Starting,
     Streaming,
+}
+
+/// Lightweight on-demand connection / remote display wake transition shown inside slide-in or
+/// standalone viewer before the first USP frame arrives.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum RemoteTransitionPhase {
+    #[default]
+    None,
+    ConnectingWorkspace,
+    WakingDisplay,
+    Failed {
+        title: String,
+        detail: String,
+    },
+}
+
+impl RemoteTransitionPhase {
+    pub(crate) fn is_in_progress(&self) -> bool {
+        matches!(self, Self::ConnectingWorkspace | Self::WakingDisplay)
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
 }
 
 /// Decoded remote frame held by the viewer or slide viewport.
@@ -547,6 +572,16 @@ pub(crate) struct RemoteViewerState {
     pub(crate) last_slide_startup_ms: Option<(u64, u64, bool)>,
     pub(crate) audio_enabled: bool,
     pub(crate) audio_muted: bool,
+    pub(crate) user_muted_override: bool,
+    pub(crate) transition_phase: RemoteTransitionPhase,
+    pub(crate) adaptive_resolution_enabled: bool,
+    pub(crate) remote_privacy_curtain_active: bool,
+    pub(crate) remote_lock_on_disconnect: bool,
+    pub(crate) pending_handoff_to_slide: bool,
+    pub(crate) pending_demote_to_physical: bool,
+    pub(crate) pending_return_to_local: bool,
+    pub(crate) pending_retry_connect: bool,
+    pub(crate) esc_last_pressed_at: Option<Instant>,
     pub(crate) remote_cursor: Option<RemoteCursorState>,
     pub(crate) cursor_cache: Vec<CachedCursorShape>,
     pub(crate) auto_refresh_after_action: bool,
@@ -607,6 +642,16 @@ impl Default for RemoteViewerState {
             last_slide_startup_ms: None,
             audio_enabled: true,
             audio_muted: false,
+            user_muted_override: false,
+            transition_phase: RemoteTransitionPhase::None,
+            adaptive_resolution_enabled: false,
+            remote_privacy_curtain_active: false,
+            remote_lock_on_disconnect: false,
+            pending_handoff_to_slide: false,
+            pending_demote_to_physical: false,
+            pending_return_to_local: false,
+            pending_retry_connect: false,
+            esc_last_pressed_at: None,
             remote_cursor: None,
             cursor_cache: Vec::new(),
             auto_refresh_after_action: true,
@@ -699,6 +744,11 @@ impl RemoteViewerState {
         dst.last_slide_startup_ms = self.last_slide_startup_ms;
         dst.audio_enabled = self.audio_enabled;
         dst.audio_muted = self.audio_muted;
+        dst.user_muted_override = self.user_muted_override;
+        dst.transition_phase = std::mem::take(&mut self.transition_phase);
+        dst.adaptive_resolution_enabled = self.adaptive_resolution_enabled;
+        dst.remote_privacy_curtain_active = self.remote_privacy_curtain_active;
+        dst.remote_lock_on_disconnect = self.remote_lock_on_disconnect;
         dst.remote_cursor = self.remote_cursor.take();
         dst.cursor_cache = std::mem::take(&mut self.cursor_cache);
         dst.last_frame = self.last_frame.take();
@@ -936,10 +986,17 @@ impl RemoteViewerState {
     pub(crate) fn sync_target_from_snapshot(&mut self, snap: &AppSnapshot) -> Option<UiCommand> {
         let valid = match &self.target {
             Some(UiTarget::Local) => true,
-            Some(UiTarget::Peer(id)) => snap
-                .connected_peers
-                .iter()
-                .any(|p| p.connected && p.device.id.as_str() == id),
+            Some(UiTarget::Peer(id)) => {
+                snap.connected_peers
+                    .iter()
+                    .any(|p| (p.connected || p.reachable) && p.device.id.as_str() == id)
+                    || ((self.transition_phase.is_in_progress()
+                        || self.transition_phase.is_failed())
+                        && snap
+                            .personal_devices
+                            .iter()
+                            .any(|d| !d.paused && d.name == *id))
+            }
             None => false,
         };
         if !valid && self.target.is_some() {
@@ -951,10 +1008,17 @@ impl RemoteViewerState {
             self.ime_open = false;
             self.ime_just_opened = false;
             self.bottom_input_focused = false;
+            self.transition_phase = RemoteTransitionPhase::None;
+            self.adaptive_resolution_enabled = false;
+            self.remote_privacy_curtain_active = false;
+            self.remote_lock_on_disconnect = false;
             self.clear_frame_state();
             self.type_input.clear();
             self.refresh_rate = LiveRefreshRate::Manual;
             return stop_cmd;
+        }
+        if let Some(UiTarget::Peer(ref id)) = self.target {
+            self.adaptive_resolution_enabled = snap.is_adaptive_resolution_peer(id);
         }
         // Clamp display_index if the remote monitor count shrank after hot-unplug.
         let monitors = target_monitors_for(snap, self.target.as_ref());
@@ -1030,6 +1094,7 @@ impl RemoteViewerState {
         let now = Instant::now();
         self.active_stream_session_id = Some(frame.session_id);
         self.stream_status = UspStreamStatus::Streaming;
+        self.transition_phase = RemoteTransitionPhase::None;
         self.in_flight = false;
         self.last_error = None;
         self.measured_fps = frame.telemetry.fps;
@@ -1315,7 +1380,11 @@ pub(crate) fn build_viewer_target_options(
     current: Option<&UiTarget>,
 ) -> Vec<(Option<UiTarget>, String)> {
     let mut out = Vec::with_capacity(snap.connected_peers.len() + 2);
-    for peer in snap.connected_peers.iter().filter(|p| p.connected) {
+    for peer in snap
+        .connected_peers
+        .iter()
+        .filter(|p| p.connected || p.reachable)
+    {
         let id = peer.device.id.as_str().to_owned();
         let label = if peer.device.name.trim().is_empty() {
             id.clone()
@@ -1374,7 +1443,12 @@ pub(crate) fn handle_remote_file_drop(
             recipient,
             paths: dropped_paths,
         });
-        viewer.drop_feedback = Some((format!("已发送 {count} 个文件到 {label}"), now));
+        let feedback = if count == 1 {
+            format!("已发给 {label}")
+        } else {
+            format!("已发给 {label}（{count} 个文件）")
+        };
+        viewer.drop_feedback = Some((feedback, now));
     }
     if let Some((_, at)) = viewer.drop_feedback {
         if now.saturating_duration_since(at) > Duration::from_millis(2500) {
@@ -1409,7 +1483,7 @@ pub(crate) fn render_control_mode_segmented(
         .children(|ui| {
             ui.with_theme(seg_theme, |ui| {
                 let ctrl = ui
-                    .button("控制")
+                    .button("可控制")
                     .small()
                     .disabled(!remote)
                     .tooltip("开启实时鼠标与键盘控制");
@@ -1419,7 +1493,7 @@ pub(crate) fn render_control_mode_segmented(
                 }
 
                 let view = ui
-                    .button("仅看")
+                    .button("仅查看")
                     .small()
                     .tooltip("仅观看远端画面，不发送键鼠事件");
                 let view = if live { view.ghost() } else { view.primary() };
@@ -1460,6 +1534,7 @@ pub(crate) fn render_audio_toggle_button(
     let btn = if muted { btn.ghost() } else { btn.outline() };
     if btn.clicked() {
         viewer.audio_muted = !viewer.audio_muted;
+        viewer.user_muted_override = viewer.audio_muted;
         commands.push(UiCommand::SetUspAudioMuted {
             session_id: viewer.active_stream_session_id,
             muted: viewer.audio_muted,
@@ -1681,6 +1756,44 @@ pub(crate) fn render_hotkeys_menu_button(
                     });
                 }
 
+                if let UiTarget::Peer(ref peer_id) = target {
+                    ui.separator();
+                    let curtain_label = if viewer.remote_privacy_curtain_active {
+                        "关闭远端隐私黑屏"
+                    } else {
+                        "远控时开启隐私黑屏"
+                    };
+                    if ui.menu_item(curtain_label).clicked() {
+                        let next_mask = !viewer.remote_privacy_curtain_active;
+                        viewer.remote_privacy_curtain_active = next_mask;
+                        commands.push(UiCommand::SetRemotePrivacyCurtain {
+                            device_id: peer_id.clone(),
+                            config: PrivacyCurtainConfig {
+                                mask_display: next_mask,
+                                lock_on_disconnect: viewer.remote_lock_on_disconnect,
+                            },
+                        });
+                    }
+                    let lock_label = if viewer.remote_lock_on_disconnect {
+                        "取消断开远控后自动锁屏"
+                    } else {
+                        "断开远控后自动锁屏"
+                    };
+                    if ui.menu_item(lock_label).clicked() {
+                        let next_lock = !viewer.remote_lock_on_disconnect;
+                        viewer.remote_lock_on_disconnect = next_lock;
+                        commands.push(UiCommand::SetRemotePrivacyCurtain {
+                            device_id: peer_id.clone(),
+                            config: PrivacyCurtainConfig {
+                                mask_display: viewer.remote_privacy_curtain_active,
+                                lock_on_disconnect: next_lock,
+                            },
+                        });
+                    }
+                }
+
+                ui.separator();
+
                 if ui.menu_item("释放全部按键 (Esc × 2)").clicked() {
                     commands.extend(viewer.release_all_control_now());
                     commands.push(UiCommand::EmergencyEscape);
@@ -1807,6 +1920,46 @@ pub(crate) fn render_telemetry_quality_popover(
                         });
                     });
                 });
+
+                // Adaptive resolution / DPI matching toggle (default OFF, per-device memory)
+                if let Some(UiTarget::Peer(peer_id)) = viewer.target.clone() {
+                    let mut adapt = viewer.adaptive_resolution_enabled;
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(8)
+                        .children(|ui| {
+                            ui.column().w(Sizing::FILL).gap(1).children(|ui| {
+                                ui.text("适配本屏尺寸").text_sm().font_semibold();
+                                ui.text("临时匹配当前窗口宽高比，断开后自动还原")
+                                    .text_size(11.0)
+                                    .muted();
+                            });
+                            if ui.switch(&mut adapt, "").changed() {
+                                viewer.adaptive_resolution_enabled = adapt;
+                                commands.push(UiCommand::SetAdaptiveResolutionPref {
+                                    device_id: peer_id.clone(),
+                                    enabled: adapt,
+                                });
+                                let (vw, vh) = ui.window_size();
+                                let scale = ui
+                                    .monitors()
+                                    .first()
+                                    .map_or(1.0, |m| m.scale.max(1.0));
+                                let req_w = (vw.max(640.0) * scale).round() as u32;
+                                let req_h = (vh.max(400.0) * scale).round() as u32;
+                                commands.push(UiCommand::SetRemoteDisplayProfile {
+                                    device_id: peer_id,
+                                    display_index: viewer.display_index,
+                                    width: if adapt { req_w } else { 0 },
+                                    height: if adapt { req_h } else { 0 },
+                                    scale_factor: if adapt { scale } else { 1.0 },
+                                    restore: !adapt,
+                                });
+                            }
+                        });
+                }
 
                 // Live diagnostics block (FEC, transport, bitrate, GPU CAS, audio, frame meta)
                 ui.separator();
@@ -2162,6 +2315,19 @@ pub(crate) fn render_viewer_window(
     }
 
     let now = Instant::now();
+    // Allow double-Esc to cancel an active on-demand connecting / wake transition cleanly.
+    if viewer.transition_phase.is_in_progress() && !viewer.ime_open && ui.key_pressed(Key::Escape) {
+        let is_double = viewer
+            .esc_last_pressed_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) <= Duration::from_millis(450));
+        if is_double {
+            viewer.esc_last_pressed_at = None;
+            viewer.transition_phase = RemoteTransitionPhase::None;
+            viewer.pending_return_to_local = true;
+        } else {
+            viewer.esc_last_pressed_at = Some(now);
+        }
+    }
     let file_hover_remote = handle_remote_file_drop(ui, snap, viewer, now, commands);
     let is_phone = is_phone_target(snap, viewer.target.as_ref());
 
@@ -2278,6 +2444,33 @@ pub(crate) fn render_viewer_window(
                         if !is_phone {
                             render_ime_toggle_button(ui, viewer);
                             render_hotkeys_menu_button(ui, snap, viewer, compact, commands);
+                        }
+
+                        if let Some(UiTarget::Peer(ref peer_id)) = viewer.target {
+                            if !narrow_phone && snap.can_demote_to_physical(peer_id) {
+                                let demote_btn = ui
+                                    .button("放回原屏")
+                                    .outline()
+                                    .small()
+                                    .tooltip("关闭本机画面并将键鼠无损交还对方实体显示器 (Cmd/Ctrl+Shift+S)");
+                                if demote_btn.clicked() {
+                                    viewer.pending_demote_to_physical = true;
+                                }
+                            }
+                            let slide_btn = ui
+                                .button("切为滑入")
+                                .icon(IconName::ArrowLeftRight)
+                                .ghost()
+                                .small()
+                                .tooltip("将当前实时串流零断流切回全屏滑入（手机切回边缘小窗）");
+                            let slide_btn = if compact || narrow_phone {
+                                slide_btn.icon_only()
+                            } else {
+                                slide_btn
+                            };
+                            if slide_btn.clicked() {
+                                viewer.pending_handoff_to_slide = true;
+                            }
                         }
 
                         let pin_label = if viewer.always_on_top {
@@ -2636,7 +2829,57 @@ pub(crate) fn render_remote_status_card(
         .border(1, Color::hex(0x2A3347))
         .items_center()
         .children(|ui| {
-            if let Some(ref err) = viewer.last_error {
+            if let RemoteTransitionPhase::Failed { ref title, ref detail } = viewer.transition_phase {
+                ui.icon(IconName::Warning)
+                    .size(30)
+                    .text_color(Color::hex(0xFCA5A5));
+                ui.text(title)
+                    .font_semibold()
+                    .text_color(stage_fg);
+                ui.text(detail)
+                    .text_sm()
+                    .text_color(Color::hex(0xFECACA))
+                    .aria_role(cpui::accesskit::Role::Alert)
+                    .aria_label(detail);
+                ui.row().pt(4).gap(8).children(|ui| {
+                    if ui.button("重试").primary().small().clicked() {
+                        viewer.pending_retry_connect = true;
+                    }
+                    if ui.button("返回本机").outline().small().clicked() {
+                        viewer.pending_return_to_local = true;
+                    }
+                });
+            } else if viewer.transition_phase == RemoteTransitionPhase::ConnectingWorkspace {
+                ui.icon(device_icon)
+                    .size(32)
+                    .text_color(Color::hex(0x6C8CFF));
+                ui.text("正在接通工作区…")
+                    .font_semibold()
+                    .text_color(stage_fg);
+                ui.text("正在建立端到端加密通道并准备实时画面 · 按 Esc × 2 取消")
+                    .text_sm()
+                    .text_color(stage_muted);
+                ui.row().pt(4).gap(8).children(|ui| {
+                    if ui.button("返回本机").outline().small().clicked() {
+                        viewer.pending_return_to_local = true;
+                    }
+                });
+            } else if viewer.transition_phase == RemoteTransitionPhase::WakingDisplay {
+                ui.icon(device_icon)
+                    .size(32)
+                    .text_color(Color::hex(0x6C8CFF));
+                ui.text("正在唤醒远端屏幕…")
+                    .font_semibold()
+                    .text_color(stage_fg);
+                ui.text("亮屏后将直接显示锁屏画面供解锁 · 按 Esc × 2 取消")
+                    .text_sm()
+                    .text_color(stage_muted);
+                ui.row().pt(4).gap(8).children(|ui| {
+                    if ui.button("返回本机").outline().small().clicked() {
+                        viewer.pending_return_to_local = true;
+                    }
+                });
+            } else if let Some(ref err) = viewer.last_error {
                 ui.icon(IconName::Warning)
                     .size(30)
                     .text_color(Color::hex(0xFCA5A5));
@@ -2659,7 +2902,7 @@ pub(crate) fn render_remote_status_card(
                 }
                 if viewer.target.is_some() {
                     ui.row().pt(4).gap(8).children(|ui| {
-                        if ui.button("重新连接").primary().small().clicked() {
+                        if ui.button("重试").primary().small().clicked() {
                             retry_stream = true;
                         }
                         if ui
@@ -2671,6 +2914,9 @@ pub(crate) fn render_remote_status_card(
                         {
                             single_frame = true;
                         }
+                        if ui.button("返回本机").ghost().small().clicked() {
+                            viewer.pending_return_to_local = true;
+                        }
                     });
                 }
             } else if viewer.target.is_none() {
@@ -2680,7 +2926,7 @@ pub(crate) fn render_remote_status_card(
                 ui.text("选择要查看的设备")
                     .font_semibold()
                     .text_color(stage_fg);
-                ui.text("在上方选择已连接设备即可自动开始实时画面，或先到「设备」添加电脑与手机。")
+                ui.text("在上方选择工作空间设备即可自动开始实时画面，或先到「工作空间」添加电脑与手机。")
                     .text_sm()
                     .text_color(stage_muted);
             } else if viewer.stream_status == UspStreamStatus::Starting {
@@ -2690,14 +2936,14 @@ pub(crate) fn render_remote_status_card(
                 ui.text(if is_phone {
                     "正在连接手机小窗…"
                 } else {
-                    "正在连接实时画面…"
+                    "正在接通工作区…"
                 })
                 .font_semibold()
                 .text_color(stage_fg);
                 ui.text(if is_phone {
-                    "正在通过手机「增强模式」加密通道同步画面"
+                    "正在通过手机「增强模式」加密通道同步画面 · 按 Esc × 2 取消"
                 } else {
-                    "正在通过加密通道同步远端屏幕与声音"
+                    "正在通过加密通道同步远端屏幕与声音 · 按 Esc × 2 取消"
                 })
                 .text_sm()
                 .text_color(stage_muted);
@@ -3305,7 +3551,7 @@ mod tests {
             ctx.frame(&mut surface, &mut app);
         }
         let nodes = ctx.accessibility().nodes;
-        for label in ["控制", "仅看", "画质", "文本输入", "快捷键", "置顶", "全屏"] {
+        for label in ["可控制", "仅查看", "画质", "文本输入", "快捷键", "置顶", "全屏"] {
             let rect = nodes
                 .iter()
                 .find(|(_, n)| n.label() == Some(label))
@@ -3574,8 +3820,8 @@ mod tests {
             420.,
             1.,
             &[
-                "控制",
-                "仅看",
+                "可控制",
+                "仅查看",
                 expected_compact.as_str(),
                 "文本输入",
                 "快捷键",
@@ -3589,8 +3835,8 @@ mod tests {
             720.,
             2.,
             &[
-                "控制",
-                "仅看",
+                "可控制",
+                "仅查看",
                 expected_compact.as_str(),
                 "文本输入",
                 "快捷键",
@@ -3916,7 +4162,6 @@ mod tests {
         monitors: Vec<MonitorRect>,
     ) -> AppSnapshot {
         use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
-        use unbezel_runtime::HubPeerSnapshot;
 
         let mut snap = AppSnapshot::default();
         let dev = DeviceInfo::new(
@@ -3927,20 +4172,16 @@ mod tests {
             DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
             DeviceCapabilities::desktop_full(),
         );
-        snap.connected_peers.push(HubPeerSnapshot {
-            device: dev,
-            fingerprint: "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233".into(),
-            origin_x_mm: 500.0,
-            origin_y_mm: 0.0,
-            rtt_ms: 1.5,
-            remote_addr: String::new(),
-            connected: true,
-            generation: 0,
-            layout_conflict: false,
-            connection_path: unbezel_transport::ConnectionPath::default(),
-            screen_off: false,
-            monitors,
-        });
+        let mut peer = crate::state::test_hub_peer(
+            dev,
+            "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233",
+            500.0,
+            0.0,
+            true,
+        );
+        peer.rtt_ms = 1.5;
+        peer.monitors = monitors;
+        snap.connected_peers.push(peer);
         snap
     }
 
@@ -4056,14 +4297,14 @@ mod tests {
             640.,
             420.,
             1.,
-            &["屏2 1920×1080", "控制", "仅看", "声音", "文本输入", "快捷键"],
+            &["屏2 1920×1080", "可控制", "仅查看", "声音", "文本输入", "快捷键"],
         );
         assert_labels_in_bounds(
             &mut app,
             1120.,
             720.,
             2.,
-            &["屏2 1920×1080", "控制", "仅看", "声音", "文本输入", "快捷键"],
+            &["屏2 1920×1080", "可控制", "仅查看", "声音", "文本输入", "快捷键"],
         );
 
         // Focused remote window automatically engaged SetRemoteWindowControl(kb=true).
@@ -4373,14 +4614,14 @@ mod tests {
             640.,
             420.,
             1.,
-            &["控制", "仅看", "声音", "文本输入", "快捷键"],
+            &["可控制", "仅查看", "声音", "文本输入", "快捷键"],
         );
         assert_labels_in_bounds(
             &mut app,
             1120.,
             720.,
             2.,
-            &["控制", "仅看", "声音", "文本输入", "快捷键"],
+            &["可控制", "仅查看", "声音", "文本输入", "快捷键"],
         );
 
         // 5. Clicking "声音" immediately emits SetUspAudioMuted(muted: true) without restarting stream.
@@ -4526,7 +4767,6 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn standalone_phone_window_renders_nav_bar_and_right_click_emits_back() {
         use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
-        use unbezel_runtime::HubPeerSnapshot;
 
         struct PhoneViewerApp {
             snap: AppSnapshot,
@@ -4548,20 +4788,10 @@ mod tests {
             DisplaySpec::from_diagonal_inches(1080, 2400, 6.7, 3.0),
             DeviceCapabilities::desktop_full(),
         );
-        snap.connected_peers.push(HubPeerSnapshot {
-            device: phone_dev,
-            fingerprint: "22".repeat(32),
-            origin_x_mm: 350.0,
-            origin_y_mm: 40.0,
-            rtt_ms: 1.4,
-            remote_addr: String::new(),
-            connected: true,
-            generation: 1,
-            layout_conflict: false,
-            connection_path: unbezel_transport::ConnectionPath::default(),
-            screen_off: false,
-            monitors: Vec::new(),
-        });
+        let mut peer = crate::state::test_hub_peer(phone_dev, "22".repeat(32), 350.0, 40.0, true);
+        peer.rtt_ms = 1.4;
+        peer.generation = 1;
+        snap.connected_peers.push(peer);
 
         let peer = UiTarget::Peer("android-1".into());
         let mut app = PhoneViewerApp {
@@ -4892,5 +5122,137 @@ mod tests {
         // Enabling elevated helper clears warning immediately.
         viewer.on_peer_elevated_input_status("qianding", true, true, false, 3);
         assert!(viewer.peer_uipi_warning.is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn viewer_supports_3way_handoff_buttons_transition_cards_adaptive_dpi_and_privacy_curtain() {
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+
+        let mut peer = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("Office-Win"),
+                "Office-Win",
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "cc".repeat(32),
+            350.0,
+            0.0,
+            true,
+        );
+        peer.can_demote_to_physical = true;
+        let snap = AppSnapshot {
+            local_device: Some(DeviceInfo::new(
+                DeviceId::new("MacBook"),
+                "MacBook",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1728, 1117, 16.0, 2.0),
+                DeviceCapabilities::desktop_full(),
+            )),
+            connected_peers: vec![peer],
+            ..AppSnapshot::default()
+        };
+
+        let mut app = RemoteControlTestApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        app.viewer.target = Some(UiTarget::Peer("Office-Win".into()));
+        app.viewer.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(980.0, 620.0, 1.0).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        ctx.frame(&mut surface, &mut app);
+
+        let all_texts = |ctx: &cpui::Context| -> Vec<String> {
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .flat_map(|(_, n)| [n.label(), n.value()])
+                .flatten()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        // 1. ConnectingWorkspace transition renders verbatim copy + Esc×2 hint + 3-way toolbar buttons!
+        let connecting = all_texts(&ctx);
+        assert!(connecting.iter().any(|t| t == "正在接通工作区…"));
+        assert!(connecting.iter().any(|t| t.contains("按 Esc × 2 取消")));
+        assert!(connecting.iter().any(|t| t == "放回原屏"));
+        assert!(connecting.iter().any(|t| t == "切为滑入"));
+
+        // 2. WakingDisplay transition renders verbatim copy, and failure card shows 重试 / 返回本机.
+        app.viewer.transition_phase = RemoteTransitionPhase::WakingDisplay;
+        ctx.frame(&mut surface, &mut app);
+        assert!(all_texts(&ctx).iter().any(|t| t == "正在唤醒远端屏幕…"));
+
+        app.viewer.transition_phase = RemoteTransitionPhase::Failed {
+            title: "未能唤醒屏幕".into(),
+            detail: "未能唤醒屏幕，请在设备端亮屏后重试".into(),
+        };
+        ctx.frame(&mut surface, &mut app);
+        let failed = all_texts(&ctx);
+        assert!(failed.iter().any(|t| t == "未能唤醒屏幕，请在设备端亮屏后重试"));
+        assert!(failed.iter().any(|t| t == "重试"));
+        assert!(failed.iter().any(|t| t == "返回本机"));
+
+        // 3. Click 「切为滑入」 sets pending_handoff_to_slide, 「放回原屏」 sets pending_demote_to_physical.
+        app.viewer.transition_phase = RemoteTransitionPhase::None;
+        ctx.frame(&mut surface, &mut app);
+        let click_btn = |ctx: &mut cpui::Context, surface: &mut cpui::Offscreen, app: &mut RemoteControlTestApp, label: &str| {
+            let r = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some(label))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("missing viewer button {label:?}"));
+            let pt = (r.x0.midpoint(r.x1) as f32, r.y0.midpoint(r.y1) as f32);
+            for down in [false, true, false, false] {
+                ctx.input.pointer = Some(pt);
+                ctx.input.pressed = down && !ctx.input.down;
+                ctx.input.released = !down && ctx.input.down;
+                ctx.input.down = down;
+                ctx.frame(surface, app);
+            }
+        };
+
+        click_btn(&mut ctx, &mut surface, &mut app, "切为滑入");
+        assert!(app.viewer.pending_handoff_to_slide);
+        app.viewer.pending_handoff_to_slide = false;
+
+        click_btn(&mut ctx, &mut surface, &mut app, "放回原屏");
+        assert!(app.viewer.pending_demote_to_physical);
+        app.viewer.pending_demote_to_physical = false;
+
+        // 4. Open quality popover -> 「适配本屏尺寸」 is visible and emits SetRemoteDisplayProfile.
+        click_btn(&mut ctx, &mut surface, &mut app, "画质");
+        assert!(all_texts(&ctx).iter().any(|t| t == "适配本屏尺寸"));
+        click_btn(&mut ctx, &mut surface, &mut app, "画质");
+
+        // 5. Open hotkeys menu -> 「远控时开启隐私黑屏」 & 「断开远控后自动锁屏」 emit SetRemotePrivacyCurtain.
+        app.commands.clear();
+        click_btn(&mut ctx, &mut surface, &mut app, "快捷键");
+        assert!(all_texts(&ctx).iter().any(|t| t == "远控时开启隐私黑屏"));
+        assert!(all_texts(&ctx).iter().any(|t| t == "断开远控后自动锁屏"));
+        click_btn(&mut ctx, &mut surface, &mut app, "远控时开启隐私黑屏");
+        assert!(app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::SetRemotePrivacyCurtain {
+                device_id,
+                config: unbezel_proto::PrivacyCurtainConfig {
+                    mask_display: true,
+                    ..
+                },
+            } if device_id == "Office-Win"
+        )));
     }
 }

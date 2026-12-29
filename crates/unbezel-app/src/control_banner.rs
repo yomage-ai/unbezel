@@ -14,11 +14,17 @@ use crate::backend::UiCommand;
 use crate::state::AppSnapshot;
 use crate::{a_card_shadow, brand_ink, brand_wash, render_section_badge};
 
-const BANNER_EXPANDED_W: f32 = 420.0;
+const BANNER_EXPANDED_W: f32 = 460.0;
 const BANNER_COLLAPSED_W: f32 = 164.0;
 const BANNER_H: f32 = 48.0;
+const BANNER_EXTRA_H: f32 = 22.0;
 const BANNER_PAD: f32 = 8.0;
 const TOP_MARGIN: f32 = 10.0;
+
+pub(crate) const DISPLAY_ADAPTED_HINT: &str = "已临时适配主控屏尺寸，断开后自动还原";
+pub(crate) const PRIVACY_CURTAIN_ACTIVE_HINT: &str =
+    "隐私黑屏已开启 · 连续按 Esc × 3 退出隐私模式";
+pub(crate) const PRIVACY_CURTAIN_DISMISSED_HINT: &str = "已通过 Esc × 3 退出隐私黑屏";
 
 pub(crate) fn control_banner_window() -> Window {
     Window::named("unbezel_control_banner")
@@ -91,6 +97,24 @@ pub(crate) fn format_host_control_summary(status: &HostControlStatus) -> String 
     }
 }
 
+/// Formats optional controlled-side secondary notice (adaptive resolution and/or privacy curtain).
+pub(crate) fn format_host_control_sub_notice(snap: &AppSnapshot) -> Option<String> {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if snap.local_display_adapted {
+        parts.push(DISPLAY_ADAPTED_HINT);
+    }
+    if snap.local_privacy_curtain.curtain_active {
+        parts.push(PRIVACY_CURTAIN_ACTIVE_HINT);
+    } else if snap.local_privacy_curtain.locally_dismissed {
+        parts.push(PRIVACY_CURTAIN_DISMISSED_HINT);
+    } else if snap.local_privacy_curtain.lock_on_disconnect_armed
+        || snap.lock_on_remote_disconnect
+    {
+        parts.push("断开远控后将自动锁屏");
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
 /// Renders the borderless top-center floating controlled-side banner window.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn render_control_banner_window(
@@ -106,13 +130,19 @@ pub(crate) fn render_control_banner_window(
         return;
     };
 
+    let sub_notice = format_host_control_sub_notice(snap);
     let target_w = if state.collapsed {
         BANNER_COLLAPSED_W
     } else {
         BANNER_EXPANDED_W
     };
+    let target_h = if !state.collapsed && sub_notice.is_some() {
+        BANNER_H + BANNER_EXTRA_H
+    } else {
+        BANNER_H
+    };
     let win_w = target_w + BANNER_PAD * 2.0;
-    let win_h = BANNER_H + BANNER_PAD * 2.0;
+    let win_h = target_h + BANNER_PAD * 2.0;
     if !state.placed {
         let primary_wa = ui.monitors().first().map(|m| m.work_area);
         let display = snap.local_device.as_ref().map(|d| d.display);
@@ -137,77 +167,90 @@ pub(crate) fn render_control_banner_window(
         .items_center()
         .justify_center()
         .children(|ui| {
-            ui.row()
+            ui.column()
                 .w(target_w)
-                .h(BANNER_H)
+                .h(target_h)
                 .px(12)
-                .gap(8)
+                .py(if !state.collapsed && sub_notice.is_some() { 6 } else { 0 })
+                .gap(2)
                 .rounded(14)
                 .bg(theme.surface.alpha(0.98))
                 .border(1, theme.border_strong)
                 .shadow(12, 3, a_card_shadow())
-                .items_center()
+                .justify_center()
                 .children(|ui| {
-                    // Live indicator badge
-                    ui.row()
-                        .w(8)
-                        .h(8)
-                        .rounded(4)
-                        .bg(dot_color)
-                        .children(|_| {});
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        // Live indicator badge
+                        ui.row()
+                            .w(8)
+                            .h(8)
+                            .rounded(4)
+                            .bg(dot_color)
+                            .children(|_| {});
 
-                    if state.collapsed {
-                        let expand = ui
-                            .button("远控中")
-                            .ghost()
-                            .small()
-                            .tooltip(&summary);
-                        if expand.clicked() {
-                            state.collapsed = false;
-                            state.placed = false;
+                        if state.collapsed {
+                            let expand = ui
+                                .button("远控中")
+                                .ghost()
+                                .small()
+                                .tooltip(&summary);
+                            if expand.clicked() {
+                                state.collapsed = false;
+                                state.placed = false;
+                            }
+                            ui.spacer();
+                            if ui
+                                .button("断开")
+                                .danger()
+                                .small()
+                                .tooltip("立即断开远程查看与控制")
+                                .clicked()
+                            {
+                                commands.push(UiCommand::DisconnectRemoteController {
+                                    peer_id: Some(status.peer_id.clone()),
+                                });
+                            }
+                        } else {
+                            ui.text(&summary)
+                                .text_sm()
+                                .font_semibold()
+                                .w(Sizing::FILL)
+                                .truncate()
+                                .tooltip(&summary);
+
+                            if ui
+                                .button("收起")
+                                .ghost()
+                                .small()
+                                .tooltip("折叠为紧凑状态胶囊")
+                                .clicked()
+                            {
+                                state.collapsed = true;
+                                state.placed = false;
+                            }
+
+                            if ui
+                                .button("断开控制")
+                                .danger()
+                                .small()
+                                .tooltip("立即停止对端查看画面并收回全部输入权限")
+                                .clicked()
+                            {
+                                commands.push(UiCommand::DisconnectRemoteController {
+                                    peer_id: Some(status.peer_id.clone()),
+                                });
+                            }
                         }
-                        ui.spacer();
-                        if ui
-                            .button("断开")
-                            .danger()
-                            .small()
-                            .tooltip("立即断开远程查看与控制")
-                            .clicked()
-                        {
-                            commands.push(UiCommand::DisconnectRemoteController {
-                                peer_id: Some(status.peer_id.clone()),
-                            });
-                        }
-                    } else {
-                        ui.text(&summary)
-                            .text_sm()
-                            .font_semibold()
-                            .w(Sizing::FILL)
+                    });
+                    if !state.collapsed
+                        && let Some(ref notice) = sub_notice
+                    {
+                        ui.text(notice)
+                            .text_size(11.5)
+                            .text_color(brand_ink(&theme))
+                            .w_fill()
                             .truncate()
-                            .tooltip(&summary);
-
-                        if ui
-                            .button("收起")
-                            .ghost()
-                            .small()
-                            .tooltip("折叠为紧凑状态胶囊")
-                            .clicked()
-                        {
-                            state.collapsed = true;
-                            state.placed = false;
-                        }
-
-                        if ui
-                            .button("断开控制")
-                            .danger()
-                            .small()
-                            .tooltip("立即停止对端查看画面并收回全部输入权限")
-                            .clicked()
-                        {
-                            commands.push(UiCommand::DisconnectRemoteController {
-                                peer_id: Some(status.peer_id.clone()),
-                            });
-                        }
+                            .tooltip(notice);
                     }
                 });
         });
@@ -217,11 +260,13 @@ pub(crate) fn render_control_banner_window(
 /// area (`DESIGN.md`: `rounded(14)` light surface card with semantic icon badge).
 pub(crate) fn render_inline_host_control_banner(
     ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
     status: &HostControlStatus,
     commands: &mut Vec<UiCommand>,
 ) {
     let theme = ui.theme();
     let summary = format_host_control_summary(status);
+    let sub_notice = format_host_control_sub_notice(snap);
     let badge_bg = if status.input_active {
         Color::hex(0xECFDF5)
     } else {
@@ -249,10 +294,14 @@ pub(crate) fn render_inline_host_control_banner(
                 render_section_badge(ui, IconName::Monitor, badge_bg, badge_fg);
                 ui.column().w(Sizing::FILL).gap(2).children(|ui| {
                     ui.text(&summary).text_sm().font_semibold().truncate();
-                    ui.text("可随时点击右侧按钮立即中断画面传输并释放所有输入。")
+                    let detail = sub_notice.as_deref().unwrap_or(
+                        "可随时点击右侧按钮立即中断画面传输并释放所有输入。",
+                    );
+                    ui.text(detail)
                         .text_sm()
                         .muted()
-                        .truncate();
+                        .truncate()
+                        .tooltip(detail);
                 });
                 if ui
                     .button("断开控制")
@@ -357,5 +406,30 @@ mod tests {
         app.snap.controlled_by = None;
         ctx.frame(&mut surface, &mut app);
         assert!(app.closed);
+    }
+
+    #[test]
+    fn controlled_banner_surfaces_adaptive_display_and_privacy_curtain_notices() {
+        let mut snap = AppSnapshot::default();
+        assert_eq!(format_host_control_sub_notice(&snap), None);
+
+        snap.local_display_adapted = true;
+        assert_eq!(
+            format_host_control_sub_notice(&snap).as_deref(),
+            Some(DISPLAY_ADAPTED_HINT)
+        );
+        assert_eq!(DISPLAY_ADAPTED_HINT, "已临时适配主控屏尺寸，断开后自动还原");
+
+        snap.local_privacy_curtain.curtain_active = true;
+        let combined = format_host_control_sub_notice(&snap).unwrap();
+        assert!(combined.contains("隐私黑屏已开启"));
+        assert!(combined.contains("Esc × 3"));
+        assert!(combined.contains(DISPLAY_ADAPTED_HINT));
+
+        snap.local_privacy_curtain.curtain_active = false;
+        snap.local_privacy_curtain.locally_dismissed = true;
+        snap.local_display_adapted = false;
+        let dismissed = format_host_control_sub_notice(&snap).unwrap();
+        assert!(dismissed.contains("Esc × 3"));
     }
 }

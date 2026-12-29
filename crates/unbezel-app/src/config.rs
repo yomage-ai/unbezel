@@ -14,6 +14,49 @@ use unbezel_transport::{
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub(crate) enum WorkspaceModePref {
+    Portable,
+    #[default]
+    #[serde(other)]
+    Desk,
+}
+
+impl WorkspaceModePref {
+    pub(crate) const fn to_runtime(self) -> unbezel_runtime::WorkspaceMode {
+        match self {
+            Self::Desk => unbezel_runtime::WorkspaceMode::Desk,
+            Self::Portable => unbezel_runtime::WorkspaceMode::Portable,
+        }
+    }
+
+    pub(crate) const fn from_runtime(mode: unbezel_runtime::WorkspaceMode) -> Self {
+        match mode {
+            unbezel_runtime::WorkspaceMode::Desk => Self::Desk,
+            unbezel_runtime::WorkspaceMode::Portable => Self::Portable,
+        }
+    }
+
+    pub(crate) const fn is_portable(self) -> bool {
+        matches!(self, Self::Portable)
+    }
+
+    pub(crate) const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Desk => "同桌态",
+            Self::Portable => "随身态",
+        }
+    }
+
+    pub(crate) const fn toggled(self) -> Self {
+        match self {
+            Self::Desk => Self::Portable,
+            Self::Portable => Self::Desk,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum DrawerMode {
     Minimal,
     Always,
@@ -206,6 +249,16 @@ pub(crate) struct AppConfig {
     /// Peer keys (normalized peer fingerprint, falling back to device ID) configured for Stage 2
     /// virtual edge slide-in (`CrossingMode::SlideScreen`).
     pub(crate) slide_screen_peers: Vec<String>,
+    /// Host-level local workspace mode (`Desk` = 同桌态 vs `Portable` = 随身态).
+    pub(crate) workspace_mode: WorkspaceModePref,
+    /// Automatically unmute remote audio when entering full-screen slide-in and mute when exiting.
+    pub(crate) slide_audio_follow: bool,
+    /// Allow remote controllers to enable the physical display privacy curtain while controlling this host.
+    pub(crate) allow_privacy_curtain: bool,
+    /// Automatically lock the local OS session when a remote controller disconnects.
+    pub(crate) lock_on_remote_disconnect: bool,
+    /// Peer keys (normalized peer fingerprint or device ID) that remember "适配本屏尺寸" ON.
+    pub(crate) adaptive_resolution_peers: Vec<String>,
     /// WAN relay connection settings (secret bearer token is stored separately in `relay-secret.json`).
     pub(crate) relay: RelayConfig,
 }
@@ -242,6 +295,11 @@ impl Default for AppConfig {
             skipped_update_version: None,
             win_elevated_input: false,
             slide_screen_peers: Vec::new(),
+            workspace_mode: WorkspaceModePref::Desk,
+            slide_audio_follow: true,
+            allow_privacy_curtain: false,
+            lock_on_remote_disconnect: false,
+            adaptive_resolution_peers: Vec::new(),
             relay: RelayConfig::default(),
         }
     }
@@ -405,6 +463,43 @@ impl AppConfig {
             }
         }
         self.slide_screen_peers != before
+    }
+
+    /// Enables or disables persisted "适配本屏尺寸" preference for a peer.
+    pub(crate) fn set_adaptive_resolution_peer(
+        &mut self,
+        device_id: &str,
+        fingerprint: Option<&str>,
+        enabled: bool,
+    ) -> bool {
+        let before = self.adaptive_resolution_peers.clone();
+        let fp = fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let dev = device_id.trim();
+
+        self.adaptive_resolution_peers.retain(|entry| {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let matches_fp = fp
+                .as_deref()
+                .is_some_and(|f| trimmed.eq_ignore_ascii_case(f));
+            let matches_dev = !dev.is_empty() && trimmed.eq_ignore_ascii_case(dev);
+            !(matches_fp || matches_dev)
+        });
+
+        if enabled {
+            let key = fp.unwrap_or_else(|| dev.to_owned());
+            if !key.is_empty() {
+                self.adaptive_resolution_peers.push(key);
+                self.adaptive_resolution_peers.sort();
+                self.adaptive_resolution_peers.dedup();
+            }
+        }
+        self.adaptive_resolution_peers != before
     }
 
     pub(crate) fn save(&self) -> Result<(), String> {
@@ -744,5 +839,38 @@ mod tests {
             "isolated_tok_abc123"
         );
         assert!(!secret_path.exists());
+    }
+
+    #[test]
+    fn workspace_mode_audio_follow_privacy_and_adaptive_prefs_persist_atomically_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("app-config.json");
+        let old_space = dir.path().join("space.json");
+
+        // Legacy JSON missing all P1–P3 fields deserializes safely with documented defaults.
+        fs::write(&cfg_path, r#"{"device_id": "Mac-Legacy", "workspace_mode": "unknown_future"}"#)
+            .unwrap();
+        let loaded = AppConfig::load_from(&cfg_path, &old_space).unwrap();
+        assert_eq!(loaded.workspace_mode, WorkspaceModePref::Desk);
+        assert!(loaded.slide_audio_follow);
+        assert!(!loaded.allow_privacy_curtain);
+        assert!(!loaded.lock_on_remote_disconnect);
+        assert!(loaded.adaptive_resolution_peers.is_empty());
+
+        // Atomic write + roundtrip preserves every P1–P3 preference.
+        let mut cfg = loaded;
+        cfg.workspace_mode = WorkspaceModePref::Portable;
+        cfg.slide_audio_follow = false;
+        cfg.allow_privacy_curtain = true;
+        cfg.lock_on_remote_disconnect = true;
+        cfg.set_adaptive_resolution_peer("Studio-Win", None, true);
+        cfg.save_to(&cfg_path).unwrap();
+
+        let reloaded = AppConfig::load_from(&cfg_path, &old_space).unwrap();
+        assert_eq!(reloaded.workspace_mode, WorkspaceModePref::Portable);
+        assert!(!reloaded.slide_audio_follow);
+        assert!(reloaded.allow_privacy_curtain);
+        assert!(reloaded.lock_on_remote_disconnect);
+        assert_eq!(reloaded.adaptive_resolution_peers, vec!["Studio-Win"]);
     }
 }
