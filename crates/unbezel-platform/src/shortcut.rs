@@ -198,6 +198,10 @@ enum OsHotkeyBackend {
 }
 
 impl OsHotkeyBackend {
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows")),
+        allow(clippy::needless_pass_by_value)
+    )]
     fn new(callback: GlobalShortcutCallback) -> Self {
         #[cfg(target_os = "macos")]
         {
@@ -214,6 +218,10 @@ impl OsHotkeyBackend {
         }
     }
 
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows")),
+        allow(clippy::unnecessary_wraps)
+    )]
     fn register(
         &mut self,
         id: GlobalShortcutId,

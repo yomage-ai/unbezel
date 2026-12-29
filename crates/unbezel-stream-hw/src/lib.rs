@@ -87,6 +87,10 @@ pub fn has_hardware_video_encoder(codec: VideoCodec) -> bool {
 }
 
 /// Creates the preferred native hardware video encoder for the current host OS.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(clippy::needless_pass_by_value)
+)]
 pub fn create_hardware_encoder(config: EncodeConfig) -> HwResult<Box<dyn HardwareVideoEncoder>> {
     #[cfg(target_os = "macos")]
     {
@@ -107,6 +111,10 @@ pub fn create_hardware_encoder(config: EncodeConfig) -> HwResult<Box<dyn Hardwar
 }
 
 /// Creates the preferred native hardware video decoder for the current host OS.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(clippy::needless_pass_by_value)
+)]
 pub fn create_hardware_decoder(config: DecodeConfig) -> HwResult<Box<dyn HardwareVideoDecoder>> {
     #[cfg(target_os = "macos")]
     {
@@ -127,6 +135,10 @@ pub fn create_hardware_decoder(config: DecodeConfig) -> HwResult<Box<dyn Hardwar
 }
 
 /// Creates the preferred native continuous screen capture source for the current host OS.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(clippy::needless_pass_by_value)
+)]
 pub fn create_hardware_capture(config: CaptureConfig) -> HwResult<Box<dyn VideoCaptureSource>> {
     #[cfg(target_os = "macos")]
     {

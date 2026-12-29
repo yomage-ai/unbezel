@@ -273,7 +273,7 @@ impl PrivacyCurtainGuard {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (hint, on_escape);
-            return Err("privacy curtain is only supported on macOS and Windows".to_owned());
+            Err("privacy curtain is only supported on macOS and Windows".to_owned())
         }
 
         #[cfg(any(target_os = "macos", target_os = "windows"))]

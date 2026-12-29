@@ -294,6 +294,11 @@ enum SavedOriginalMode {
 
 impl SavedOriginalMode {
     fn restore(&self) -> Result<(), String> {
+        #[cfg(not(any(target_os = "macos", target_os = "windows", test)))]
+        {
+            match *self {}
+        }
+        #[cfg(any(target_os = "macos", target_os = "windows", test))]
         match self {
             #[cfg(target_os = "macos")]
             Self::Mac(saved) => saved.restore(),
@@ -401,16 +406,17 @@ pub fn restore_display_profile() -> Result<(), String> {
     for (display_id, generation, saved) in pending {
         match saved.restore() {
             Ok(()) => {
-                let mut map = active_overrides()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map
-                    .get(&display_id)
-                    .is_some_and(|entry| entry.generation == generation)
                 {
-                    map.remove(&display_id);
+                    let mut map = active_overrides()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if map
+                        .get(&display_id)
+                        .is_some_and(|entry| entry.generation == generation)
+                    {
+                        map.remove(&display_id);
+                    }
                 }
-                drop(saved);
             }
             Err(err) => {
                 let mut map = active_overrides()
@@ -563,7 +569,7 @@ impl DisplayProfileGuard {
         // Perform the blocking OS display mode switch WITHOUT holding `active_overrides()`.
         let saved_original = apply_mode(resolved_id, selected.mode_index)?;
 
-        let mut discarded_saved: Option<SavedOriginalMode> = None;
+        let _discarded_saved: Option<SavedOriginalMode>;
         let (baseline_original, generation) = {
             let mut map = active_overrides()
                 .lock()
@@ -575,7 +581,7 @@ impl DisplayProfileGuard {
                 // Preserve the true pre-session original mode; release the intermediate snapshot
                 // after dropping the mutex.
                 entry.ref_count = entry.ref_count.saturating_add(1);
-                discarded_saved = Some(saved_original);
+                _discarded_saved = Some(saved_original);
                 (entry.original_info, entry.generation)
             } else {
                 let generation = next_override_generation();
@@ -589,10 +595,10 @@ impl DisplayProfileGuard {
                         restoring: false,
                     },
                 );
+                _discarded_saved = None;
                 (current, generation)
             }
         };
-        drop(discarded_saved);
 
         Ok(Self {
             change: DisplayProfileChange {
@@ -651,16 +657,17 @@ impl DisplayProfileGuard {
         if let Some(saved_mode) = to_restore {
             match saved_mode.restore() {
                 Ok(()) => {
-                    let mut map = active_overrides()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if map
-                        .get(&self.change.display_id)
-                        .is_some_and(|entry| entry.generation == self.generation)
                     {
-                        map.remove(&self.change.display_id);
+                        let mut map = active_overrides()
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if map
+                            .get(&self.change.display_id)
+                            .is_some_and(|entry| entry.generation == self.generation)
+                        {
+                            map.remove(&self.change.display_id);
+                        }
                     }
-                    drop(saved_mode);
                 }
                 Err(err) => {
                     let mut map = active_overrides()
