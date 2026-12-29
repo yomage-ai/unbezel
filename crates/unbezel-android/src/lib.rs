@@ -48,6 +48,26 @@ fn current_engine() -> Result<Arc<MobileEngine>, String> {
         .ok_or_else(|| "engine not initialized".to_owned())
 }
 
+fn catch_jni<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+fn catch_jni_void(f: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+}
+
+fn catch_jni_json(
+    env: &mut JNIEnv<'_>,
+    f: impl FnOnce(&mut JNIEnv<'_>) -> Result<serde_json::Value, String>,
+) -> jstring {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(env))) {
+        Ok(res) => catch_jni(std::ptr::null_mut(), || jni_json_result(env, res)),
+        Err(_) => catch_jni(std::ptr::null_mut(), || {
+            jni_json_result(env, Err("internal panic across Android JNI".to_owned()))
+        }),
+    }
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeInit(
@@ -63,19 +83,20 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeInit(
     inbox_dir: JString<'_>,
     callback: JObject<'_>,
 ) -> jstring {
-    let res = init_inner(
-        &mut env,
-        &device_id,
-        width_px,
-        height_px,
-        phys_w_mm,
-        phys_h_mm,
-        scale_factor,
-        &role,
-        &inbox_dir,
-        &callback,
-    );
-    jni_json_result(&mut env, res)
+    catch_jni_json(&mut env, |env| {
+        init_inner(
+            env,
+            &device_id,
+            width_px,
+            height_px,
+            phys_w_mm,
+            phys_h_mm,
+            scale_factor,
+            &role,
+            &inbox_dir,
+            &callback,
+        )
+    })
 }
 
 fn android_device(id_str: &str, role_str: &str, display: DisplaySpec) -> DeviceInfo {
@@ -128,10 +149,12 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetScreen(
     scale_factor: jfloat,
     active: jboolean,
 ) {
-    if let Ok(eng) = current_engine() {
-        let display = display_spec(width_px, height_px, phys_w_mm, phys_h_mm, scale_factor);
-        let _ = eng.set_screen(display, active != 0);
-    }
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            let display = display_spec(width_px, height_px, phys_w_mm, phys_h_mm, scale_factor);
+            let _ = eng.set_screen(display, active != 0);
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,9 +250,10 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeDispatchActio
     _class: JClass<'_>,
     action_json: JString<'_>,
 ) -> jstring {
-    let raw: String = env.get_string(&action_json).map_or_default(Into::into);
-    let res = current_engine().and_then(|eng| eng.dispatch_action(&raw));
-    jni_json_result(&mut env, res)
+    catch_jni_json(&mut env, |env| {
+        let raw: String = env.get_string(&action_json).map_or_default(Into::into);
+        current_engine().and_then(|eng| eng.dispatch_action(&raw))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -237,8 +261,9 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeGetSnapshot(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jstring {
-    let res = current_engine().and_then(|eng| eng.snapshot_value());
-    jni_json_result(&mut env, res)
+    catch_jni_json(&mut env, |_| {
+        current_engine().and_then(|eng| eng.snapshot_value())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -247,13 +272,15 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePushClipboard
     _class: JClass<'_>,
     text: JString<'_>,
 ) {
-    let Ok(val) = env.get_string(&text) else {
-        return;
-    };
-    let s: String = val.into();
-    if let Ok(eng) = current_engine() {
-        eng.push_clipboard(s);
-    }
+    catch_jni_void(|| {
+        let Ok(val) = env.get_string(&text) else {
+            return;
+        };
+        let s: String = val.into();
+        if let Ok(eng) = current_engine() {
+            eng.push_clipboard(s);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -262,17 +289,19 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeExtractOtp(
     _class: JClass<'_>,
     raw_text: JString<'_>,
 ) -> jstring {
-    let raw: String = env.get_string(&raw_text).map_or_default(Into::into);
-    let out = match extract_sms_otp(&raw) {
-        Some(otp) => json!({
-            "found": true,
-            "code": otp.code,
-            "sender": otp.sender,
-        }),
-        None => json!({ "found": false }),
-    };
-    env.new_string(out.to_string())
-        .map_or(std::ptr::null_mut(), JString::into_raw)
+    catch_jni(std::ptr::null_mut(), || {
+        let raw: String = env.get_string(&raw_text).map_or_default(Into::into);
+        let out = match extract_sms_otp(&raw) {
+            Some(otp) => json!({
+                "found": true,
+                "code": otp.code,
+                "sender": otp.sender,
+            }),
+            None => json!({ "found": false }),
+        };
+        env.new_string(out.to_string())
+            .map_or(std::ptr::null_mut(), JString::into_raw)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -282,21 +311,19 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePushOtp(
     code: JString<'_>,
     sender: JString<'_>,
 ) -> jstring {
-    let code_str: String = env.get_string(&code).map_or_default(Into::into);
-    let sender_str: String = if sender.is_null() {
-        String::new()
-    } else {
-        env.get_string(&sender).map_or_default(Into::into)
-    };
-    let clean_sender = (!sender_str.trim().is_empty()).then(|| sender_str.trim().to_owned());
+    catch_jni_json(&mut env, |env| {
+        let code_str: String = env.get_string(&code).map_or_default(Into::into);
+        let sender_str: String = if sender.is_null() {
+            String::new()
+        } else {
+            env.get_string(&sender).map_or_default(Into::into)
+        };
+        let clean_sender = (!sender_str.trim().is_empty()).then(|| sender_str.trim().to_owned());
 
-    let res = (|| -> Result<serde_json::Value, String> {
         let eng = current_engine()?;
         let sent = eng.push_otp(code_str, clean_sender)?;
         Ok(json!({ "ok": true, "sent": sent }))
-    })();
-
-    jni_json_result(&mut env, res)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -305,10 +332,12 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetAllowAgent
     _class: JClass<'_>,
     allow_agent: jboolean,
 ) {
-    let allow = allow_agent != 0;
-    if let Ok(eng) = current_engine() {
-        eng.set_allow_agent(allow, "已开启远端 AI 截屏与操控", "已关闭远端 AI 截屏与操控");
-    }
+    catch_jni_void(|| {
+        let allow = allow_agent != 0;
+        if let Ok(eng) = current_engine() {
+            eng.set_allow_agent(allow, "已开启远端 AI 截屏与操控", "已关闭远端 AI 截屏与操控");
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -323,35 +352,37 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetRemotePerm
     enhanced_ready: jboolean,
     allowed_roots_json: JString<'_>,
 ) {
-    let roots_raw: String = if allowed_roots_json.is_null() {
-        String::new()
-    } else {
-        env.get_string(&allowed_roots_json).map_or_default(Into::into)
-    };
-    let roots: Vec<String> = serde_json::from_str(&roots_raw).unwrap_or_default();
-    if let Ok(eng) = current_engine() {
-        let allow = allow_agent != 0;
-        let fr = file_read != 0;
-        let fw = file_write != 0;
-        let cmd = command_exec != 0;
-        let enh = enhanced_ready != 0;
-        let summary = format!(
-            "远端权限已更新（截屏与操控={}, 文件读写={}, Shell命令={}, 增强模式={}）",
-            if allow { "开" } else { "关" },
-            if fr || fw { "开" } else { "关" },
-            if cmd { "开" } else { "关" },
-            if enh { "就绪" } else { "未激活" },
-        );
-        let perms = MobileRemotePermissions {
-            allow_agent: allow,
-            file_read: fr,
-            file_write: fw,
-            command_exec: cmd,
-            enhanced_ready: enh,
-            allowed_file_roots: roots,
+    catch_jni_void(|| {
+        let roots_raw: String = if allowed_roots_json.is_null() {
+            String::new()
+        } else {
+            env.get_string(&allowed_roots_json).map_or_default(Into::into)
         };
-        eng.set_remote_permissions(&perms, Some(&summary));
-    }
+        let roots: Vec<String> = serde_json::from_str(&roots_raw).unwrap_or_default();
+        if let Ok(eng) = current_engine() {
+            let allow = allow_agent != 0;
+            let fr = file_read != 0;
+            let fw = file_write != 0;
+            let cmd = command_exec != 0;
+            let enh = enhanced_ready != 0;
+            let summary = format!(
+                "远端权限已更新（截屏与操控={}, 文件读写={}, Shell命令={}, 增强模式={}）",
+                if allow { "开" } else { "关" },
+                if fr || fw { "开" } else { "关" },
+                if cmd { "开" } else { "关" },
+                if enh { "就绪" } else { "未激活" },
+            );
+            let perms = MobileRemotePermissions {
+                allow_agent: allow,
+                file_read: fr,
+                file_write: fw,
+                command_exec: cmd,
+                enhanced_ready: enh,
+                allowed_file_roots: roots,
+            };
+            eng.set_remote_permissions(&perms, Some(&summary));
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -360,12 +391,14 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetEnhancedMo
     _class: JClass<'_>,
     ready: jboolean,
 ) {
-    if ready == 0 {
-        bridge::set_enhanced_daemon_endpoint(None, None);
-    }
-    if let Ok(eng) = current_engine() {
-        eng.set_enhanced_mode_ready(ready != 0);
-    }
+    catch_jni_void(|| {
+        if ready == 0 {
+            bridge::set_enhanced_daemon_endpoint(None, None);
+        }
+        if let Ok(eng) = current_engine() {
+            eng.set_enhanced_mode_ready(ready != 0);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -375,23 +408,25 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetEnhancedDa
     socket_name: JString<'_>,
     token: JString<'_>,
 ) {
-    let sock = if socket_name.is_null() {
-        None
-    } else {
-        env.get_string(&socket_name)
-            .ok()
-            .map(Into::into)
-            .filter(|s: &String| !s.trim().is_empty())
-    };
-    let tok = if token.is_null() {
-        None
-    } else {
-        env.get_string(&token)
-            .ok()
-            .map(Into::into)
-            .filter(|s: &String| !s.trim().is_empty())
-    };
-    bridge::set_enhanced_daemon_endpoint(sock, tok);
+    catch_jni_void(|| {
+        let sock = if socket_name.is_null() {
+            None
+        } else {
+            env.get_string(&socket_name)
+                .ok()
+                .map(Into::into)
+                .filter(|s: &String| !s.trim().is_empty())
+        };
+        let tok = if token.is_null() {
+            None
+        } else {
+            env.get_string(&token)
+                .ok()
+                .map(Into::into)
+                .filter(|s: &String| !s.trim().is_empty())
+        };
+        bridge::set_enhanced_daemon_endpoint(sock, tok);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -402,23 +437,25 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteUiTre
     tree_json: JString<'_>,
     error: JString<'_>,
 ) {
-    let err_str: String = if error.is_null() {
-        String::new()
-    } else {
-        env.get_string(&error).map_or_default(Into::into)
-    };
-    let result = if !err_str.is_empty() {
-        Err(err_str)
-    } else if tree_json.is_null() {
-        Err("empty ui tree json".to_owned())
-    } else {
-        let raw: String = env.get_string(&tree_json).map_or_default(Into::into);
-        serde_json::from_str::<UiTreeResponse>(&raw)
-            .map_err(|e| format!("parse ui tree json failed: {e}"))
-    };
-    if let Ok(eng) = current_engine() {
-        eng.complete_ui_tree(request_id as u64, result);
-    }
+    catch_jni_void(|| {
+        let err_str: String = if error.is_null() {
+            String::new()
+        } else {
+            env.get_string(&error).map_or_default(Into::into)
+        };
+        let result = if !err_str.is_empty() {
+            Err(err_str)
+        } else if tree_json.is_null() {
+            Err("empty ui tree json".to_owned())
+        } else {
+            let raw: String = env.get_string(&tree_json).map_or_default(Into::into);
+            serde_json::from_str::<UiTreeResponse>(&raw)
+                .map_err(|e| format!("parse ui tree json failed: {e}"))
+        };
+        if let Ok(eng) = current_engine() {
+            eng.complete_ui_tree(request_id as u64, result);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -429,23 +466,25 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteUiAct
     ok: jboolean,
     error: JString<'_>,
 ) {
-    let err_str: String = if error.is_null() {
-        String::new()
-    } else {
-        env.get_string(&error).map_or_default(Into::into)
-    };
-    let result = if ok != 0 && err_str.is_empty() {
-        Ok(())
-    } else {
-        Err(if err_str.is_empty() {
-            "UI action failed".to_owned()
+    catch_jni_void(|| {
+        let err_str: String = if error.is_null() {
+            String::new()
         } else {
-            err_str
-        })
-    };
-    if let Ok(eng) = current_engine() {
-        eng.complete_ui_action(request_id as u64, result);
-    }
+            env.get_string(&error).map_or_default(Into::into)
+        };
+        let result = if ok != 0 && err_str.is_empty() {
+            Ok(())
+        } else {
+            Err(if err_str.is_empty() {
+                "UI action failed".to_owned()
+            } else {
+                err_str
+            })
+        };
+        if let Ok(eng) = current_engine() {
+            eng.complete_ui_action(request_id as u64, result);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -456,23 +495,25 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteComma
     result_json: JString<'_>,
     error: JString<'_>,
 ) {
-    let err_str: String = if error.is_null() {
-        String::new()
-    } else {
-        env.get_string(&error).map_or_default(Into::into)
-    };
-    let result = if !err_str.is_empty() {
-        Err(err_str)
-    } else if result_json.is_null() {
-        Err("empty command exec json".to_owned())
-    } else {
-        let raw: String = env.get_string(&result_json).map_or_default(Into::into);
-        serde_json::from_str::<RemoteCommandResult>(&raw)
-            .map_err(|e| format!("parse command result json failed: {e}"))
-    };
-    if let Ok(eng) = current_engine() {
-        eng.complete_command_exec(request_id as u64, result);
-    }
+    catch_jni_void(|| {
+        let err_str: String = if error.is_null() {
+            String::new()
+        } else {
+            env.get_string(&error).map_or_default(Into::into)
+        };
+        let result = if !err_str.is_empty() {
+            Err(err_str)
+        } else if result_json.is_null() {
+            Err("empty command exec json".to_owned())
+        } else {
+            let raw: String = env.get_string(&result_json).map_or_default(Into::into);
+            serde_json::from_str::<RemoteCommandResult>(&raw)
+                .map_err(|e| format!("parse command result json failed: {e}"))
+        };
+        if let Ok(eng) = current_engine() {
+            eng.complete_command_exec(request_id as u64, result);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -485,26 +526,28 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCompleteScree
     height: jint,
     error: JString<'_>,
 ) {
-    let err_str: String = if error.is_null() {
-        String::new()
-    } else {
-        env.get_string(&error).map_or_default(Into::into)
-    };
+    catch_jni_void(|| {
+        let err_str: String = if error.is_null() {
+            String::new()
+        } else {
+            env.get_string(&error).map_or_default(Into::into)
+        };
 
-    let result = if !err_str.is_empty() {
-        Err(err_str)
-    } else if png_bytes.is_null() {
-        Err("empty screenshot byte array".to_owned())
-    } else {
-        match env.convert_byte_array(png_bytes) {
-            Ok(bytes) => Ok((width.max(1) as u32, height.max(1) as u32, bytes)),
-            Err(e) => Err(format!("read screenshot byte array failed: {e}")),
+        let result = if !err_str.is_empty() {
+            Err(err_str)
+        } else if png_bytes.is_null() {
+            Err("empty screenshot byte array".to_owned())
+        } else {
+            match env.convert_byte_array(png_bytes) {
+                Ok(bytes) => Ok((width.max(1) as u32, height.max(1) as u32, bytes)),
+                Err(e) => Err(format!("read screenshot byte array failed: {e}")),
+            }
+        };
+
+        if let Ok(eng) = current_engine() {
+            eng.complete_screenshot(request_id as u64, result);
         }
-    };
-
-    if let Ok(eng) = current_engine() {
-        eng.complete_screenshot(request_id as u64, result);
-    }
+    });
 }
 
 fn jni_json_result(env: &mut JNIEnv<'_>, res: Result<serde_json::Value, String>) -> jstring {
@@ -521,9 +564,11 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeDetectLanIp(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jstring {
-    let ip = mobile_link::detect_lan_ip().unwrap_or_default();
-    env.new_string(ip)
-        .map_or(std::ptr::null_mut(), JString::into_raw)
+    catch_jni(std::ptr::null_mut(), || {
+        let ip = mobile_link::detect_lan_ip().unwrap_or_default();
+        env.new_string(ip)
+            .map_or(std::ptr::null_mut(), JString::into_raw)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -532,9 +577,10 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePersonal(
     _class: JClass<'_>,
     request: JString<'_>,
 ) -> jstring {
-    let raw: String = env.get_string(&request).map_or_default(Into::into);
-    let res = current_engine().and_then(|eng| eng.personal_request(&raw));
-    jni_json_result(&mut env, res)
+    catch_jni_json(&mut env, |env| {
+        let raw: String = env.get_string(&request).map_or_default(Into::into);
+        current_engine().and_then(|eng| eng.personal_request(&raw))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -543,17 +589,19 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAdbGenerateCe
     _class: JClass<'_>,
     pkcs8_der: JByteArray<'_>,
 ) -> jni::sys::jbyteArray {
-    if pkcs8_der.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(key_bytes) = env.convert_byte_array(pkcs8_der) else {
-        return std::ptr::null_mut();
-    };
-    let Ok(cert_der) = adb_wireless::generate_self_signed_rsa_cert_der(&key_bytes) else {
-        return std::ptr::null_mut();
-    };
-    env.byte_array_from_slice(&cert_der)
-        .map_or(std::ptr::null_mut(), jni::objects::JByteArray::into_raw)
+    catch_jni(std::ptr::null_mut(), || {
+        if pkcs8_der.is_null() {
+            return std::ptr::null_mut();
+        }
+        let Ok(key_bytes) = env.convert_byte_array(pkcs8_der) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(cert_der) = adb_wireless::generate_self_signed_rsa_cert_der(&key_bytes) else {
+            return std::ptr::null_mut();
+        };
+        env.byte_array_from_slice(&cert_der)
+            .map_or(std::ptr::null_mut(), jni::objects::JByteArray::into_raw)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -568,10 +616,10 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAdbWirelessPa
     cert_der: JByteArray<'_>,
     adb_pubkey: JString<'_>,
 ) -> jstring {
-    let host_s: String = env.get_string(&host).map_or_default(Into::into);
-    let code_s: String = env.get_string(&pairing_code).map_or_default(Into::into);
-    let pub_s: String = env.get_string(&adb_pubkey).map_or_default(Into::into);
-    let res = (|| -> Result<serde_json::Value, String> {
+    catch_jni_json(&mut env, |env| {
+        let host_s: String = env.get_string(&host).map_or_default(Into::into);
+        let code_s: String = env.get_string(&pairing_code).map_or_default(Into::into);
+        let pub_s: String = env.get_string(&adb_pubkey).map_or_default(Into::into);
         let port_u16 = u16::try_from(port).map_err(|_| format!("无效端口号: {port}"))?;
         let key_bytes = env
             .convert_byte_array(pkcs8_der)
@@ -588,8 +636,7 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAdbWirelessPa
             &pub_s,
         )?;
         Ok(json!({ "ok": true, "guid": guid }))
-    })();
-    jni_json_result(&mut env, res)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -602,9 +649,9 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAdbWirelessEx
     cert_der: JByteArray<'_>,
     command: JString<'_>,
 ) -> jstring {
-    let host_s: String = env.get_string(&host).map_or_default(Into::into);
-    let cmd_s: String = env.get_string(&command).map_or_default(Into::into);
-    let res = (|| -> Result<serde_json::Value, String> {
+    catch_jni_json(&mut env, |env| {
+        let host_s: String = env.get_string(&host).map_or_default(Into::into);
+        let cmd_s: String = env.get_string(&command).map_or_default(Into::into);
         let port_u16 = u16::try_from(port).map_err(|_| format!("无效端口号: {port}"))?;
         let key_bytes = env
             .convert_byte_array(pkcs8_der)
@@ -615,8 +662,7 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAdbWirelessEx
         let output =
             adb_wireless::wireless_exec(&host_s, port_u16, &key_bytes, &cert_bytes, &cmd_s)?;
         Ok(json!({ "ok": true, "output": output }))
-    })();
-    jni_json_result(&mut env, res)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -627,28 +673,30 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRecordLog(
     subsystem: JString<'_>,
     message: JString<'_>,
 ) {
-    let level_s: String = if level.is_null() {
-        "info".to_owned()
-    } else {
-        env.get_string(&level).map_or_else(|_| "info".to_owned(), Into::into)
-    };
-    let subsystem_s: String = if subsystem.is_null() {
-        "android".to_owned()
-    } else {
-        env.get_string(&subsystem)
-            .map_or_else(|_| "android".to_owned(), Into::into)
-    };
-    let msg_s: String = if message.is_null() {
-        String::new()
-    } else {
-        env.get_string(&message).map_or_default(Into::into)
-    };
-    if msg_s.is_empty() {
-        return;
-    }
-    if let Ok(eng) = current_engine() {
-        eng.record_host_log(&level_s, &subsystem_s, &msg_s);
-    }
+    catch_jni_void(|| {
+        let level_s: String = if level.is_null() {
+            "info".to_owned()
+        } else {
+            env.get_string(&level).map_or_else(|_| "info".to_owned(), Into::into)
+        };
+        let subsystem_s: String = if subsystem.is_null() {
+            "android".to_owned()
+        } else {
+            env.get_string(&subsystem)
+                .map_or_else(|_| "android".to_owned(), Into::into)
+        };
+        let msg_s: String = if message.is_null() {
+            String::new()
+        } else {
+            env.get_string(&message).map_or_default(Into::into)
+        };
+        if msg_s.is_empty() {
+            return;
+        }
+        if let Ok(eng) = current_engine() {
+            eng.record_host_log(&level_s, &subsystem_s, &msg_s);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -658,54 +706,56 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeCopyLatestUsp
     out_buffer: JByteBuffer<'_>,
     meta_out: JIntArray<'_>,
 ) -> jlong {
-    let Ok(eng) = current_engine() else {
-        return 0;
-    };
-    let Some(frame) = eng.latest_usp_frame() else {
-        return 0;
-    };
-    let byte_len = frame.rgba.len();
-    if !meta_out.is_null()
-        && let Ok(len) = env.get_array_length(&meta_out)
-        && len >= 5
-    {
-        let session_lo = (frame.session_id & 0xFFFF_FFFF) as u32;
-        let session_hi = (frame.session_id >> 32) as u32;
-        let meta = [
-            frame.frame_id.cast_signed(),
-            frame.width.cast_signed(),
-            frame.height.cast_signed(),
-            frame.logical_width.cast_signed(),
-            frame.logical_height.cast_signed(),
-            frame.display_index.cast_signed(),
-            i32::try_from(byte_len).unwrap_or(i32::MAX),
-            session_lo.cast_signed(),
-            session_hi.cast_signed(),
-        ];
-        let count = (len as usize).min(meta.len());
-        let _ = env.set_int_array_region(&meta_out, 0, &meta[..count]);
-    }
-    let neg_len = -i64::try_from(byte_len).unwrap_or(i64::MAX);
-    if out_buffer.is_null() {
-        return neg_len;
-    }
-    let Ok(cap) = env.get_direct_buffer_capacity(&out_buffer) else {
-        return neg_len;
-    };
-    if cap < byte_len {
-        return neg_len;
-    }
-    let Ok(ptr) = env.get_direct_buffer_address(&out_buffer) else {
-        return 0;
-    };
-    if ptr.is_null() {
-        return 0;
-    }
-    // SAFETY: JNI guarantees `ptr` points to a valid direct ByteBuffer with at least `cap >= byte_len` writable bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(frame.rgba.as_ptr(), ptr, byte_len);
-    }
-    frame.seq.cast_signed()
+    catch_jni(0, || {
+        let Ok(eng) = current_engine() else {
+            return 0;
+        };
+        let Some(frame) = eng.latest_usp_frame() else {
+            return 0;
+        };
+        let byte_len = frame.rgba.len();
+        if !meta_out.is_null()
+            && let Ok(len) = env.get_array_length(&meta_out)
+            && len >= 5
+        {
+            let session_lo = (frame.session_id & 0xFFFF_FFFF) as u32;
+            let session_hi = (frame.session_id >> 32) as u32;
+            let meta = [
+                frame.frame_id.cast_signed(),
+                frame.width.cast_signed(),
+                frame.height.cast_signed(),
+                frame.logical_width.cast_signed(),
+                frame.logical_height.cast_signed(),
+                frame.display_index.cast_signed(),
+                i32::try_from(byte_len).unwrap_or(i32::MAX),
+                session_lo.cast_signed(),
+                session_hi.cast_signed(),
+            ];
+            let count = (len as usize).min(meta.len());
+            let _ = env.set_int_array_region(&meta_out, 0, &meta[..count]);
+        }
+        let neg_len = -i64::try_from(byte_len).unwrap_or(i64::MAX);
+        if out_buffer.is_null() {
+            return neg_len;
+        }
+        let Ok(cap) = env.get_direct_buffer_capacity(&out_buffer) else {
+            return neg_len;
+        };
+        if cap < byte_len {
+            return neg_len;
+        }
+        let Ok(ptr) = env.get_direct_buffer_address(&out_buffer) else {
+            return 0;
+        };
+        if ptr.is_null() {
+            return 0;
+        }
+        // SAFETY: JNI guarantees `ptr` points to a valid direct ByteBuffer with at least `cap >= byte_len` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(frame.rgba.as_ptr(), ptr, byte_len);
+        }
+        frame.seq.cast_signed()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -715,17 +765,19 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetRemoteCont
     route: JString<'_>,
     keyboard_capture: jboolean,
 ) {
-    let route_opt = if route.is_null() {
-        None
-    } else {
-        env.get_string(&route)
-            .ok()
-            .map(String::from)
-            .filter(|s| !s.is_empty())
-    };
-    if let Ok(eng) = current_engine() {
-        let _ = eng.set_remote_control(route_opt.as_deref(), keyboard_capture != 0);
-    }
+    catch_jni_void(|| {
+        let route_opt = if route.is_null() {
+            None
+        } else {
+            env.get_string(&route)
+                .ok()
+                .map(String::from)
+                .filter(|s| !s.is_empty())
+        };
+        if let Ok(eng) = current_engine() {
+            let _ = eng.set_remote_control(route_opt.as_deref(), keyboard_capture != 0);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -736,16 +788,18 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendPointerMo
     normalized_x: jfloat,
     normalized_y: jfloat,
 ) {
-    if route.is_null() {
-        return;
-    }
-    let Ok(route_s) = env.get_string(&route) else {
-        return;
-    };
-    let route_str: String = route_s.into();
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_pointer_move(&route_str, normalized_x, normalized_y);
-    }
+    catch_jni_void(|| {
+        if route.is_null() {
+            return;
+        }
+        let Ok(route_s) = env.get_string(&route) else {
+            return;
+        };
+        let route_str: String = route_s.into();
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_pointer_move(&route_str, normalized_x, normalized_y);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -758,22 +812,24 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendMouseButt
     button: jint,
     down: jboolean,
 ) {
-    if route.is_null() {
-        return;
-    }
-    let Ok(route_s) = env.get_string(&route) else {
-        return;
-    };
-    let route_str: String = route_s.into();
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_mouse_button(
-            &route_str,
-            normalized_x,
-            normalized_y,
-            button.clamp(0, 4) as u8,
-            down != 0,
-        );
-    }
+    catch_jni_void(|| {
+        if route.is_null() {
+            return;
+        }
+        let Ok(route_s) = env.get_string(&route) else {
+            return;
+        };
+        let route_str: String = route_s.into();
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_mouse_button(
+                &route_str,
+                normalized_x,
+                normalized_y,
+                button.clamp(0, 4) as u8,
+                down != 0,
+            );
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -786,16 +842,18 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendScroll(
     dx: jfloat,
     dy: jfloat,
 ) {
-    if route.is_null() {
-        return;
-    }
-    let Ok(route_s) = env.get_string(&route) else {
-        return;
-    };
-    let route_str: String = route_s.into();
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_scroll(&route_str, normalized_x, normalized_y, dx, dy);
-    }
+    catch_jni_void(|| {
+        if route.is_null() {
+            return;
+        }
+        let Ok(route_s) = env.get_string(&route) else {
+            return;
+        };
+        let route_str: String = route_s.into();
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_scroll(&route_str, normalized_x, normalized_y, dx, dy);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -806,17 +864,19 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendKey(
     code: JString<'_>,
     down: jboolean,
 ) {
-    if route.is_null() || code.is_null() {
-        return;
-    }
-    let (Ok(route_s), Ok(code_s)) = (env.get_string(&route), env.get_string(&code)) else {
-        return;
-    };
-    let route_str: String = route_s.into();
-    let code_str: String = code_s.into();
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_key(&route_str, &code_str, down != 0);
-    }
+    catch_jni_void(|| {
+        if route.is_null() || code.is_null() {
+            return;
+        }
+        let (Ok(route_s), Ok(code_s)) = (env.get_string(&route), env.get_string(&code)) else {
+            return;
+        };
+        let route_str: String = route_s.into();
+        let code_str: String = code_s.into();
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_key(&route_str, &code_str, down != 0);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -827,27 +887,29 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendHotkey(
     modifiers_csv: JString<'_>,
     key: JString<'_>,
 ) {
-    if route.is_null() || key.is_null() {
-        return;
-    }
-    let (Ok(route_s), Ok(key_s)) = (env.get_string(&route), env.get_string(&key)) else {
-        return;
-    };
-    let route_str: String = route_s.into();
-    let key_str: String = key_s.into();
-    let mods_raw: String = if modifiers_csv.is_null() {
-        String::new()
-    } else {
-        env.get_string(&modifiers_csv).map_or_default(Into::into)
-    };
-    let mods: Vec<&str> = mods_raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_hotkey(&route_str, &mods, &key_str);
-    }
+    catch_jni_void(|| {
+        if route.is_null() || key.is_null() {
+            return;
+        }
+        let (Ok(route_s), Ok(key_s)) = (env.get_string(&route), env.get_string(&key)) else {
+            return;
+        };
+        let route_str: String = route_s.into();
+        let key_str: String = key_s.into();
+        let mods_raw: String = if modifiers_csv.is_null() {
+            String::new()
+        } else {
+            env.get_string(&modifiers_csv).map_or_default(Into::into)
+        };
+        let mods: Vec<&str> = mods_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_hotkey(&route_str, &mods, &key_str);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -855,9 +917,11 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeReleaseAllInp
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    if let Ok(eng) = current_engine() {
-        let _ = eng.release_all_remote_input();
-    }
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.release_all_remote_input();
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -865,10 +929,23 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeShutdown(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) {
-    let _life_guard = lifecycle_lock().lock().ok();
-    let prev = engine_cell().lock().ok().and_then(|mut g| g.take());
-    if let Some(eng) = prev {
-        eng.shutdown();
-        drop(eng);
+    catch_jni_void(|| {
+        let _life_guard = lifecycle_lock().lock().ok();
+        let prev = engine_cell().lock().ok().and_then(|mut g| g.take());
+        if let Some(eng) = prev {
+            eng.shutdown();
+            drop(eng);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jni_panic_boundary_returns_safe_fallbacks_instead_of_aborting() {
+        assert_eq!(catch_jni(-1_i64, || panic!("synthetic jni panic")), -1);
+        catch_jni_void(|| panic!("synthetic jni void panic"));
     }
 }

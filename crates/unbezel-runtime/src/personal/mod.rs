@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use tokio::sync::watch;
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::Platform;
 use unbezel_transport::{NodeIdentity, PeerFingerprint, storage::write_atomic};
 
@@ -72,7 +73,7 @@ pub struct PersonalSpace {
     owner: String,
     identity: Arc<NodeIdentity>,
     path: PathBuf,
-    writer: Arc<Mutex<()>>,
+    writer: Arc<OrderedMutex<()>>,
     state: watch::Sender<Arc<State>>,
 }
 
@@ -203,7 +204,11 @@ impl PersonalSpace {
             owner,
             path,
             identity: Arc::new(identity),
-            writer: Arc::default(),
+            writer: Arc::new(OrderedMutex::new(
+                (),
+                LockRank::PERSONAL_SPACE_WRITER,
+                "PersonalSpace::writer",
+            )),
             state: watch::channel(Arc::new(state)).0,
         })
     }

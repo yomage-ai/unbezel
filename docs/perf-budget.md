@@ -185,8 +185,21 @@ USP（Unbezel Stream Protocol v1/v2，见 [usp-protocol-rfc.md](usp-protocol-rfc
 cargo perf-gate
 
 # 导出 JSON 报告供基线对比 / CI 归档
-cargo run --release -p unbezel-perf -- json
+cargo run --release -p unbezel-perf -- json > current.json
+
+# 与历史基线 JSON 对比相对回归（默认阈值 15%，可选导出 Markdown 汇总）
+cargo run --release -p unbezel-perf -- compare baseline.json current.json --max-regression-pct 15 --markdown summary.md
+
+# 运行长稳与资源泄漏（RSS / FD）门控
+cargo run --release -p unbezel-perf -- soak --duration-secs 30
 ```
+
+### 移动端权威投影门控（Mobile）
+
+| 指标项（Metric） | Target（目标） | Hard Gate（阻断阈值） | 门控类型 | 说明 |
+| :--- | :---: | :---: | :---: | :--- |
+| 典型多设备 `MobileUiSnapshot` JSON 体积（`mobile.snapshot_json_bytes`） | `<= 8192 B` | **`<= 16384 B`** | Deterministic | 防止 JNI / C-ABI 跨语言状态快照膨胀 |
+| 增量事件投影 + JSON 序列化尾延迟（`mobile.projection_update_p99_us`） | `p99 <= 150 µs` | **`p99 <= 500 µs`** | Release Gate | 500 轮连续 `MobileUiStore` 投影 + `serde_json` 编码 |
 
 ### 个人空间网状连接回归测试
 

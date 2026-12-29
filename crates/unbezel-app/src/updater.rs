@@ -41,6 +41,8 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const HTTP_MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
 const HTTP_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024; // 512 MiB safety ceiling
+const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB decompressed archive ceiling (anti-zip-bomb)
+const MAX_ARCHIVE_ENTRIES: usize = 16_384; // anti-inode-exhaustion ceiling
 
 /// Root JSON manifest published alongside release artifacts (`latest.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -307,6 +309,8 @@ fn updates_root_dir() -> PathBuf {
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
+        .use_rustls_tls()
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .timeout(timeout)
         .user_agent(format!("Unbezel/{APP_VERSION} ({})", current_platform_key()))
@@ -636,6 +640,15 @@ fn is_safe_relative_path(path: &Path) -> bool {
 }
 
 pub(crate) fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    extract_tar_gz_with_limit(archive_path, dest_dir, MAX_EXTRACTED_BYTES, MAX_ARCHIVE_ENTRIES)
+}
+
+fn extract_tar_gz_with_limit(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_extracted_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
     let file = fs::File::open(archive_path).map_err(|e| format!("打开 tar.gz 失败: {e}"))?;
     let gz = GzDecoder::new(file);
     let mut archive = tar::Archive::new(gz);
@@ -644,8 +657,21 @@ pub(crate) fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(),
     let entries = archive
         .entries()
         .map_err(|e| format!("读取 tar.gz 目录失败: {e}"))?;
+    let mut entry_count = 0usize;
+    let mut total_extracted = 0u64;
     for entry_res in entries {
+        entry_count += 1;
+        if entry_count > max_entries {
+            return Err(format!("更新包条目数超过安全上限 ({max_entries})，已拒绝解压"));
+        }
         let mut entry = entry_res.map_err(|e| format!("读取 tar.gz 条目失败: {e}"))?;
+        let entry_size = entry.size();
+        total_extracted = total_extracted.saturating_add(entry_size);
+        if total_extracted > max_extracted_bytes {
+            return Err(format!(
+                "更新包解压总体积超过安全上限 ({max_extracted_bytes} B)，已拒绝解压"
+            ));
+        }
         let rel_path = entry
             .path()
             .map_err(|e| format!("解析 tar.gz 路径失败: {e}"))?
@@ -678,12 +704,30 @@ pub(crate) fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(),
 }
 
 pub(crate) fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    extract_zip_with_limit(archive_path, dest_dir, MAX_EXTRACTED_BYTES, MAX_ARCHIVE_ENTRIES)
+}
+
+fn extract_zip_with_limit(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_extracted_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
+    use std::io::Read as _;
+
     let file = fs::File::open(archive_path).map_err(|e| format!("打开 zip 失败: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("解析 zip 归档失败: {e}"))?;
+    if archive.len() > max_entries {
+        return Err(format!(
+            "更新 zip 条目数 ({}) 超过安全上限 ({max_entries})，已拒绝解压",
+            archive.len()
+        ));
+    }
 
+    let mut total_extracted = 0u64;
     for idx in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(idx)
             .map_err(|e| format!("读取 zip 条目失败: {e}"))?;
         let Some(rel_path) = entry.enclosed_name() else {
@@ -693,14 +737,32 @@ pub(crate) fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), St
         if entry.is_dir() {
             fs::create_dir_all(&out_path).map_err(|e| format!("创建目录失败: {e}"))?;
         } else {
+            let remaining = max_extracted_bytes.saturating_sub(total_extracted);
+            if entry.size() > remaining {
+                return Err(format!(
+                    "更新 zip 解压总体积超过安全上限 ({max_extracted_bytes} B)，已拒绝解压"
+                ));
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent).map_err(|e| format!("创建父目录失败: {e}"))?;
             }
             let mut out_file =
                 fs::File::create(&out_path).map_err(|e| format!("创建解压文件失败: {e}"))?;
-            io::copy(&mut entry, &mut out_file).map_err(|e| format!("写出解压文件失败: {e}"))?;
             #[cfg(unix)]
-            if let Some(mode) = entry.unix_mode() {
+            let unix_mode = entry.unix_mode();
+            // Enforce actual decompressed byte limit regardless of forged zip central-directory header.
+            let mut limited = entry.take(remaining.saturating_add(1));
+            let written = io::copy(&mut limited, &mut out_file)
+                .map_err(|e| format!("写出解压文件失败: {e}"))?;
+            total_extracted = total_extracted.saturating_add(written);
+            if total_extracted > max_extracted_bytes {
+                let _ = fs::remove_file(&out_path);
+                return Err(format!(
+                    "更新 zip 实际解压体积超过安全上限 ({max_extracted_bytes} B)，已拒绝解压"
+                ));
+            }
+            #[cfg(unix)]
+            if let Some(mode) = unix_mode {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
             }
@@ -1913,5 +1975,82 @@ mod tests {
             windows_quote_arg(r#"say "hello\" world"#),
             r#""say \"hello\\\" world""#
         );
+    }
+
+    #[test]
+    fn ed25519_manifest_signature_matches_python_generator_and_rejects_tampering() {
+        // Canonical deterministic RFC 8410 test vector produced by `scripts/generate-update-manifest.py`
+        // for seed `00..=31`, version `0.3.0`, platform `darwin-aarch64`, sha256 `a*64`.
+        const PUBKEY_B64: &str = "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=";
+        const SIG_B64: &str = "rx3nDni1WZKg2qWxv6ZxzcVdZSHyaZbDku8Mo1vNkE91VnMrQa8ujJe34NF792sYA/I2gD1ctGsfBZmt9rEsDw==";
+
+        let pubkey = BASE64.decode(PUBKEY_B64).expect("decode pubkey");
+        assert_eq!(pubkey.len(), 32);
+        let sha = "a".repeat(64);
+
+        // Valid signature passes (case-insensitive version/sha normalization included).
+        verify_ed25519_signature(&pubkey, "0.3.0", "darwin-aarch64", &sha, SIG_B64)
+            .expect("canonical Ed25519 signature must verify");
+        verify_ed25519_signature(
+            &pubkey,
+            "v0.3.0",
+            "darwin-aarch64",
+            &sha.to_ascii_uppercase(),
+            SIG_B64,
+        )
+        .expect("normalized v-prefix and uppercase sha256 must verify");
+
+        // Any tampering with version, platform key, digest, or signature must fail closed.
+        assert!(verify_ed25519_signature(&pubkey, "0.3.1", "darwin-aarch64", &sha, SIG_B64).is_err());
+        assert!(verify_ed25519_signature(&pubkey, "0.3.0", "windows-x86_64", &sha, SIG_B64).is_err());
+        assert!(verify_ed25519_signature(&pubkey, "0.3.0", "darwin-aarch64", &"b".repeat(64), SIG_B64).is_err());
+        assert!(verify_ed25519_signature(&pubkey, "0.3.0", "darwin-aarch64", &sha, "AAAA").is_err());
+    }
+
+    #[test]
+    fn updater_extractors_reject_corrupt_archives_traversal_and_decompression_bombs() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("out");
+        fs::create_dir_all(&dest).unwrap();
+
+        // 1. Corrupt / truncated bytes must never panic.
+        for bad in [&[][..], &[0x1f, 0x8b], b"not-an-archive", &[0x50, 0x4b, 0x03, 0x04, 0xff]] {
+            let p = dir.path().join("corrupt.bin");
+            fs::write(&p, bad).unwrap();
+            assert!(extract_tar_gz(&p, &dest).is_err());
+            assert!(extract_zip(&p, &dest).is_err());
+        }
+
+        // 2. Zip bomb exceeding byte ceiling must be rejected and cleaned up.
+        let zip_path = dir.path().join("bomb.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("payload.bin", opts).unwrap();
+            zw.write_all(&vec![b'Z'; 65_536]).unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(
+            extract_zip_with_limit(&zip_path, &dest, 4096, 64).is_err(),
+            "zip exceeding extraction ceiling must fail closed"
+        );
+        assert!(!dest.join("payload.bin").exists());
+
+        // 3. Zip path traversal must be rejected without escaping dest.
+        let evil_zip = dir.path().join("traversal.zip");
+        {
+            let file = fs::File::create(&evil_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escaped.txt", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(extract_zip(&evil_zip, &dest).is_err());
+        assert!(!dir.path().join("escaped.txt").exists());
     }
 }

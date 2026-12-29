@@ -1,12 +1,15 @@
-use std::process::ExitCode;
+use std::{fs, path::PathBuf, process::ExitCode};
 
 use unbezel_perf::{
     alloc_counter::CountingAlloc,
     budget::{GateReport, GateStatus, M0Budget},
+    compare::{CompareReport, RegressionStatus, compare_reports, format_markdown},
     gates::{run_timing_and_throughput_gates, run_wire_size_gates, run_zero_alloc_gates},
     m1_gates::run_m1_transport_gates,
     m2_m3_gates::run_m2_m3_gates,
+    mobile_gates::{run_mobile_deterministic_gates, run_mobile_release_gates},
     relay_gates::{run_relay_deterministic_gates, run_relay_release_gates},
+    soak::{SoakConfig, run_soak_gate},
     stability_gates::run_stability_and_platform_gates,
     usp_gates::{run_usp_deterministic_gates, run_usp_release_gates},
     wave2_gates::run_wave2_gates,
@@ -18,13 +21,22 @@ static ALLOC: CountingAlloc = CountingAlloc;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mode = args.first().map_or("check", String::as_str);
-    let allow_debug = args.iter().any(|a| a == "--allow-debug");
 
-    if !matches!(mode, "check" | "report" | "json") {
-        eprintln!("Usage: unbezel-perf [check|report|json] [--allow-debug]");
-        return ExitCode::from(2);
+    match mode {
+        "check" | "report" | "json" => run_gate_mode(mode, &args[1..]),
+        "compare" => run_compare_mode(&args[1..]),
+        "soak" => run_soak_mode(&args[1..]),
+        _ => {
+            eprintln!(
+                "Usage:\n  unbezel-perf [check|report|json] [--allow-debug]\n  unbezel-perf compare <baseline.json> <current.json> [--max-regression-pct 15] [--markdown <path>]\n  unbezel-perf soak [--duration-secs 30] [--max-rss-growth-kib 32768] [--json]"
+            );
+            ExitCode::from(2)
+        }
     }
+}
 
+fn run_gate_mode(mode: &str, rest: &[String]) -> ExitCode {
+    let allow_debug = rest.iter().any(|a| a == "--allow-debug");
     if mode == "check" && cfg!(debug_assertions) && !allow_debug {
         eprintln!(
             "ERROR: `unbezel-perf check` must run in --release mode (use `cargo perf-gate` or pass `--allow-debug`)."
@@ -45,6 +57,8 @@ fn main() -> ExitCode {
     checks.extend(run_usp_release_gates(&budget, allow_debug));
     checks.extend(run_relay_deterministic_gates(&budget));
     checks.extend(run_relay_release_gates(&budget, allow_debug));
+    checks.extend(run_mobile_deterministic_gates(&budget));
+    checks.extend(run_mobile_release_gates(&budget, allow_debug));
 
     let profile = if cfg!(debug_assertions) {
         "debug"
@@ -65,6 +79,175 @@ fn main() -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn run_compare_mode(args: &[String]) -> ExitCode {
+    if args.len() < 2 {
+        eprintln!(
+            "Usage: unbezel-perf compare <baseline.json> <current.json> [--max-regression-pct 15] [--markdown <path>]"
+        );
+        return ExitCode::from(2);
+    }
+    let baseline_path = PathBuf::from(&args[0]);
+    let current_path = PathBuf::from(&args[1]);
+    let mut max_regression_pct = 15.0_f64;
+    let mut markdown_out: Option<PathBuf> = None;
+
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max-regression-pct" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].parse::<f64>() else {
+                    eprintln!("Invalid --max-regression-pct: {}", args[i + 1]);
+                    return ExitCode::from(2);
+                };
+                max_regression_pct = v;
+                i += 2;
+            }
+            "--markdown" if i + 1 < args.len() => {
+                markdown_out = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => {
+                eprintln!("Unknown compare flag: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Ok(base_raw) = fs::read_to_string(&baseline_path) else {
+        eprintln!("Failed to read baseline JSON: {}", baseline_path.display());
+        return ExitCode::from(2);
+    };
+    let Ok(curr_raw) = fs::read_to_string(&current_path) else {
+        eprintln!("Failed to read current JSON: {}", current_path.display());
+        return ExitCode::from(2);
+    };
+    let Ok(baseline) = serde_json::from_str::<GateReport>(&base_raw) else {
+        eprintln!("Invalid baseline GateReport JSON: {}", baseline_path.display());
+        return ExitCode::from(2);
+    };
+    let Ok(current) = serde_json::from_str::<GateReport>(&curr_raw) else {
+        eprintln!("Invalid current GateReport JSON: {}", current_path.display());
+        return ExitCode::from(2);
+    };
+
+    let cmp = compare_reports(&baseline, &current, max_regression_pct);
+    print_compare_table(&cmp);
+
+    if let Some(md_path) = markdown_out {
+        let md = format_markdown(&cmp);
+        if let Err(e) = fs::write(&md_path, md) {
+            eprintln!("Failed to write markdown summary {}: {e}", md_path.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if cmp.passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run_soak_mode(args: &[String]) -> ExitCode {
+    let mut cfg = SoakConfig::default();
+    let mut as_json = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--duration-secs" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].parse::<u64>() else {
+                    eprintln!("Invalid --duration-secs: {}", args[i + 1]);
+                    return ExitCode::from(2);
+                };
+                cfg.duration_secs = v;
+                i += 2;
+            }
+            "--max-rss-growth-kib" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].parse::<u64>() else {
+                    eprintln!("Invalid --max-rss-growth-kib: {}", args[i + 1]);
+                    return ExitCode::from(2);
+                };
+                cfg.max_rss_growth_kib = v;
+                i += 2;
+            }
+            "--max-fd-growth" if i + 1 < args.len() => {
+                let Ok(v) = args[i + 1].parse::<u64>() else {
+                    eprintln!("Invalid --max-fd-growth: {}", args[i + 1]);
+                    return ExitCode::from(2);
+                };
+                cfg.max_fd_growth = v;
+                i += 2;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("Unknown soak flag: {other}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let report = run_soak_gate(cfg);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).expect("serialize SoakReport")
+        );
+    } else {
+        println!("=== unbezel Soak & Resource-Leak Gate ===");
+        println!("  {}", report.detail);
+        println!(
+            "  Verdict: {}",
+            if report.passed { "PASSED" } else { "FAILED" }
+        );
+    }
+
+    if report.passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn print_compare_table(report: &CompareReport) {
+    println!(
+        "=== unbezel Baseline Comparison (max_regression={:.1}%) ===",
+        report.max_regression_pct
+    );
+    println!(
+        "{:<42} {:>14} {:>14} {:>10} {:<14}",
+        "Metric", "Baseline", "Current", "Delta", "Status"
+    );
+    println!("{}", "-".repeat(100));
+    for d in &report.diffs {
+        let base_s = format!("{} {}", d.baseline, d.unit);
+        let curr_s = format!("{} {}", d.current, d.unit);
+        let delta_s = if d.regression_pct.is_infinite() {
+            "FAIL".to_owned()
+        } else {
+            format!("{:+.1}%", d.regression_pct)
+        };
+        let st = match d.status {
+            RegressionStatus::Improved => "IMPROVED",
+            RegressionStatus::Unchanged => "OK",
+            RegressionStatus::WithinBudgetNoise => "OK(noise)",
+            RegressionStatus::Regressed => "REGRESSED",
+            RegressionStatus::HardGateFailed => "FAIL(hard)",
+            RegressionStatus::Skipped => "SKIP",
+        };
+        println!("{:<42} {:>14} {:>14} {:>10} {:<14}", d.name, base_s, curr_s, delta_s, st);
+    }
+    println!("{}", "-".repeat(100));
+    println!(
+        "Verdict: {} (regressed={}, improved={})",
+        if report.passed { "PASSED" } else { "FAILED" },
+        report.regressed_count,
+        report.improved_count
+    );
 }
 
 fn print_table(report: &GateReport) {

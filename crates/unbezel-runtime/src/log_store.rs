@@ -10,14 +10,12 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        mpsc::{self, SyncSender},
-    },
+    sync::mpsc::{self, SyncSender},
     thread::JoinHandle,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::UnbezelLogEntry;
 use unbezel_transport::storage::data_dir;
 
@@ -76,7 +74,7 @@ impl Drop for BackgroundLogWriter {
 /// a bounded background writer thread so the hot input event loop never stalls on disk I/O.
 #[derive(Debug)]
 pub struct UnbezelLogStore {
-    ring: Mutex<VecDeque<UnbezelLogEntry>>,
+    ring: OrderedMutex<VecDeque<UnbezelLogEntry>>,
     file_path: Option<PathBuf>,
     writer: Option<BackgroundLogWriter>,
 }
@@ -91,7 +89,11 @@ impl UnbezelLogStore {
     /// Creates an in-memory-only log store (ideal for unit tests without touching `~/.unbezel`).
     pub fn in_memory_only() -> Self {
         Self {
-            ring: Mutex::new(VecDeque::with_capacity(MAX_RING_LOG_ENTRIES)),
+            ring: OrderedMutex::new(
+                VecDeque::with_capacity(MAX_RING_LOG_ENTRIES),
+                LockRank::LOG_STORE_RING,
+                "UnbezelLogStore::ring",
+            ),
             file_path: None,
             writer: None,
         }
@@ -139,7 +141,7 @@ impl UnbezelLogStore {
             handle: Some(h),
         });
         Self {
-            ring: Mutex::new(ring),
+            ring: OrderedMutex::new(ring, LockRank::LOG_STORE_RING, "UnbezelLogStore::ring"),
             file_path: Some(file_path),
             writer,
         }

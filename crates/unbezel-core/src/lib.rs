@@ -11,6 +11,7 @@ pub mod engine;
 pub mod error;
 pub mod keymap;
 pub mod layout;
+pub mod lock_order;
 pub mod otp;
 pub mod resistance;
 
@@ -26,6 +27,7 @@ pub use layout::{
     default_alignment_for_edge, find_adjacent_monitor, monitor_edge_to_desktop_px,
     screens_can_cross, select_entry_monitor_index,
 };
+pub use lock_order::{LockRank, OrderedMutex, OrderedRwLock};
 pub use otp::{ExtractedOtp, extract_sms_otp};
 pub use resistance::{
     DEFAULT_REVERSE_REENTRY_COOLDOWN_MS, EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker,

@@ -457,16 +457,25 @@ unsafe extern "C" {
 
 extern "C" fn prepare_promise(context: *mut c_void, success: *mut bool) -> *const c_char {
     // SAFETY: The delegate owns the boxed context until dealloc and passes a writable bool.
-    let promise = unsafe { &*context.cast::<FilePromise>() };
-    let (ok, value) = promise.result.get_or_init(|| {
-        let (ok, message) = match (promise.prepare)(&promise.name) {
-            Ok(path) => (true, path.to_string_lossy().into_owned()),
-            Err(error) => (false, error),
-        };
-        CString::new(message).map_or_else(|_| (false, CString::default()), |s| (ok, s))
-    });
-    unsafe { *success = *ok };
-    value.as_ptr()
+    // Guarded with `catch_unwind` so a Rust panic never unwinds across the `extern "C"` boundary.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let promise = unsafe { &*context.cast::<FilePromise>() };
+        let (ok, value) = promise.result.get_or_init(|| {
+            let (ok, message) = match (promise.prepare)(&promise.name) {
+                Ok(path) => (true, path.to_string_lossy().into_owned()),
+                Err(error) => (false, error),
+            };
+            CString::new(message).map_or_else(|_| (false, CString::default()), |s| (ok, s))
+        });
+        (*ok, value.as_ptr())
+    }));
+    if let Ok((ok, ptr)) = outcome {
+        unsafe { *success = ok };
+        ptr
+    } else {
+        unsafe { *success = false };
+        ptr::null()
+    }
 }
 
 extern "C" fn release_promise(context: *mut c_void) {
@@ -505,7 +514,7 @@ fn start_drag(
     unsafe {
         let cls_thread = objc_getClass(c"NSThread".as_ptr());
         let sel_is_main = sel_registerName(c"isMainThread".as_ptr());
-        if !cls_thread.is_null() && !objc_send_bool(cls_thread, sel_is_main) {
+        if cls_thread.is_null() || !objc_send_bool(cls_thread, sel_is_main) {
             return Err(PlatformError::Os(
                 "start_file_drag must run on the macOS main thread".to_owned(),
             ));
@@ -921,7 +930,7 @@ pub fn elevate_window_above_dock(title: &str, bounds: (f32, f32, f32, f32)) -> b
     unsafe {
         let cls_thread = objc_getClass(c"NSThread".as_ptr());
         let sel_is_main = sel_registerName(c"isMainThread".as_ptr());
-        if !cls_thread.is_null() && !objc_send_bool(cls_thread, sel_is_main) {
+        if cls_thread.is_null() || !objc_send_bool(cls_thread, sel_is_main) {
             return false;
         }
         let cls_app = objc_getClass(c"NSApplication".as_ptr());

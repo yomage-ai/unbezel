@@ -20,6 +20,18 @@ pub const PRIVACY_CURTAIN_HINT: &str = "Unbezel 远程控制中 · 连续按 Esc
 /// Default window within which three consecutive physical `Esc` presses dismiss the curtain.
 pub const DEFAULT_TRIPLE_ESC_WINDOW: Duration = Duration::from_millis(1200);
 
+/// Minimum Windows OS build number required for `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`.
+///
+/// Windows 10 Version 2004 (Build 19041) introduced `WDA_EXCLUDEFROMCAPTURE`. On earlier builds,
+/// `SetWindowDisplayAffinity` can return non-zero while silently degrading to `WDA_MONITOR`,
+/// rendering a solid black rectangle into screen captures and blinding remote control.
+pub const WIN10_2004_MIN_BUILD: u32 = 19_041;
+
+/// Returns `true` when a Windows kernel `(major, build)` version supports `WDA_EXCLUDEFROMCAPTURE`.
+pub const fn windows_supports_exclude_from_capture(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= WIN10_2004_MIN_BUILD)
+}
+
 /// Wakes a sleeping display so lock-screen streaming works without injecting destructive keystrokes.
 ///
 /// - **macOS**: Declares local user activity via `IOKit` `IOPMAssertionDeclareUserActivity`
@@ -357,6 +369,18 @@ mod tests {
         assert!(!slow.record_press(t0 + Duration::from_millis(800)));
         // A quick third press within 500ms of the second + third does trigger.
         assert!(slow.record_press(t0 + Duration::from_millis(850)));
+    }
+
+    #[test]
+    fn windows_exclude_from_capture_requires_win10_2004_or_newer() {
+        assert!(!windows_supports_exclude_from_capture(6, 7601));
+        assert!(!windows_supports_exclude_from_capture(6, 9600));
+        assert!(!windows_supports_exclude_from_capture(10, 17_763));
+        assert!(!windows_supports_exclude_from_capture(10, 18_363));
+        assert!(!windows_supports_exclude_from_capture(10, 19_040));
+        assert!(windows_supports_exclude_from_capture(10, WIN10_2004_MIN_BUILD));
+        assert!(windows_supports_exclude_from_capture(10, 22_631));
+        assert!(windows_supports_exclude_from_capture(11, 0));
     }
 
     #[test]

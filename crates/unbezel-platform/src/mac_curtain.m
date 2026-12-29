@@ -345,71 +345,103 @@ int32_t unbezel_mac_privacy_curtain_enable(
 ) {
     init_curtain_state_once();
     @autoreleasepool {
-        if (NSApp == nil || ![NSApp isRunning]) {
-            if (err_buf != NULL && err_buf_len > 0) {
-                snprintf(
-                    err_buf,
-                    err_buf_len,
-                    "macOS privacy curtain requires an active AppKit UI runloop"
-                );
+        @try {
+            // Never invoke AppKit methods (like `[NSApp isRunning]`) off the main thread.
+            if (NSApp == nil || ([NSThread isMainThread] && ![NSApp isRunning])) {
+                if (err_buf != NULL && err_buf_len > 0) {
+                    snprintf(
+                        err_buf,
+                        err_buf_len,
+                        "macOS privacy curtain requires an active AppKit UI runloop"
+                    );
+                }
+                return 1;
             }
-            return 1;
-        }
-        // CRITICAL: Global Esc×3 emergency escape relies on NSEvent global keydown monitoring,
-        // which macOS silently disables without Accessibility trust. Never raise an
-        // NSScreenSaverWindowLevel curtain unless AXIsProcessTrusted() is verified true.
-        if (!AXIsProcessTrusted()) {
-            if (err_buf != NULL && err_buf_len > 0) {
-                snprintf(
-                    err_buf,
-                    err_buf_len,
-                    "macOS Accessibility permission is required for privacy curtain Esc x 3 emergency escape (System Settings -> Privacy & Security -> Accessibility)"
-                );
+            // CRITICAL: Global Esc×3 emergency escape relies on NSEvent global keydown monitoring,
+            // which macOS silently disables without Accessibility trust. Never raise an
+            // NSScreenSaverWindowLevel curtain unless AXIsProcessTrusted() is verified true.
+            if (!AXIsProcessTrusted()) {
+                if (err_buf != NULL && err_buf_len > 0) {
+                    snprintf(
+                        err_buf,
+                        err_buf_len,
+                        "macOS Accessibility permission is required for privacy curtain Esc x 3 emergency escape (System Settings -> Privacy & Security -> Accessibility)"
+                    );
+                }
+                return 2;
             }
-            return 2;
-        }
-        NSString *hint = (hint_utf8 != NULL && hint_utf8[0] != '\0')
-                             ? [NSString stringWithUTF8String:hint_utf8]
-                             : @"Unbezel 远程控制中 · 连续按 Esc × 3 退出隐私模式";
-        if (hint == nil) {
-            hint = @"Unbezel 远程控制中 · 连续按 Esc × 3 退出隐私模式";
-        }
+            NSString *hint = (hint_utf8 != NULL && hint_utf8[0] != '\0')
+                                 ? [NSString stringWithUTF8String:hint_utf8]
+                                 : @"Unbezel 远程控制中 · 连续按 Esc × 3 退出隐私模式";
+            if (hint == nil) {
+                hint = @"Unbezel 远程控制中 · 连续按 Esc × 3 退出隐私模式";
+            }
 
-        [g_curtain_lock lock];
-        if (generation > g_curtain_min_valid_gen) {
-            g_curtain_min_valid_gen = generation;
-        }
-        [g_curtain_lock unlock];
+            [g_curtain_lock lock];
+            if (generation > g_curtain_min_valid_gen) {
+                g_curtain_min_valid_gen = generation;
+            }
+            [g_curtain_lock unlock];
 
-        if ([NSThread isMainThread]) {
-            show_curtain_on_main(generation, hint, escape_cb);
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            if ([NSThread isMainThread]) {
                 show_curtain_on_main(generation, hint, escape_cb);
-            });
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    @autoreleasepool {
+                        @try {
+                            if (NSApp != nil && [NSApp isRunning]) {
+                                show_curtain_on_main(generation, hint, escape_cb);
+                            }
+                        } @catch (NSException *ex) {
+                            (void)ex;
+                        }
+                    }
+                });
+            }
+            return 0;
+        } @catch (NSException *ex) {
+            if (err_buf != NULL && err_buf_len > 0) {
+                const char *name = ex.name ? ex.name.UTF8String : "NSException";
+                const char *reason = ex.reason ? ex.reason.UTF8String : "unknown";
+                snprintf(err_buf, err_buf_len, "macOS privacy curtain exception (%s): %s", name, reason);
+            }
+            return 3;
         }
-        return 0;
     }
 }
 
 void unbezel_mac_privacy_curtain_disable(uint64_t generation) {
     init_curtain_state_once();
     @autoreleasepool {
-        [g_curtain_lock lock];
-        if (generation >= g_curtain_min_valid_gen) {
-            g_curtain_min_valid_gen = generation + 1;
-        }
-        [g_curtain_lock unlock];
+        @try {
+            [g_curtain_lock lock];
+            if (generation >= g_curtain_min_valid_gen) {
+                g_curtain_min_valid_gen = generation + 1;
+            }
+            [g_curtain_lock unlock];
 
-        if (NSApp == nil || ![NSApp isRunning]) {
-            return;
-        }
-        if ([NSThread isMainThread]) {
-            teardown_curtain_on_main_locked_check(generation, false);
-        } else {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                teardown_curtain_on_main_locked_check(generation, false);
-            });
+            if (NSApp == nil) {
+                return;
+            }
+            if ([NSThread isMainThread]) {
+                if ([NSApp isRunning]) {
+                    teardown_curtain_on_main_locked_check(generation, false);
+                }
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    @autoreleasepool {
+                        @try {
+                            if (NSApp != nil && [NSApp isRunning]) {
+                                teardown_curtain_on_main_locked_check(generation, false);
+                            }
+                        } @catch (NSException *ex) {
+                            (void)ex;
+                        }
+                    }
+                });
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
         }
     }
 }
@@ -537,61 +569,77 @@ int32_t unbezel_mac_register_hotkey(
     }
     *out_ref = NULL;
 
-    // HIToolbox / Carbon hotkey APIs are strictly main-thread only.
-    if ([NSThread isMainThread]) {
-        EventHotKeyRef ref = NULL;
-        OSStatus st = register_hotkey_on_main(token, keycode, carbon_modifiers, cb, &ref);
-        if (st != noErr) {
-            return (int32_t)st;
-        }
-        *out_ref = (void *)ref;
-        return 0;
-    }
-
     @autoreleasepool {
-        NSLock *done_lock = [[NSLock alloc] init];
-        __block BOOL timed_out = NO;
-        __block OSStatus result_status = -1712; // errAETimeout
-        __block EventHotKeyRef result_ref = NULL;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            EventHotKeyRef ref = NULL;
-            OSStatus st = register_hotkey_on_main(token, keycode, carbon_modifiers, cb, &ref);
-            [done_lock lock];
-            if (timed_out) {
-                [done_lock unlock];
-                if (st == noErr && ref != NULL) {
-                    (void)UnregisterEventHotKey(ref);
+        @try {
+            // HIToolbox / Carbon hotkey APIs are strictly main-thread only.
+            if ([NSThread isMainThread]) {
+                EventHotKeyRef ref = NULL;
+                OSStatus st = register_hotkey_on_main(token, keycode, carbon_modifiers, cb, &ref);
+                if (st != noErr) {
+                    return (int32_t)st;
                 }
-            } else {
-                result_status = st;
-                result_ref = ref;
+                *out_ref = (void *)ref;
+                return 0;
+            }
+
+            NSLock *done_lock = [[NSLock alloc] init];
+            __block BOOL timed_out = NO;
+            __block OSStatus result_status = -1712; // errAETimeout
+            __block EventHotKeyRef result_ref = NULL;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    EventHotKeyRef ref = NULL;
+                    OSStatus st = -50;
+                    @try {
+                        st = register_hotkey_on_main(token, keycode, carbon_modifiers, cb, &ref);
+                    } @catch (NSException *ex) {
+                        (void)ex;
+                        st = -50;
+                        ref = NULL;
+                    }
+                    [done_lock lock];
+                    if (timed_out) {
+                        [done_lock unlock];
+                        if (st == noErr && ref != NULL) {
+                            (void)UnregisterEventHotKey(ref);
+                        }
+                    } else {
+                        result_status = st;
+                        result_ref = ref;
+                        [done_lock unlock];
+                    }
+                    dispatch_semaphore_signal(sem);
+                }
+            });
+
+            dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC);
+            if (dispatch_semaphore_wait(sem, deadline) != 0) {
+                [done_lock lock];
+                timed_out = YES;
+                EventHotKeyRef late_ref = result_ref;
+                result_ref = NULL;
                 [done_lock unlock];
+                if (late_ref != NULL) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        @autoreleasepool {
+                            (void)UnregisterEventHotKey(late_ref);
+                        }
+                    });
+                }
+                return -1712; // errAETimeout
             }
-            dispatch_semaphore_signal(sem);
-        });
 
-        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC);
-        if (dispatch_semaphore_wait(sem, deadline) != 0) {
-            [done_lock lock];
-            timed_out = YES;
-            EventHotKeyRef late_ref = result_ref;
-            result_ref = NULL;
-            [done_lock unlock];
-            if (late_ref != NULL) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    (void)UnregisterEventHotKey(late_ref);
-                });
+            if (result_status != noErr) {
+                return (int32_t)result_status;
             }
-            return -1712; // errAETimeout
+            *out_ref = (void *)result_ref;
+            return 0;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return -50; // paramErr
         }
-
-        if (result_status != noErr) {
-            return (int32_t)result_status;
-        }
-        *out_ref = (void *)result_ref;
-        return 0;
     }
 }
 
@@ -599,12 +647,24 @@ void unbezel_mac_unregister_hotkey(void *raw_ref) {
     if (raw_ref == NULL) {
         return;
     }
-    EventHotKeyRef ref = (EventHotKeyRef)raw_ref;
-    if ([NSThread isMainThread]) {
-        (void)UnregisterEventHotKey(ref);
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            (void)UnregisterEventHotKey(ref);
-        });
+    @autoreleasepool {
+        @try {
+            EventHotKeyRef ref = (EventHotKeyRef)raw_ref;
+            if ([NSThread isMainThread]) {
+                (void)UnregisterEventHotKey(ref);
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    @autoreleasepool {
+                        @try {
+                            (void)UnregisterEventHotKey(ref);
+                        } @catch (NSException *ex) {
+                            (void)ex;
+                        }
+                    }
+                });
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     }
 }

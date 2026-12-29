@@ -3,14 +3,12 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{
-        RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
+use unbezel_core::{LockRank, OrderedRwLock};
 use unbezel_proto::{ActivityRecord, CallerIdentity, CallerKind, DenialReason};
 
 const MAX_ACTIVITY_RECORDS: usize = 500;
@@ -30,8 +28,8 @@ pub struct CallerRecord {
 /// Thread-safe registry tracking callers and recording privacy-safe activity audit entries.
 #[derive(Debug)]
 pub struct AuditAndCallerState {
-    callers: RwLock<HashMap<String, CallerRecord>>,
-    records: RwLock<VecDeque<ActivityRecord>>,
+    callers: OrderedRwLock<HashMap<String, CallerRecord>>,
+    records: OrderedRwLock<VecDeque<ActivityRecord>>,
     next_record_id: AtomicU64,
 }
 
@@ -44,8 +42,16 @@ impl Default for AuditAndCallerState {
 impl AuditAndCallerState {
     pub fn new() -> Self {
         Self {
-            callers: RwLock::new(HashMap::new()),
-            records: RwLock::new(VecDeque::with_capacity(MAX_ACTIVITY_RECORDS)),
+            callers: OrderedRwLock::new(
+                HashMap::new(),
+                LockRank::AUDIT_CALLERS,
+                "AuditAndCallerState::callers",
+            ),
+            records: OrderedRwLock::new(
+                VecDeque::with_capacity(MAX_ACTIVITY_RECORDS),
+                LockRank::AUDIT_RECORDS,
+                "AuditAndCallerState::records",
+            ),
             next_record_id: AtomicU64::new(1),
         }
     }

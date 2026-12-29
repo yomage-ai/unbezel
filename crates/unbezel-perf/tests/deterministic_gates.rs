@@ -10,6 +10,7 @@ use unbezel_perf::{
     alloc_counter::{CountingAlloc, measure_allocations},
     budget::{GateCategory, GateCheckResult, GateReport, GateStatus, GateValue, M0Budget},
     gates::{run_wire_size_gates, run_zero_alloc_gates},
+    mobile_gates::run_mobile_deterministic_gates,
     relay_gates::run_relay_deterministic_gates,
     usp_gates::run_usp_deterministic_gates,
 };
@@ -179,4 +180,25 @@ fn gate_report_json_roundtrip_preserves_int_and_float_values() {
     let last = decoded.checks.last().expect("pushed float gate");
     assert_eq!(last.measured, GateValue::Float(3.46));
     assert_eq!(last.hard_gate, GateValue::Float(0.8));
+}
+
+#[test]
+fn mobile_deterministic_snapshot_size_gate() {
+    let budget = M0Budget::default();
+    let results = run_mobile_deterministic_gates(&budget);
+    assert!(
+        results.iter().any(|r| r.name == "mobile.snapshot_json_bytes"),
+        "missing mobile.snapshot_json_bytes gate"
+    );
+    for r in results {
+        assert!(
+            !r.status.is_failure(),
+            "Mobile deterministic gate failed for `{}`: measured={} {} (hard gate <= {} {})",
+            r.name,
+            r.measured,
+            r.unit,
+            r.hard_gate,
+            r.unit
+        );
+    }
 }

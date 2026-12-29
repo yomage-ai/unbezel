@@ -273,6 +273,7 @@ static uint64_t fnv1a_cursor_hash(
 
 static void refresh_cursor_shape_on_main_thread(void) {
     @autoreleasepool {
+        @try {
         NSCursor *cursor = [NSCursor currentSystemCursor];
         if (cursor == nil) {
             cursor = [NSCursor arrowCursor];
@@ -359,6 +360,9 @@ static void refresh_cursor_shape_on_main_thread(void) {
         g_cursor_cache.hotspot_y = hy;
         memcpy(g_cursor_cache.bgra, local_buf, byte_len);
         pthread_mutex_unlock(&g_cursor_cache.lock);
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     }
 }
 
@@ -384,21 +388,37 @@ uint8_t unbezel_mac_cursor_capture(
     out_meta->global_y = (double)pt.y;
     out_meta->visible = 1;
 
-    if ([NSThread isMainThread]) {
-        refresh_cursor_shape_on_main_thread();
-    } else if (NSApp != nil) {
-        bool expected = false;
-        if (atomic_compare_exchange_strong_explicit(
-                &g_cursor_refresh_inflight,
-                &expected,
-                true,
-                memory_order_acq_rel,
-                memory_order_acquire
-            )) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+        @try {
+            if ([NSThread isMainThread]) {
                 refresh_cursor_shape_on_main_thread();
-                atomic_store_explicit(&g_cursor_refresh_inflight, false, memory_order_release);
-            });
+            } else if (NSApp != nil) {
+                bool expected = false;
+                if (atomic_compare_exchange_strong_explicit(
+                        &g_cursor_refresh_inflight,
+                        &expected,
+                        true,
+                        memory_order_acq_rel,
+                        memory_order_acquire
+                    )) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        @autoreleasepool {
+                            @try {
+                                refresh_cursor_shape_on_main_thread();
+                            } @catch (NSException *ex) {
+                                (void)ex;
+                            }
+                            atomic_store_explicit(
+                                &g_cursor_refresh_inflight,
+                                false,
+                                memory_order_release
+                            );
+                        }
+                    });
+                }
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
         }
     }
 

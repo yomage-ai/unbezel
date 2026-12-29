@@ -259,15 +259,22 @@ impl Drop for Registry {
 
 impl Registry {
     pub(crate) fn revoke(&self, peer: Option<&str>, caller: Option<&str>) {
-        self.0.lock().expect("tasks").retain(|job| {
-            let job = job.lock().expect("job");
-            if peer.is_none_or(|p| p == job.owner.0) && caller.is_none_or(|c| c == job.owner.1) {
-                let _ = job.cancel.send(true);
-                false
-            } else {
-                true
-            }
-        });
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|job| {
+                let job = job
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if peer.is_none_or(|p| p == job.owner.0)
+                    && caller.is_none_or(|c| c == job.owner.1)
+                {
+                    let _ = job.cancel.send(true);
+                    false
+                } else {
+                    true
+                }
+            });
     }
 
     pub(crate) fn handle(

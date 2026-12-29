@@ -3696,6 +3696,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "unbezel-core",
+ "unbezel-mobile",
  "unbezel-platform",
  "unbezel-proto",
  "unbezel-relay",
@@ -3729,7 +3730,9 @@ name = "unbezel-proto"
 version = "0.3.0"
 dependencies = [
  "postcard",
+ "proptest",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "zeroize",
 ]

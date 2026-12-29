@@ -71,6 +71,19 @@ fn json_result(res: Result<serde_json::Value, String>) -> *mut c_char {
     into_c_string(&out)
 }
 
+fn catch_ffi<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+fn catch_ffi_void(f: impl FnOnce()) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+}
+
+fn catch_ffi_json(f: impl FnOnce() -> *mut c_char) -> *mut c_char {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| into_c_string(r#"{"ok":false,"error":"internal panic across iOS FFI"}"#))
+}
+
 /// Frees a C string previously returned by an `unbezel_ios_*` FFI function.
 ///
 /// # Safety
@@ -78,12 +91,14 @@ fn json_result(res: Result<serde_json::Value, String>) -> *mut c_char {
 /// already been freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn unbezel_ios_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        // SAFETY: `ptr` was allocated by `into_c_string` via `CString::into_raw`.
-        unsafe {
-            let _ = CString::from_raw(ptr);
+    catch_ffi_void(|| {
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was allocated by `into_c_string` via `CString::into_raw`.
+            unsafe {
+                let _ = CString::from_raw(ptr);
+            }
         }
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -101,25 +116,27 @@ pub extern "C" fn unbezel_ios_init(
     callback: Option<UnbezelEventCallback>,
     user_data: *mut c_void,
 ) -> *mut c_char {
-    let id_str = read_c_str(device_id);
-    let name_str = read_c_str(device_name);
-    let role_str = read_c_str(role);
-    let inbox_str = read_c_str(inbox_dir);
+    catch_ffi_json(|| {
+        let id_str = read_c_str(device_id);
+        let name_str = read_c_str(device_name);
+        let role_str = read_c_str(role);
+        let inbox_str = read_c_str(inbox_dir);
 
-    let res = init_inner(
-        &id_str,
-        &name_str,
-        width_px,
-        height_px,
-        phys_w_mm,
-        phys_h_mm,
-        scale_factor,
-        &role_str,
-        &inbox_str,
-        callback,
-        user_data as usize,
-    );
-    json_result(res)
+        let res = init_inner(
+            &id_str,
+            &name_str,
+            width_px,
+            height_px,
+            phys_w_mm,
+            phys_h_mm,
+            scale_factor,
+            &role_str,
+            &inbox_str,
+            callback,
+            user_data as usize,
+        );
+        json_result(res)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,40 +250,48 @@ fn init_inner(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_dispatch_action(action_json: *const c_char) -> *mut c_char {
-    let raw = read_c_str(action_json);
-    let res = current_engine().and_then(|eng| eng.dispatch_action(&raw));
-    json_result(res)
+    catch_ffi_json(|| {
+        let raw = read_c_str(action_json);
+        let res = current_engine().and_then(|eng| eng.dispatch_action(&raw));
+        json_result(res)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_get_snapshot() -> *mut c_char {
-    let res = current_engine().and_then(|eng| eng.snapshot_value());
-    json_result(res)
+    catch_ffi_json(|| {
+        let res = current_engine().and_then(|eng| eng.snapshot_value());
+        json_result(res)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_push_clipboard(text: *const c_char) {
-    let val = read_c_str(text);
-    if val.is_empty() {
-        return;
-    }
-    if let Ok(eng) = current_engine() {
-        eng.push_clipboard(val);
-    }
+    catch_ffi_void(|| {
+        let val = read_c_str(text);
+        if val.is_empty() {
+            return;
+        }
+        if let Ok(eng) = current_engine() {
+            eng.push_clipboard(val);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_extract_otp(text: *const c_char) -> *mut c_char {
-    let raw = read_c_str(text);
-    let out = match extract_sms_otp(&raw) {
-        Some(otp) => json!({
-            "found": true,
-            "code": otp.code,
-            "sender": otp.sender,
-        }),
-        None => json!({ "found": false }),
-    };
-    into_c_string(&out.to_string())
+    catch_ffi_json(|| {
+        let raw = read_c_str(text);
+        let out = match extract_sms_otp(&raw) {
+            Some(otp) => json!({
+                "found": true,
+                "code": otp.code,
+                "sender": otp.sender,
+            }),
+            None => json!({ "found": false }),
+        };
+        into_c_string(&out.to_string())
+    })
 }
 
 fn snapshot_live_engine() -> Option<(MobileSpace, tokio::runtime::Handle)> {
@@ -287,12 +312,14 @@ pub extern "C" fn unbezel_ios_push_otp(
     code: *const c_char,
     sender: *const c_char,
 ) -> *mut c_char {
-    let code_str = read_c_str(code);
-    let sender_raw = read_c_str(sender);
-    let clean_sender = (!sender_raw.trim().is_empty()).then(|| sender_raw.trim().to_owned());
-    let res = push_otp_live(&code_str, clean_sender.as_deref())
-        .map(|sent| json!({ "ok": true, "sent": sent }));
-    json_result(res)
+    catch_ffi_json(|| {
+        let code_str = read_c_str(code);
+        let sender_raw = read_c_str(sender);
+        let clean_sender = (!sender_raw.trim().is_empty()).then(|| sender_raw.trim().to_owned());
+        let res = push_otp_live(&code_str, clean_sender.as_deref())
+            .map(|sent| json!({ "ok": true, "sent": sent }));
+        json_result(res)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,146 +414,150 @@ pub extern "C" fn unbezel_ios_push_otp_oneshot(
     exclude_fps_json: *const c_char,
     timeout_ms: u32,
 ) -> *mut c_char {
-    let inbox_str = read_c_str(inbox_dir);
-    let id_str = read_c_str(device_id);
-    let name_str = read_c_str(device_name);
-    let code_str = read_c_str(code);
-    let sender_raw = read_c_str(sender);
-    let nearby_raw = read_c_str(nearby_json);
-    let exclude_raw = read_c_str(exclude_fps_json);
-    let clean_sender = (!sender_raw.trim().is_empty()).then(|| sender_raw.trim().to_owned());
+    catch_ffi_json(|| {
+        let inbox_str = read_c_str(inbox_dir);
+        let id_str = read_c_str(device_id);
+        let name_str = read_c_str(device_name);
+        let code_str = read_c_str(code);
+        let sender_raw = read_c_str(sender);
+        let nearby_raw = read_c_str(nearby_json);
+        let exclude_raw = read_c_str(exclude_fps_json);
+        let clean_sender = (!sender_raw.trim().is_empty()).then(|| sender_raw.trim().to_owned());
 
-    let res = (|| -> Result<serde_json::Value, String> {
-        if code_str.trim().is_empty() {
-            return Err("empty otp code".into());
-        }
-
-        let clean_id = match id_str.trim() {
-            "" => "ios-device",
-            id => id,
-        };
-        let clean_name = if name_str.trim().is_empty() {
-            format!("iOS ({clean_id})")
-        } else {
-            name_str.trim().to_owned()
-        };
-        let inbox = PathBuf::from(match inbox_str.trim() {
-            "" => ".",
-            path => path,
-        });
-        let id_path = inbox
-            .parent()
-            .unwrap_or(&inbox)
-            .join("unbezel-identity.json");
-        let local_device = DeviceInfo::new(
-            DeviceId::new(clean_id),
-            clean_name,
-            Platform::Ios,
-            DeviceRole::Pocket,
-            DisplaySpec {
-                pixel_width: 1179,
-                pixel_height: 2556,
-                physical_width_mm: 65.0,
-                physical_height_mm: 141.0,
-                scale_factor: 3.0,
-            },
-            DeviceCapabilities::mobile_pocket(),
-        );
-
-        let mut extra_nearby: Vec<(String, SocketAddr)> = Vec::new();
-        if !nearby_raw.trim().is_empty()
-            && let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&nearby_raw)
-        {
-            for item in items {
-                if let (Some(c), Some(a)) = (
-                    item.get("code").and_then(|v| v.as_str()),
-                    item.get("addr").and_then(|v| v.as_str()),
-                ) && let Ok(sock) = a.parse::<SocketAddr>()
-                {
-                    extra_nearby.push((c.to_owned(), sock));
-                }
+        let res = (|| -> Result<serde_json::Value, String> {
+            if code_str.trim().is_empty() {
+                return Err("empty otp code".into());
             }
-        }
 
-        let mut exclude_fps: HashSet<String> = HashSet::new();
-        if !exclude_raw.trim().is_empty()
-            && let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&exclude_raw)
-        {
-            for item in items {
-                if let Some(fp) = item.as_str() {
-                    let norm = fp.trim().to_ascii_lowercase();
-                    if !norm.is_empty() {
-                        exclude_fps.insert(norm);
+            let clean_id = match id_str.trim() {
+                "" => "ios-device",
+                id => id,
+            };
+            let clean_name = if name_str.trim().is_empty() {
+                format!("iOS ({clean_id})")
+            } else {
+                name_str.trim().to_owned()
+            };
+            let inbox = PathBuf::from(match inbox_str.trim() {
+                "" => ".",
+                path => path,
+            });
+            let id_path = inbox
+                .parent()
+                .unwrap_or(&inbox)
+                .join("unbezel-identity.json");
+            let local_device = DeviceInfo::new(
+                DeviceId::new(clean_id),
+                clean_name,
+                Platform::Ios,
+                DeviceRole::Pocket,
+                DisplaySpec {
+                    pixel_width: 1179,
+                    pixel_height: 2556,
+                    physical_width_mm: 65.0,
+                    physical_height_mm: 141.0,
+                    scale_factor: 3.0,
+                },
+                DeviceCapabilities::mobile_pocket(),
+            );
+
+            let mut extra_nearby: Vec<(String, SocketAddr)> = Vec::new();
+            if !nearby_raw.trim().is_empty()
+                && let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&nearby_raw)
+            {
+                for item in items {
+                    if let (Some(c), Some(a)) = (
+                        item.get("code").and_then(|v| v.as_str()),
+                        item.get("addr").and_then(|v| v.as_str()),
+                    ) && let Ok(sock) = a.parse::<SocketAddr>()
+                    {
+                        extra_nearby.push((c.to_owned(), sock));
                     }
                 }
             }
-        }
 
-        let budget = Duration::from_millis(u64::from(timeout_ms.clamp(1000, 15_000)));
+            let mut exclude_fps: HashSet<String> = HashSet::new();
+            if !exclude_raw.trim().is_empty()
+                && let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&exclude_raw)
+            {
+                for item in items {
+                    if let Some(fp) = item.as_str() {
+                        let norm = fp.trim().to_ascii_lowercase();
+                        if !norm.is_empty() {
+                            exclude_fps.insert(norm);
+                        }
+                    }
+                }
+            }
 
-        if let Some((personal, handle)) = snapshot_live_engine() {
-            return run_live_or_shared_oneshot(
-                &personal,
-                &handle,
+            let budget = Duration::from_millis(u64::from(timeout_ms.clamp(1000, 15_000)));
+
+            if let Some((personal, handle)) = snapshot_live_engine() {
+                return run_live_or_shared_oneshot(
+                    &personal,
+                    &handle,
+                    local_device,
+                    code_str,
+                    clean_sender,
+                    extra_nearby,
+                    exclude_fps,
+                    budget,
+                );
+            }
+
+            let roster_guard = roster_lock().lock().map_err(|_| "roster lock")?;
+            if let Some((personal, handle)) = snapshot_live_engine() {
+                drop(roster_guard);
+                return run_live_or_shared_oneshot(
+                    &personal,
+                    &handle,
+                    local_device,
+                    code_str,
+                    clean_sender,
+                    extra_nearby,
+                    exclude_fps,
+                    budget,
+                );
+            }
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("build oneshot runtime: {e}"))?;
+            let report = rt.block_on(push_otp_oneshot_detailed(
+                &id_path,
                 local_device,
                 code_str,
                 clean_sender,
                 extra_nearby,
                 exclude_fps,
                 budget,
-            );
-        }
+            ))?;
+            Ok(json!({
+                "ok": true,
+                "sent": report.confirmed_fps.len(),
+                "confirmed_fps": report.confirmed_fps,
+                "remaining": report.remaining_eligible,
+                "blocked": false,
+                "mode": "oneshot",
+            }))
+        })();
 
-        let roster_guard = roster_lock().lock().map_err(|_| "roster lock")?;
-        if let Some((personal, handle)) = snapshot_live_engine() {
-            drop(roster_guard);
-            return run_live_or_shared_oneshot(
-                &personal,
-                &handle,
-                local_device,
-                code_str,
-                clean_sender,
-                extra_nearby,
-                exclude_fps,
-                budget,
-            );
-        }
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("build oneshot runtime: {e}"))?;
-        let report = rt.block_on(push_otp_oneshot_detailed(
-            &id_path,
-            local_device,
-            code_str,
-            clean_sender,
-            extra_nearby,
-            exclude_fps,
-            budget,
-        ))?;
-        Ok(json!({
-            "ok": true,
-            "sent": report.confirmed_fps.len(),
-            "confirmed_fps": report.confirmed_fps,
-            "remaining": report.remaining_eligible,
-            "blocked": false,
-            "mode": "oneshot",
-        }))
-    })();
-
-    json_result(res)
+        json_result(res)
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_set_allow_agent(allow_agent: bool) {
-    if let Ok(eng) = current_engine() {
-        eng.set_allow_agent(
-            allow_agent,
-            "已开启远端 AI 应用内截屏与状态读取",
-            "已关闭远端 AI 访问",
-        );
-    }
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            eng.set_allow_agent(
+                allow_agent,
+                "已开启远端 AI 应用内截屏与状态读取",
+                "已关闭远端 AI 访问",
+            );
+        }
+    });
 }
 
 /// Completes an in-flight screenshot request initiated by the Rust runtime.
@@ -543,33 +574,39 @@ pub unsafe extern "C" fn unbezel_ios_complete_screenshot(
     height: u32,
     error_msg: *const c_char,
 ) {
-    let err_str = read_c_str(error_msg);
-    let result = if !err_str.is_empty() {
-        Err(err_str)
-    } else if png_ptr.is_null() || png_len == 0 {
-        Err("empty screenshot buffer".to_owned())
-    } else {
-        // SAFETY: Caller guarantees `png_ptr` points to `png_len` readable bytes during this call.
-        let bytes = unsafe { std::slice::from_raw_parts(png_ptr, png_len) }.to_vec();
-        Ok((width.max(1), height.max(1), bytes))
-    };
+    catch_ffi_void(|| {
+        let err_str = read_c_str(error_msg);
+        let result = if !err_str.is_empty() {
+            Err(err_str)
+        } else if png_ptr.is_null() || png_len == 0 {
+            Err("empty screenshot buffer".to_owned())
+        } else {
+            // SAFETY: Caller guarantees `png_ptr` points to `png_len` readable bytes during this call.
+            let bytes = unsafe { std::slice::from_raw_parts(png_ptr, png_len) }.to_vec();
+            Ok((width.max(1), height.max(1), bytes))
+        };
 
-    if let Ok(eng) = current_engine() {
-        eng.complete_screenshot(request_id, result);
-    }
+        if let Ok(eng) = current_engine() {
+            eng.complete_screenshot(request_id, result);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_detect_lan_ip() -> *mut c_char {
-    let ip = mobile_link::detect_lan_ip();
-    into_c_string(&json!({ "ip": ip }).to_string())
+    catch_ffi_json(|| {
+        let ip = mobile_link::detect_lan_ip();
+        into_c_string(&json!({ "ip": ip }).to_string())
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_personal(request: *const c_char) -> *mut c_char {
-    let raw = read_c_str(request);
-    let res = current_engine().and_then(|eng| eng.personal_request(&raw));
-    json_result(res)
+    catch_ffi_json(|| {
+        let raw = read_c_str(request);
+        let res = current_engine().and_then(|eng| eng.personal_request(&raw));
+        json_result(res)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -577,7 +614,9 @@ pub extern "C" fn unbezel_ios_set_frame_callback(
     callback: Option<UnbezelFrameCallback>,
     user_data: *mut c_void,
 ) {
-    bridge::set_frame_callback(callback, user_data as usize);
+    catch_ffi_void(|| {
+        bridge::set_frame_callback(callback, user_data as usize);
+    });
 }
 
 /// Copies the latest decoded opaque RGBA8 USP frame into `out_rgba`.
@@ -598,54 +637,58 @@ pub unsafe extern "C" fn unbezel_ios_copy_latest_frame(
     out_logical_height: *mut u32,
     out_byte_len: *mut usize,
 ) -> i64 {
-    let Ok(eng) = current_engine() else {
-        return 0;
-    };
-    let Some(frame) = eng.latest_usp_frame() else {
-        return 0;
-    };
-    let byte_len = frame.rgba.len();
-    // SAFETY: Caller guarantees any non-null metadata pointer is valid for writes.
-    unsafe {
-        if !out_session_id.is_null() {
-            *out_session_id = frame.session_id;
+    catch_ffi(-1, || {
+        let Ok(eng) = current_engine() else {
+            return 0;
+        };
+        let Some(frame) = eng.latest_usp_frame() else {
+            return 0;
+        };
+        let byte_len = frame.rgba.len();
+        // SAFETY: Caller guarantees any non-null metadata pointer is valid for writes.
+        unsafe {
+            if !out_session_id.is_null() {
+                *out_session_id = frame.session_id;
+            }
+            if !out_frame_id.is_null() {
+                *out_frame_id = frame.frame_id;
+            }
+            if !out_width.is_null() {
+                *out_width = frame.width;
+            }
+            if !out_height.is_null() {
+                *out_height = frame.height;
+            }
+            if !out_logical_width.is_null() {
+                *out_logical_width = frame.logical_width;
+            }
+            if !out_logical_height.is_null() {
+                *out_logical_height = frame.logical_height;
+            }
+            if !out_byte_len.is_null() {
+                *out_byte_len = byte_len;
+            }
         }
-        if !out_frame_id.is_null() {
-            *out_frame_id = frame.frame_id;
+        if out_rgba.is_null() || out_capacity < byte_len {
+            return -1;
         }
-        if !out_width.is_null() {
-            *out_width = frame.width;
+        // SAFETY: Caller guarantees `out_rgba` points to `out_capacity >= byte_len` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(frame.rgba.as_ptr(), out_rgba, byte_len);
         }
-        if !out_height.is_null() {
-            *out_height = frame.height;
-        }
-        if !out_logical_width.is_null() {
-            *out_logical_width = frame.logical_width;
-        }
-        if !out_logical_height.is_null() {
-            *out_logical_height = frame.logical_height;
-        }
-        if !out_byte_len.is_null() {
-            *out_byte_len = byte_len;
-        }
-    }
-    if out_rgba.is_null() || out_capacity < byte_len {
-        return -1;
-    }
-    // SAFETY: Caller guarantees `out_rgba` points to `out_capacity >= byte_len` writable bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(frame.rgba.as_ptr(), out_rgba, byte_len);
-    }
-    frame.seq.cast_signed()
+        frame.seq.cast_signed()
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_set_remote_control(route: *const c_char, keyboard_capture: bool) {
-    let route_s = read_c_str(route);
-    let route_opt = (!route_s.is_empty()).then_some(route_s.as_str());
-    if let Ok(eng) = current_engine() {
-        let _ = eng.set_remote_control(route_opt, keyboard_capture);
-    }
+    catch_ffi_void(|| {
+        let route_s = read_c_str(route);
+        let route_opt = (!route_s.is_empty()).then_some(route_s.as_str());
+        if let Ok(eng) = current_engine() {
+            let _ = eng.set_remote_control(route_opt, keyboard_capture);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -654,13 +697,15 @@ pub extern "C" fn unbezel_ios_pointer_move(
     normalized_x: f32,
     normalized_y: f32,
 ) {
-    let route_s = read_c_str(route);
-    if route_s.is_empty() {
-        return;
-    }
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_pointer_move(&route_s, normalized_x, normalized_y);
-    }
+    catch_ffi_void(|| {
+        let route_s = read_c_str(route);
+        if route_s.is_empty() {
+            return;
+        }
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_pointer_move(&route_s, normalized_x, normalized_y);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -671,13 +716,15 @@ pub extern "C" fn unbezel_ios_mouse_button(
     button: u8,
     down: bool,
 ) {
-    let route_s = read_c_str(route);
-    if route_s.is_empty() {
-        return;
-    }
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_mouse_button(&route_s, normalized_x, normalized_y, button, down);
-    }
+    catch_ffi_void(|| {
+        let route_s = read_c_str(route);
+        if route_s.is_empty() {
+            return;
+        }
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_mouse_button(&route_s, normalized_x, normalized_y, button, down);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -688,25 +735,29 @@ pub extern "C" fn unbezel_ios_scroll(
     dx: f32,
     dy: f32,
 ) {
-    let route_s = read_c_str(route);
-    if route_s.is_empty() {
-        return;
-    }
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_scroll(&route_s, normalized_x, normalized_y, dx, dy);
-    }
+    catch_ffi_void(|| {
+        let route_s = read_c_str(route);
+        if route_s.is_empty() {
+            return;
+        }
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_scroll(&route_s, normalized_x, normalized_y, dx, dy);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_key(route: *const c_char, code: *const c_char, down: bool) {
-    let route_s = read_c_str(route);
-    let code_s = read_c_str(code);
-    if route_s.is_empty() || code_s.is_empty() {
-        return;
-    }
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_key(&route_s, &code_s, down);
-    }
+    catch_ffi_void(|| {
+        let route_s = read_c_str(route);
+        let code_s = read_c_str(code);
+        if route_s.is_empty() || code_s.is_empty() {
+            return;
+        }
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_key(&route_s, &code_s, down);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -715,27 +766,31 @@ pub extern "C" fn unbezel_ios_hotkey(
     modifiers_csv: *const c_char,
     key: *const c_char,
 ) {
-    let route_s = read_c_str(route);
-    let key_s = read_c_str(key);
-    if route_s.is_empty() || key_s.is_empty() {
-        return;
-    }
-    let mods_raw = read_c_str(modifiers_csv);
-    let mods: Vec<&str> = mods_raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if let Ok(eng) = current_engine() {
-        let _ = eng.send_remote_hotkey(&route_s, &mods, &key_s);
-    }
+    catch_ffi_void(|| {
+        let route_s = read_c_str(route);
+        let key_s = read_c_str(key);
+        if route_s.is_empty() || key_s.is_empty() {
+            return;
+        }
+        let mods_raw = read_c_str(modifiers_csv);
+        let mods: Vec<&str> = mods_raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_hotkey(&route_s, &mods, &key_s);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn unbezel_ios_release_all_input() {
-    if let Ok(eng) = current_engine() {
-        let _ = eng.release_all_remote_input();
-    }
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.release_all_remote_input();
+        }
+    });
 }
 
 #[cfg(test)]
@@ -862,5 +917,17 @@ mod tests {
             serde_json::from_str(&read_c_str(plain_ptr)).expect("valid plain json");
         unsafe { unbezel_ios_free_string(plain_ptr) };
         assert_eq!(plain_json["found"], false);
+    }
+
+    #[test]
+    fn ffi_panic_boundary_returns_safe_fallbacks_instead_of_aborting() {
+        let err_ptr = catch_ffi_json(|| panic!("synthetic ios panic"));
+        let err_json: serde_json::Value =
+            serde_json::from_str(&read_c_str(err_ptr)).expect("valid panic fallback json");
+        unsafe { unbezel_ios_free_string(err_ptr) };
+        assert_eq!(err_json["ok"], false);
+        assert!(err_json["error"].as_str().unwrap_or("").contains("panic"));
+        assert_eq!(catch_ffi(-1_i64, || panic!("synthetic frame panic")), -1);
+        catch_ffi_void(|| panic!("synthetic void panic"));
     }
 }

@@ -1,0 +1,199 @@
+name: Nightly Stability & Security
+
+on:
+  schedule:
+    # Daily at 03:30 UTC (11:30 CST)
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Seconds per libFuzzer target"
+        type: string
+        default: "60"
+      soak_seconds:
+        description: "Seconds for steady-state soak gate"
+        type: string
+        default: "60"
+      macos_runner:
+        description: "Runner for hardware perf-baseline comparison"
+        type: choice
+        default: unbezel-macmini
+        options:
+          - unbezel-macmini
+          - macos-15
+
+permissions:
+  contents: read
+
+jobs:
+  sanitizers-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-sanitizers
+      - name: Run AddressSanitizer (ASan) on parser, codec, and relay suites
+        env:
+          RUSTFLAGS: "-Zsanitizer=address"
+          RUSTDOCFLAGS: "-Zsanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+        run: |
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            -p unbezel-proto \
+            -p unbezel-relay-proto \
+            -p unbezel-stream-proto \
+            -p unbezel-stream-core \
+            -p unbezel-stream-hybrid \
+            -p unbezel-relay --test router --test fuzz_regression
+      - name: Run ThreadSanitizer (TSan) on concurrent state & relay suites
+        env:
+          RUSTFLAGS: "-Zsanitizer=thread"
+          RUSTDOCFLAGS: "-Zsanitizer=thread"
+        run: |
+          cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
+            -p unbezel-core --lib lock_order \
+            -p unbezel-relay --test router
+
+  miri-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri,rust-src
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: nightly-miri
+      - name: Run Miri UB & stacked-borrows checks on pure core/protocol crates
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: |
+          cargo +nightly miri test -p unbezel-proto --lib
+          cargo +nightly miri test -p unbezel-stream-proto --lib --test wire_golden
+          cargo +nightly miri test -p unbezel-core --lib
+
+  fuzz-nightly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "fuzz -> fuzz/target"
+          key: nightly-fuzz
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Run coverage-guided libFuzzer targets
+        env:
+          FUZZ_SECS: ${{ inputs.fuzz_seconds || '60' }}
+        run: |
+          for target in \
+            fuzz_proto_decode \
+            fuzz_relay_udp \
+            fuzz_stream_proto \
+            fuzz_stream_hybrid \
+            fuzz_transport_paths_and_p2p; do
+            echo "=== Fuzzing ${target} for ${FUZZ_SECS}s ==="
+            cargo +nightly fuzz run "${target}" -- \
+              -max_total_time="${FUZZ_SECS}" \
+              -rss_limit_mb=2048
+          done
+      - name: Upload fuzz crash artifacts (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crash-artifacts
+          retention-days: 30
+          if-no-files-found: ignore
+          path: fuzz/artifacts/
+
+  perf-baseline-and-soak:
+    runs-on: ${{ inputs.macos_runner || 'unbezel-macmini' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+      - name: Restore previous perf baseline JSON
+        id: perf-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/perf-baseline
+          key: perf-baseline-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            perf-baseline-${{ runner.os }}-${{ runner.arch }}-
+      - name: Run release performance gate and export JSON
+        run: |
+          mkdir -p target/perf-baseline
+          cargo run --release --locked -p unbezel-perf -- json > target/perf-baseline/current.json
+      - name: Compare against previous main baseline (max 20% regression)
+        run: |
+          if [[ -f target/perf-baseline/baseline.json ]]; then
+            cargo run --release --locked -p unbezel-perf -- compare \
+              target/perf-baseline/baseline.json \
+              target/perf-baseline/current.json \
+              --max-regression-pct 20 \
+              --markdown target/perf-baseline/compare.md
+            cat target/perf-baseline/compare.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No prior baseline found; seeding baseline.json from this run." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          cp target/perf-baseline/current.json target/perf-baseline/baseline.json
+      - name: Save updated perf baseline JSON
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: target/perf-baseline/baseline.json
+          key: perf-baseline-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+      - name: Run steady-state soak & resource-leak gate
+        env:
+          SOAK_SECS: ${{ inputs.soak_seconds || '60' }}
+        run: |
+          cargo run --release --locked -p unbezel-perf -- soak \
+            --duration-secs "${SOAK_SECS}" \
+            --max-rss-growth-kib 32768 \
+            --max-fd-growth 8 \
+            --json | tee target/perf-baseline/soak.json
+      - name: Archive nightly perf and soak reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-perf-and-soak
+          retention-days: 30
+          path: target/perf-baseline/
+
+  binary-size-budget:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release CLI & relay binaries and enforce size ceilings
+        run: |
+          cargo build --release --locked -p unbezel-relay -p unbezel-cli
+          RELAY_BYTES="$(stat -c%s target/release/unbezel-relay)"
+          CLI_BYTES="$(stat -c%s target/release/unbezel-cli)"
+          echo "### Linux Release Binary Sizes" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`unbezel-relay\`: ${RELAY_BYTES} bytes (ceiling <= 25000000)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`unbezel-cli\`: ${CLI_BYTES} bytes (ceiling <= 35000000)" >> "$GITHUB_STEP_SUMMARY"
+          test "${RELAY_BYTES}" -le 25000000
+          test "${CLI_BYTES}" -le 35000000

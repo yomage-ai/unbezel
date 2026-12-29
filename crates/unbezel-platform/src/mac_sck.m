@@ -267,8 +267,14 @@ static void invalidate_cached_filter(SCContentFilter * _Nullable failed_filter) 
 }
 
 void unbezel_mac_sck_invalidate_filter_cache(void) {
-    if (@available(macOS 14.0, *)) {
-        invalidate_cached_filter(nil);
+    @autoreleasepool {
+        @try {
+            if (@available(macOS 14.0, *)) {
+                invalidate_cached_filter(nil);
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
     }
 }
 
@@ -369,45 +375,50 @@ int32_t unbezel_imageio_encode_rgba_png(
     size_t total_bytes = bytes_per_row * height;
 
     @autoreleasepool {
-        CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        if (color_space == NULL) {
-            color_space = CGColorSpaceCreateDeviceRGB();
-        }
-        if (color_space == NULL) {
-            return UNBEZEL_SCK_ERROR;
-        }
+        @try {
+            CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (color_space == NULL) {
+                color_space = CGColorSpaceCreateDeviceRGB();
+            }
+            if (color_space == NULL) {
+                return UNBEZEL_SCK_ERROR;
+            }
 
-        CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, rgba, total_bytes, NULL);
-        if (provider == NULL) {
+            CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, rgba, total_bytes, NULL);
+            if (provider == NULL) {
+                CGColorSpaceRelease(color_space);
+                return UNBEZEL_SCK_ERROR;
+            }
+
+            CGBitmapInfo bitmap_info =
+                (CGBitmapInfo)kCGImageByteOrder32Big | (CGBitmapInfo)kCGImageAlphaLast;
+            CGImageRef image = CGImageCreate(
+                width,
+                height,
+                8,
+                32,
+                bytes_per_row,
+                color_space,
+                bitmap_info,
+                provider,
+                NULL,
+                false,
+                kCGRenderingIntentDefault
+            );
+            CGDataProviderRelease(provider);
             CGColorSpaceRelease(color_space);
+
+            if (image == NULL) {
+                return UNBEZEL_SCK_ERROR;
+            }
+
+            int32_t status = encode_cgimage_png(image, out_buf, out_len, NULL, 0);
+            CGImageRelease(image);
+            return status;
+        } @catch (NSException *ex) {
+            (void)ex;
             return UNBEZEL_SCK_ERROR;
         }
-
-        CGBitmapInfo bitmap_info =
-            (CGBitmapInfo)kCGImageByteOrder32Big | (CGBitmapInfo)kCGImageAlphaLast;
-        CGImageRef image = CGImageCreate(
-            width,
-            height,
-            8,
-            32,
-            bytes_per_row,
-            color_space,
-            bitmap_info,
-            provider,
-            NULL,
-            false,
-            kCGRenderingIntentDefault
-        );
-        CGDataProviderRelease(provider);
-        CGColorSpaceRelease(color_space);
-
-        if (image == NULL) {
-            return UNBEZEL_SCK_ERROR;
-        }
-
-        int32_t status = encode_cgimage_png(image, out_buf, out_len, NULL, 0);
-        CGImageRelease(image);
-        return status;
     }
 }
 
@@ -456,6 +467,7 @@ int32_t unbezel_sck_capture_png(
     }
 
     @autoreleasepool {
+        @try {
         Class screenshot_mgr_class = NSClassFromString(@"SCScreenshotManager");
         SEL capture_sel = @selector(captureImageWithFilter:configuration:completionHandler:);
         if (screenshot_mgr_class == Nil ||
@@ -646,5 +658,13 @@ int32_t unbezel_sck_capture_png(
 
         write_err(err_buf, err_buf_len, "ScreenCaptureKit screenshots require macOS 14.0+");
         return UNBEZEL_SCK_UNAVAILABLE;
+        } @catch (NSException *ex) {
+            if (err_buf != NULL && err_buf_len > 0) {
+                const char *name = ex.name ? ex.name.UTF8String : "NSException";
+                const char *reason = ex.reason ? ex.reason.UTF8String : "unknown";
+                snprintf(err_buf, err_buf_len, "SCScreenshotManager exception (%s): %s", name, reason);
+            }
+            return UNBEZEL_SCK_ERROR;
+        }
     }
 }

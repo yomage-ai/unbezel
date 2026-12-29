@@ -152,6 +152,20 @@ static void write_osstatus_err(
     snprintf(err_buf, err_buf_len, "%s (OSStatus=%d)", prefix, (int)status);
 }
 
+static void write_nsexception(
+    char *err_buf,
+    size_t err_buf_len,
+    const char *prefix,
+    NSException * _Nullable ex
+) {
+    if (err_buf == NULL || err_buf_len == 0) {
+        return;
+    }
+    const char *name = (ex != nil && ex.name != nil) ? ex.name.UTF8String : "NSException";
+    const char *reason = (ex != nil && ex.reason != nil) ? ex.reason.UTF8String : "unknown";
+    snprintf(err_buf, err_buf_len, "%s (%s): %s", prefix, name, reason);
+}
+
 static void write_nserr(
     char *err_buf,
     size_t err_buf_len,
@@ -3676,6 +3690,7 @@ int32_t unbezel_sck_stream_start(
     }
 
     @autoreleasepool {
+        @try {
         if (NSClassFromString(@"SCStream") == Nil ||
             NSClassFromString(@"SCShareableContent") == Nil) {
             write_err(err_buf, err_buf_len, "ScreenCaptureKit unavailable on this macOS version");
@@ -3971,6 +3986,10 @@ int32_t unbezel_sck_stream_start(
 
         write_err(err_buf, err_buf_len, "ScreenCaptureKit requires macOS 12.3+");
         return UNBEZEL_VT_UNAVAILABLE;
+        } @catch (NSException *ex) {
+            write_nsexception(err_buf, err_buf_len, "SCStream start threw exception", ex);
+            return UNBEZEL_VT_ERROR;
+        }
     }
 }
 
@@ -3989,73 +4008,89 @@ int32_t unbezel_sck_stream_next_frame(
         return UNBEZEL_VT_INVALID_ARG;
     }
 
-    if (@available(macOS 12.3, *)) {
-        UnbezelSckCaptureHandle *handle = (__bridge UnbezelSckCaptureHandle *)raw_handle;
-        UnbezelSckRingState *st = handle.state;
-        if (st == nil) {
-            write_err(err_buf, err_buf_len, "SCStream state is missing");
+    @autoreleasepool {
+        UnbezelSckRingState *locked_state = nil;
+        @try {
+        if (@available(macOS 12.3, *)) {
+            UnbezelSckCaptureHandle *handle = (__bridge UnbezelSckCaptureHandle *)raw_handle;
+            UnbezelSckRingState *st = handle.state;
+            if (st == nil) {
+                write_err(err_buf, err_buf_len, "SCStream state is missing");
+                return UNBEZEL_VT_ERROR;
+            }
+
+            pthread_mutex_lock(&st->_lock);
+            locked_state = st;
+            uint64_t deadline_ns = monotonic_now_ns() + ((uint64_t)timeout_ms * 1000000ULL);
+            while (st->_count == 0 && !st->_stopped && !st->_errored) {
+                uint64_t now_ns = monotonic_now_ns();
+                if (now_ns >= deadline_ns) {
+                    break;
+                }
+                uint64_t rem_ns = deadline_ns - now_ns;
+                struct timespec rel;
+                rel.tv_sec = (time_t)(rem_ns / 1000000000ULL);
+                rel.tv_nsec = (long)(rem_ns % 1000000000ULL);
+                int wait_rc = pthread_cond_timedwait_relative_np(&st->_cond, &st->_lock, &rel);
+                if (wait_rc == ETIMEDOUT) {
+                    break;
+                }
+            }
+
+            if (st->_count > 0) {
+                UnbezelSckSlot *slot = &st->_slots[st->_head];
+                out_frame->pixel_buffer = slot->pixel_buffer; // Transfers +1 retain to caller.
+                out_frame->capture_ts_us = slot->capture_ts_us;
+                out_frame->width = slot->width;
+                out_frame->height = slot->height;
+                out_frame->dirty_rect_count = slot->dirty_count;
+                if (slot->dirty_count > 0) {
+                    memcpy(
+                        out_frame->dirty_rects,
+                        slot->dirty_rects,
+                        sizeof(UnbezelVtRect) * slot->dirty_count
+                    );
+                }
+                slot->pixel_buffer = NULL;
+                slot->dirty_count = 0;
+                st->_head = (st->_head + 1) % st->_capacity;
+                st->_count--;
+                locked_state = nil;
+                pthread_mutex_unlock(&st->_lock);
+                return UNBEZEL_VT_OK;
+            }
+
+            if (st->_errored) {
+                int32_t code = st->_error_code;
+                write_err(err_buf, err_buf_len, st->_error_msg);
+                locked_state = nil;
+                pthread_mutex_unlock(&st->_lock);
+                return code;
+            }
+
+            if (st->_stopped) {
+                locked_state = nil;
+                pthread_mutex_unlock(&st->_lock);
+                write_err(err_buf, err_buf_len, "SCStream is stopped");
+                return UNBEZEL_VT_ERROR;
+            }
+
+            locked_state = nil;
+            pthread_mutex_unlock(&st->_lock);
+            write_err(err_buf, err_buf_len, "timed out waiting for next SCStream frame");
+            return UNBEZEL_VT_TIMEOUT;
+        }
+
+        write_err(err_buf, err_buf_len, "ScreenCaptureKit requires macOS 12.3+");
+        return UNBEZEL_VT_UNAVAILABLE;
+        } @catch (NSException *ex) {
+            if (locked_state != nil) {
+                pthread_mutex_unlock(&locked_state->_lock);
+            }
+            write_nsexception(err_buf, err_buf_len, "SCStream next_frame threw exception", ex);
             return UNBEZEL_VT_ERROR;
         }
-
-        pthread_mutex_lock(&st->_lock);
-        uint64_t deadline_ns = monotonic_now_ns() + ((uint64_t)timeout_ms * 1000000ULL);
-        while (st->_count == 0 && !st->_stopped && !st->_errored) {
-            uint64_t now_ns = monotonic_now_ns();
-            if (now_ns >= deadline_ns) {
-                break;
-            }
-            uint64_t rem_ns = deadline_ns - now_ns;
-            struct timespec rel;
-            rel.tv_sec = (time_t)(rem_ns / 1000000000ULL);
-            rel.tv_nsec = (long)(rem_ns % 1000000000ULL);
-            int wait_rc = pthread_cond_timedwait_relative_np(&st->_cond, &st->_lock, &rel);
-            if (wait_rc == ETIMEDOUT) {
-                break;
-            }
-        }
-
-        if (st->_count > 0) {
-            UnbezelSckSlot *slot = &st->_slots[st->_head];
-            out_frame->pixel_buffer = slot->pixel_buffer; // Transfers +1 retain to caller.
-            out_frame->capture_ts_us = slot->capture_ts_us;
-            out_frame->width = slot->width;
-            out_frame->height = slot->height;
-            out_frame->dirty_rect_count = slot->dirty_count;
-            if (slot->dirty_count > 0) {
-                memcpy(
-                    out_frame->dirty_rects,
-                    slot->dirty_rects,
-                    sizeof(UnbezelVtRect) * slot->dirty_count
-                );
-            }
-            slot->pixel_buffer = NULL;
-            slot->dirty_count = 0;
-            st->_head = (st->_head + 1) % st->_capacity;
-            st->_count--;
-            pthread_mutex_unlock(&st->_lock);
-            return UNBEZEL_VT_OK;
-        }
-
-        if (st->_errored) {
-            int32_t code = st->_error_code;
-            write_err(err_buf, err_buf_len, st->_error_msg);
-            pthread_mutex_unlock(&st->_lock);
-            return code;
-        }
-
-        if (st->_stopped) {
-            pthread_mutex_unlock(&st->_lock);
-            write_err(err_buf, err_buf_len, "SCStream is stopped");
-            return UNBEZEL_VT_ERROR;
-        }
-
-        pthread_mutex_unlock(&st->_lock);
-        write_err(err_buf, err_buf_len, "timed out waiting for next SCStream frame");
-        return UNBEZEL_VT_TIMEOUT;
     }
-
-    write_err(err_buf, err_buf_len, "ScreenCaptureKit requires macOS 12.3+");
-    return UNBEZEL_VT_UNAVAILABLE;
 }
 
 size_t unbezel_sck_stream_drain_audio(
@@ -4066,26 +4101,39 @@ size_t unbezel_sck_stream_drain_audio(
     if (raw_handle == NULL || out_pcm == NULL || max_samples == 0) {
         return 0;
     }
-    if (@available(macOS 12.3, *)) {
-        UnbezelSckCaptureHandle *handle = (__bridge UnbezelSckCaptureHandle *)raw_handle;
-        UnbezelSckRingState *st = handle.state;
-        if (st == nil) {
+    @autoreleasepool {
+        UnbezelSckRingState *locked_state = nil;
+        @try {
+            if (@available(macOS 12.3, *)) {
+                UnbezelSckCaptureHandle *handle = (__bridge UnbezelSckCaptureHandle *)raw_handle;
+                UnbezelSckRingState *st = handle.state;
+                if (st == nil) {
+                    return 0;
+                }
+                pthread_mutex_lock(&st->_lock);
+                locked_state = st;
+                size_t avail = st->_audio_count;
+                size_t count = avail < max_samples ? avail : max_samples;
+                /* Keep stereo frame alignment (even sample count). */
+                count &= ~(size_t)1;
+                for (size_t i = 0; i < count; i++) {
+                    out_pcm[i] = st->_audio_ring[(st->_audio_head + i) % UNBEZEL_SCK_AUDIO_RING_CAP];
+                }
+                st->_audio_head = (st->_audio_head + count) % UNBEZEL_SCK_AUDIO_RING_CAP;
+                st->_audio_count -= count;
+                locked_state = nil;
+                pthread_mutex_unlock(&st->_lock);
+                return count;
+            }
+            return 0;
+        } @catch (NSException *ex) {
+            (void)ex;
+            if (locked_state != nil) {
+                pthread_mutex_unlock(&locked_state->_lock);
+            }
             return 0;
         }
-        pthread_mutex_lock(&st->_lock);
-        size_t avail = st->_audio_count;
-        size_t count = avail < max_samples ? avail : max_samples;
-        /* Keep stereo frame alignment (even sample count). */
-        count &= ~(size_t)1;
-        for (size_t i = 0; i < count; i++) {
-            out_pcm[i] = st->_audio_ring[(st->_audio_head + i) % UNBEZEL_SCK_AUDIO_RING_CAP];
-        }
-        st->_audio_head = (st->_audio_head + count) % UNBEZEL_SCK_AUDIO_RING_CAP;
-        st->_audio_count -= count;
-        pthread_mutex_unlock(&st->_lock);
-        return count;
     }
-    return 0;
 }
 
 void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
@@ -4094,6 +4142,7 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
     }
 
     @autoreleasepool {
+        @try {
         if (@available(macOS 12.3, *)) {
             UnbezelSckCaptureHandle *handle =
                 (UnbezelSckCaptureHandle *)CFBridgingRelease(raw_handle);
@@ -4150,6 +4199,9 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
             handle.delegate = nil;
             handle.state = nil;
             handle.sampleQueue = nil;
+        }
+        } @catch (NSException *ex) {
+            (void)ex;
         }
     }
 }
@@ -4363,6 +4415,7 @@ int32_t unbezel_metal_presenter_create(
     }
 
     @autoreleasepool {
+        @try {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (device == nil) {
             write_err(err_buf, err_buf_len, "MTLCreateSystemDefaultDevice returned nil");
@@ -4458,6 +4511,10 @@ int32_t unbezel_metal_presenter_create(
 
         *out_presenter = p;
         return UNBEZEL_VT_OK;
+        } @catch (NSException *ex) {
+            write_nsexception(err_buf, err_buf_len, "Metal presenter create threw exception", ex);
+            return UNBEZEL_VT_ERROR;
+        }
     }
 }
 
@@ -4597,7 +4654,11 @@ int32_t unbezel_metal_presenter_compose_hybrid_cas(
     }
 
     @autoreleasepool {
+        BOOL mutex_locked = NO;
+        CVMetalTextureRef new_tex[2] = { NULL, NULL };
+        @try {
         pthread_mutex_lock(&p->lock);
+        mutex_locked = YES;
 
         id<MTLDevice> device = (__bridge id<MTLDevice>)p->mtl_device_retained;
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)p->mtl_queue_retained;
@@ -4606,7 +4667,6 @@ int32_t unbezel_metal_presenter_compose_hybrid_cas(
         id<MTLTexture> dummy_r8u = (__bridge id<MTLTexture>)p->mtl_dummy_r8u_retained;
 
         uint64_t bind_t0_ns = monotonic_now_ns();
-        CVMetalTextureRef new_tex[2] = { NULL, NULL };
         CVReturn cv_ret = CVMetalTextureCacheCreateTextureFromImage(
             kCFAllocatorDefault,
             p->texture_cache,
@@ -4791,6 +4851,8 @@ int32_t unbezel_metal_presenter_compose_hybrid_cas(
         metal_presenter_release_active_locked(p);
         p->active_planes[0] = new_tex[0];
         p->active_planes[1] = new_tex[1];
+        new_tex[0] = NULL;
+        new_tex[1] = NULL;
         p->active_plane_count = plane_count;
         CVMetalTextureCacheFlush(p->texture_cache, 0);
 
@@ -4808,8 +4870,22 @@ int32_t unbezel_metal_presenter_compose_hybrid_cas(
         out_info->cas_applied = (u.cas_sharpness > 0.001f) ? 1 : 0;
         out_info->hybrid_mask_applied = use_mask ? 1 : 0;
 
+        mutex_locked = NO;
         pthread_mutex_unlock(&p->lock);
         return UNBEZEL_VT_OK;
+        } @catch (NSException *ex) {
+            if (new_tex[0] != NULL) {
+                CFRelease(new_tex[0]);
+            }
+            if (new_tex[1] != NULL) {
+                CFRelease(new_tex[1]);
+            }
+            if (mutex_locked) {
+                pthread_mutex_unlock(&p->lock);
+            }
+            write_nsexception(err_buf, err_buf_len, "Metal hybrid CAS compose threw exception", ex);
+            return UNBEZEL_VT_ERROR;
+        }
     }
 }
 
@@ -4905,10 +4981,13 @@ int32_t unbezel_metal_presenter_present(
     }
 
     @autoreleasepool {
+        BOOL mutex_locked = NO;
+        CVMetalTextureRef new_tex[2] = { NULL, NULL };
+        @try {
         pthread_mutex_lock(&p->lock);
+        mutex_locked = YES;
 
         uint64_t t0_ns = monotonic_now_ns();
-        CVMetalTextureRef new_tex[2] = { NULL, NULL };
 
         CVReturn cv_ret = CVMetalTextureCacheCreateTextureFromImage(
             kCFAllocatorDefault,
@@ -4988,6 +5067,8 @@ int32_t unbezel_metal_presenter_present(
         metal_presenter_release_active_locked(p);
         p->active_planes[0] = new_tex[0];
         p->active_planes[1] = new_tex[1];
+        new_tex[0] = NULL;
+        new_tex[1] = NULL;
         p->active_plane_count = plane_count;
         CVMetalTextureCacheFlush(p->texture_cache, 0);
 
@@ -5007,8 +5088,22 @@ int32_t unbezel_metal_presenter_present(
             out_info->plane1_mtl_format = (uint32_t)mtl1.pixelFormat;
         }
 
+        mutex_locked = NO;
         pthread_mutex_unlock(&p->lock);
         return UNBEZEL_VT_OK;
+        } @catch (NSException *ex) {
+            if (new_tex[0] != NULL) {
+                CFRelease(new_tex[0]);
+            }
+            if (new_tex[1] != NULL) {
+                CFRelease(new_tex[1]);
+            }
+            if (mutex_locked) {
+                pthread_mutex_unlock(&p->lock);
+            }
+            write_nsexception(err_buf, err_buf_len, "Metal presenter present threw exception", ex);
+            return UNBEZEL_VT_ERROR;
+        }
     }
 }
 
@@ -5029,46 +5124,56 @@ void unbezel_metal_presenter_destroy(UnbezelMetalPresenter *p) {
         return;
     }
     @autoreleasepool {
-        pthread_mutex_lock(&p->lock);
-        metal_presenter_release_active_locked(p);
-        if (p->texture_cache != NULL) {
-            CVMetalTextureCacheFlush(p->texture_cache, 0);
-            CFRelease(p->texture_cache);
-            p->texture_cache = NULL;
+        BOOL mutex_locked = NO;
+        @try {
+            pthread_mutex_lock(&p->lock);
+            mutex_locked = YES;
+            metal_presenter_release_active_locked(p);
+            if (p->texture_cache != NULL) {
+                CVMetalTextureCacheFlush(p->texture_cache, 0);
+                CFRelease(p->texture_cache);
+                p->texture_cache = NULL;
+            }
+            if (p->mtl_output_tex_retained != NULL) {
+                (void)CFBridgingRelease(p->mtl_output_tex_retained);
+                p->mtl_output_tex_retained = NULL;
+            }
+            if (p->mtl_lossless_tex_retained != NULL) {
+                (void)CFBridgingRelease(p->mtl_lossless_tex_retained);
+                p->mtl_lossless_tex_retained = NULL;
+            }
+            if (p->mtl_mask_tex_retained != NULL) {
+                (void)CFBridgingRelease(p->mtl_mask_tex_retained);
+                p->mtl_mask_tex_retained = NULL;
+            }
+            if (p->mtl_dummy_rgba_retained != NULL) {
+                (void)CFBridgingRelease(p->mtl_dummy_rgba_retained);
+                p->mtl_dummy_rgba_retained = NULL;
+            }
+            if (p->mtl_dummy_r8u_retained != NULL) {
+                (void)CFBridgingRelease(p->mtl_dummy_r8u_retained);
+                p->mtl_dummy_r8u_retained = NULL;
+            }
+            if (p->mtl_compose_pso_retained != NULL) {
+                (void)CFBridgingRelease(p->mtl_compose_pso_retained);
+                p->mtl_compose_pso_retained = NULL;
+            }
+            if (p->mtl_queue_retained != NULL) {
+                (void)CFBridgingRelease(p->mtl_queue_retained);
+                p->mtl_queue_retained = NULL;
+            }
+            if (p->mtl_device_retained != NULL) {
+                (void)CFBridgingRelease(p->mtl_device_retained);
+                p->mtl_device_retained = NULL;
+            }
+            mutex_locked = NO;
+            pthread_mutex_unlock(&p->lock);
+        } @catch (NSException *ex) {
+            (void)ex;
+            if (mutex_locked) {
+                pthread_mutex_unlock(&p->lock);
+            }
         }
-        if (p->mtl_output_tex_retained != NULL) {
-            (void)CFBridgingRelease(p->mtl_output_tex_retained);
-            p->mtl_output_tex_retained = NULL;
-        }
-        if (p->mtl_lossless_tex_retained != NULL) {
-            (void)CFBridgingRelease(p->mtl_lossless_tex_retained);
-            p->mtl_lossless_tex_retained = NULL;
-        }
-        if (p->mtl_mask_tex_retained != NULL) {
-            (void)CFBridgingRelease(p->mtl_mask_tex_retained);
-            p->mtl_mask_tex_retained = NULL;
-        }
-        if (p->mtl_dummy_rgba_retained != NULL) {
-            (void)CFBridgingRelease(p->mtl_dummy_rgba_retained);
-            p->mtl_dummy_rgba_retained = NULL;
-        }
-        if (p->mtl_dummy_r8u_retained != NULL) {
-            (void)CFBridgingRelease(p->mtl_dummy_r8u_retained);
-            p->mtl_dummy_r8u_retained = NULL;
-        }
-        if (p->mtl_compose_pso_retained != NULL) {
-            (void)CFBridgingRelease(p->mtl_compose_pso_retained);
-            p->mtl_compose_pso_retained = NULL;
-        }
-        if (p->mtl_queue_retained != NULL) {
-            (void)CFBridgingRelease(p->mtl_queue_retained);
-            p->mtl_queue_retained = NULL;
-        }
-        if (p->mtl_device_retained != NULL) {
-            (void)CFBridgingRelease(p->mtl_device_retained);
-            p->mtl_device_retained = NULL;
-        }
-        pthread_mutex_unlock(&p->lock);
         pthread_mutex_destroy(&p->lock);
         free(p);
     }

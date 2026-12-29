@@ -34,7 +34,11 @@ use windows_sys::Win32::{
         OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         UpdateWindow,
     },
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    System::{
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        SystemInformation::OSVERSIONINFOW,
+        Threading::GetCurrentThreadId,
+    },
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         Input::KeyboardAndMouse::{
@@ -60,7 +64,10 @@ use windows_sys::Win32::{
 use crate::{
     display_profile::{DisplayModeInfo, MIN_SAFE_DISPLAY_HEIGHT, MIN_SAFE_DISPLAY_WIDTH},
     keymap_win::keycode_to_win_vk,
-    privacy::{PrivacyEscapeCallback, TripleEscTracker},
+    privacy::{
+        PrivacyEscapeCallback, TripleEscTracker, WIN10_2004_MIN_BUILD,
+        windows_supports_exclude_from_capture,
+    },
     shortcut::{
         GlobalShortcut, GlobalShortcutCallback, GlobalShortcutEvent, GlobalShortcutId,
         ShortcutModifiers, current_timestamp_ms,
@@ -468,6 +475,47 @@ fn run_win_hotkey_loop(
 // 4. Privacy Curtain (WDA_EXCLUDEFROMCAPTURE + click-through + Esc×3 hook)
 // ============================================================================
 
+/// Queries the true Windows kernel `(major, minor, build)` version via `ntdll.dll!RtlGetVersion`.
+///
+/// Unlike `GetVersionExW`, `RtlGetVersion` is never spoofed by missing compatibility manifests,
+/// which is critical before enabling `WDA_EXCLUDEFROMCAPTURE` (introduced in Windows 10 2004 /
+/// build 19041; earlier builds silently fall back to `WDA_MONITOR` and black out screen capture).
+fn query_windows_os_version() -> Option<(u32, u32, u32)> {
+    type RtlGetVersionFn = unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32;
+    let ntdll_name = to_wide_nul("ntdll.dll");
+    // SAFETY: `ntdll.dll` is permanently loaded in every Win32 process; `RtlGetVersion` fills the
+    // caller-provided `OSVERSIONINFOW` struct whose size is initialized before the call.
+    unsafe {
+        let ntdll = GetModuleHandleW(ntdll_name.as_ptr());
+        if ntdll.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(ntdll, c"RtlGetVersion".as_ptr().cast())?;
+        let rtl_get_version: RtlGetVersionFn = std::mem::transmute(proc);
+        let mut info: OSVERSIONINFOW = std::mem::zeroed();
+        info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+        if rtl_get_version(&raw mut info) == 0 {
+            Some((info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber))
+        } else {
+            None
+        }
+    }
+}
+
+fn ensure_wda_exclude_from_capture_supported() -> Result<(), String> {
+    let Some((major, minor, build)) = query_windows_os_version() else {
+        return Err(format!(
+            "Windows privacy curtain unavailable: failed to query OS build via RtlGetVersion (requires Windows 10 2004 / build >= {WIN10_2004_MIN_BUILD} for WDA_EXCLUDEFROMCAPTURE)"
+        ));
+    };
+    if !windows_supports_exclude_from_capture(major, build) {
+        return Err(format!(
+            "Windows privacy curtain requires Windows 10 2004 (build >= {WIN10_2004_MIN_BUILD}) for WDA_EXCLUDEFROMCAPTURE; detected Windows {major}.{minor} (build {build})"
+        ));
+    }
+    Ok(())
+}
+
 struct CurtainSignalState {
     hwnd: usize,
     thread_id: u32,
@@ -709,6 +757,8 @@ impl WinPrivacyCurtain {
         hint: &str,
         on_escape: PrivacyEscapeCallback,
     ) -> Result<Self, String> {
+        ensure_wda_exclude_from_capture_supported()?;
+
         let shared = Arc::new(WinCurtainShared {
             hint_wide: to_wide_nul(hint),
             curtain_hwnd: AtomicUsize::new(0),
@@ -862,9 +912,17 @@ unsafe fn create_armed_win_curtain() -> Result<(HWND, HHOOK), String> {
             ));
         }
 
+        // CRITICAL: Verify runtime OS >= Windows 10 2004 (build 19041) BEFORE calling
+        // `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`. Pre-2004 builds can return non-zero
+        // while silently falling back to `WDA_MONITOR` (painting a solid black box in capture).
+        if let Err(err) = ensure_wda_exclude_from_capture_supported() {
+            let _ = DestroyWindow(hwnd);
+            return Err(err);
+        }
+
         // CRITICAL: Exclude the curtain from DXGI / WGC / GDI screen capture BEFORE showing it.
-        // If the OS build rejects `WDA_EXCLUDEFROMCAPTURE` (pre-Win10 2004), abort immediately so
-        // we never blind the remote desktop stream.
+        // If the OS build rejects `WDA_EXCLUDEFROMCAPTURE`, abort immediately so we never blind
+        // the remote desktop stream.
         if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
             let err = GetLastError();
             let _ = DestroyWindow(hwnd);

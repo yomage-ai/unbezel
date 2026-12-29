@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// M0 hard performance gates and engineering targets (synced with `docs/perf-budget.md`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
 pub struct M0Budget {
     // Deterministic wire & memory size gates (bytes)
     pub max_pointer_delta_wire_bytes: usize,
@@ -144,6 +145,12 @@ pub struct M0Budget {
     pub min_relay_worker_loopback_1200b_kpps: f64,
     pub target_relay_worker_probe_p99_us: u64,
     pub max_relay_worker_probe_p99_us: u64,
+
+    // Mobile authoritative UI snapshot projection budgets
+    pub target_mobile_snapshot_json_bytes: u64,
+    pub max_mobile_snapshot_json_bytes: u64,
+    pub target_mobile_projection_p99_us: u64,
+    pub max_mobile_projection_p99_us: u64,
 }
 
 impl Default for M0Budget {
@@ -274,6 +281,11 @@ impl Default for M0Budget {
             min_relay_worker_loopback_1200b_kpps: 110.0,
             target_relay_worker_probe_p99_us: 500,
             max_relay_worker_probe_p99_us: 1_500,
+
+            target_mobile_snapshot_json_bytes: 8_192,
+            max_mobile_snapshot_json_bytes: 16_384,
+            target_mobile_projection_p99_us: 150,
+            max_mobile_projection_p99_us: 500,
         }
     }
 }
@@ -290,6 +302,7 @@ pub enum GateCategory {
     Stability,
     StreamUsp,
     Relay,
+    Mobile,
 }
 
 /// Numeric metric value supporting exact integer counts/bytes/microseconds and

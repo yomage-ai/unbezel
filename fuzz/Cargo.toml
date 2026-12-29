@@ -1,0 +1,54 @@
+[package]
+name = "unbezel-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+unbezel-proto = { path = "../crates/unbezel-proto" }
+unbezel-relay = { path = "../crates/unbezel-relay" }
+unbezel-relay-proto = { path = "../crates/unbezel-relay-proto" }
+unbezel-stream-hybrid = { path = "../crates/unbezel-stream-hybrid" }
+unbezel-stream-proto = { path = "../crates/unbezel-stream-proto" }
+unbezel-transport = { path = "../crates/unbezel-transport" }
+
+[[bin]]
+name = "fuzz_proto_decode"
+path = "fuzz_targets/fuzz_proto_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_relay_udp"
+path = "fuzz_targets/fuzz_relay_udp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_stream_proto"
+path = "fuzz_targets/fuzz_stream_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_stream_hybrid"
+path = "fuzz_targets/fuzz_stream_hybrid.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_transport_paths_and_p2p"
+path = "fuzz_targets/fuzz_transport_paths_and_p2p.rs"
+test = false
+doc = false
+bench = false
