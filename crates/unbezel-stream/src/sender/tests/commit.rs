@@ -1,0 +1,583 @@
+//! Replay the sender commit models using the real packetizer and transport boundary.
+use super::*;
+use crate::{ReceivedFrame, ReceiverConfig, UspReceiver};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering::Relaxed},
+};
+use std::time::Duration;
+use unbezel_stream_hw::{
+    BitstreamFormat, DecodeConfig, DirtyRect, EncodeConfig, EncodedSlice, FrameSurface, HwError,
+    HwResult, SyntheticVideoDecoder, SyntheticVideoEncoder, VideoCodec,
+};
+use unbezel_stream_transport::{
+    PacketBuf, PacketPool, QuicDatagramBackend, TelemetrySnapshot, TransportError, TransportKind,
+};
+
+#[derive(Debug)]
+struct Wire {
+    pool: PacketPool,
+    busy: AtomicBool,
+    fail_tail: AtomicBool,
+    packets: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Wire {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            pool: PacketPool::new(8, 1500),
+            busy: AtomicBool::new(false),
+            fail_tail: AtomicBool::new(false),
+            packets: Mutex::default(),
+        })
+    }
+
+    fn drain(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.packets.lock().unwrap())
+    }
+}
+
+impl MediaDatagramTransport for Wire {
+    fn kind(&self) -> TransportKind {
+        TransportKind::EncryptedRelay
+    }
+    fn pool(&self) -> &PacketPool {
+        &self.pool
+    }
+    fn max_datagram_payload(&self) -> usize {
+        1400
+    }
+    fn active_mtu(&self) -> usize {
+        1452
+    }
+    fn tx_queue_len(&self) -> usize {
+        if self.busy.load(Relaxed) { 250 } else { 0 }
+    }
+    fn send_packet(&self, packet: PacketBuf) -> Result<(), TransportError> {
+        let mut packets = self.packets.lock().unwrap();
+        if self.fail_tail.load(Relaxed) && !packets.is_empty() {
+            return Err(TransportError::QuicDatagram("injected send failure".into()));
+        }
+        packets.push(packet.as_slice().to_vec());
+        Ok(())
+    }
+    fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
+        Ok(None)
+    }
+    fn recv_packet_timeout(&self, _: Duration) -> Result<Option<ReceivedPacket>, TransportError> {
+        Ok(None)
+    }
+    fn try_recv_batch(
+        &self,
+        _: &mut Vec<ReceivedPacket>,
+        _: usize,
+    ) -> Result<usize, TransportError> {
+        Ok(0)
+    }
+    fn telemetry(&self) -> TelemetrySnapshot {
+        TelemetrySnapshot::default()
+    }
+    fn shutdown(&self) {}
+}
+
+fn config(mode: StreamMode) -> SenderConfig {
+    let mut cfg = SenderConfig::new(64, 64, 60, mode);
+    cfg.cc.profile = LinkProfile::WanRelay;
+    cfg.max_fec_data_k = 32;
+    cfg.max_fec_parity_m = 0;
+    // Isolate baseline selection from opportunistic settle and history hits.
+    cfg.hybrid.enable_tile_history_cache = false;
+    cfg.hybrid.enable_video_routing = false;
+    cfg
+}
+
+fn pixels(image: u32) -> Vec<u8> {
+    // Both images need multiple packets. A lost tail cannot be repaired by parity.
+    let mut x = image;
+    let mut bytes = vec![0; 64 * 64 * 4];
+    for pixel in bytes.as_chunks_mut::<4>().0 {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        pixel.copy_from_slice(&x.to_le_bytes());
+        pixel[3] = 255;
+    }
+    bytes
+}
+
+fn capture(image: u32, gpu: bool, idle: bool, ts: u64) -> CapturedFrame {
+    let bgra = pixels(image);
+    let surface: Arc<dyn FrameSurface> = if gpu {
+        Arc::new(MockGpuSurface {
+            width: 64,
+            height: 64,
+            bgra,
+            read_calls: Arc::default(),
+        })
+    } else {
+        Arc::new(CpuFrameSurface::from_bgra(64, 64, bgra).unwrap())
+    };
+    CapturedFrame {
+        frame_id: ts,
+        capture_ts_us: ts,
+        width: 64,
+        height: 64,
+        pixel_format: HwPixelFormat::Bgra8,
+        dirty_rects: vec![DirtyRect::new(0, 0, 64, 64)],
+        move_rects: vec![],
+        surface,
+        is_idle: idle,
+    }
+}
+
+fn ops(path: u32) -> Vec<u32> {
+    path.to_string()
+        .bytes()
+        .map(|b| u32::from(b - b'0'))
+        .collect()
+}
+
+fn receiver() -> (UspReceiver, InMemoryQuicDatagramPair) {
+    let (client, peer) = InMemoryQuicDatagramPair::connected(256, 1500);
+    let wire = Arc::new(QuicDatagramFallback::new(
+        client,
+        QuicDatagramConfig {
+            pool_capacity: 8,
+            pool_buf_size: 1500,
+        },
+        None,
+    ));
+    let mut cfg = ReceiverConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+    cfg.reassembler_slots = 16;
+    cfg.max_symbol_bytes = 1500;
+    let dec =
+        SyntheticVideoDecoder::new(DecodeConfig::low_latency(64, 64, VideoCodec::Hevc)).unwrap();
+    (
+        UspReceiver::with_transport(cfg, wire, Some(Box::new(dec))).unwrap(),
+        peer,
+    )
+}
+
+fn deliver(
+    rx: &mut UspReceiver,
+    peer: &InMemoryQuicDatagramPair,
+    packets: Vec<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let mut published = None;
+    for p in packets {
+        peer.send_datagram(p.into()).unwrap();
+        if let Some(frame) = rx.poll_frame(Duration::ZERO).unwrap() {
+            assert!(published.is_none());
+            published = Some(match frame {
+                ReceivedFrame::Desktop { .. } => rx.compositor().unwrap().framebuffer().to_vec(),
+                ReceivedFrame::Video { decoded, .. } => {
+                    let mut out = vec![0; 64 * 64 * 4];
+                    decoded.surface.read_bgra_into(&mut out).unwrap();
+                    out
+                }
+                _ => panic!("unexpected media"),
+            });
+        }
+    }
+    published
+}
+
+fn hybrid([path, source, base, screen, gpu, retry, emit, key, publish]: [u32; 9]) {
+    let wire = Wire::new();
+    let encoder =
+        SyntheticVideoEncoder::new(EncodeConfig::low_latency(64, 64, 60, VideoCodec::Hevc))
+            .unwrap();
+    let mut tx = UspSender::with_transport(
+        config(StreamMode::HybridAdaptive),
+        wire.clone(),
+        None,
+        Some(Box::new(encoder)),
+    )
+    .unwrap();
+    tx.next_frame_id = MAX_FRAME_ID;
+    let (mut rx, peer) = receiver();
+    let mut image = 1;
+    let mut visible = vec![];
+    let mut last_sent = 0;
+    let mut flags = [false; 3];
+    for (index, op) in ops(path).into_iter().enumerate() {
+        let initial = index == 0;
+        let fail = !initial && op == 5;
+        wire.fail_tail.store(fail, Relaxed);
+        wire.busy.store(matches!(op, 3 | 4), Relaxed);
+        if initial || op <= 6 || op == 8 {
+            if !initial {
+                image = match op {
+                    1 | 3 => 1,
+                    2 | 4 => 2,
+                    5 | 6 => {
+                        if last_sent == 1 {
+                            2
+                        } else {
+                            1
+                        }
+                    }
+                    8 => image,
+                    _ => unreachable!(),
+                };
+            }
+            let f = capture(image, initial && op == 2, op == 8, index as u64 + 1);
+            let result = tx.send_captured_frame(&f);
+            assert_eq!(result.is_err(), fail, "{path} {result:?}");
+        } else if op == 7 {
+            tx.handle_feedback_ack(
+                FeedbackAck {
+                    flags: FeedbackFlags::REQUEST_KEYFRAME,
+                    ..FeedbackAck::default()
+                },
+                100,
+            );
+        }
+        let mut packets = wire.drain();
+        let is_key = packets.first().is_some_and(|p| {
+            decode_header(p)
+                .unwrap()
+                .flags
+                .contains(PacketFlags::KEYFRAME)
+        });
+        if fail {
+            assert_eq!(packets.len(), 1);
+            last_sent = 0;
+        }
+        if op == 7 {
+            last_sent = 0;
+        }
+        if !packets.is_empty() && !fail {
+            last_sent = image;
+        }
+        if op == 6 {
+            assert!(packets.len() > 1);
+            packets.pop();
+        }
+        let sent = !packets.is_empty();
+        let output = deliver(&mut rx, &peer, packets);
+        flags = [sent, is_key, output.is_some()];
+        if let Some(bytes) = output {
+            visible = bytes;
+        }
+    }
+    assert_eq!(image, source, "{path}");
+    assert_eq!(flags, [emit != 0, key != 0, publish != 0], "{path}");
+    assert!(
+        visible == pixels(screen),
+        "wrong displayed pixels after {path}"
+    );
+    assert_eq!(tx.has_pending_keyframe(), base == 0, "{path}");
+    assert_eq!(tx.hybrid_prev_stale, gpu != 0, "{path}");
+    assert_eq!(tx.has_deferred_capture(), retry != 0, "{path}");
+    if gpu == 0 && base != 0 {
+        let bgra = pixels(base);
+        let view = HybridFrameView::new(&bgra, 64, 64, HybridPixelFormat::Bgra8).unwrap();
+        assert!(
+            tx.hybrid.as_ref().unwrap().is_frame_identical_to_prev(view),
+            "wrong sender base after {path}"
+        );
+    }
+}
+
+#[test]
+fn deferred_cpu_capture_precedes_settle_with_default_routing() {
+    let wire = Wire::new();
+    let encoder =
+        SyntheticVideoEncoder::new(EncodeConfig::low_latency(64, 64, 60, VideoCodec::Hevc))
+            .unwrap();
+    let mut cfg = SenderConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+    cfg.cc.profile = LinkProfile::WanRelay;
+    cfg.max_fec_parity_m = 0;
+    let mut tx =
+        UspSender::with_transport(cfg, wire.clone(), None, Some(Box::new(encoder))).unwrap();
+    let (mut rx, peer) = receiver();
+    tx.send_captured_frame(&capture(1, true, false, 1)).unwrap();
+    assert_eq!(deliver(&mut rx, &peer, wire.drain()), Some(pixels(1)));
+    assert!(tx.has_pending_settle());
+    wire.busy.store(true, Relaxed);
+    let mut last = capture(2, false, false, 2);
+    assert!(tx.send_captured_frame(&last).unwrap().is_idle);
+    wire.busy.store(false, Relaxed);
+    assert!(tx.tick_pending_settle(&last).unwrap().is_none());
+    assert!(tx.has_deferred_capture());
+    assert!(wire.drain().is_empty());
+    last.is_idle = true;
+    assert!(tx.send_captured_frame(&last).unwrap().is_keyframe);
+    assert_eq!(deliver(&mut rx, &peer, wire.drain()), Some(pixels(2)));
+    assert!(!tx.has_deferred_capture());
+}
+
+#[test]
+fn gpu_to_cpu_must_not_diff_against_the_new_capture() {
+    hybrid([22, 2, 2, 2, 0, 0, 1, 1, 1]);
+}
+#[test]
+fn gpu_to_cpu_deferral_does_not_install_unsent_pixels() {
+    hybrid([24, 2, 1, 1, 1, 1, 0, 0, 0]);
+}
+#[test]
+fn idle_after_backpressure_retries_the_final_change() {
+    hybrid([12398, 1, 1, 1, 0, 0, 1, 0, 1]);
+}
+#[test]
+fn a_partial_send_forces_a_clean_retry() {
+    hybrid([158, 2, 2, 2, 0, 0, 1, 1, 1]);
+}
+#[test]
+fn gap_freezes_the_last_image_until_feedback_and_repair() {
+    hybrid([161, 1, 1, 1, 0, 0, 1, 0, 0]);
+    hybrid([16178, 1, 1, 1, 0, 0, 1, 1, 1]);
+}
+
+// The input frame_id selects an encoder outcome. In particular, force_keyframe
+// is a request, so the mock may still return a queued P-frame.
+#[derive(Debug)]
+struct Encoder(EncodeConfig);
+
+impl HardwareVideoEncoder for Encoder {
+    fn config(&self) -> &EncodeConfig {
+        &self.0
+    }
+    fn is_hardware_accelerated(&self) -> bool {
+        false
+    }
+    fn set_bitrate(&mut self, _: u32) -> HwResult<()> {
+        Ok(())
+    }
+    fn force_keyframe(&mut self) {}
+    fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
+        Ok(vec![])
+    }
+    fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
+        let op = frame.frame_id;
+        match op {
+            3 => return Ok(vec![]),
+            4 => return Err(HwError::Codec("injected encode error".into())),
+            _ => {}
+        }
+        Ok(vec![EncodedSlice {
+            frame_id: op,
+            slice_id: 0,
+            slice_count: 1,
+            codec: VideoCodec::Hevc,
+            format: BitstreamFormat::AnnexB,
+            is_keyframe: matches!(op, 1 | 5 | 9),
+            is_ltr: false,
+            capture_ts_us: op,
+            encode_done_ts_us: op,
+            encode_latency_us: 0,
+            payload: if op == 9 { vec![] } else { vec![7; 2000] },
+            parameter_sets: None,
+        }])
+    }
+}
+
+fn video(
+    [
+        path,
+        pending,
+        notify,
+        sent,
+        partial,
+        key,
+        started,
+        completed,
+    ]: [u32; 8],
+    external: bool,
+    split: bool,
+) {
+    let wire = Wire::new();
+    let mut cfg = config(if external {
+        StreamMode::UltraLowLatencyVideo
+    } else {
+        StreamMode::HybridAdaptive
+    });
+    cfg.external_video_encoder = external;
+    if split {
+        cfg.max_fec_data_k = 1;
+    }
+    let enc = Encoder(EncodeConfig::low_latency(64, 64, 60, VideoCodec::Hevc));
+    let mut tx = UspSender::with_transport(
+        cfg,
+        wire.clone(),
+        None,
+        if external { None } else { Some(Box::new(enc)) },
+    )
+    .unwrap();
+    tx.next_frame_id = MAX_FRAME_ID;
+    let mut before = 0;
+    let mut count = 0;
+    let mut taken = false;
+    let mut packets = vec![];
+    let mut flags = false;
+    for op in ops(path) {
+        before = tx.next_frame_id;
+        count = tx.video_frames_sent;
+        taken = false;
+        flags = false;
+        wire.fail_tail.store(matches!(op, 5 | 6), Relaxed);
+        match op {
+            7 => tx.request_keyframe(),
+            8 => taken = tx.take_keyframe_request(),
+            _ => {
+                let result = if external {
+                    tx.send_preencoded_video_frame(
+                        VideoCodec::Hevc,
+                        if op == 9 { &[] } else { &[7; 2000] },
+                        matches!(op, 1 | 5 | 9),
+                        op,
+                    )
+                } else {
+                    tx.send_captured_frame(&capture(1, true, false, op.into()))
+                };
+                assert_eq!(result.is_err(), matches!(op, 4..=6), "{path} {result:?}");
+                if let Ok(report) = result {
+                    flags = report.is_keyframe;
+                    if report.packets_sent == 0 {
+                        assert!(
+                            report.frame_id.is_none(),
+                            "unemitted ID in {path}: {report:?}"
+                        );
+                    }
+                }
+            }
+        }
+        packets = wire.drain();
+    }
+    assert_eq!(
+        tx.has_pending_keyframe(),
+        pending != 0,
+        "keyframe obligation {path}"
+    );
+    assert_eq!(taken, notify != 0, "notification {path}");
+    assert_eq!(packets.len(), (2 * sent + partial) as usize, "wire {path}");
+    assert_eq!(flags, key != 0, "key bit {path}");
+    assert_eq!(
+        tx.video_frames_sent,
+        count + u64::from(sent),
+        "stats {path}"
+    );
+    assert_eq!(
+        tx.ltr.stats().frames_encoded,
+        tx.video_frames_sent,
+        "unsent LTR {path}"
+    );
+    let blocks = if split { 2 } else { 1 };
+    assert_eq!(
+        tx.next_frame_id,
+        frame_id_wrapping_add(before, blocks * (sent + partial)),
+        "reservation {path}"
+    );
+    let consumed = frame_id_wrapping_sub(tx.next_frame_id, MAX_FRAME_ID);
+    assert_eq!((consumed / blocks) % 3, started, "started {path}");
+    assert_eq!(
+        tx.video_frames_sent % 3,
+        u64::from(completed),
+        "completed {path}"
+    );
+    for (i, p) in packets.iter().enumerate() {
+        let h = decode_header(p).unwrap();
+        assert_eq!(
+            h.frame_id,
+            frame_id_wrapping_add(before, if split { i as u32 } else { 0 })
+        );
+        if sent != 0 {
+            assert_eq!(h.flags.contains(PacketFlags::KEYFRAME), key != 0);
+        }
+    }
+}
+
+#[test]
+fn desktop_repair_cannot_restore_a_broken_video_chain() {
+    let wire = Wire::new();
+    let enc = Encoder(EncodeConfig::low_latency(64, 64, 60, VideoCodec::Hevc));
+    let mut cfg = SenderConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+    cfg.max_fec_parity_m = 0;
+    let mut tx = UspSender::with_transport(cfg, wire.clone(), None, Some(Box::new(enc))).unwrap();
+    tx.send_captured_frame(&capture(1, true, false, 1)).unwrap();
+    wire.drain();
+    wire.fail_tail.store(true, Relaxed);
+    assert!(tx.send_captured_frame(&capture(2, true, false, 6)).is_err());
+    assert_eq!(wire.drain().len(), 1);
+    wire.fail_tail.store(false, Relaxed);
+    let desktop = tx
+        .send_captured_frame(&capture(2, false, false, 7))
+        .unwrap();
+    assert!(desktop.is_keyframe && desktop.damage_tile_count > 0);
+    wire.drain();
+    assert!(!tx.has_pending_keyframe());
+    // The desktop was repaired, but the encoder's queued P-frame still
+    // depends on the incomplete video access unit.
+    let queued = tx.send_captured_frame(&capture(1, true, false, 2)).unwrap();
+    assert_eq!(queued.packets_sent, 0);
+    assert!(wire.drain().is_empty());
+    assert!(tx.has_pending_keyframe());
+    assert!(
+        tx.send_captured_frame(&capture(1, true, false, 1))
+            .unwrap()
+            .is_keyframe
+    );
+    assert!(!tx.has_pending_keyframe());
+}
+
+#[test]
+fn empty_encoder_output_cannot_reserve_a_wire_id() {
+    video([3, 1, 0, 0, 0, 0, 0, 0], false, false);
+}
+#[test]
+fn empty_slice_is_not_a_keyframe() {
+    video([9, 1, 0, 0, 0, 0, 0, 0], false, false);
+}
+#[test]
+fn a_p_frame_cannot_discharge_an_idr_request() {
+    video([2, 1, 0, 0, 0, 0, 0, 0], false, false);
+}
+#[test]
+fn partial_idr_must_be_retried() {
+    video([5, 1, 0, 0, 1, 0, 1, 0], true, true);
+}
+#[test]
+fn partial_p_frame_invalidates_reference_chain() {
+    video([16, 1, 0, 0, 1, 0, 2, 1], false, true);
+}
+#[test]
+fn encoder_failure_after_a_clean_frame_needs_recovery() {
+    video([14, 1, 0, 0, 0, 0, 1, 1], false, false);
+}
+#[test]
+fn reading_the_external_request_is_not_a_commit() {
+    video([8, 1, 1, 0, 0, 0, 0, 0], true, false);
+}
+
+#[test]
+fn a_queued_delta_after_a_failed_prefix_waits_for_a_fresh_idr() {
+    for external in [false, true] {
+        for split in [false, true] {
+            video([1682, 1, 0, 0, 0, 0, 2, 1], external, split);
+            video([16821, 0, 0, 1, 0, 1, 0, 2], external, split);
+        }
+    }
+}
+
+#[test]
+#[ignore = "scripts/verify-usp.py supplies the TLC transition tables"]
+fn tlc_sender_commit() {
+    let dir = std::path::PathBuf::from(std::env::var_os("USP_SENDER_DIR").unwrap());
+    for model in ["HybridCommit", "VideoCommit"] {
+        let table = std::fs::read_to_string(dir.join(format!("{model}.txt"))).unwrap();
+        for row in table.lines() {
+            let fields: Vec<u32> = row.split(',').map(|v| v.parse().unwrap()).collect();
+            if model == "HybridCommit" {
+                hybrid(fields.try_into().unwrap());
+            } else {
+                let row = fields.try_into().unwrap();
+                for split in [false, true] {
+                    video(row, false, split);
+                    if !ops(row[0]).iter().any(|op| matches!(op, 3 | 4)) {
+                        video(row, true, split);
+                    }
+                }
+            }
+        }
+        println!("Checked {} TLC cases for {model}", table.lines().count());
+    }
+}

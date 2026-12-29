@@ -84,6 +84,8 @@ pub struct UspSender {
     next_frame_id: u32,
     next_packet_seq: u16,
     pending_hybrid_keyframe: bool,
+    keyframe_request_taken: bool,
+    deferred_capture: bool,
     hybrid_prev_stale: bool,
     settled_bgra_valid: bool,
     settle_idle_ticks: u16,
@@ -248,6 +250,8 @@ impl UspSender {
             next_frame_id: 0,
             next_packet_seq: 0,
             pending_hybrid_keyframe: true,
+            keyframe_request_taken: false,
+            deferred_capture: false,
             hybrid_prev_stale: false,
             settled_bgra_valid: false,
             settle_idle_ticks: 0,
@@ -667,6 +671,8 @@ impl UspSender {
             hybrid.reset();
         }
         self.pending_hybrid_keyframe = true;
+        self.keyframe_request_taken = false;
+        self.deferred_capture = false;
         self.hybrid_prev_stale = false;
         self.settled_bgra_valid = false;
         self.settle_idle_ticks = 0;
@@ -747,6 +753,8 @@ impl UspSender {
             self.ltr = LtrController::new(self.config.ltr);
             self.last_ltr_recovery = None;
             self.pending_hybrid_keyframe = true;
+            self.keyframe_request_taken = false;
+            self.deferred_capture = false;
             self.hybrid_prev_stale = false;
             self.settled_bgra_valid = false;
             self.settle_idle_ticks = 0;
@@ -827,11 +835,17 @@ impl UspSender {
         self.pending_hybrid_keyframe
     }
 
-    /// Consumes and returns any pending receiver-requested keyframe flag for external hardware
-    /// encoders (such as Android Enhanced Mode `MediaCodec`).
+    /// A WAN backoff skipped a capture. Retry the latest surface even if the
+    /// next OS event is an idle tick rather than a new change.
+    pub const fn has_deferred_capture(&self) -> bool {
+        self.deferred_capture
+    }
+
+    /// Takes the one-shot external encoder notification. The obligation in
+    /// [`Self::has_pending_keyframe`] persists until a full keyframe is sent.
     #[inline]
     pub fn take_keyframe_request(&mut self) -> bool {
-        std::mem::replace(&mut self.pending_hybrid_keyframe, false)
+        self.pending_hybrid_keyframe && !std::mem::replace(&mut self.keyframe_request_taken, true)
     }
 
     /// Returns a new target bitrate (bps) for external hardware encoders whenever `UspCc` shifts by
@@ -863,38 +877,56 @@ impl UspSender {
         self.frames_submitted += 1;
 
         if annex_b.is_empty() {
+            self.request_keyframe();
             return Ok(SendFrameReport {
                 is_idle: true,
                 ..SendFrameReport::default()
             });
         }
 
+        // An external encoder cannot select a known LTR. Wait for an actual
+        // IDR instead of forwarding a queued P-frame as a recovery response.
+        if !is_keyframe && (self.pending_hybrid_keyframe || self.ltr.recovery_pending()) {
+            if !self.pending_hybrid_keyframe {
+                self.request_keyframe();
+            }
+            return Ok(SendFrameReport {
+                is_idle: true,
+                ..SendFrameReport::default()
+            });
+        }
+        self.video_attempt(|tx| tx.transmit_preencoded(codec, annex_b, is_keyframe, capture_ts_us))
+    }
+
+    fn transmit_preencoded(
+        &mut self,
+        codec: unbezel_stream_hw::VideoCodec,
+        annex_b: &[u8],
+        is_keyframe: bool,
+        capture_ts_us: u32,
+    ) -> StreamResult<SendFrameReport> {
         let now_us = monotonic_now_us();
         if self.pending_resolution_sync {
             let _ = self.emit_resolution_change_sync(self.next_frame_id);
         }
-        let fid = self.alloc_frame_id();
         // The external encoder has already decided whether this starts a
         // new reference pool. Do not schedule it as an ordinary P-frame.
-        let directive = self.ltr.on_encode_frame(fid, now_us, is_keyframe);
-        let mut base_flags = match directive {
-            EncodeDirective::NormalPFrame { .. } => PacketFlags::EMPTY,
-            EncodeDirective::ForceIdr { .. } | EncodeDirective::RecoverFromLtr { .. } => {
-                if !is_keyframe {
-                    self.pending_hybrid_keyframe = true;
-                }
-                PacketFlags::RETRANSMIT_HINT
-            }
-        };
-        if is_keyframe {
-            base_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
-            self.pending_hybrid_keyframe = false;
+        let directive = self
+            .ltr
+            .on_encode_frame(self.next_frame_id, now_us, is_keyframe);
+        let base_flags = if is_keyframe {
+            PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE | PacketFlags::RETRANSMIT_HINT
+        } else if matches!(directive, EncodeDirective::NormalPFrame { .. }) {
+            PacketFlags::EMPTY
         } else {
-            // External single-stream encoders only guarantee IDR anchor points, not P-frame LTR slots.
-            base_flags =
-                PacketFlags::from_bits(base_flags.bits() & !PacketFlags::LTR_CANDIDATE.bits());
-        }
+            // First output from an external codec must also be an IDR.
+            return Ok(SendFrameReport {
+                is_idle: true,
+                ..SendFrameReport::default()
+            });
+        };
 
+        let fid = self.alloc_frame_id();
         let codec_mode = video_codec_to_wire(codec);
         let max_chunk = self
             .packetizer
@@ -952,7 +984,6 @@ impl UspSender {
             )?;
         }
 
-        self.video_frames_sent += 1;
         Ok(report)
     }
 
@@ -971,7 +1002,7 @@ impl UspSender {
         if self.shutdown_called {
             return Err(StreamError::Shutdown);
         }
-        if !self.has_pending_settle() {
+        if self.deferred_capture || !self.has_pending_settle() {
             return Ok(None);
         }
         if last_frame.width != self.config.width || last_frame.height != self.config.height {
@@ -1127,6 +1158,7 @@ impl UspSender {
         if frame.width != self.config.width || frame.height != self.config.height {
             let _ = self.reconfigure_resolution(frame.width, frame.height, None)?;
         }
+        self.deferred_capture = false;
         if self.pending_resolution_sync && self.pending_hybrid_keyframe {
             let _ = self.emit_resolution_change_sync(self.next_frame_id);
         }
@@ -1142,6 +1174,7 @@ impl UspSender {
         let cpu_overloaded_bypass = self.config.mode == StreamMode::HybridAdaptive
             && self.video_encoder.is_some()
             && !self.pending_hybrid_keyframe
+            && !self.hybrid_prev_stale
             && self
                 .hybrid
                 .as_ref()
@@ -1182,6 +1215,7 @@ impl UspSender {
                 .as_ref()
                 .is_some_and(|h| h.has_pending_settle() && h.is_frame_identical_to_prev(frame));
             if self.should_defer_wan_non_keyframe(maybe_settle_only) {
+                self.deferred_capture = true;
                 return Ok(SendFrameReport {
                     is_idle: true,
                     ..SendFrameReport::default()
@@ -1189,11 +1223,22 @@ impl UspSender {
             }
         }
 
+        // A GPU bypass left no CPU copy of the transmitted pixels. The new
+        // CPU capture is the target, not a valid baseline for its own delta.
+        if self.hybrid_prev_stale {
+            self.request_keyframe();
+        }
         let start = Instant::now();
         let Some(hybrid) = self.hybrid.as_mut() else {
             return Err(StreamError::InvalidConfig("hybrid encoder not initialized"));
         };
-        let plan = hybrid.encode_frame(frame, move_hints)?;
+        let plan = match hybrid.encode_frame(frame, move_hints) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.request_keyframe();
+                return Err(err.into());
+            }
+        };
         let encode_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         match plan {
@@ -1211,8 +1256,12 @@ impl UspSender {
                 let has_video_regions = !update.video_regions().is_empty();
                 let is_settle_frame = update.settle_refine_count() > 0;
 
-                encode_hybrid_blits(update.blits(), &mut self.blit_payload_buf)?;
-                encode_hybrid_tiles(update, &mut self.tile_payload_buf)?;
+                if let Err(err) = encode_hybrid_blits(update.blits(), &mut self.blit_payload_buf)
+                    .and_then(|_| encode_hybrid_tiles(update, &mut self.tile_payload_buf))
+                {
+                    self.request_keyframe();
+                    return Err(err);
+                }
                 if let Some(hybrid) = self.hybrid.as_mut() {
                     let _ = hybrid.record_encode_pass(encode_us, damage_tile_count, now_ms);
                 }
@@ -1255,7 +1304,6 @@ impl UspSender {
                         video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
                         return Ok(video_rep);
                     }
-                    self.pending_hybrid_keyframe = false;
                     if captured_gpu.is_some_and(|c| c.surface.is_zero_copy_gpu()) {
                         // Engage the zero-copy GPU fast path on subsequent moving frames so high
                         // resolutions (e.g. 3342×2160 Mac Retina) do not repeat 28.8 MB CPU
@@ -1299,6 +1347,13 @@ impl UspSender {
                         self.request_keyframe();
                     }
                     let video_rep = video?;
+                    // Motion detection selected regions, but the hardware encoder
+                    // and the viewer replace the entire surface, including static UI.
+                    if video_rep.packets_sent > 0
+                        && let Some(hybrid) = self.hybrid.as_mut()
+                    {
+                        hybrid.mark_video_fallback_for_settle();
+                    }
                     report.frame_id = video_rep.frame_id.or(report.frame_id);
                     report.packets_sent += video_rep.packets_sent;
                     report.parity_packets_sent += video_rep.parity_packets_sent;
@@ -1355,10 +1410,6 @@ impl UspSender {
                 split_encoded_tiles_into_batches(&self.tile_payload_buf, max_block_bytes)?;
             let batch_count = batches.len();
             let is_kf = self.pending_hybrid_keyframe;
-            if is_kf {
-                self.pending_hybrid_keyframe = false;
-                report.is_keyframe = true;
-            }
             for (idx, (start, end)) in batches.into_iter().enumerate() {
                 let fid = self.alloc_frame_id();
                 let batch_len = end - start;
@@ -1383,6 +1434,10 @@ impl UspSender {
                     parity_m,
                 )?;
                 self.record_tx_summary(report, fid, summary);
+            }
+            if is_kf {
+                self.pending_hybrid_keyframe = false;
+                report.is_keyframe = true;
             }
         }
 
@@ -1455,7 +1510,6 @@ impl UspSender {
             // sync `HybridEncoder::prev_frame` against an unsent frame.
             return Ok(Some(video_rep));
         }
-        self.pending_hybrid_keyframe = false;
         self.settle_idle_ticks = 0;
 
         // If only tiny regions have changed for >= 12 consecutive frames while staying on GPU
@@ -1527,7 +1581,11 @@ impl UspSender {
         // first static grab; while post-video settle refinement is pending, advance budgeted settle
         // chunks cleanly instead of stalling forever on pointer-only idle ticks.
         let needs_initial_frame = self.hybrid_frames_sent == 0 && self.video_frames_sent == 0;
-        if frame.is_idle && !self.pending_hybrid_keyframe && !needs_initial_frame {
+        if frame.is_idle
+            && !self.pending_hybrid_keyframe
+            && !self.deferred_capture
+            && !needs_initial_frame
+        {
             if self.has_pending_settle()
                 && let Some(rep) = self.tick_pending_settle(frame)?
             {
@@ -1541,6 +1599,7 @@ impl UspSender {
             });
         }
 
+        self.deferred_capture = false;
         match self.config.mode {
             StreamMode::UltraLowLatencyVideo => self.send_video_captured_frame(frame),
             StreamMode::SharpDesktop | StreamMode::HybridAdaptive => {
@@ -1572,13 +1631,6 @@ impl UspSender {
                     HybridPixelFormat::Bgra8,
                 )
                 .map_err(unbezel_stream_hybrid::HybridError::Tile)?;
-                if self.hybrid_prev_stale {
-                    // Non-GPU surface path after a prior video bypass: sync prev before diffing.
-                    if let Some(hybrid) = self.hybrid.as_mut() {
-                        hybrid.sync_prev_frame(view);
-                    }
-                    self.hybrid_prev_stale = false;
-                }
                 let res = self.send_desktop_frame_inner(
                     view,
                     &hints,
@@ -1606,7 +1658,6 @@ impl UspSender {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn send_video_captured_frame(
         &mut self,
         frame: &CapturedFrame,
@@ -1615,6 +1666,7 @@ impl UspSender {
             && !self.ltr.recovery_pending()
             && self.should_defer_wan_non_keyframe(false)
         {
+            self.deferred_capture = true;
             // Skip encoding an intermediate P-frame while the WAN pacer is still draining a deep
             // queue so we never truncate a frame halfway or corrupt the encoder DPB reference chain.
             return Ok(SendFrameReport {
@@ -1622,12 +1674,58 @@ impl UspSender {
                 ..SendFrameReport::default()
             });
         }
+        self.video_attempt(|tx| tx.encode_and_transmit_video(frame))
+    }
+
+    // The encoder and packetizer can fail after the LTR scheduler has
+    // selected a reference. Commit that decision only after the last packet.
+    // Never rewind packet or block IDs once a prefix could be in flight.
+    fn video_attempt(
+        &mut self,
+        send: impl FnOnce(&mut Self) -> StreamResult<SendFrameReport>,
+    ) -> StreamResult<SendFrameReport> {
+        let previous = self.ltr.clone();
+        let recovery = self.last_ltr_recovery;
+        let result = send(self);
+        if let Ok(report) = &result
+            && report.packets_sent > 0
+        {
+            self.video_frames_sent += 1;
+            if report.is_keyframe {
+                self.pending_hybrid_keyframe = false;
+                if let Some(hybrid) = self.hybrid.as_mut() {
+                    hybrid.reset_tile_history();
+                }
+            }
+        } else {
+            self.ltr = previous;
+            // A desktop keyframe may satisfy the viewer before the next video
+            // attempt. The hardware DPB can no longer use the old LTR slots.
+            self.ltr.on_decoder_feedback(
+                DecoderFeedback {
+                    decoder_reset: true,
+                    ..DecoderFeedback::default()
+                },
+                monotonic_now_us(),
+            );
+            self.last_ltr_recovery = recovery;
+            self.request_keyframe();
+        }
+        result
+    }
+
+    fn encode_and_transmit_video(
+        &mut self,
+        frame: &CapturedFrame,
+    ) -> StreamResult<SendFrameReport> {
         let now_us = monotonic_now_us();
         if self.pending_resolution_sync {
             let _ = self.emit_resolution_change_sync(self.next_frame_id);
         }
-        let fid = self.alloc_frame_id();
-        let directive = self.ltr.on_encode_frame(fid, now_us, false);
+        let fid = self.next_frame_id;
+        let directive = self
+            .ltr
+            .on_encode_frame(fid, now_us, self.pending_hybrid_keyframe);
 
         // Apply bitrate updates from `UspCc` when delta exceeds 5%.
         let target_bps = self.cc.target_bitrate_bps().clamp(200_000, 150_000_000);
@@ -1658,17 +1756,22 @@ impl UspSender {
             encoder.encode_frame(frame)?
         };
         let encode_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        if slices.is_empty() {
+        let has_data = slices.iter().any(|s| !s.payload.is_empty());
+        let is_keyframe = slices
+            .iter()
+            .any(|s| s.is_keyframe && !s.payload.is_empty());
+        let must_start = matches!(directive, EncodeDirective::ForceIdr { .. })
+            || (is_ltr_recovery && !self.ltr_native_recovery);
+        if !has_data || (must_start && !is_keyframe) {
             return Ok(SendFrameReport {
-                frame_id: Some(fid),
-                is_ltr_recovery,
+                is_idle: true,
                 encode_us,
                 ..SendFrameReport::default()
             });
         }
 
-        let is_keyframe = slices.iter().any(|s| s.is_keyframe);
-        let is_ltr = slices.iter().any(|s| s.is_ltr);
+        let fid = self.alloc_frame_id();
+        let is_ltr = slices.iter().any(|s| s.is_ltr && !s.payload.is_empty());
         if is_keyframe {
             if !matches!(directive, EncodeDirective::ForceIdr { .. }) {
                 // A periodic IDR or hardware fallback replaces the DPB too.
@@ -1681,12 +1784,6 @@ impl UspSender {
                 self.ltr.on_unplanned_idr(fid, retained, now_us);
             }
             base_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
-            self.pending_hybrid_keyframe = false;
-            if let Some(hybrid) = self.hybrid.as_mut() {
-                // Keep sender & receiver tile history caches lock-step synchronized across
-                // Video IDR resets in `HybridAdaptive` mode.
-                hybrid.reset_tile_history();
-            }
         } else if mark_ltr_slot.is_some() && !is_ltr {
             // Encoder did not mark this non-keyframe as an LTR reference (e.g., Media Foundation
             // fallback); clear the candidate bit so the receiver does not overwrite its confirmed
@@ -1695,6 +1792,31 @@ impl UspSender {
                 PacketFlags::from_bits(base_flags.bits() & !PacketFlags::LTR_CANDIDATE.bits());
         }
 
+        let mut report = SendFrameReport {
+            is_keyframe,
+            is_ltr_recovery,
+            encode_us,
+            ..SendFrameReport::default()
+        };
+
+        self.packetize_video_slices(
+            &slices,
+            base_flags,
+            fid,
+            frame.capture_ts_us as u32,
+            &mut report,
+        )?;
+        Ok(report)
+    }
+
+    fn packetize_video_slices(
+        &mut self,
+        slices: &[unbezel_stream_hw::EncodedSlice],
+        base_flags: PacketFlags,
+        fid: u32,
+        capture_ts_us: u32,
+        report: &mut SendFrameReport,
+    ) -> StreamResult<()> {
         let codec_mode = video_codec_to_wire(slices[0].codec);
         let max_chunk = self
             .packetizer
@@ -1709,13 +1831,6 @@ impl UspSender {
             .map(|s| s.payload.len().div_ceil(max_chunk))
             .sum();
 
-        let mut report = SendFrameReport {
-            is_keyframe,
-            is_ltr_recovery,
-            encode_us,
-            ..SendFrameReport::default()
-        };
-
         if single_block_syms <= self.config.max_fec_data_k {
             // Fast single-block path (preserves 4-slice sub-frame FEC block pipelining).
             let total_slice_bytes: usize = slices.iter().map(|s| s.payload.len()).sum();
@@ -1728,27 +1843,26 @@ impl UspSender {
                 codec_mode,
                 base_flags | PacketFlags::END_OF_FRAME,
                 fid,
-                frame.capture_ts_us as u32,
+                capture_ts_us,
                 &mut self.next_packet_seq,
                 &slice_refs,
                 parity_m,
             )?;
-            self.record_tx_summary(&mut report, fid, summary);
+            self.record_tx_summary(report, fid, summary);
             report.blocks_sent = 1;
         } else {
             self.send_video_multi_block(
-                &slices,
+                slices,
                 codec_mode,
                 base_flags,
                 fid,
-                frame.capture_ts_us as u32,
+                capture_ts_us,
                 max_block_bytes,
-                &mut report,
+                report,
             )?;
         }
 
-        self.video_frames_sent += 1;
-        Ok(report)
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2273,6 +2387,7 @@ fn copy_view_to_bgra(frame: HybridFrameView<'_>, dst: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
+    mod commit;
     mod display;
 
     use super::*;

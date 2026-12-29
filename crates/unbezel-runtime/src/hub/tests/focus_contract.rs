@@ -3,15 +3,15 @@
 use super::*;
 use unbezel_proto::{ButtonState, MouseButton};
 
-struct Fixture {
-    hub: DeskHubRuntime,
-    ids: [DeviceId; 2],
+pub(super) struct Fixture {
+    pub(super) hub: DeskHubRuntime,
+    pub(super) ids: [DeviceId; 2],
     _nodes: Vec<QuicNode>,
     _dir: tempfile::TempDir,
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let local = make_device("host", Platform::MacOs, 1920, 1080, 24.0);
         let mut nodes = vec![bind_test_node(&local)];
         let addr = nodes[0].local_addr().unwrap();

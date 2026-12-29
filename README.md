@@ -100,7 +100,7 @@ Mac、Windows、Android、iPhone 和 iPad 都可以发起共享。选择对方�
 
 ## 仓库结构
 
-运行 `python3 scripts/verify-usp.py` 可验证远程串流的画面提交、分包重组、FEC 恢复、丢包统计、长时参考帧（LTR）恢复、会话生命周期、中继回退、控制权交接、键鼠释放、动态分辨率、DPI 和异步解码。参见 [TLA+ 模型、反例和验证范围](formal/usp/README.md)。
+运行 `python3 scripts/verify-usp.py` 可验证远程串流的画面提交、分包重组、FEC 恢复、丢包统计、长时参考帧（LTR）恢复、会话生命周期、中继回退、控制权交接、键鼠释放、动态分辨率、DPI、异步解码、混合编码的差分基准、关键帧重试、图块历史缓存回滚、视频静止后的无损细化和串流撤权。参见 [TLA+ 模型、反例和验证范围](formal/usp/README.md)。
 
 ```text
 unbezel/

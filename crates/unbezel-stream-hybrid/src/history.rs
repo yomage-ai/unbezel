@@ -1,11 +1,11 @@
 //! Synchronized 1024-Slot Cross-Frame Tile History Cache & Deterministic CPU Overload Breaker.
 //!
 //! Features:
-//! - **1024-slot direct-mapped tile history cache**: caches decoded lossless `DamageTile`s in a
+//! - **1024-slot two-way tile history cache**: caches decoded lossless `DamageTile`s in a
 //!   deterministic fixed-capacity ring arena (default 16 MiB, holding >2 full 1080p frames
 //!   simultaneously) so IDE tab/window switching emits a 4-byte `TileEncoding::HistoryRef`
 //!   (`[slot_u16_le, tag16_le]`) instead of re-encoding & re-transmitting kilobytes of pixels.
-//!   Zero steady-state heap allocations on both sender (~32 KiB metadata only) and receiver
+//!   Zero steady-state heap allocations on both sender (~64 KiB metadata including rollback) and receiver
 //!   (single flat ring arena allocated once).
 //! - **Deterministic CPU overload circuit breaker**: tracks consecutive slow lossless passes
 //!   (both total pass duration and per-tile cost) and trips after `strike_limit` consecutive
@@ -116,14 +116,14 @@ struct SenderHistorySlot {
 pub enum SenderHistoryLookup {
     /// Exact content match still resident in the synchronized ring arena -> emit 4-byte `HistoryRef`.
     Hit {
-        /// Direct-mapped slot index (`0..1024`).
+        /// Two-way cache slot index (`0..1024`).
         slot: u16,
         /// 16-bit verification tag derived from `h2`.
         tag16: u16,
     },
     /// Cache miss (or ring-evicted slot) -> encode tile normally and optionally commit via `insert`.
     Miss {
-        /// Target direct-mapped slot index (`0..1024`).
+        /// Target cache slot index (`0..1024`).
         slot: u16,
         /// Primary 64-bit hash.
         h1: u64,
@@ -134,12 +134,15 @@ pub enum SenderHistoryLookup {
 
 /// Sender-side 1024-slot metadata mirror of the receiver's flat ring arena.
 ///
-/// Consumes only ~32 KiB RAM (no pixel buffers stored) and tracks exact ring eviction via
+/// Consumes ~64 KiB RAM including rollback (no pixel buffers stored) and tracks exact ring eviction via
 /// monotonic `write_cursor` arithmetic so sender and receiver stay 100% lock-step synchronized.
 #[derive(Debug, Clone)]
 pub struct SenderTileHistoryCache {
     slots: Box<[SenderHistorySlot]>,
-    undo_log: Vec<(u16, SenderHistorySlot)>,
+    // Preserve the pre-frame value once per slot, regardless of how many
+    // times a large frame replaces the same two ways. Clones retain all slots.
+    undo_slots: Box<[SenderHistorySlot]>,
+    touched: [u64; TILE_HISTORY_SLOTS / 64],
     saved_write_cursor: u64,
     saved_inserts: u64,
     saved_evictions: u64,
@@ -163,7 +166,8 @@ impl SenderTileHistoryCache {
         let cap = arena_bytes.max(TILE_HISTORY_MAX_TILE_BYTES) as u64;
         Self {
             slots: vec![SenderHistorySlot::default(); TILE_HISTORY_SLOTS].into_boxed_slice(),
-            undo_log: Vec::with_capacity(TILE_HISTORY_SLOTS),
+            undo_slots: vec![SenderHistorySlot::default(); TILE_HISTORY_SLOTS].into_boxed_slice(),
+            touched: [0; TILE_HISTORY_SLOTS / 64],
             saved_write_cursor: 0,
             saved_inserts: 0,
             saved_evictions: 0,
@@ -179,18 +183,15 @@ impl SenderTileHistoryCache {
     /// Clears all cached slots and resets ring cursor (must be called alongside receiver reset).
     pub fn reset(&mut self) {
         self.slots.fill(SenderHistorySlot::default());
-        self.undo_log.clear();
-        self.saved_write_cursor = 0;
-        self.saved_inserts = 0;
-        self.saved_evictions = 0;
         self.write_cursor = 0;
+        self.begin_frame();
     }
 
     /// Marks the beginning of a frame so uncommitted inserts can be rolled back with zero
     /// allocations if the transport falls back to hardware video instead of transmitting tiles.
     #[inline]
     pub fn begin_frame(&mut self) {
-        self.undo_log.clear();
+        self.touched.fill(0);
         self.saved_write_cursor = self.write_cursor;
         self.saved_inserts = self.inserts;
         self.saved_evictions = self.evictions;
@@ -199,8 +200,12 @@ impl SenderTileHistoryCache {
     /// Reverts all inserts committed since the most recent [`Self::begin_frame`] call with zero
     /// allocations, keeping sender and receiver ring arenas 100% lock-step synchronized.
     pub fn rollback_frame(&mut self) {
-        while let Some((slot, prev)) = self.undo_log.pop() {
-            self.slots[usize::from(slot)] = prev;
+        for (word, mask) in self.touched.iter_mut().enumerate() {
+            while *mask != 0 {
+                let idx = word * 64 + mask.trailing_zeros() as usize;
+                self.slots[idx] = self.undo_slots[idx];
+                *mask &= *mask - 1;
+            }
         }
         self.write_cursor = self.saved_write_cursor;
         self.inserts = self.saved_inserts;
@@ -312,8 +317,11 @@ impl SenderTileHistoryCache {
         self.write_cursor += len_u64;
 
         let prev = self.slots[idx];
-        if self.undo_log.len() < self.undo_log.capacity() {
-            self.undo_log.push((slot, prev));
+        let mask = &mut self.touched[idx / 64];
+        let bit = 1_u64 << (idx % 64);
+        if *mask & bit == 0 {
+            self.undo_slots[idx] = prev;
+            *mask |= bit;
         }
         if prev.valid && self.write_cursor.saturating_sub(prev.written_start) <= self.arena_cap {
             self.evictions += 1;

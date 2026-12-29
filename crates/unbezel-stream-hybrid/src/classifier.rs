@@ -101,6 +101,9 @@ pub struct TileClassifier {
     rows: u32,
     motion_streak: Vec<u16>,
     was_video: Vec<bool>,
+    // Dirty tiles changing from video to text must be covered in full.
+    // Keep the pre-classification flag separate from the next frame's state.
+    full_damage: Vec<bool>,
     still_streak: Vec<u16>,
     active_video_count: usize,
     classified: Vec<ClassifiedTile>,
@@ -116,6 +119,7 @@ impl TileClassifier {
             rows,
             motion_streak: vec![0u16; total],
             was_video: vec![false; total],
+            full_damage: vec![false; total],
             still_streak: vec![0u16; total],
             active_video_count: 0,
             classified: Vec::with_capacity(total),
@@ -132,6 +136,7 @@ impl TileClassifier {
     pub fn reset(&mut self) {
         self.motion_streak.fill(0);
         self.was_video.fill(false);
+        self.full_damage.fill(false);
         self.still_streak.fill(0);
         self.active_video_count = 0;
         self.classified.clear();
@@ -197,6 +202,15 @@ impl TileClassifier {
     #[inline]
     pub const fn has_active_video(&self) -> bool {
         self.active_video_count > 0
+    }
+
+    pub(crate) fn may_be_lossy(&self, index: usize) -> bool {
+        self.was_video[index]
+    }
+
+    /// Only queried for `TextUi` tiles from the current classification.
+    pub(crate) fn needs_full_damage(&self, index: usize) -> bool {
+        self.full_damage[index]
     }
 
     /// Returns the classification results from the most recent `classify_frame` call.
@@ -304,6 +318,7 @@ impl TileClassifier {
                 }
 
                 let rect = grid.tile_rect(tx, ty);
+                self.full_damage[idx] = self.was_video[idx];
                 let was_paused_video = self.was_video[idx] && self.still_streak[idx] > 0;
                 self.still_streak[idx] = 0;
 

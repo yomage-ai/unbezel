@@ -68,8 +68,15 @@ use crate::{
     },
 };
 
+mod worker_stop;
+use worker_stop::WorkerStop;
+
 #[cfg(test)]
 mod contracts;
+#[cfg(test)]
+pub(crate) mod revocation;
+#[cfg(test)]
+mod sender_commit;
 
 fn codec_mode_label(codec: CodecMode) -> &'static str {
     match codec {
@@ -193,6 +200,10 @@ impl RelayOffers {
         if self.pending.is_some_and(|offer| offer.session_id == id) {
             self.pending = None;
         }
+    }
+
+    pub(crate) fn revoke(&mut self) -> Option<u64> {
+        self.pending.take().map(|offer| offer.session_id)
     }
 
     pub(crate) fn complete(&mut self, setup: RelaySetup) -> bool {
@@ -856,13 +867,13 @@ impl PendingViewerStream {
 }
 
 struct WorkerHandle {
-    stop: Arc<AtomicBool>,
+    stop: Arc<WorkerStop>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl WorkerHandle {
     fn signal_stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.cancel();
     }
 
     fn stop_and_join(mut self) {
@@ -1169,7 +1180,9 @@ impl UspStreamManager {
         let hide_os_cursor = cursor_source.is_some();
 
         // Initialize and start capture BEFORE binding sockets so missing OS permissions fail fast.
+        let stop = Arc::new(WorkerStop::default());
         let mut capture = build_and_start_capture(
+            &stop,
             capture_mode,
             screen_capture,
             eff_display_index,
@@ -1179,7 +1192,8 @@ impl UspStreamManager {
             !hide_os_cursor,
             request.enable_audio,
         )?;
-        let audio_capture = build_and_start_audio_capture(capture_mode, request.enable_audio);
+        let audio_capture =
+            build_and_start_audio_capture(&stop, capture_mode, request.enable_audio);
 
         let usp_session_id = random_bytes_16()?;
         let session_nonce = random_bytes_32()?;
@@ -1255,7 +1269,6 @@ impl UspStreamManager {
             format!("failed to create local USP receiver: {e}")
         })?;
 
-        let stop = Arc::new(AtomicBool::new(false));
         let rtt_us = Arc::new(AtomicU64::new(350));
         let audio_muted = Arc::new(AtomicBool::new(false));
         let audio_sink = build_audio_render_sink(capture_mode, request.enable_audio);
@@ -1328,7 +1341,7 @@ impl UspStreamManager {
         }) {
             Ok(t) => t,
             Err(err) => {
-                stop.store(true, Ordering::Release);
+                stop.cancel();
                 let _ = tx_thread.join();
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                     request_id: request.request_id,
@@ -1821,7 +1834,7 @@ impl UspStreamManager {
             prev.worker.stop_in_background();
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(WorkerStop::default());
         let stop_for_thread = Arc::clone(&stop);
         let finished = Arc::new(AtomicBool::new(false));
         let finished_for_thread = Arc::clone(&finished);
@@ -2088,7 +2101,7 @@ impl UspStreamManager {
             mode,
         });
 
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(WorkerStop::default());
         let audio_enabled = wire.accept.audio.is_some();
         let audio_muted = Arc::new(AtomicBool::new(false));
         let audio_mode = if self.use_null_audio_sink {
@@ -3005,10 +3018,11 @@ fn build_cursor_source(
 }
 
 fn build_and_start_audio_capture(
+    stop: &WorkerStop,
     mode: UspCaptureMode,
     enable_audio: bool,
 ) -> Option<Box<dyn AudioCaptureSource>> {
-    if !enable_audio {
+    if !enable_audio || stop.stopped() {
         return None;
     }
     let mut src: Box<dyn AudioCaptureSource> = match mode {
@@ -3016,7 +3030,7 @@ fn build_and_start_audio_capture(
         UspCaptureMode::Native => create_hardware_audio_capture().ok()?,
         UspCaptureMode::PlatformScreenCapture => return None,
     };
-    if src.start().is_ok() {
+    if !stop.stopped() && src.start().is_ok() {
         Some(src)
     } else {
         None
@@ -3562,6 +3576,7 @@ fn normalize_captured_frame(
 }
 
 fn start_platform_capture_bridge(
+    stop: &WorkerStop,
     screen_capture: Arc<dyn ScreenCapture>,
     width: u32,
     height: u32,
@@ -3574,6 +3589,7 @@ fn start_platform_capture_bridge(
         running: false,
         frame_id: 0,
     };
+    stop.admit_capture()?;
     bridge.start().map_err(|e| match e {
         HwError::PermissionDenied(msg) => {
             format!("missing_os_permission: 缺少屏幕录制权限（{msg}）")
@@ -3609,6 +3625,7 @@ fn resolve_display_selection(
 
 #[allow(clippy::too_many_arguments)]
 fn build_and_start_capture(
+    stop: &WorkerStop,
     mode: UspCaptureMode,
     screen_capture: Arc<dyn ScreenCapture>,
     display_index: u32,
@@ -3618,6 +3635,7 @@ fn build_and_start_capture(
     show_cursor: bool,
     capture_audio: bool,
 ) -> Result<Box<dyn VideoCaptureSource>, String> {
+    stop.admit_capture()?;
     let cap_cfg = CaptureConfig {
         display_index,
         width: Some(width),
@@ -3633,31 +3651,41 @@ fn build_and_start_capture(
         UspCaptureMode::Synthetic => {
             let mut src = SyntheticCaptureSource::new(&cap_cfg)
                 .map_err(|e| format!("synthetic capture init failed: {e}"))?;
+            stop.admit_capture()?;
             src.start()
                 .map_err(|e| format!("synthetic capture start failed: {e}"))?;
             Ok(Box::new(src))
         }
-        UspCaptureMode::PlatformScreenCapture => {
-            start_platform_capture_bridge(screen_capture, width, height, "capture start failed")
-        }
+        UspCaptureMode::PlatformScreenCapture => start_platform_capture_bridge(
+            stop,
+            screen_capture,
+            width,
+            height,
+            "capture start failed",
+        ),
         UspCaptureMode::Native => match create_hardware_capture(cap_cfg) {
-            Ok(mut hw) => match hw.start() {
-                Ok(()) => Ok(hw),
-                Err(HwError::PermissionDenied(msg)) => Err(format!(
-                    "missing_os_permission: 缺少系统屏幕录制权限（{msg}）"
-                )),
-                Err(HwError::Unsupported(_)) => start_platform_capture_bridge(
-                    screen_capture,
-                    width,
-                    height,
-                    "fallback capture start failed",
-                ),
-                Err(other) => Err(format!("hardware capture start failed: {other}")),
-            },
+            Ok(mut hw) => {
+                stop.admit_capture()?;
+                match hw.start() {
+                    Ok(()) => Ok(hw),
+                    Err(HwError::PermissionDenied(msg)) => Err(format!(
+                        "missing_os_permission: 缺少系统屏幕录制权限（{msg}）"
+                    )),
+                    Err(HwError::Unsupported(_)) => start_platform_capture_bridge(
+                        stop,
+                        screen_capture,
+                        width,
+                        height,
+                        "fallback capture start failed",
+                    ),
+                    Err(other) => Err(format!("hardware capture start failed: {other}")),
+                }
+            }
             Err(HwError::PermissionDenied(msg)) => Err(format!(
                 "missing_os_permission: 缺少系统屏幕录制权限（{msg}）"
             )),
             Err(HwError::Unsupported(_)) => start_platform_capture_bridge(
+                stop,
                 screen_capture,
                 width,
                 height,
@@ -3689,7 +3717,7 @@ struct SenderLifecycleParams {
 fn run_remote_sender_lifecycle<F>(
     mut params: SenderLifecycleParams,
     payload: &WireStreamOfferPayload,
-    stop: &AtomicBool,
+    stop: &Arc<WorkerStop>,
     bind_policy: UdpBindPolicy,
     quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
     send_control: F,
@@ -3698,12 +3726,12 @@ fn run_remote_sender_lifecycle<F>(
 {
     let offer_rx_at = Instant::now();
     let session_id = params.session_id;
-    let send_control = Arc::new(send_control);
+    let send_control = stop.guard_control(send_control);
     let reject = |reason: String| {
         let _ = send_control(ControlMessage::StreamRejected { session_id, reason });
     };
 
-    if stop.load(Ordering::Acquire) {
+    if stop.stopped() {
         if let Some(q) = quic_fallback {
             q.shutdown();
         }
@@ -3764,7 +3792,7 @@ fn run_remote_sender_lifecycle<F>(
     accept.negotiated_fps = fps as u16;
 
     let audio_enabled = accept.audio.is_some();
-    let cursor_source = if accept.cursor_channel_enabled {
+    let cursor_source = if accept.cursor_channel_enabled && !stop.stopped() {
         build_cursor_source(
             params.capture_mode,
             CursorCaptureConfig {
@@ -3782,6 +3810,7 @@ fn run_remote_sender_lifecycle<F>(
     let show_cursor_in_video = cursor_source.is_none();
 
     let mut capture = match build_and_start_capture(
+        stop,
         params.capture_mode,
         params.screen_capture,
         eff_display_index,
@@ -3800,7 +3829,14 @@ fn run_remote_sender_lifecycle<F>(
             return;
         }
     };
-    let audio_capture = build_and_start_audio_capture(params.capture_mode, audio_enabled);
+    if stop.stopped() {
+        let _ = capture.stop();
+        if let Some(q) = quic_fallback {
+            q.shutdown();
+        }
+        return;
+    }
+    let audio_capture = build_and_start_audio_capture(stop, params.capture_mode, audio_enabled);
 
     let is_relayed_tx = bind_policy != UdpBindPolicy::PreferRawUdp
         || params.prebound_ubr3.is_some()
@@ -4021,7 +4057,7 @@ fn run_remote_sender_lifecycle<F>(
     let tx_for_err = Arc::clone(&resolved_tx.transport);
     let mut sender = match UspSender::with_transport(
         sender_cfg,
-        resolved_tx.transport,
+        stop.guard_transport(resolved_tx.transport),
         resolved_tx.pacer,
         video_encoder,
     ) {
@@ -4049,12 +4085,6 @@ fn run_remote_sender_lifecycle<F>(
             return;
         }
     };
-
-    if stop.load(Ordering::Acquire) {
-        let _ = capture.stop();
-        sender.shutdown();
-        return;
-    }
 
     if send_control(ControlMessage::StreamAccept {
         session_id,
@@ -4118,7 +4148,7 @@ fn run_remote_sender_lifecycle<F>(
         cursor_source,
         audio_capture,
         sender,
-        stop,
+        &stop.flag,
         Some(&params.pending_resize),
         Some(&move |err_reason: String| {
             diag_for_stop.mark_stream_stopped("sender", session_id, Some(err_reason.clone()));
@@ -4140,7 +4170,7 @@ struct SenderWorkerArgs {
     cursor_source: Option<Box<dyn CursorCaptureSource>>,
     audio_capture: Option<Box<dyn AudioCaptureSource>>,
     sender: UspSender,
-    stop: Arc<AtomicBool>,
+    stop: Arc<WorkerStop>,
     active_workers: Arc<AtomicUsize>,
     on_fatal_error: Option<Box<dyn Fn(String) + Send>>,
 }
@@ -4161,7 +4191,7 @@ fn spawn_sender_worker(args: SenderWorkerArgs) -> Result<JoinHandle<()>, String>
                 args.cursor_source,
                 args.audio_capture,
                 args.sender,
-                &args.stop,
+                &args.stop.flag,
                 None,
                 args.on_fatal_error.as_deref(),
             );
@@ -4357,7 +4387,7 @@ fn run_sender_loop(
     let mut consecutive_errors = 0u32;
     let mut consecutive_send_errors = 0u32;
     let mut last_captured_frame: Option<(CapturedFrame, Instant)> = None;
-    let mut last_idle_keyframe_resend: Option<Instant> = None;
+    let mut last_idle_retry: Option<Instant> = None;
     let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
     let mut last_cursor_source_shape_id = 0u64;
     let mut last_cursor_wire_shape_id = 0u64;
@@ -4394,6 +4424,9 @@ fn run_sender_loop(
             }
             break;
         }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         poll_and_send_cursor(
             &mut cursor_source,
             &mut sender,
@@ -4408,6 +4441,9 @@ fn run_sender_loop(
             &mut sender,
         );
 
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         match capture.next_frame(capture_timeout) {
             Ok(raw_frame) => {
                 consecutive_errors = 0;
@@ -4443,10 +4479,10 @@ fn run_sender_loop(
                                 }
                                 break;
                             }
-                            // Transient TX backpressure or codec hiccup: let rings drain and
-                            // recover cleanly on the next frame instead of killing the session.
+                            // A static compositor may never produce another frame.
+                            // Keep the failed capture so a timeout can retry it in full.
                             sender.request_keyframe();
-                            last_captured_frame = None;
+                            last_captured_frame = Some((frame, Instant::now()));
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     },
@@ -4463,22 +4499,27 @@ fn run_sender_loop(
             }
             Err(HwError::Timeout(_)) => {
                 // Static screen / no new OS compositor frame:
-                // 1. Honor viewer `REQUEST_KEYFRAME` immediately using the recent cached frame so
-                //    recovery never stalls on a static macOS/Windows desktop.
+                // 1. Retry the latest deferred capture or service a pending keyframe.
+                //    Keep that capture through cooldown, ahead of any refinement.
                 // 2. Otherwise drive progressive budgeted `SettleRefine` chunks while unrefined
                 //    post-video tiles remain.
                 // 3. After `STATIC_IDLE_KEYFRAME_HOLD` of pure idle, drop the cached frame so
                 //    zero GPU textures stay pinned long-term.
                 consecutive_errors = 0;
-                if sender.has_pending_keyframe()
-                    && last_idle_keyframe_resend
+                let retry = sender.has_pending_keyframe() || sender.has_deferred_capture();
+                if retry
+                    && last_idle_retry
                         .is_none_or(|t| t.elapsed() >= STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN)
                     && let Some((ref cached_frame, _)) = last_captured_frame
                 {
                     match sender.send_captured_frame(cached_frame) {
-                        Ok(_) => {
+                        Ok(report) => {
                             consecutive_send_errors = 0;
-                            last_idle_keyframe_resend = Some(Instant::now());
+                            last_idle_retry = Some(Instant::now());
+                            if report.packets_sent > 0 {
+                                frames_since_feedback = frames_since_feedback.saturating_add(1);
+                                unacked_since.get_or_insert_with(Instant::now);
+                            }
                         }
                         Err(e) => {
                             if stop.load(Ordering::Acquire) {
@@ -4500,7 +4541,8 @@ fn run_sender_loop(
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     }
-                } else if sender.has_pending_settle()
+                } else if !retry
+                    && sender.has_pending_settle()
                     && let Some((ref settled_frame, _)) = last_captured_frame
                 {
                     match sender.tick_pending_settle(settled_frame) {
@@ -4527,8 +4569,8 @@ fn run_sender_loop(
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     }
-                } else if !sender.has_pending_settle()
-                    && !sender.has_pending_keyframe()
+                } else if !retry
+                    && !sender.has_pending_settle()
                     && last_captured_frame
                         .as_ref()
                         .is_some_and(|(_, ts)| ts.elapsed() >= STATIC_IDLE_KEYFRAME_HOLD)
@@ -4556,6 +4598,9 @@ fn run_sender_loop(
         }
 
         // Flush fresh audio & cursor updates again before pacing sleep so audio stays <= 5 ms.
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         poll_and_send_cursor(
             &mut cursor_source,
             &mut sender,
@@ -4577,7 +4622,7 @@ fn run_sender_loop(
                 let slice = remaining.min(Duration::from_millis(4));
                 std::thread::sleep(slice);
                 remaining = remaining.saturating_sub(slice);
-                if !remaining.is_zero() {
+                if !remaining.is_zero() && !stop.load(Ordering::Acquire) {
                     drain_and_send_audio(
                         capture.as_mut(),
                         &mut audio_capture,
@@ -4604,7 +4649,7 @@ fn run_external_encoded_sender_lifecycle(
     params: &SenderLifecycleParams,
     selected_display: DisplaySpec,
     payload: &WireStreamOfferPayload,
-    stop: &AtomicBool,
+    stop: &Arc<WorkerStop>,
     bind_policy: UdpBindPolicy,
     quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
     prebound_ubr3: Option<PreboundUbr3Relay>,
@@ -4648,6 +4693,12 @@ fn run_external_encoded_sender_lifecycle(
         .clamp(2_000, 12_000)
         .saturating_mul(1_000);
 
+    if stop.admit_capture().is_err() {
+        if let Some(q) = quic_fallback {
+            q.shutdown();
+        }
+        return;
+    }
     let mut stream_handle = match params.screen_capture.start_encoded_video_stream(
         EncodedVideoStreamConfig {
             codec: requested_codec,
@@ -4669,6 +4720,13 @@ fn run_external_encoded_sender_lifecycle(
 
     let sender_encoder_setup_ms =
         u64::try_from(offer_rx_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if stop.stopped() {
+        stream_handle.stop();
+        if let Some(q) = quic_fallback {
+            q.shutdown();
+        }
+        return;
+    }
     let stream_info = stream_handle.stream_info();
     let (actual_w, actual_h) = stream_handle.negotiated_dimensions();
     let width = (actual_w & !1).clamp(MIN_STREAM_DIM, MAX_STREAM_WIDTH);
@@ -4841,17 +4899,20 @@ fn run_external_encoded_sender_lifecycle(
 
     let tx_transport_kind = resolved_tx.transport.kind();
     let tx_for_err = Arc::clone(&resolved_tx.transport);
-    let mut sender =
-        match UspSender::with_transport(sender_cfg, resolved_tx.transport, resolved_tx.pacer, None)
-        {
-            Ok(s) => s,
-            Err(e) => {
-                stream_handle.stop();
-                tx_for_err.shutdown();
-                reject(format!("sender_init_failed: {e}"));
-                return;
-            }
-        };
+    let mut sender = match UspSender::with_transport(
+        sender_cfg,
+        stop.guard_transport(resolved_tx.transport),
+        resolved_tx.pacer,
+        None,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            stream_handle.stop();
+            tx_for_err.shutdown();
+            reject(format!("sender_init_failed: {e}"));
+            return;
+        }
+    };
 
     let accept_bytes = match encode_frame(&WireStreamAcceptPayload {
         accept,
@@ -4867,12 +4928,6 @@ fn run_external_encoded_sender_lifecycle(
             return;
         }
     };
-
-    if stop.load(Ordering::Acquire) {
-        stream_handle.stop();
-        sender.shutdown();
-        return;
-    }
 
     if send_control(ControlMessage::StreamAccept {
         session_id,
@@ -4953,7 +5008,7 @@ fn run_external_encoded_sender_lifecycle(
         height,
         stream_handle,
         sender,
-        stop,
+        &stop.flag,
         offer_rx_at,
         &params.diag,
         params.log_store.as_deref(),
@@ -5012,7 +5067,8 @@ fn run_external_encoded_sender_loop(
             on_stop_reason("receiver_feedback_timeout: viewer stopped responding".to_owned());
             break;
         }
-        if sender.take_keyframe_request()
+        // Keep asking at a bounded rate until a complete IDR reaches the transport.
+        if sender.has_pending_keyframe()
             && last_keyframe_req
                 .is_none_or(|t| t.elapsed() >= STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN)
         {
@@ -5023,6 +5079,9 @@ fn run_external_encoded_sender_loop(
             handle.set_bitrate(bitrate_bps);
         }
 
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let wait_start = Instant::now();
         match handle.next_frame(poll_timeout) {
             Ok(Some(frame)) => {
@@ -5053,6 +5112,7 @@ fn run_external_encoded_sender_loop(
                     frame.is_keyframe,
                     ts_us,
                 ) {
+                    Ok(report) if report.packets_sent == 0 => {}
                     Ok(report) => {
                         let send_us =
                             u64::try_from(send_start.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -5121,7 +5181,7 @@ fn run_external_encoded_sender_loop(
                             on_stop_reason(format!("stream_send_error: {e}"));
                             break;
                         }
-                        handle.request_keyframe();
+                        sender.request_keyframe();
                         std::thread::sleep(Duration::from_millis(5));
                     }
                 }
@@ -5373,7 +5433,7 @@ struct ReceiverWorkerArgs {
     decoder_cache_slot: Option<(DecoderCacheKey, ReceiverDecoderCache)>,
     diag: Arc<UspDiagnosticsRegistry>,
     log_store: Option<Arc<UnbezelLogStore>>,
-    stop: Arc<AtomicBool>,
+    stop: Arc<WorkerStop>,
     active_workers: Arc<AtomicUsize>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
@@ -5509,11 +5569,11 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     .is_ok()
             };
 
-            while !args.stop.load(Ordering::Acquire) {
+            while !args.stop.stopped() {
                 match receiver.poll_frame(Duration::from_millis(15)) {
                     Ok(Some(received)) => {
                         consecutive_recv_errors = 0;
-                        if args.stop.load(Ordering::Acquire) {
+                        if args.stop.stopped() {
                             break;
                         }
                         let prep_start = Instant::now();
@@ -5840,7 +5900,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        if args.stop.load(Ordering::Acquire) {
+                        if args.stop.stopped() {
                             break;
                         }
                         if is_fatal_stream_error(&e) {
@@ -6300,7 +6360,7 @@ mod tests {
 
                 // Run sender lifecycle in background, capturing its ControlMessage::StreamAccept.
                 let (_mock, bundle) = MockPlatform::create();
-                let stop_sender = Arc::new(AtomicBool::new(false));
+                let stop_sender = Arc::new(WorkerStop::default());
                 let stop_sender_bg = Arc::clone(&stop_sender);
                 let (ctl_tx, ctl_rx) = std::sync::mpsc::channel();
                 let sender_params = SenderLifecycleParams {
@@ -6387,7 +6447,7 @@ mod tests {
                 assert_eq!(frame.telemetry.transport_label(), "QUIC");
                 assert!(frame.telemetry.quic_fallback);
 
-                stop_sender.store(true, Ordering::Release);
+                stop_sender.cancel();
                 viewer_mgr.shutdown_all();
                 let _ = sender_thread.join();
                 assert_eq!(viewer_mgr.active_worker_count(), 0);
@@ -6665,7 +6725,7 @@ mod tests {
 
         let wire_offer: WireStreamOfferPayload = decode_frame(&prep.offer_bytes).unwrap();
         let (_mock, bundle) = unbezel_platform::MockPlatform::create();
-        let stop_sender = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::new(WorkerStop::default());
         let stop_sender_bg = Arc::clone(&stop_sender);
         let (ctl_tx, ctl_rx) = std::sync::mpsc::channel();
         let sender_params = SenderLifecycleParams {
@@ -6736,7 +6796,7 @@ mod tests {
         );
         assert!(relay_server.stats().packets_forwarded > 0);
 
-        stop_sender.store(true, Ordering::Release);
+        stop_sender.cancel();
         viewer_mgr.shutdown_all();
         let _ = sender_thread.join();
         relay_server.shutdown();
@@ -6961,7 +7021,7 @@ mod tests {
             .unwrap();
 
         let payload: WireStreamOfferPayload = decode_frame(&prepared.offer_bytes).unwrap();
-        let stop_sender = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::new(WorkerStop::default());
         let stop_sender_clone = Arc::clone(&stop_sender);
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let capture: Arc<dyn ScreenCapture> = Arc::new(MockExternalCapture {
@@ -7033,7 +7093,7 @@ mod tests {
         assert_eq!(frame.logical_width, 1080);
         assert_eq!(frame.logical_height, 2400);
 
-        stop_sender.store(true, Ordering::Release);
+        stop_sender.cancel();
         viewer_mgr.shutdown_all();
         let _ = sender_thread.join();
     }
@@ -7159,7 +7219,7 @@ mod tests {
         cfg.max_symbol_bytes = 1500;
         cfg.reassembler_slots = 8;
         let receiver = UspReceiver::with_transport(cfg, wire(peer), None).unwrap();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(WorkerStop::default());
         let (notify_tx, mut events) = mpsc::unbounded_channel();
         let worker = spawn_receiver_worker(ReceiverWorkerArgs {
             request_id: 1,
@@ -7208,7 +7268,7 @@ mod tests {
         // The only packet after the last image is a scale announcement.
         sender.reconfigure_resolution(64, 64, Some(1.25)).unwrap();
         let second = next();
-        stop.store(true, Ordering::Release);
+        stop.cancel();
         worker.join().unwrap();
         let first = first.expect("no initial image");
         let second = second.expect("no DPI update while idle");
@@ -7255,7 +7315,7 @@ mod tests {
             .unwrap();
 
         let payload: WireStreamOfferPayload = decode_frame(&prepared.offer_bytes).unwrap();
-        let stop_sender = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::new(WorkerStop::default());
         let stop_sender_clone = Arc::clone(&stop_sender);
         let pending_resize: PendingSenderResize = Arc::new(Mutex::new(None));
         let pending_resize_for_sender = Arc::clone(&pending_resize);
@@ -7361,7 +7421,7 @@ mod tests {
         assert_eq!(frame.logical_width, 400);
         assert_eq!(frame.logical_height, 225);
 
-        stop_sender.store(true, Ordering::Release);
+        stop_sender.cancel();
         viewer_mgr.shutdown_all();
         let _ = sender_thread.join();
     }

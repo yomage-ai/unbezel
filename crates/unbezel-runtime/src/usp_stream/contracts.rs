@@ -450,7 +450,7 @@ fn session_path(path: &[Edge]) {
             "{path:?}"
         );
         if let Some(flag) = old_stop {
-            let stopped = flag.load(Ordering::Acquire);
+            let stopped = flag.stopped();
             assert_eq!(stopped, active != a, "{path:?}");
             retiring += u64::from(stopped);
         }

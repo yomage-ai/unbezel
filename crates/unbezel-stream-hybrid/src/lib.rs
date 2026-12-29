@@ -795,16 +795,15 @@ fn encode_core_fields(
 
     // Step 2: Scroll detection & BlitOp planning + verified dirty subtraction.
     if dirty_count > 0
+        && (!move_hints.is_empty() || config.enable_scroll_detection)
         && let Some(prev_view) = prev
     {
-        if !move_hints.is_empty() {
-            scroll.plan_with_hints(prev_view, curr, grid, move_hints);
-        } else if config.enable_scroll_detection {
+        if move_hints.is_empty() {
             scroll.detect(prev_view, curr, grid);
+        } else {
+            scroll.plan_with_hints(prev_view, curr, grid, move_hints);
         }
-        for planned in scroll.planned_blits() {
-            blits.push(planned.op);
-        }
+        retain_exact_blits(scroll, grid, classifier, blits);
     }
 
     // Step 3: Content-adaptive region routing (bypassed in pure 4:4:4 lossless mode so
@@ -880,6 +879,33 @@ fn encode_core_fields(
     )?;
 
     Ok(false)
+}
+
+fn retain_exact_blits(
+    scroll: &ScrollDetector,
+    grid: &mut TileGrid,
+    classifier: &TileClassifier,
+    blits: &mut Vec<BlitOp>,
+) {
+    // The detector verifies against the captured pixels. A video source
+    // can differ at the viewer, so put the destination back in the dirty
+    // grid and encode it against the unmoved canvas instead.
+    for planned in scroll.planned_blits() {
+        if classifier.has_active_video()
+            && grid
+                .indices_in(planned.op.src_rect())
+                .any(|i| classifier.may_be_lossy(i))
+        {
+            for i in grid.indices_in(planned.op.dst_rect()) {
+                grid.dirty_flags_mut()[i] = true;
+            }
+        } else {
+            blits.push(planned.op);
+        }
+    }
+    if blits.len() != scroll.planned_blits().len() {
+        grid.rebuild_dirty_list();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1014,7 +1040,8 @@ fn route_frame_tiles(
     video_regions: &mut Vec<Rect>,
 ) {
     if config.enable_video_routing {
-        for tile in classifier.classify_frame(curr, grid, blits) {
+        classifier.classify_frame(curr, grid, blits);
+        for tile in classifier.classified_tiles() {
             match tile.class {
                 TileClass::MotionVideo => video_regions.push(tile.rect),
                 TileClass::SettleRefine => settle_rects.push(tile.rect),
@@ -1023,7 +1050,9 @@ fn route_frame_tiles(
                     curr,
                     tile.rect,
                     blits,
-                    config.tighten_dirty_rects,
+                    config.tighten_dirty_rects
+                        && !classifier
+                            .needs_full_damage(grid.tile_index(tile.coord.tx, tile.coord.ty)),
                     text_rects,
                 ),
             }

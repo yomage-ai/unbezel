@@ -194,14 +194,18 @@ Offset  Size  Field        Description
  4..6    2 B  width        u16 LE tile width (pixels)
  6..8    2 B  height       u16 LE tile height (pixels)
  8       1 B  encoding     TileEncoding: 0=RawPixels, 1=YCoCgRLossless,
-                                         2=YCoCgRPaletteRle, 3=SolidFill
+                                         2=YCoCgRPaletteRle, 3=SolidFill, 4=HistoryRef
  9       1 B  flags        TileFlags: 0x01=SETTLE_REFINEMENT, 0x02=ALPHA_OPAQUE,
-                                      0x04=BGR_ORDER
+                                      0x04=BGR_ORDER, 0x08=HISTORY_INSERT
 10..12   2 B  payload_len  u16 LE exact byte length of tile data immediately following
 12..     N B  tile_data    Encoded pixel bytes (N == payload_len)
 ```
 
 Multiple `DamageTile` records MAY be packed back-to-back in a single UDP datagram when MTU permits (each advancing by `12 + payload_len` bytes). Because `payload_len` is `u16` (max `65,535` bytes), encoders bound merged tile areas to `<= 16,320` pixels (`16,320 * 4 = 65,280 <= 65,535`) and fall back to `TileEncoding::RawPixels` if lossless coding ever expands beyond `65,535` bytes.
+
+A `HISTORY_INSERT` stores the decoded tile in a synchronized 1,024-slot, two-way cache. A `HistoryRef` carries a little-endian 16-bit slot and 16-bit tag. Only committed writes may survive a fallback to video. If a reference cannot be resolved, abort the desktop update and request a new keyframe.
+
+With lossless refinement enabled, track the entire area replaced by decoded video, including static pixels outside the detected motion regions. A later lossless update of a pending tile must cover the tile in full. Exclude pending tiles from `BlitOp` sources until repaired. See the [tile history and refinement models](../formal/usp/README.md#第八阶段图块历史缓存与渐进细化).
 
 ### 4.5 `PacketType::CursorShape` (`4`) — 20-Byte `CursorShapeHeader` + Optional Bitmap
 
@@ -275,6 +279,10 @@ Senders retry the current configuration during feedback polling until a SACK cov
 
 For a single-block update, skip empty encoder slices before assigning consecutive slice IDs starting at zero. If all slices are empty, transmit nothing. Select the raw or length-prefixed format from the resulting wire geometry. In particular, one nonempty slice that fits one uncoded packet carries no length prefix even when the encoder supplied additional empty slices. See the [FEC model, erasure tests and matrix argument](../formal/usp/README.md#第二阶段传输与纠删码).
 
+An empty encoder output consumes no video block ID. Once packetization begins, keep allocated IDs even if a later send fails. Commit the video reference update only after the transport accepts the entire access unit. A partial send requires a fresh keyframe. While waiting for an IDR, discard queued dependent frames and retry the request even if the external encoder has already read it.
+
+When switching from GPU video to CPU desktop updates without a valid CPU reference, send a full image. Apply WAN backoff before updating the desktop reference. Retry the latest deferred capture when the compositor goes idle. See the [sender commit models and replay tests](../formal/usp/README.md#第七阶段混合编码与发送端提交).
+
 USP protects latency-sensitive frames using **Systematic Cauchy Reed-Solomon FEC over GF(2^8)** (irreducible polynomial `0x11D`):
 
 1. **Frame-Wide Block Identity & Slice Tagging:** Every FEC block is uniquely scoped to a **frame** `(stream_id, frame_id)` with `data_k in 1..=128` frame-wide source symbols (`sym_idx in 0..data_k`) and `parity_m in 0..=64` frame-wide Cauchy RS parity symbols (`sym_idx in data_k..(data_k + parity_m)`). Each source symbol also tags its 4-bit sub-frame `slice_id` (`0..=15`) in header byte 3, and the final source symbol of each slice sets `PacketFlags::END_OF_SLICE` (`0x02`). Scoping RS parity frame-wide protects against localized burst losses spanning an entire sub-frame slice without duplicating parity per slice.
@@ -311,6 +319,8 @@ Session setup runs over Unbezel's existing authenticated `unbezel/1` QUIC high-p
 ```
 
 The viewer matches responses by peer and session ID. A duplicate accept for the active viewer is idempotent. An accept for a superseded session triggers a stop for that session only. A rejection can resolve only a pending offer.
+
+The host requires the agent switch and the viewer’s effective screen capture permission throughout setup and streaming. Revocation invalidates any pending relay setup for that viewer and closes the active sender. The host sends `StreamRejected` for pending setup or `StreamStop` for a registered sender with the reason `permission_revoked`. A later grant requires a fresh offer. Each control or media enqueue is serialized with cancellation. An already admitted platform call may finish and previously queued datagrams may still arrive. See the [permission and revocation models](../formal/usp/README.md#第九阶段串流权限与撤权).
 
 For relayed peers, UBR3 and the QUIC backup share a transport tag. When a side needs the other to use QUIC, it must enqueue the fallback hint on the ordered control channel before sending the offer or accept. Failure to enqueue aborts negotiation. Each peer tracks only the latest outstanding relay setup. Replacing or cancelling it invalidates late completions. The local QUIC inbox checks reader ownership under the queue lock before dequeue, including after wakeup. See the [session and relay models](../formal/usp/README.md#第四阶段会话生命周期与传输切换).
 

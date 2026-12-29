@@ -6953,8 +6953,7 @@ impl DeskHubRuntime {
             return;
         };
         // Enforce the EXACT same screen-capture permission policy as `serve_agent_capture`.
-        let effective_policy = self.effective_agent_policy_for(peer_id);
-        if !self.config.allow_agent || !effective_policy.screenshot {
+        if !Self::allows_usp_sender(&self.config, &self.peer_policies, peer_id) {
             let _ = self.enqueue_control(
                 peer_id,
                 ControlMessage::StreamRejected {
@@ -7082,8 +7081,7 @@ impl DeskHubRuntime {
         }
         let session_id = setup.session_id;
         // Re-verify permissions in case they were revoked while async relay setup was in flight.
-        let effective_policy = self.effective_agent_policy_for(peer_id);
-        if !self.config.allow_agent || !effective_policy.screenshot {
+        if !Self::allows_usp_sender(&self.config, &self.peer_policies, peer_id) {
             let _ = self.enqueue_control(
                 peer_id,
                 ControlMessage::StreamRejected {
@@ -7169,27 +7167,47 @@ impl DeskHubRuntime {
         }
     }
 
-    fn enforce_usp_sender_permissions(&mut self) {
-        let allow_agent = self.config.allow_agent;
-        let base_policy = self.config.permission_policy.clone();
-        let peer_policies = self.peer_policies.clone();
-        let revoked = self.usp_streams.enforce_sender_permissions(|peer_id| {
-            let eff = peer_policies
-                .get(peer_id)
+    fn allows_usp_sender(
+        config: &HubConfig,
+        policies: &HashMap<DeviceId, PeerAccessPolicy>,
+        id: &DeviceId,
+    ) -> bool {
+        config.allow_agent
+            && policies
+                .get(id)
                 .cloned()
                 .unwrap_or_default()
-                .effective_agent_policy(&base_policy);
-            allow_agent && eff.screenshot
-        });
+                .effective_agent_policy(&config.permission_policy)
+                .screenshot
+    }
+
+    fn enforce_usp_sender_permissions(&mut self) {
+        const REVOKED: &str = "permission_revoked: remote screen viewing was disabled on this peer";
+        let allowed =
+            |id: &DeviceId| Self::allows_usp_sender(&self.config, &self.peer_policies, id);
+        let revoked = self.usp_streams.enforce_sender_permissions(allowed);
+        // A permission snapshot at completion cannot detect revoke -> regrant.
+        // Retire the token on this hub turn, before a later grant can be processed.
+        for (id, peer) in &mut self.peers {
+            if !allowed(id)
+                && let Some(session_id) = peer.relay_offers.revoke()
+            {
+                let _ = peer.enqueue(
+                    id,
+                    ControlMessage::StreamRejected {
+                        session_id,
+                        reason: REVOKED.to_owned(),
+                    },
+                    &self.wire_tx,
+                );
+            }
+        }
         for (peer_id, session_id) in revoked {
             let _ = self.enqueue_control(
                 &peer_id,
                 ControlMessage::StreamStop {
                     session_id,
-                    reason: Some(
-                        "permission_revoked: remote screen viewing was disabled on this peer"
-                            .to_owned(),
-                    ),
+                    reason: Some(REVOKED.to_owned()),
                 },
             );
         }
@@ -11361,6 +11379,7 @@ mod tests {
 
     mod focus_contract;
     mod mesh;
+    mod revocation;
 
     #[tokio::test]
     async fn host_heartbeat_modifier_sync_and_flight_recorder_counters_work_end_to_end() {

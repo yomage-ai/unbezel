@@ -531,6 +531,15 @@ impl TileGrid {
         (ty as usize) * (self.cols as usize) + (tx as usize)
     }
 
+    /// Indices touched by an in-bounds move rectangle, including partial tiles.
+    pub(crate) fn indices_in(&self, rect: Rect) -> impl Iterator<Item = usize> + use<> {
+        let size = self.tile_size;
+        let cols = self.cols as usize;
+        let columns = rect.x / size..rect.right().div_ceil(size);
+        (rect.y / size..rect.bottom().div_ceil(size))
+            .flat_map(move |y| columns.clone().map(move |x| y as usize * cols + x as usize))
+    }
+
     /// Pixel rectangle covered by tile `(tx, ty)` (clipped to frame dimensions).
     #[inline]
     pub const fn tile_rect(&self, tx: u32, ty: u32) -> Rect {

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use unbezel_stream_hybrid::codec::CodecModePreference;
 use unbezel_stream_hybrid::compositor::Compositor;
+use unbezel_stream_hybrid::history::{SenderTileHistoryCache, TILE_HISTORY_SLOTS};
 use unbezel_stream_hybrid::tile::PixelFormat;
 use unbezel_stream_hybrid::workload::DesktopScene;
 use unbezel_stream_hybrid::{HybridConfig, HybridEncoder, apply_frame_plan};
@@ -84,6 +85,19 @@ fn zero_alloc_steady_state_hot_path_with_positive_canary() {
         s.render_ide(step * 4, 0, false, None, None);
         scenes.push(s);
     }
+
+    // A frame may replace every slot multiple times before video fallback.
+    let mut history = SenderTileHistoryCache::default().clone();
+    let rollback = measure_allocs(|| {
+        history.begin_frame();
+        for i in 0..TILE_HISTORY_SLOTS * 3 {
+            let slot = (i % TILE_HISTORY_SLOTS) as u16;
+            assert!(history.commit_insert(slot, i as u64, 1, 64, 64));
+        }
+        history.rollback_frame();
+    });
+    assert_eq!(rollback, (0, 0));
+    assert_eq!(history.inserts(), 0);
 
     // 1. Auto mode (Static Idle + Scroll BlitOp + Palette/Solid DamageTile + Compositor decode).
     let mut encoder = HybridEncoder::new(w, h, fmt, HybridConfig::default()).unwrap();
