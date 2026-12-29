@@ -293,6 +293,10 @@ pub struct Compositor {
     stride: usize,
     format: PixelFormat,
     framebuffer: Vec<u8>,
+    // Lazy mirror. During a desktop transaction readers see this last
+    // committed image. Only the dirty bounds are copied at commit.
+    committed: Vec<u8>,
+    editing: Option<Rect>,
     codec: TileCodec,
     codec_scratch: TileCodecScratch,
     cursor_cache: CursorCache,
@@ -328,6 +332,8 @@ impl Compositor {
             stride,
             format,
             framebuffer,
+            committed: Vec::new(),
+            editing: None,
             codec: TileCodec::new(),
             codec_scratch: TileCodecScratch::default(),
             cursor_cache: CursorCache::new(32),
@@ -363,14 +369,56 @@ impl Compositor {
     /// Returns a read-only byte slice of the persistent framebuffer.
     #[inline]
     pub fn framebuffer(&self) -> &[u8] {
-        &self.framebuffer
+        if self.editing.is_some() {
+            &self.committed
+        } else {
+            &self.framebuffer
+        }
+    }
+
+    /// Start a logical desktop image. Successive blocks can update pixels
+    /// and reference history, but cannot publish pixels until commit.
+    pub fn begin_frame(&mut self) {
+        debug_assert!(self.editing.is_none());
+        if self.committed.len() != self.framebuffer.len() {
+            self.committed.clone_from(&self.framebuffer);
+        }
+        self.editing = Some(Rect::new(0, 0, 0, 0));
+    }
+
+    fn note_write(&mut self, rect: Rect) {
+        if let Some(dirty) = &mut self.editing {
+            *dirty = dirty.union(rect);
+        } else {
+            // A direct write (e.g. importing a video surface) invalidates the mirror.
+            self.committed.clear();
+        }
+    }
+
+    /// Make the complete image visible and synchronize the reusable mirror.
+    pub fn commit_frame(&mut self) {
+        if let Some(rect) = self.editing.take() {
+            let len = rect.width as usize * BYTES_PER_PIXEL;
+            for y in rect.y..rect.bottom() {
+                let i = y as usize * self.stride + rect.x as usize * BYTES_PER_PIXEL;
+                self.committed[i..i + len].copy_from_slice(&self.framebuffer[i..i + len]);
+            }
+        }
+    }
+
+    /// Restore the last published pixels. History is unusable until a new base.
+    pub fn abort_frame(&mut self) {
+        if self.editing.take().is_some() {
+            self.framebuffer.copy_from_slice(&self.committed);
+            self.reset_tile_history();
+        }
     }
 
     /// Returns a `FrameView` over the persistent framebuffer.
     #[inline]
     pub fn frame_view(&self) -> FrameView<'_> {
         FrameView {
-            pixels: &self.framebuffer,
+            pixels: self.framebuffer(),
             width: self.width,
             height: self.height,
             stride: self.stride,
@@ -426,6 +474,8 @@ impl Compositor {
         self.width = width;
         self.height = height;
         self.stride = stride;
+        self.editing = None;
+        self.committed.clear();
         self.framebuffer.clear();
         self.framebuffer.resize(needed, 0);
         self.tile_history.reset();
@@ -471,6 +521,7 @@ impl Compositor {
         let dst_x_off = (dst_x as usize) * BYTES_PER_PIXEL;
         let stride = self.stride;
 
+        self.note_write(op.dst_rect());
         if dst_y <= src_y {
             // Top-to-bottom handles upward vertical scroll (dst_y < src_y) AND pure horizontal scroll (dst_y == src_y).
             for row in 0..h {
@@ -498,6 +549,9 @@ impl Compositor {
         payload: &[u8],
     ) -> Result<(), CompositorError> {
         let rect = header.rect();
+        if rect.right() <= self.width && rect.bottom() <= self.height {
+            self.note_write(rect);
+        }
         if header.encoding == TileEncoding::HistoryRef {
             if rect.is_empty() || rect.right() > self.width || rect.bottom() > self.height {
                 return Err(CompositorError::Codec(CodecError::OutOfBounds {
@@ -576,6 +630,7 @@ impl Compositor {
                 fb_h: self.height,
             });
         }
+        self.note_write(rect);
         let dst_x_off = (rect.x as usize) * BYTES_PER_PIXEL;
         for row in 0..rect.height {
             let s = (row as usize) * src_stride;
@@ -629,8 +684,8 @@ impl Compositor {
 
     /// Counts how many pixels differ between this framebuffer and `reference`.
     pub fn pixel_diff_count(&self, reference: &[u8]) -> usize {
-        debug_assert_eq!(self.framebuffer.len(), reference.len());
-        let (a_px, _) = self.framebuffer.as_chunks::<4>();
+        debug_assert_eq!(self.framebuffer().len(), reference.len());
+        let (a_px, _) = self.framebuffer().as_chunks::<4>();
         let (b_px, _) = reference.as_chunks::<4>();
         a_px.iter().zip(b_px.iter()).filter(|(a, b)| a != b).count()
     }

@@ -211,8 +211,27 @@ impl FramePacketizer {
         slices: &[&[u8]],
         requested_parity_m: u8,
     ) -> StreamResult<PacketizeSummary> {
-        if slices.is_empty() {
+        // Empty encoder outputs have no wire symbol. Decide framing from
+        // the slices actually transmitted, just as the receiver does.
+        let mut nonempty = slices.iter().copied().filter(|s| !s.is_empty());
+        let Some(first) = nonempty.next() else {
             return Ok(PacketizeSummary::default());
+        };
+        if nonempty.next().is_none() {
+            return self.packetize_and_send_block(
+                transport,
+                stream_id,
+                packet_type,
+                codec_mode,
+                base_flags,
+                frame_id,
+                capture_ts_us,
+                seq_counter,
+                0,
+                true,
+                first,
+                requested_parity_m,
+            );
         }
 
         let mtu_payload = transport
@@ -226,34 +245,6 @@ impl FramePacketizer {
         } else {
             PacketFlags::EMPTY
         };
-
-        // Fast uncoded RFC §5 §2 path: single slice fits in 1 packet with M == 0 -> zero 2B prefix!
-        if slices.len() == 1 && parity_m == 0 && slices[0].len() <= mtu_payload {
-            let payload = slices[0];
-            let seq = next_seq(seq_counter);
-            let flags = base_flags | jumbo_flag | PacketFlags::END_OF_SLICE;
-            let hdr = PacketHeader::new(
-                packet_type,
-                flags,
-                stream_id,
-                0,
-                0,
-                codec_mode,
-                seq,
-                frame_id,
-                0,
-                1,
-                0,
-                capture_ts_us,
-            );
-            send_usp_packet(transport, &hdr, payload)?;
-            return Ok(PacketizeSummary {
-                data_k: 1,
-                parity_m: 0,
-                payload_bytes: payload.len(),
-                wire_bytes: payload.len() + MEDIA_OVERHEAD_LEN,
-            });
-        }
 
         let max_chunk = mtu_payload.saturating_sub(FEC_SYMBOL_PREFIX_LEN);
         if max_chunk == 0 {
@@ -349,11 +340,8 @@ impl FramePacketizer {
         let mut sym_idx = 0usize;
         let mut max_wire_sym_len = FEC_SYMBOL_PREFIX_LEN;
 
-        for (s_idx, &slice_data) in slices.iter().enumerate() {
+        for (s_idx, &slice_data) in slices.iter().filter(|s| !s.is_empty()).enumerate() {
             let slice_id = (s_idx.min(15)) as u8;
-            if slice_data.is_empty() {
-                continue;
-            }
             let chunk_count = slice_data.len().div_ceil(max_chunk);
             if sym_idx + chunk_count > self.max_data_k {
                 return Err(StreamError::FrameTooLarge {

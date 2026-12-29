@@ -2,15 +2,24 @@ $ErrorActionPreference = "Stop"
 
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
-    Write-Host "[1/3] Running cargo clippy..." -ForegroundColor Cyan
+    Write-Host "[1/4] Verifying USP models and Rust replay..." -ForegroundColor Cyan
+    $python = if (Get-Command python -CommandType Application -ErrorAction SilentlyContinue) {
+        "python"
+    } else {
+        "python3"
+    }
+    & $python scripts/verify-usp.py
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    Write-Host "[2/4] Running cargo clippy..." -ForegroundColor Cyan
     cargo clippy --workspace --all-targets -- -D warnings
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[2/3] Running cargo test (includes deterministic wire-size & zero-alloc gates)..." -ForegroundColor Cyan
+    Write-Host "[3/4] Running cargo test (includes deterministic wire-size & zero-alloc gates)..." -ForegroundColor Cyan
     cargo test --workspace
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[3/3] Running release performance gate..." -ForegroundColor Cyan
+    Write-Host "[4/4] Running release performance gate..." -ForegroundColor Cyan
     cargo perf-gate
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

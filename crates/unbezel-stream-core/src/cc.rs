@@ -79,7 +79,7 @@ pub struct FecRecommendation {
 
 /// Online 2-state Gilbert-Elliott burst/random loss tracker and adaptive FEC advisor.
 ///
-/// Uses a 64-bit sliding reception bitmap to absorb benign packet reordering
+/// Uses a 128-bit sliding reception bitmap to absorb benign packet reordering
 /// without false loss inflation, and a 256-packet circular loss window for
 /// instant parity ramp-up on loss onset. Zero heap allocations.
 #[derive(Debug, Clone)]
@@ -186,10 +186,7 @@ impl GilbertElliottTracker {
                     let received = (self.rx_bitmap & (1u128 << offset)) != 0;
                     self.observe_finalized(!received);
                 }
-                let extra_lost = (step - 1).saturating_sub(reorder_w).min(256);
-                for _ in 0..extra_lost {
-                    self.observe_finalized(true);
-                }
+                self.observe_gap((step - 1).saturating_sub(reorder_w));
                 self.rx_bitmap = 1;
                 self.seq_advance_count = self.seq_advance_count.saturating_add(u64::from(step));
             } else {
@@ -209,6 +206,24 @@ impl GilbertElliottTracker {
             if age < 128 {
                 self.rx_bitmap |= 1u128 << age;
             }
+        }
+    }
+
+    // After 256 losses the ring is all ones and the Markov chain is in
+    // its bad state. Advance the remaining run without a per-packet loop.
+    fn observe_gap(&mut self, lost: u32) {
+        for _ in 0..lost.min(256) {
+            self.observe_finalized(true);
+        }
+        if lost > 256 {
+            let rest = lost - 256;
+            self.ring_cursor = (self.ring_cursor + rest as usize) & 255;
+            self.total_lost += u64::from(rest);
+            self.current_burst_len = self.current_burst_len.saturating_add(rest);
+            self.recent_max_burst = self.recent_max_burst.max(self.current_burst_len);
+            let decay = (1.0 - self.config.ewma_alpha).powf(f64::from(rest));
+            self.ewma_loss = 1.0 - (1.0 - self.ewma_loss) * decay;
+            self.p_b2g *= decay;
         }
     }
 
@@ -415,7 +430,11 @@ impl GilbertElliottTracker {
             && self.recent_max_burst == 0
             && self.clean_streak >= self.config.clean_hold_packets;
 
-        if data_k == 0 || is_clean {
+        if data_k == 0
+            || is_clean
+            || self.config.max_parity_m == 0
+            || self.config.max_overhead_ratio <= 0.0
+        {
             return FecRecommendation {
                 data_k,
                 parity_m: 0,
@@ -447,7 +466,7 @@ impl GilbertElliottTracker {
         let m_burst = if self.recent_max_burst >= 2 || mean_burst > 1.35 {
             let expected_burst_events = (n_est * self.p_g2b).max(1.0);
             let burst_tail = (expected_burst_events * mean_burst).ceil();
-            f64::from(self.recent_max_burst + 1).max(burst_tail)
+            (f64::from(self.recent_max_burst) + 1.0).max(burst_tail)
         } else {
             f64::from(self.recent_max_burst)
         };

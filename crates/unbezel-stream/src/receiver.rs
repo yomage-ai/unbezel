@@ -39,6 +39,7 @@ use crate::audio::{
 use crate::cursor::{
     CursorPacket, DEFAULT_CURSOR_CACHE_CAPACITY, decode_cursor_packet, decompress_cursor_bgra_into,
 };
+use crate::desktop::{Admission, DesktopCommit};
 use crate::error::{StreamError, StreamResult};
 use crate::packetizer::{
     decode_and_apply_hybrid_blits, decode_and_apply_hybrid_tiles, reconstruct_frame_payload,
@@ -128,6 +129,7 @@ struct SlotMeta {
     min_slice_id: u8,
     max_slice_id: u8,
     slice_end_sym: [Option<u8>; 16],
+    partial_since: Option<Instant>,
 }
 
 impl Default for SlotMeta {
@@ -143,6 +145,7 @@ impl Default for SlotMeta {
             min_slice_id: 0,
             max_slice_id: 0,
             slice_end_sym: [None; 16],
+            partial_since: None,
         }
     }
 }
@@ -175,6 +178,16 @@ struct PendingHybridFrame {
     payload: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VideoMeta {
+    frame_id: u32,
+    end_fid: u32,
+    capture_ts_us: u32,
+    recovered_symbols: usize,
+    is_ltr_anchor: bool,
+    is_keyframe: bool,
+}
+
 enum VideoFeedOutcome {
     Decoded(DecodedFrame),
     Queued,
@@ -196,7 +209,9 @@ pub struct UspReceiver {
     vsync_pll: VsyncPll,
 
     // Ordered hybrid desktop state:
-    next_hybrid_frame_id: Option<u32>,
+    desktop: DesktopCommit,
+    // The last in-order block can be missing its successor even with an empty reorder queue.
+    open_progress: Option<Instant>,
     pending_hybrid: Vec<PendingHybridFrame>,
     pending_blits_for_frame: usize,
     pending_tiles_for_frame: usize,
@@ -211,10 +226,9 @@ pub struct UspReceiver {
     // Oversized multi-block video reassembly & video gap detection:
     pending_video_blocks: Vec<PendingVideoBlock>,
     last_video_block_fid: Option<u32>,
-    /// Metadata for video access units submitted to an async hardware decoder that returned
-    /// `Ok(None)` (consumed in FIFO / `frame_id` order when `HardwareVideoDecoder::poll_output` yields):
-    /// `(frame_id, capture_ts_us, recovered_symbols, is_ltr_anchor, is_keyframe)`.
-    pending_video_meta: VecDeque<(u32, u32, usize, bool, bool)>,
+    /// The decoder tags output with the first block ID. Keep the final
+    /// block ID as well so only actual output advances the desktop chain.
+    pending_video_meta: VecDeque<VideoMeta>,
     /// Tracks whether `compositor` has been seeded by either a hybrid keyframe or a decoded video
     /// frame (prevents applying partial `SettleRefine` tiles onto an all-black uninitialized canvas).
     compositor_has_base: bool,
@@ -376,7 +390,8 @@ impl UspReceiver {
             video_decoder,
             cc: UspCc::new(cc_cfg),
             vsync_pll: VsyncPll::new(config.vsync_pll),
-            next_hybrid_frame_id: None,
+            desktop: DesktopCommit::default(),
+            open_progress: None,
             pending_hybrid: Vec::with_capacity(8),
             pending_blits_for_frame: 0,
             pending_tiles_for_frame: 0,
@@ -512,7 +527,7 @@ impl UspReceiver {
         if !dims_changed && !scale_changed {
             return Ok(false);
         }
-        let effective_fid = self.next_hybrid_frame_id.unwrap_or(0);
+        let effective_fid = self.desktop.next.unwrap_or(0);
         self.apply_resolution_change(width, height, scale_x100, effective_fid, false)?;
         Ok(true)
     }
@@ -576,20 +591,16 @@ impl UspReceiver {
         loop {
             self.drain_available_packets()?;
             if self.poll_pending_video_decoder_output()? > 0 {
-                self.drain_ready_hybrid_frames()?;
+                self.drain_ready_hybrid_frames();
             }
+            self.flush_stale_hybrid_if_needed();
             if let Some(frame) = self.ready_frames.pop_front() {
                 return Ok(Some(frame));
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                // Flush any timed-out pending hybrid frames if nothing else arrived.
-                self.flush_stale_hybrid_if_needed()?;
-                if self.poll_pending_video_decoder_output()? > 0 {
-                    self.drain_ready_hybrid_frames()?;
-                }
-                return Ok(self.ready_frames.pop_front());
+                return Ok(None);
             }
 
             let wait = remaining.min(Duration::from_millis(2));
@@ -597,8 +608,9 @@ impl UspReceiver {
                 self.process_received_packet(&pkt)?;
             }
             if self.poll_pending_video_decoder_output()? > 0 {
-                self.drain_ready_hybrid_frames()?;
+                self.drain_ready_hybrid_frames();
             }
+            self.flush_stale_hybrid_if_needed();
             self.maybe_send_periodic_feedback(false)?;
             if let Some(frame) = self.ready_frames.pop_front() {
                 return Ok(Some(frame));
@@ -740,17 +752,11 @@ impl UspReceiver {
                 let meta = PacketMeta::from(&hdr);
                 self.cc.on_packet_received(meta, rx_ts_us, payload.len());
 
+                let idx = meta.frame_id_u24() as usize & (self.slot_meta.len() - 1);
+                let continuing = self.reassembler.slot_frame_id(idx) == Some(meta.frame_id_u24());
                 let event = self.reassembler.ingest_packet(meta, payload, rx_ts_us)?;
-
-                // Capture any evicted incomplete frame's codec BEFORE `record_slot_meta` overwrites
-                // its ring slot so we can distinguish lost hybrid `BlitOp`/`DamageTile` frames
-                // (which require `REQUEST_KEYFRAME` + compositor resync) from lost video frames.
-                let evicted_incomplete =
-                    self.reassembler.take_last_evicted_incomplete().map(|ev_fid| {
-                        let slot = self.slot_meta[(ev_fid as usize) & (self.slot_meta.len() - 1)];
-                        let codec = (slot.frame_id == ev_fid).then_some(slot.codec_mode);
-                        (ev_fid, codec)
-                    });
+                // Drain the whole retired range before reusing any codec metadata.
+                let loss_feedback = self.handle_evicted_incomplete();
 
                 // Only update slot metadata on newly accepted packets (`Buffered`, `SliceReady`,
                 // `FrameReady`) — never on `IgnoredStale` or `Duplicate` — so a stale packet from
@@ -761,16 +767,19 @@ impl UspReceiver {
                         | IngestEvent::SliceReady(_)
                         | IngestEvent::FrameReady(_)
                 ) {
-                    self.record_slot_meta(meta.frame_id_u24(), &hdr);
-                }
-
-                if let Some((ev_fid, ev_codec)) = evicted_incomplete {
-                    self.handle_evicted_incomplete(ev_fid, ev_codec)?;
+                    self.record_slot_meta(meta.frame_id_u24(), &hdr, continuing);
+                    if matches!(
+                        hdr.codec_mode,
+                        CodecMode::BlitOps | CodecMode::YCoCgRLossless
+                    ) {
+                        self.slot_meta[idx].partial_since =
+                            (!matches!(event, IngestEvent::FrameReady(_))).then(Instant::now);
+                    }
                 }
 
                 if let IngestEvent::FrameReady(completed) = event {
                     self.on_frame_completed(completed)?;
-                } else if self.packets_since_feedback >= 32 {
+                } else if loss_feedback || self.packets_since_feedback >= 32 {
                     // Emit intermediate SACK before > 32 packets accumulate so the 64-bit
                     // FeedbackAck SACK window always overlaps the prior ACK on large keyframes.
                     self.maybe_send_periodic_feedback(true)?;
@@ -853,29 +862,36 @@ impl UspReceiver {
         Ok(())
     }
 
-    fn handle_evicted_incomplete(
-        &mut self,
-        ev_fid: u32,
-        ev_codec: Option<CodecMode>,
-    ) -> StreamResult<()> {
-        if matches!(
-            ev_codec,
-            Some(CodecMode::BlitOps | CodecMode::YCoCgRLossless)
-        ) {
-            if self
-                .next_hybrid_frame_id
-                .is_none_or(|exp| frame_id_diff(ev_fid, exp) >= 0)
-            {
-                self.mark_hybrid_desynced();
+    // Request at most one immediate loss report per jump. Process the
+    // incoming symbol before a feedback I/O error can return to the caller.
+    fn handle_evicted_incomplete(&mut self) -> bool {
+        let mut lost_desktop = false;
+        let mut lost_video = false;
+        while let Some(fid) = self.reassembler.take_last_evicted_incomplete() {
+            let idx = fid as usize & (self.slot_meta.len() - 1);
+            let slot = std::mem::take(&mut self.slot_meta[idx]);
+            if self.desktop.stale(fid) {
+                continue;
             }
-        } else {
+            if matches!(
+                slot.codec_mode,
+                CodecMode::BlitOps | CodecMode::YCoCgRLossless
+            ) {
+                lost_desktop = true;
+            } else {
+                lost_video = true;
+            }
+        }
+        if lost_video {
             self.unrecoverable_pending = true;
             if self.last_ltr_frame_id.is_none() {
                 self.keyframe_requested_pending = true;
             }
-            self.maybe_send_periodic_feedback(true)?;
         }
-        Ok(())
+        if lost_desktop {
+            self.mark_hybrid_desynced();
+        }
+        lost_video && !lost_desktop
     }
 
     fn handle_audio_packet(&mut self, payload: &[u8], rx_ts_us: u64) {
@@ -1104,10 +1120,11 @@ impl UspReceiver {
         });
     }
 
-    fn record_slot_meta(&mut self, fid: u32, hdr: &PacketHeader) {
+    fn record_slot_meta(&mut self, fid: u32, hdr: &PacketHeader, continuing: bool) {
         let slot_idx = (fid as usize) & (self.slot_meta.len() - 1);
         let slot = &mut self.slot_meta[slot_idx];
-        if slot.frame_id == fid {
+        if continuing {
+            debug_assert_eq!(slot.frame_id, fid);
             slot.is_keyframe |= hdr.flags.contains(PacketFlags::KEYFRAME);
             slot.is_ltr |= hdr.flags.contains(PacketFlags::LTR_CANDIDATE);
             slot.is_retransmit_hint |= hdr.flags.contains(PacketFlags::RETRANSMIT_HINT);
@@ -1118,7 +1135,7 @@ impl UspReceiver {
                 slot.codec_mode = hdr.codec_mode;
                 slot.max_slice_id = slot.max_slice_id.max(hdr.slice_id);
             }
-        } else if slot.frame_id == u32::MAX || frame_id_diff(fid, slot.frame_id) > 0 {
+        } else {
             *slot = SlotMeta {
                 frame_id: fid,
                 codec_mode: hdr.codec_mode,
@@ -1130,6 +1147,7 @@ impl UspReceiver {
                 min_slice_id: hdr.slice_id,
                 max_slice_id: hdr.slice_id,
                 slice_end_sym: [None; 16],
+                partial_since: None,
             };
         }
         if slot.frame_id == fid
@@ -1144,6 +1162,9 @@ impl UspReceiver {
     fn on_frame_completed(&mut self, completed: CompletedFrame) -> StreamResult<()> {
         self.frames_completed += 1;
         let sm = self.slot_meta[completed.slot_idx];
+        if self.desktop.stale(completed.frame_id) {
+            return Ok(());
+        }
         if completed.recovered_symbols > 0 {
             self.fec_recovered_pending = true;
         }
@@ -1153,7 +1174,7 @@ impl UspReceiver {
                 self.last_completed_media_was_video = false;
                 let mut payload = Vec::new();
                 if reconstruct_frame_payload(&self.reassembler, completed, &mut payload).is_err() {
-                    self.recover_from_hybrid_frame_error();
+                    self.mark_hybrid_desynced();
                     return Ok(());
                 }
                 self.enqueue_hybrid_frame(PendingHybridFrame {
@@ -1198,7 +1219,7 @@ impl UspReceiver {
                 self.last_completed_media_was_video = true;
                 self.decode_completed_video_frame(completed, sm)?;
                 if !self.pending_hybrid.is_empty() && !self.hybrid_desynced {
-                    self.drain_ready_hybrid_frames()?;
+                    self.drain_ready_hybrid_frames();
                 }
             }
             CodecMode::Opus | CodecMode::RawControl => {}
@@ -1230,30 +1251,37 @@ impl UspReceiver {
     }
 
     fn mark_hybrid_desynced(&mut self) {
+        let was_desynced = self.hybrid_desynced;
         self.hybrid_desynced = true;
+        self.abort_desktop();
         self.pending_hybrid.clear();
-        self.pending_blits_for_frame = 0;
-        self.pending_tiles_for_frame = 0;
+        for slot in &mut self.slot_meta {
+            slot.partial_since = None;
+        }
         if let Some(compositor) = self.compositor.as_mut() {
             compositor.reset_tile_history();
         }
-        self.last_desync_keyframe_req_us = monotonic_now_us();
-        self.keyframe_requested_pending = true;
-        let _ = self.maybe_send_periodic_feedback(true);
+        if !was_desynced {
+            self.last_desync_keyframe_req_us = 0;
+        }
+        self.request_desync_keyframe_now();
+    }
+
+    fn abort_desktop(&mut self) {
+        if let Some(comp) = self.compositor.as_mut() {
+            comp.abort_frame();
+        }
+        self.desktop.invalidate();
+        self.open_progress = None;
+        self.pending_blits_for_frame = 0;
+        self.pending_tiles_for_frame = 0;
     }
 
     fn advance_hybrid_watermark_after_video(&mut self, video_end_fid: u32) {
-        let next_after_video = frame_id_wrapping_add(video_end_fid, 1);
-        if self
-            .next_hybrid_frame_id
-            .is_none_or(|exp| frame_id_diff(next_after_video, exp) > 0)
-        {
-            self.next_hybrid_frame_id = Some(next_after_video);
-        }
+        self.abort_desktop();
+        self.desktop.decoded(video_end_fid, 0, true, true);
         self.pending_hybrid
-            .retain(|f| frame_id_diff(f.frame_id, video_end_fid) > 0);
-        self.pending_blits_for_frame = 0;
-        self.pending_tiles_for_frame = 0;
+            .retain(|f| !self.desktop.stale(f.frame_id));
     }
 
     fn note_post_resize_frame_applied(&mut self, applied_fid: u32) {
@@ -1270,6 +1298,15 @@ impl UspReceiver {
         }
     }
 
+    fn discard_old_visual_frames(&mut self) {
+        self.ready_frames.retain(|f| {
+            !matches!(
+                f,
+                ReceivedFrame::Desktop { .. } | ReceivedFrame::Video { .. }
+            )
+        });
+    }
+
     fn apply_resolution_change(
         &mut self,
         width: u32,
@@ -1279,6 +1316,11 @@ impl UspReceiver {
         from_wire: bool,
     ) -> StreamResult<()> {
         if from_wire {
+            if self.desktop.stale(effective_frame_id)
+                && (width != self.config.width || height != self.config.height)
+            {
+                return Ok(());
+            }
             if let Some((last_res_fid, received_at)) = self.last_resolution_change_fid {
                 if received_at.elapsed() >= Duration::from_secs(60) {
                     self.last_resolution_change_fid = None;
@@ -1306,10 +1348,13 @@ impl UspReceiver {
                     self.min_resolution_frame_id = Some(effective_frame_id);
                 }
                 if self
-                    .next_hybrid_frame_id
+                    .desktop
+                    .next
                     .is_none_or(|prev| frame_id_diff(effective_frame_id, prev) > 0)
                 {
-                    self.next_hybrid_frame_id = Some(effective_frame_id);
+                    self.abort_desktop();
+                    self.open_progress = Some(Instant::now());
+                    self.desktop.next = Some(effective_frame_id);
                 }
                 self.pending_hybrid
                     .retain(|f| frame_id_diff(f.frame_id, effective_frame_id) >= 0);
@@ -1317,6 +1362,8 @@ impl UspReceiver {
             return Ok(());
         }
 
+        self.abort_desktop();
+        self.discard_old_visual_frames();
         if let Some(comp) = self.compositor.as_mut() {
             comp.resize(width, height)?;
         }
@@ -1331,20 +1378,19 @@ impl UspReceiver {
         self.deferred_video_surface = None;
         self.last_ltr_frame_id = None;
         self.last_video_block_fid = None;
-        self.pending_blits_for_frame = 0;
-        self.pending_tiles_for_frame = 0;
         self.compositor_has_base = false;
         self.awaiting_resolution_keyframe = true;
+        self.open_progress = Some(Instant::now());
         self.hybrid_desynced = false;
 
         if from_wire {
             self.min_resolution_frame_id = Some(effective_frame_id);
-            self.next_hybrid_frame_id = Some(effective_frame_id);
+            self.desktop.next = Some(effective_frame_id);
             self.pending_hybrid
                 .retain(|f| frame_id_diff(f.frame_id, effective_frame_id) >= 0);
             self.pending_video_blocks
                 .retain(|b| frame_id_diff(b.frame_id, effective_frame_id) >= 0);
-            self.drain_ready_hybrid_frames()?;
+            self.drain_ready_hybrid_frames();
         } else {
             self.pending_hybrid.clear();
             self.pending_video_blocks.clear();
@@ -1353,148 +1399,110 @@ impl UspReceiver {
     }
 
     fn enqueue_hybrid_frame(&mut self, frame: PendingHybridFrame) -> StreamResult<()> {
-        if let Some(min_fid) = self.min_resolution_frame_id
-            && frame_id_diff(frame.frame_id, min_fid) < 0
-        {
-            // Drop stale pre-resolution-change packets so old BlitOps/tiles can never corrupt
-            // the newly resized canvas.
+        if self.compositor.is_none() || self.desktop.stale(frame.frame_id) {
             return Ok(());
         }
-
-        if frame.is_keyframe {
-            // A full desktop keyframe supersedes any vanished pre-blackout frames immediately
-            // while retaining any reordered continuation batches strictly after this keyframe.
-            self.hybrid_desynced = false;
-            self.awaiting_resolution_keyframe = false;
-            self.pending_hybrid
-                .retain(|f| frame_id_diff(f.frame_id, frame.frame_id) > 0);
-            self.pending_blits_for_frame = 0;
-            self.pending_tiles_for_frame = 0;
-            self.deferred_video_surface = None;
-            self.pending_video_blocks.clear();
-            if let Some(compositor) = self.compositor.as_mut() {
-                compositor.reset_tile_history();
-            }
-            self.next_hybrid_frame_id = Some(frame_id_wrapping_add(frame.frame_id, 1));
-            self.apply_hybrid_payload(&frame)?;
-            if !self.hybrid_desynced {
-                self.note_post_resize_frame_applied(frame.frame_id);
-            }
-            return self.drain_ready_hybrid_frames();
+        if !frame.is_keyframe && !self.pending_video_meta.is_empty() {
+            self.poll_pending_video_decoder_output()?;
         }
-
-        if self.hybrid_desynced {
-            // Hold the last clean canvas and keep requesting a full keyframe instead of applying
-            // out-of-sync scroll `BlitOp`s or `DamageTile`s that smear/garble the screen.
-            self.request_desync_keyframe_now();
+        if self.desktop.stale(frame.frame_id) {
             return Ok(());
         }
-
-        if self.config.mode == StreamMode::HybridAdaptive
-            && self.video_decoder.is_some()
+        if !frame.is_keyframe
             && self
                 .pending_video_blocks
                 .iter()
                 .any(|b| frame_id_diff(frame.frame_id, b.frame_id) > 0)
         {
-            // An earlier multi-block video frame never completed before this lossless delta or
-            // `SettleRefine` arrived: flush any earlier decoded video surface, drop the partial
-            // chain, and request an immediate keyframe instead of painting deltas over a gap.
-            let _ = self.poll_pending_video_decoder_output();
             self.flush_deferred_video_to_compositor();
             self.pending_video_blocks.clear();
             self.mark_hybrid_desynced();
             return Ok(());
         }
-
-        if let Some(expected) = self.next_hybrid_frame_id {
-            // Never apply a stale delayed hybrid delta on top of newer framebuffer pixels or
-            // rewind `next_hybrid_frame_id`.
-            if frame_id_diff(frame.frame_id, expected) < 0 {
+        if frame.is_keyframe {
+            // Start a new chain but keep reordered continuations beyond this key.
+            self.pending_hybrid
+                .retain(|f| frame_id_diff(f.frame_id, frame.frame_id) > 0);
+        } else if self.desktop.open.is_none() && !self.desktop.base {
+            if self.awaiting_resolution_keyframe && self.desktop.next == Some(frame.frame_id) {
+                self.mark_hybrid_desynced();
                 return Ok(());
             }
-        } else {
-            if self.config.mode == StreamMode::HybridAdaptive && self.video_decoder.is_some() {
-                let _ = self.poll_pending_video_decoder_output();
-                self.flush_deferred_video_to_compositor();
-                if !self.compositor_has_base {
-                    self.mark_hybrid_desynced();
-                    return Ok(());
-                }
+            // A tail may precede its keyframe. Keep it bounded and never present it alone.
+            if self.pending_video_meta.is_empty() && self.video_decoder.is_some() {
+                self.request_desync_keyframe_now();
             }
-            self.next_hybrid_frame_id = Some(frame.frame_id);
         }
-
         if !self
             .pending_hybrid
             .iter()
-            .any(|existing| existing.frame_id == frame.frame_id)
+            .any(|f| f.frame_id == frame.frame_id)
         {
             self.pending_hybrid.push(frame);
             self.pending_hybrid
                 .sort_by(|a, b| frame_id_diff(a.frame_id, b.frame_id).cmp(&0));
         }
-
-        self.drain_ready_hybrid_frames()
+        self.drain_ready_hybrid_frames();
+        Ok(())
     }
 
-    fn drain_ready_hybrid_frames(&mut self) -> StreamResult<()> {
-        while let Some(expected) = self.next_hybrid_frame_id {
-            if self.hybrid_desynced {
-                self.pending_hybrid.clear();
-                break;
-            }
-            let Some(first) = self.pending_hybrid.first() else {
-                break;
-            };
-            let diff = frame_id_diff(first.frame_id, expected);
-            if diff < 0 {
-                self.pending_hybrid.remove(0);
-                continue;
-            }
-            if diff == 0 {
-                if self.awaiting_resolution_keyframe && !first.is_keyframe {
-                    // Expected the new resolution's keyframe at `expected`, but received a
-                    // non-keyframe delta/BlitOp instead: freeze canvas and request a keyframe.
+    fn drain_ready_hybrid_frames(&mut self) {
+        while let Some(first) = self.pending_hybrid.first() {
+            match self
+                .desktop
+                .admit(first.frame_id, first.capture_ts_us, first.is_keyframe)
+            {
+                Admission::Stale => {
+                    self.pending_hybrid.remove(0);
+                }
+                Admission::Broken => {
                     self.mark_hybrid_desynced();
                     break;
                 }
-                let item = self.pending_hybrid.remove(0);
-                self.next_hybrid_frame_id = Some(frame_id_wrapping_add(item.frame_id, 1));
-                self.apply_hybrid_payload(&item)?;
-                if !self.hybrid_desynced && !self.awaiting_resolution_keyframe {
-                    self.note_post_resize_frame_applied(item.frame_id);
+                Admission::Wait => {
+                    if self.pending_hybrid.len() >= 8
+                        || self
+                            .desktop
+                            .next
+                            .is_some_and(|next| frame_id_diff(first.frame_id, next) > 8)
+                    {
+                        self.mark_hybrid_desynced();
+                    }
+                    break;
                 }
-            } else if diff > 8 || self.pending_hybrid.len() >= 8 {
-                // Earlier hybrid or video block(s) were genuinely lost in transit: never apply
-                // orphaned `DamageTile`s or misaligned `BlitOp`s onto a desynchronized canvas.
-                self.mark_hybrid_desynced();
-                break;
-            } else {
-                break;
+                admission => {
+                    let item = self.pending_hybrid.remove(0);
+                    self.apply_hybrid_payload(&item, admission);
+                }
             }
         }
-        Ok(())
     }
 
-    fn flush_stale_hybrid_if_needed(&mut self) -> StreamResult<()> {
-        let Some(oldest_wait) = self.pending_hybrid.iter().map(|p| p.received_at).min() else {
-            return Ok(());
-        };
-        if oldest_wait.elapsed() < self.hybrid_reorder_timeout() {
-            return Ok(());
+    fn flush_stale_hybrid_if_needed(&mut self) {
+        if self.compositor.is_none() {
+            return;
         }
-        self.drain_ready_hybrid_frames()?;
-        if !self.pending_hybrid.is_empty() && !self.hybrid_desynced {
-            // The missing preceding `BlitOp`/`DamageTile`/video frame never arrived within the
-            // reorder window: trigger a clean keyframe resync rather than corrupting the canvas.
+        let timeout = self.hybrid_reorder_timeout();
+        let mut progress = self.open_progress;
+        let mut expired = self
+            .pending_hybrid
+            .iter()
+            .any(|p| p.received_at.elapsed() >= timeout);
+        for slot in &self.slot_meta {
+            if let Some(ts) = slot.partial_since
+                && !self.desktop.stale(slot.frame_id)
+            {
+                if self.desktop.next == Some(slot.frame_id) {
+                    progress = Some(ts);
+                }
+                expired |= ts.elapsed() >= timeout;
+            }
+        }
+        if expired || progress.is_some_and(|t| t.elapsed() >= timeout) {
             self.mark_hybrid_desynced();
+        } else if self.hybrid_desynced && self.desktop.open.is_none() {
+            self.request_desync_keyframe_now();
         }
-        Ok(())
-    }
-
-    fn recover_from_hybrid_frame_error(&mut self) {
-        self.mark_hybrid_desynced();
     }
 
     fn recover_from_video_decode_error(
@@ -1507,6 +1515,8 @@ impl UspReceiver {
         if should_flush && let Some(dec) = self.video_decoder.as_mut() {
             let _ = dec.flush();
             self.pending_video_meta.clear();
+            self.last_ltr_frame_id = None;
+            self.unrecoverable_pending = false;
         }
         if !should_flush && self.last_ltr_frame_id.is_some() && !is_keyframe && !is_retransmit_hint
         {
@@ -1517,123 +1527,72 @@ impl UspReceiver {
         let _ = self.maybe_send_periodic_feedback(true);
     }
 
-    /// Prepares `compositor` before applying a hybrid `BlitOp` or `DamageTile` payload.
-    /// Returns `false` when the payload must be skipped while waiting for a requested keyframe.
-    fn prepare_compositor_for_hybrid_payload(&mut self, is_keyframe: bool) -> bool {
-        if is_keyframe {
+    fn apply_hybrid_payload(&mut self, item: &PendingHybridFrame, admission: Admission) {
+        if item.is_keyframe {
+            self.abort_desktop();
             self.deferred_video_surface = None;
-            self.pending_video_blocks.clear();
-            return true;
-        }
-        let _ = self.poll_pending_video_decoder_output();
-        self.flush_deferred_video_to_compositor();
-        if self.config.mode == StreamMode::HybridAdaptive && self.video_decoder.is_some() {
-            if !self.pending_video_blocks.is_empty() {
-                // An earlier multi-block video frame never completed before this lossless
-                // delta/SettleRefine arrived: drop the stale partial video chain and request
-                // an immediate full keyframe so the compositor converges cleanly.
-                self.pending_video_blocks.clear();
-                self.keyframe_requested_pending = true;
-                let _ = self.maybe_send_periodic_feedback(true);
-            }
+            self.pending_video_blocks
+                .retain(|b| frame_id_diff(b.frame_id, item.frame_id) > 0);
+        } else if admission == Admission::Start {
+            self.flush_deferred_video_to_compositor();
             if !self.compositor_has_base {
-                // Never emit partial `SettleRefine` tiles onto an all-black unseeded canvas
-                // after losing the initial Video IDR: request an immediate full keyframe.
-                self.pending_blits_for_frame = 0;
-                self.pending_tiles_for_frame = 0;
-                self.keyframe_requested_pending = true;
-                let _ = self.maybe_send_periodic_feedback(true);
-                return false;
+                self.mark_hybrid_desynced();
+                return;
             }
         }
-        true
-    }
-
-    fn apply_hybrid_payload(&mut self, item: &PendingHybridFrame) -> StreamResult<()> {
-        if self.compositor.is_none() {
-            return Ok(());
-        }
-        if !self.prepare_compositor_for_hybrid_payload(item.is_keyframe) {
-            return Ok(());
-        }
-        let Some(compositor) = self.compositor.as_mut() else {
-            return Ok(());
+        let Some(comp) = self.compositor.as_mut() else {
+            return;
         };
-        match item.codec_mode {
-            CodecMode::BlitOps => {
-                let blits = match decode_and_apply_hybrid_blits(&item.payload, compositor) {
-                    Ok(blits) => blits,
-                    Err(
-                        StreamError::Compositor(_)
-                        | StreamError::CorruptPayload(_)
-                        | StreamError::Proto(_),
-                    ) => {
-                        self.recover_from_hybrid_frame_error();
-                        return Ok(());
-                    }
-                    Err(err) => return Err(err),
-                };
-                if item.is_keyframe
-                    || self.config.mode == StreamMode::SharpDesktop
-                    || self.video_decoder.is_none()
-                {
-                    self.compositor_has_base = true;
-                }
-                self.pending_blits_for_frame += blits;
-                if item.end_of_frame {
-                    let blits_applied = std::mem::take(&mut self.pending_blits_for_frame);
-                    self.hybrid_frames_applied += 1;
-                    self.av_sync
-                        .record_video(item.capture_ts_us, item.complete_ts_us);
-                    self.ready_frames.push_back(ReceivedFrame::Desktop {
-                        frame_id: item.frame_id,
-                        capture_ts_us: item.capture_ts_us,
-                        complete_ts_us: item.complete_ts_us,
-                        recovered_symbols: item.recovered_symbols,
-                        blits_applied,
-                        tiles_applied: 0,
-                    });
-                }
+        if admission == Admission::Start {
+            if item.is_keyframe {
+                comp.reset_tile_history();
             }
-            CodecMode::YCoCgRLossless => {
-                let tiles = match decode_and_apply_hybrid_tiles(&item.payload, compositor) {
-                    Ok(tiles) => tiles,
-                    Err(
-                        StreamError::Compositor(_)
-                        | StreamError::CorruptPayload(_)
-                        | StreamError::Proto(_),
-                    ) => {
-                        self.recover_from_hybrid_frame_error();
-                        return Ok(());
-                    }
-                    Err(err) => return Err(err),
-                };
-                if item.is_keyframe
-                    || self.config.mode == StreamMode::SharpDesktop
-                    || self.video_decoder.is_none()
-                {
-                    self.compositor_has_base = true;
-                }
-                self.pending_tiles_for_frame += tiles;
-                if item.end_of_frame {
-                    let blits_applied = std::mem::take(&mut self.pending_blits_for_frame);
-                    let tiles_applied = std::mem::take(&mut self.pending_tiles_for_frame);
-                    self.hybrid_frames_applied += 1;
-                    self.av_sync
-                        .record_video(item.capture_ts_us, item.complete_ts_us);
-                    self.ready_frames.push_back(ReceivedFrame::Desktop {
-                        frame_id: item.frame_id,
-                        capture_ts_us: item.capture_ts_us,
-                        complete_ts_us: item.complete_ts_us,
-                        recovered_symbols: item.recovered_symbols,
-                        blits_applied,
-                        tiles_applied,
-                    });
-                }
-            }
-            _ => {}
+            comp.begin_frame();
         }
-        Ok(())
+        let decoded = match item.codec_mode {
+            CodecMode::BlitOps if !item.is_keyframe => {
+                decode_and_apply_hybrid_blits(&item.payload, comp)
+                    .map(|n| self.pending_blits_for_frame += n)
+            }
+            CodecMode::YCoCgRLossless => decode_and_apply_hybrid_tiles(&item.payload, comp)
+                .map(|n| self.pending_tiles_for_frame += n),
+            _ => Err(StreamError::CorruptPayload("invalid desktop block")),
+        };
+        if item.payload.is_empty() || decoded.is_err() {
+            self.mark_hybrid_desynced();
+            return;
+        }
+        self.desktop.decoded(
+            item.frame_id,
+            item.capture_ts_us,
+            item.is_keyframe,
+            item.end_of_frame,
+        );
+        if !item.end_of_frame {
+            self.open_progress = Some(Instant::now());
+            return;
+        }
+        comp.commit_frame();
+        self.open_progress = None;
+        self.compositor_has_base = true;
+        self.hybrid_desynced = false;
+        self.awaiting_resolution_keyframe = false;
+        self.note_post_resize_frame_applied(item.frame_id);
+        self.hybrid_frames_applied += 1;
+        self.av_sync
+            .record_video(item.capture_ts_us, item.complete_ts_us);
+        // Desktop events borrow one persistent canvas. Coalesce older events
+        // in a receive batch so their frame IDs cannot name newer pixels.
+        self.ready_frames
+            .retain(|f| !matches!(f, ReceivedFrame::Desktop { .. }));
+        self.ready_frames.push_back(ReceivedFrame::Desktop {
+            frame_id: item.frame_id,
+            capture_ts_us: item.capture_ts_us,
+            complete_ts_us: item.complete_ts_us,
+            recovered_symbols: item.recovered_symbols,
+            blits_applied: std::mem::take(&mut self.pending_blits_for_frame),
+            tiles_applied: std::mem::take(&mut self.pending_tiles_for_frame),
+        });
     }
 
     fn decode_completed_video_frame(
@@ -2026,38 +1985,6 @@ impl UspReceiver {
         Ok(())
     }
 
-    fn push_pending_video_meta(
-        &mut self,
-        frame_id: u32,
-        capture_ts_us: u32,
-        recovered_symbols: usize,
-        is_ltr_anchor: bool,
-        is_keyframe: bool,
-    ) {
-        if self.pending_video_meta.len() >= 32 {
-            let _ = self.pending_video_meta.pop_front();
-        }
-        self.pending_video_meta.push_back((
-            frame_id,
-            capture_ts_us,
-            recovered_symbols,
-            is_ltr_anchor,
-            is_keyframe,
-        ));
-    }
-
-    fn take_pending_video_meta(&mut self, frame_id: u32) -> Option<(u32, u32, usize, bool, bool)> {
-        if let Some(pos) = self
-            .pending_video_meta
-            .iter()
-            .position(|(fid, _, _, _, _)| *fid == frame_id)
-        {
-            self.pending_video_meta.remove(pos)
-        } else {
-            self.pending_video_meta.pop_front()
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn handle_video_feed_outcome(
         &mut self,
@@ -2069,58 +1996,37 @@ impl UspReceiver {
         is_keyframe: bool,
         outcome: VideoFeedOutcome,
     ) {
-        match outcome {
-            VideoFeedOutcome::Decoded(decoded) => {
-                self.advance_hybrid_watermark_after_video(video_end_fid);
-                let decoded_fid = decoded.frame_id as u32;
-                if self.pending_video_meta.is_empty() || decoded_fid == frame_id {
-                    if !self.pending_video_meta.is_empty()
-                        && let Some(pos) = self
-                            .pending_video_meta
-                            .iter()
-                            .position(|(fid, _, _, _, _)| *fid == decoded_fid)
-                    {
-                        let _ = self.pending_video_meta.remove(pos);
-                    }
-                    self.finish_decoded_video_frame(
-                        frame_id,
-                        capture_ts_us,
-                        recovered_symbols,
-                        is_ltr_anchor,
-                        is_keyframe,
-                        decoded,
-                    );
-                } else {
-                    let prev = self.take_pending_video_meta(decoded_fid).unwrap_or((
-                        decoded_fid,
-                        decoded.capture_ts_us as u32,
-                        0,
-                        false,
-                        false,
-                    ));
-                    self.push_pending_video_meta(
-                        frame_id,
-                        capture_ts_us,
-                        recovered_symbols,
-                        is_ltr_anchor,
-                        is_keyframe,
-                    );
-                    self.finish_decoded_video_frame(
-                        prev.0, prev.1, prev.2, prev.3, prev.4, decoded,
-                    );
-                }
-            }
-            VideoFeedOutcome::Queued => {
-                self.advance_hybrid_watermark_after_video(video_end_fid);
-                self.push_pending_video_meta(
-                    frame_id,
-                    capture_ts_us,
-                    recovered_symbols,
-                    is_ltr_anchor,
-                    is_keyframe,
-                );
-            }
-            VideoFeedOutcome::RecoveredError => {}
+        if matches!(outcome, VideoFeedOutcome::RecoveredError) {
+            return;
+        }
+        if self.pending_video_meta.len() >= 32 {
+            self.pending_video_meta.pop_front();
+        }
+        self.pending_video_meta.push_back(VideoMeta {
+            frame_id,
+            end_fid: video_end_fid,
+            capture_ts_us,
+            recovered_symbols,
+            is_ltr_anchor,
+            is_keyframe,
+        });
+        if let VideoFeedOutcome::Decoded(decoded) = outcome {
+            self.accept_video_output(decoded);
+        }
+    }
+
+    fn accept_video_output(&mut self, decoded: DecodedFrame) {
+        // Never borrow another output's metadata after a flush/resize or
+        // if an old asynchronous frame completes after a newer keyframe.
+        let Some(pos) = self
+            .pending_video_meta
+            .iter()
+            .position(|m| u64::from(m.frame_id) == decoded.frame_id)
+        else {
+            return;
+        };
+        if let Some(meta) = self.pending_video_meta.remove(pos) {
+            self.finish_decoded_video_frame(meta, decoded);
         }
     }
 
@@ -2135,23 +2041,7 @@ impl UspReceiver {
             };
             match poll_res {
                 Ok(Some(decoded)) => {
-                    let decoded_fid = decoded.frame_id as u32;
-                    let (fid, capture_ts_us, recovered_symbols, is_ltr_anchor, is_keyframe) =
-                        self.take_pending_video_meta(decoded_fid).unwrap_or((
-                            decoded_fid,
-                            decoded.capture_ts_us as u32,
-                            0,
-                            false,
-                            false,
-                        ));
-                    self.finish_decoded_video_frame(
-                        fid,
-                        capture_ts_us,
-                        recovered_symbols,
-                        is_ltr_anchor,
-                        is_keyframe,
-                        decoded,
-                    );
+                    self.accept_video_output(decoded);
                     drained += 1;
                 }
                 Ok(None) => break,
@@ -2167,15 +2057,28 @@ impl UspReceiver {
         Ok(drained)
     }
 
-    fn finish_decoded_video_frame(
-        &mut self,
-        frame_id: u32,
-        capture_ts_us: u32,
-        recovered_symbols: usize,
-        is_ltr_anchor: bool,
-        is_keyframe: bool,
-        decoded: DecodedFrame,
-    ) {
+    fn finish_decoded_video_frame(&mut self, meta: VideoMeta, decoded: DecodedFrame) {
+        let VideoMeta {
+            frame_id,
+            end_fid,
+            capture_ts_us,
+            recovered_symbols,
+            is_ltr_anchor,
+            is_keyframe,
+        } = meta;
+        if self.desktop.stale(frame_id) {
+            return;
+        }
+        if !is_keyframe
+            && (self.awaiting_resolution_keyframe
+                || self.hybrid_desynced
+                || self.desktop.open.is_some()
+                || (self.compositor.is_some() && !self.desktop.base))
+        {
+            self.mark_hybrid_desynced();
+            return;
+        }
+        self.advance_hybrid_watermark_after_video(end_fid);
         if is_ltr_anchor {
             self.last_ltr_frame_id = Some(frame_id);
             self.last_ltr_slot_id = 0;
@@ -2198,18 +2101,16 @@ impl UspReceiver {
             && let Some(comp) = self.compositor.as_mut()
             && comp.resize(decoded.width, decoded.height).is_ok()
         {
+            self.discard_old_visual_frames();
             self.config.width = decoded.width;
             self.config.height = decoded.height;
             self.resolution_changes_applied += 1;
             self.compositor_has_base = false;
-            self.pending_blits_for_frame = 0;
-            self.pending_tiles_for_frame = 0;
-            self.pending_hybrid
-                .retain(|f| frame_id_diff(f.frame_id, frame_id) > 0);
             self.last_resolution_change_fid = Some((frame_id, Instant::now()));
             self.keyframe_requested_pending = true;
             if !is_keyframe {
-                self.hybrid_desynced = true;
+                self.mark_hybrid_desynced();
+                return;
             }
             inferred_hybrid_resize = true;
         }
@@ -2243,6 +2144,7 @@ impl UspReceiver {
         }
 
         if self.config.mode == StreamMode::HybridAdaptive && self.compositor.is_some() {
+            self.compositor_has_base = false;
             // Defer copying decoded video pixels into the persistent CPU compositor until an
             // actual non-keyframe desktop delta (`BlitOp`/`DamageTile`) arrives, eliminating
             // 19.8 MB/frame (~1.2 GB/s at 3440×1440@60fps) memory churn during motion.
@@ -2265,6 +2167,7 @@ impl UspReceiver {
         let Some((w, h, surface)) = self.deferred_video_surface.take() else {
             return;
         };
+        self.compositor_has_base = false;
         let Some((comp_w, comp_h, comp_fmt)) = self
             .compositor
             .as_ref()
@@ -2286,8 +2189,12 @@ impl UspReceiver {
             self.video_sync_scratch.resize(needed, 0);
         }
         let ok = match comp_fmt {
-            HybridPixelFormat::Bgra8 => surface.read_bgra_into(&mut self.video_sync_scratch).is_ok(),
-            HybridPixelFormat::Rgba8 => surface.read_rgba_into(&mut self.video_sync_scratch).is_ok(),
+            HybridPixelFormat::Bgra8 => {
+                surface.read_bgra_into(&mut self.video_sync_scratch).is_ok()
+            }
+            HybridPixelFormat::Rgba8 => {
+                surface.read_rgba_into(&mut self.video_sync_scratch).is_ok()
+            }
         };
         if ok && let Some(comp) = self.compositor.as_mut() {
             let full_rect = HybridRect {
@@ -2339,7 +2246,6 @@ impl UspReceiver {
         }
         if self.keyframe_requested_pending {
             flags |= FeedbackFlags::REQUEST_KEYFRAME;
-            self.keyframe_requested_pending = false;
         }
         if cc_snap.state == BandwidthState::Overusing {
             flags |= FeedbackFlags::CONGESTION_WARNING;
@@ -2380,6 +2286,7 @@ impl UspReceiver {
             now_us as u32,
         );
         send_usp_packet(self.transport.as_ref(), &hdr, &payload)?;
+        self.keyframe_requested_pending = false;
         self.last_feedback_sent_us = now_us;
         self.packets_since_feedback = 0;
         self.feedback_acks_sent += 1;
@@ -2547,6 +2454,40 @@ mod tests {
             buf,
             from: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234),
             recv_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn flushed_decoder_stops_advertising_an_old_ltr_on_the_wire() {
+        use unbezel_stream_transport::QuicDatagramBackend;
+
+        let (client, peer) = InMemoryQuicDatagramPair::connected(16, 1500);
+        let wire = Arc::new(QuicDatagramFallback::new(
+            client,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let decoder = CapturingDecoder {
+            cfg: DecodeConfig::low_latency(64, 64, VideoCodec::Hevc),
+            received_slices: Vec::new(),
+        };
+        let mut rx = UspReceiver::with_transport(
+            ReceiverConfig::new(64, 64, 60, StreamMode::UltraLowLatencyVideo),
+            wire,
+            Some(Box::new(decoder)),
+        )
+        .unwrap();
+        rx.cc.loss_tracker_mut().on_packet_seq(42);
+        rx.last_ltr_frame_id = Some(7);
+        rx.recover_from_video_decode_error(false, false, &HwError::InvalidInput("flush".into()));
+        rx.maybe_send_periodic_feedback(true).unwrap();
+        for attempt in 0..2 {
+            let packet = peer.try_recv_datagram().unwrap().unwrap();
+            let ack = unbezel_stream_proto::decode_feedback_ack(&packet[HEADER_LEN..]).unwrap();
+            if attempt == 0 {
+                assert!(ack.flags.contains(FeedbackFlags::REQUEST_KEYFRAME));
+            }
+            assert!(!ack.flags.contains(FeedbackFlags::LTR_ACK_VALID));
         }
     }
 
@@ -2733,12 +2674,12 @@ mod tests {
             out
         };
 
-        // Apply newer frame 10 (solid green).
+        // Apply newer keyframe 10 (solid green).
         let green = [0x00, 0xFF, 0x00, 0xFF];
         rx.enqueue_hybrid_frame(PendingHybridFrame {
             frame_id: 10,
             codec_mode: CodecMode::YCoCgRLossless,
-            is_keyframe: false,
+            is_keyframe: true,
             end_of_frame: true,
             capture_ts_us: 1000,
             complete_ts_us: 1010,
@@ -2747,11 +2688,11 @@ mod tests {
             payload: make_solid_tile_payload(green),
         })
         .unwrap();
-        assert_eq!(rx.next_hybrid_frame_id, Some(11));
+        assert_eq!(rx.desktop.next, Some(11));
         assert_eq!(&rx.compositor().unwrap().framebuffer()[..4], &green);
 
         // Now deliver a stale delayed older frame 8 (solid red): must be dropped cleanly without
-        // overwriting green pixels OR rewinding `next_hybrid_frame_id`!
+        // overwriting green pixels OR rewinding `desktop.next`!
         let red = [0x00, 0x00, 0xFF, 0xFF];
         rx.enqueue_hybrid_frame(PendingHybridFrame {
             frame_id: 8,
@@ -2765,7 +2706,7 @@ mod tests {
             payload: make_solid_tile_payload(red),
         })
         .unwrap();
-        assert_eq!(rx.next_hybrid_frame_id, Some(11));
+        assert_eq!(rx.desktop.next, Some(11));
         assert_eq!(&rx.compositor().unwrap().framebuffer()[..4], &green);
     }
 
@@ -2967,6 +2908,131 @@ mod tests {
         fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<DecodedFrame>> {
             Ok(self.async_queue.drain(..).collect())
         }
+    }
+
+    #[test]
+    fn delayed_video_output_cannot_rewind_a_desktop_after_wrap() {
+        let (client, _peer) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut rx = UspReceiver::with_transport(
+            ReceiverConfig::new(64, 64, 60, StreamMode::HybridAdaptive),
+            transport,
+            None,
+        )
+        .unwrap();
+        let dec = PaddedOrAsyncMockDecoder {
+            cfg: DecodeConfig::low_latency(64, 64, VideoCodec::Hevc),
+            out_width: 64,
+            out_height: 64,
+            fill_bgra: [0, 0, 255, 255],
+            async_queue: VecDeque::new(),
+            delay_to_poll: true,
+        };
+        rx.handle_video_feed_outcome(
+            0xff_fffe,
+            0xff_ffff,
+            100,
+            0,
+            true,
+            true,
+            VideoFeedOutcome::Queued,
+        );
+        assert_eq!(
+            rx.desktop.next, None,
+            "submission alone is not a decoded frame"
+        );
+        let green = [0, 255, 0, 255];
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 0,
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: true,
+            end_of_frame: true,
+            capture_ts_us: 200,
+            complete_ts_us: 210,
+            recovered_symbols: 0,
+            received_at: Instant::now(),
+            payload: make_solid_tile_payload_at(0, 0, 64, 64, green),
+        })
+        .unwrap();
+        rx.handle_video_feed_outcome(1, 3, 300, 0, true, true, VideoFeedOutcome::Queued);
+        rx.accept_video_output(dec.build_frame(0xff_fffe, 100));
+        assert_eq!(rx.desktop.next, Some(1));
+        assert!(rx.deferred_video_surface.is_none());
+        assert_eq!(rx.ready_frames.len(), 1);
+        assert_eq!(&rx.compositor().unwrap().framebuffer()[..4], &green);
+        rx.accept_video_output(dec.build_frame(1, 300));
+        assert_eq!(rx.desktop.next, Some(4));
+    }
+
+    #[test]
+    fn corrupt_last_tile_rolls_back_the_entire_desktop_transaction() {
+        let (client, _peer) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut rx = UspReceiver::with_transport(
+            ReceiverConfig::new(64, 64, 60, StreamMode::SharpDesktop),
+            transport,
+            None,
+        )
+        .unwrap();
+        let block = |fid, key, end, payload| PendingHybridFrame {
+            frame_id: fid,
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: key,
+            end_of_frame: end,
+            capture_ts_us: if key { 100 } else { 200 },
+            complete_ts_us: 210,
+            recovered_symbols: 0,
+            received_at: Instant::now(),
+            payload,
+        };
+        let green = [0, 255, 0, 255];
+        let red = [0, 0, 255, 255];
+        rx.enqueue_hybrid_frame(block(
+            1,
+            true,
+            true,
+            make_solid_tile_payload_at(0, 0, 64, 64, green),
+        ))
+        .unwrap();
+        rx.ready_frames.clear();
+        let clean = rx.compositor().unwrap().framebuffer().to_vec();
+        rx.enqueue_hybrid_frame(block(
+            2,
+            false,
+            false,
+            make_solid_tile_payload_at(0, 0, 32, 32, red),
+        ))
+        .unwrap();
+        assert_eq!(rx.compositor().unwrap().frame_view().pixels, clean);
+        rx.enqueue_hybrid_frame(block(3, false, true, vec![0; 3]))
+            .unwrap();
+        assert!(rx.hybrid_desynced);
+        assert!(rx.ready_frames.is_empty());
+        assert_eq!(rx.compositor().unwrap().framebuffer(), clean);
+        rx.enqueue_hybrid_frame(block(
+            4,
+            false,
+            true,
+            make_solid_tile_payload_at(0, 0, 32, 32, red),
+        ))
+        .unwrap();
+        assert_eq!(rx.compositor().unwrap().framebuffer(), clean);
+        rx.enqueue_hybrid_frame(block(
+            5,
+            true,
+            true,
+            make_solid_tile_payload_at(0, 0, 64, 64, red),
+        ))
+        .unwrap();
+        assert!(rx.compositor().unwrap().framebuffer() == red.repeat(64 * 64));
     }
 
     #[test]
@@ -3304,7 +3370,7 @@ mod tests {
         };
         let mut rx = UspReceiver::with_transport(cfg, transport, Some(Box::new(dec))).unwrap();
 
-        // Establish an earlier hybrid watermark at frame 10 -> next_hybrid_frame_id = 11.
+        // Establish an earlier hybrid watermark at frame 10 -> desktop.next = 11.
         rx.enqueue_hybrid_frame(PendingHybridFrame {
             frame_id: 10,
             codec_mode: CodecMode::YCoCgRLossless,
@@ -3317,7 +3383,7 @@ mod tests {
             payload: make_solid_tile_payload_at(0, 0, 64, 64, blue),
         })
         .unwrap();
-        assert_eq!(rx.next_hybrid_frame_id, Some(11));
+        assert_eq!(rx.desktop.next, Some(11));
 
         // Now deliver a Video IDR at frame 15 (simulating a video burst spanning fids 11..=15):
         // top half = YELLOW, bottom half = BLUE. Watermark must advance to 16!
@@ -3337,7 +3403,7 @@ mod tests {
         );
         rx.process_received_packet(&make_raw_packet(&hdr_v, &[0, 0, 0, 1, 0x65]))
             .unwrap();
-        assert_eq!(rx.next_hybrid_frame_id, Some(16));
+        assert_eq!(rx.desktop.next, Some(16));
         rx.ready_frames.clear();
 
         // Transition back to hybrid scroll (`BlitOp fid=16` copying top YELLOW -> bottom, followed
@@ -3381,7 +3447,7 @@ mod tests {
         .unwrap();
 
         assert!(rx.pending_hybrid.is_empty());
-        assert_eq!(rx.next_hybrid_frame_id, Some(18));
+        assert_eq!(rx.desktop.next, Some(18));
         assert!(matches!(
             rx.ready_frames.pop_front(),
             Some(ReceivedFrame::Desktop {
@@ -3469,7 +3535,7 @@ mod tests {
             payload: make_solid_tile_payload_at(0, 0, 64, 64, red),
         })
         .unwrap();
-        rx.flush_stale_hybrid_if_needed().unwrap();
+        rx.flush_stale_hybrid_if_needed();
         assert!(rx.hybrid_desynced);
         assert_eq!(
             &rx.compositor().unwrap().framebuffer()[0..4],
@@ -3521,7 +3587,7 @@ mod tests {
         rx.process_received_packet(&make_raw_packet(&hdr_v1, &[0, 0, 0, 1, 0x65]))
             .unwrap();
         assert!(!rx.hybrid_desynced);
-        assert_eq!(rx.next_hybrid_frame_id, Some(21));
+        assert_eq!(rx.desktop.next, Some(21));
 
         rx.enqueue_hybrid_frame(PendingHybridFrame {
             frame_id: 21,
@@ -4035,7 +4101,17 @@ mod tests {
             pixel_format: HwPixelFormat::Bgra8,
             surface,
         };
-        rx.finish_decoded_video_frame(2, 20_000, 0, true, true, decoded);
+        rx.finish_decoded_video_frame(
+            VideoMeta {
+                frame_id: 2,
+                end_fid: 2,
+                capture_ts_us: 20_000,
+                recovered_symbols: 0,
+                is_ltr_anchor: true,
+                is_keyframe: true,
+            },
+            decoded,
+        );
 
         // Receiver MUST resize immediately to 128x128 (zero ghost strips) and arm REQUEST_KEYFRAME.
         assert_eq!(rx.resolution(), (128, 128));
@@ -4189,6 +4265,20 @@ mod tests {
 
         // 3. Simulate 24-bit half-space wraparound (~4.6h at 60 fps, where
         // `frame_id_diff(wrapped_fid, 10) < 0`): frames MUST NOT be dropped!
+        // Advance through a legal intermediate keyframe. The entire span
+        // exceeds half the serial space, but neither individual hop does.
+        rx.enqueue_hybrid_frame(PendingHybridFrame {
+            frame_id: 10 + (1 << 22),
+            codec_mode: CodecMode::YCoCgRLossless,
+            is_keyframe: true,
+            end_of_frame: true,
+            capture_ts_us: 500_000,
+            complete_ts_us: 500_010,
+            recovered_symbols: 0,
+            received_at: Instant::now(),
+            payload: make_solid_tile_payload_at(0, 0, 256, 192, green),
+        })
+        .unwrap();
         let wrapped_fid = (10u32 + (1u32 << 23) + 128) & 0x00FF_FFFF;
         assert!(frame_id_diff(wrapped_fid, 10) < 0);
         let red = [0x22, 0x33, 0xEE, 0xFF];

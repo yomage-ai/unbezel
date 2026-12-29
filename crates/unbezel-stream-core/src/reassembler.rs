@@ -350,7 +350,8 @@ pub struct FrameRingReassembler {
     slots: Vec<FrameSlot>,
     fec: FecDecoder,
     latest_frame_id: Option<u32>,
-    last_evicted_incomplete: Option<u32>,
+    evicted: Box<[u32]>,
+    evicted_count: usize,
     stats: ReassemblerStats,
 }
 
@@ -392,7 +393,8 @@ impl FrameRingReassembler {
             slots,
             fec,
             latest_frame_id: None,
-            last_evicted_incomplete: None,
+            evicted: vec![0; config.slot_count].into_boxed_slice(),
+            evicted_count: 0,
             stats: ReassemblerStats::default(),
         })
     }
@@ -415,11 +417,38 @@ impl FrameRingReassembler {
         self.latest_frame_id
     }
 
-    /// Returns and clears the most recent incomplete `frame_id` evicted from the ring,
-    /// so callers can immediately notify [`crate::LtrController`] of an unrecoverable loss.
+    /// Returns the live frame in a slot, if any. The receiver uses this
+    /// before ingestion to distinguish a new block from a continuation.
+    #[inline]
+    pub fn slot_frame_id(&self, idx: usize) -> Option<u32> {
+        let slot = self.slots.get(idx)?;
+        slot.in_use.then_some(slot.frame_id)
+    }
+
+    /// Pop an incomplete block retired by the latest window advance, newest
+    /// first. One jump can retire several blocks. Drain before the next advance.
     #[inline]
     pub fn take_last_evicted_incomplete(&mut self) -> Option<u32> {
-        self.last_evicted_incomplete.take()
+        self.evicted_count = self.evicted_count.checked_sub(1)?;
+        Some(self.evicted[self.evicted_count])
+    }
+
+    /// Retire the outgoing part of the old window, even when the new packet
+    /// skips slots. No two live IDs can map to one slot. Never compare a
+    /// current ID against an occupant from a previous serial-number epoch.
+    fn advance_window(&mut self, latest: u32, step: usize) {
+        let count = step.min(self.slots.len());
+        self.evicted_count = 0;
+        for offset in 1..=count {
+            let idx = (latest as usize + offset) & self.slot_mask;
+            let slot = &mut self.slots[idx];
+            if slot.in_use && !slot.completed {
+                self.stats.frames_evicted_incomplete += 1;
+                self.evicted[self.evicted_count] = slot.frame_id;
+                self.evicted_count += 1;
+            }
+            slot.in_use = false;
+        }
     }
 
     /// Resets all ring slots and counters without reallocating buffers.
@@ -432,7 +461,7 @@ impl FrameRingReassembler {
             slot.total_received = 0;
         }
         self.latest_frame_id = None;
-        self.last_evicted_incomplete = None;
+        self.evicted_count = 0;
         self.stats = ReassemblerStats::default();
     }
 
@@ -554,6 +583,7 @@ impl FrameRingReassembler {
                 return Ok(IngestEvent::IgnoredStale);
             }
             if delta > 0 {
+                self.advance_window(latest, delta as usize);
                 self.latest_frame_id = Some(frame_id);
             }
         } else {
@@ -564,30 +594,19 @@ impl FrameRingReassembler {
         let slot = &mut self.slots[slot_idx];
 
         if slot.in_use {
-            if slot.frame_id == frame_id {
-                if slot.completed {
-                    self.stats.duplicates_suppressed += 1;
-                    return Ok(IngestEvent::Duplicate);
-                }
-                if slot.data_k != meta.data_k || slot.parity_m != meta.parity_m {
-                    return Err(ReassemblerError::GeometryConflict {
-                        frame_id,
-                        expected_k: slot.data_k,
-                        expected_m: slot.parity_m,
-                        actual_k: meta.data_k,
-                        actual_m: meta.parity_m,
-                    });
-                }
-            } else {
-                if frame_id_diff(frame_id, slot.frame_id) < 0 {
-                    self.stats.stale_ignored += 1;
-                    return Ok(IngestEvent::IgnoredStale);
-                }
-                if !slot.completed {
-                    self.stats.frames_evicted_incomplete += 1;
-                    self.last_evicted_incomplete = Some(slot.frame_id);
-                }
-                slot.reset_for_frame(meta, rx_ts_us);
+            debug_assert_eq!(slot.frame_id, frame_id);
+            if slot.completed {
+                self.stats.duplicates_suppressed += 1;
+                return Ok(IngestEvent::Duplicate);
+            }
+            if slot.data_k != meta.data_k || slot.parity_m != meta.parity_m {
+                return Err(ReassemblerError::GeometryConflict {
+                    frame_id,
+                    expected_k: slot.data_k,
+                    expected_m: slot.parity_m,
+                    actual_k: meta.data_k,
+                    actual_m: meta.parity_m,
+                });
             }
         } else {
             slot.reset_for_frame(meta, rx_ts_us);

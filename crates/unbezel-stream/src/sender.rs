@@ -847,7 +847,9 @@ impl UspSender {
             let _ = self.emit_resolution_change_sync(self.next_frame_id);
         }
         let fid = self.alloc_frame_id();
-        let directive = self.ltr.on_encode_frame(fid, now_us, false);
+        // The external encoder has already decided whether this starts a
+        // new reference pool. Do not schedule it as an ordinary P-frame.
+        let directive = self.ltr.on_encode_frame(fid, now_us, is_keyframe);
         let mut base_flags = match directive {
             EncodeDirective::NormalPFrame { .. } => PacketFlags::EMPTY,
             EncodeDirective::ForceIdr { .. } | EncodeDirective::RecoverFromLtr { .. } => {
@@ -1125,6 +1127,11 @@ impl UspSender {
                 Some(c) => self.send_video_captured_frame(c)?,
                 None => self.send_view_as_video(frame, capture_ts_us)?,
             };
+            // The inner video path can defer independently under WAN
+            // backpressure, or buffer a frame without emitting packets.
+            if video_rep.packets_sent == 0 {
+                return Ok(video_rep);
+            }
             if let Some(hybrid) = self.hybrid.as_mut() {
                 hybrid.sync_prev_frame(frame);
                 hybrid.mark_video_fallback_for_settle();
@@ -1205,7 +1212,7 @@ impl UspSender {
                             return Err(err);
                         }
                     };
-                    if video_rep.is_idle {
+                    if video_rep.packets_sent == 0 {
                         // Video fallback was deferred (nothing transmitted), while `hybrid` already
                         // advanced `prev_frame`; force a full keyframe on the next frame instead of
                         // sending deltas against an unsent canvas.
@@ -1247,10 +1254,16 @@ impl UspSender {
                 }
 
                 if has_video_regions && self.video_encoder.is_some() {
-                    let video_rep = match captured_gpu {
-                        Some(c) => self.send_video_captured_frame(c)?,
-                        None => self.send_view_as_video(frame, capture_ts_us)?,
+                    let video = match captured_gpu {
+                        Some(c) => self.send_video_captured_frame(c),
+                        None => self.send_view_as_video(frame, capture_ts_us),
                     };
+                    // The tile planner has already retained the video regions.
+                    // Without that video, the next delta would have a false base.
+                    if !video.as_ref().is_ok_and(|rep| rep.packets_sent > 0) {
+                        self.request_keyframe();
+                    }
+                    let video_rep = video?;
                     report.frame_id = video_rep.frame_id.or(report.frame_id);
                     report.packets_sent += video_rep.packets_sent;
                     report.parity_packets_sent += video_rep.parity_packets_sent;
@@ -1402,7 +1415,7 @@ impl UspSender {
         }
 
         let video_rep = self.send_video_captured_frame(frame)?;
-        if video_rep.is_idle {
+        if video_rep.packets_sent == 0 {
             // Frame was deferred under WAN backpressure: never clear pending keyframe state or
             // sync `HybridEncoder::prev_frame` against an unsent frame.
             return Ok(Some(video_rep));
@@ -1622,6 +1635,16 @@ impl UspSender {
         let is_keyframe = slices.iter().any(|s| s.is_keyframe);
         let is_ltr = slices.iter().any(|s| s.is_ltr);
         if is_keyframe {
+            if !matches!(directive, EncodeDirective::ForceIdr { .. }) {
+                // A periodic IDR or hardware fallback replaces the DPB too.
+                // Native encoders may retain only the slot actually marked.
+                let retained = if self.ltr_native_recovery {
+                    mark_ltr_slot.filter(|_| is_ltr)
+                } else {
+                    Some(0)
+                };
+                self.ltr.on_unplanned_idr(fid, retained, now_us);
+            }
             base_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
             self.pending_hybrid_keyframe = false;
             if let Some(hybrid) = self.hybrid.as_mut() {
@@ -2571,6 +2594,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn wan_relay_sender_defers_non_keyframe_under_tx_backpressure() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use unbezel_stream_hw::{EncodeConfig, SyntheticVideoEncoder, VideoCodec};
@@ -2683,6 +2707,37 @@ mod tests {
         let r2 = sender.send_captured_frame(&make_frame(2)).unwrap();
         assert!(!r2.is_idle);
         assert_eq!(sender.stats().video_frames_sent, 2);
+
+        // CPU bypass also delegates to the video path. Its idle response must
+        // not synchronize the hybrid reference to pixels never put on the wire.
+        let mut cfg = SenderConfig::new(128, 128, 30, StreamMode::HybridAdaptive);
+        cfg.cc.profile = LinkProfile::WanRelay;
+        cfg.hybrid.cpu_overload.strike_limit = 1;
+        let enc =
+            SyntheticVideoEncoder::new(EncodeConfig::low_latency(128, 128, 30, VideoCodec::Hevc))
+                .unwrap();
+        let mut hybrid =
+            UspSender::with_transport(cfg, transport.clone(), None, Some(Box::new(enc))).unwrap();
+        let before = [1, 2, 3, 255].repeat(128 * 128);
+        let after = [4, 5, 6, 255].repeat(128 * 128);
+        let v0 = HybridFrameView::new(&before, 128, 128, HybridPixelFormat::Bgra8).unwrap();
+        let v1 = HybridFrameView::new(&after, 128, 128, HybridPixelFormat::Bgra8).unwrap();
+        hybrid.send_desktop_frame(v0, &[], 1000).unwrap();
+        hybrid.video_frames_sent = 1;
+        hybrid
+            .hybrid
+            .as_mut()
+            .unwrap()
+            .record_encode_pass(100_000, 1, monotonic_now_us() / 1000);
+        transport.queued.store(250, Ordering::Relaxed);
+        assert!(hybrid.send_desktop_frame(v1, &[], 2000).unwrap().is_idle);
+        assert!(
+            hybrid
+                .hybrid
+                .as_ref()
+                .unwrap()
+                .is_frame_identical_to_prev(v0)
+        );
     }
 
     #[test]

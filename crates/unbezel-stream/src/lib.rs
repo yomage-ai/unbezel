@@ -14,6 +14,7 @@
 pub mod audio;
 pub mod chaos_transport;
 pub mod cursor;
+mod desktop;
 pub mod error;
 pub mod packetizer;
 pub mod receiver;

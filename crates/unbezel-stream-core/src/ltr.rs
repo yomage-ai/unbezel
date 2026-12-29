@@ -207,6 +207,7 @@ impl LtrController {
             for slot in &mut self.slots[..self.slot_count] {
                 *slot = LtrSlot::default();
             }
+            self.last_good_frame_id = None;
             self.recovery_needed = true;
             return;
         }
@@ -220,14 +221,12 @@ impl LtrController {
             self.last_good_frame_id = Some(good_id);
         }
 
-        // Confirm explicit LTR frame ID if present.
+        // A clean decode does not imply retention in the decoder picture
+        // buffer. Only the explicit LTR acknowledgement authorizes reuse.
         if let Some(ltr_id_raw) = fb.acked_ltr_frame_id {
             let ltr_id = ltr_id_raw & FRAME_ID_MASK;
             self.confirm_slot_for_frame(ltr_id, now_us);
         }
-
-        // Also confirm any PendingAck slot matching `last_good_frame_id` directly.
-        self.confirm_slot_for_frame(good_id, now_us);
 
         // Process unrecoverable loss report if present.
         if let Some(lost_id) = fb.unrecoverable_frame_id {
@@ -297,17 +296,7 @@ impl LtrController {
 
         // 1. Initial frame or explicit scene cut -> IDR + seed LTR slot.
         if is_first_frame || scene_cut {
-            self.recovery_needed = false;
-            self.last_recovery_frame_id = Some(fid);
-            self.frames_since_ltr_mark = 0;
-            self.stats.total_idrs += 1;
-            let mark_slot = self.pick_promotion_slot(now_us, None, true);
-            if let Some(s) = mark_slot {
-                self.mark_slot_pending(s as usize, fid, now_us);
-            }
-            return EncodeDirective::ForceIdr {
-                mark_as_ltr_slot: mark_slot,
-            };
+            return self.force_idr(fid, now_us);
         }
 
         // 2. Recovery requested after unrecoverable burst -> prefer newest Confirmed LTR!
@@ -318,7 +307,7 @@ impl LtrController {
 
             if let Some((ref_slot, ref_fid)) = self.newest_valid_confirmed_slot(fid) {
                 self.stats.ltr_recoveries += 1;
-                let mark_slot = self.pick_promotion_slot(now_us, Some(ref_slot), false);
+                let mark_slot = self.pick_promotion_slot(now_us, Some(ref_slot));
                 if let Some(s) = mark_slot {
                     self.mark_slot_pending(s as usize, fid, now_us);
                 }
@@ -331,14 +320,7 @@ impl LtrController {
 
             // No confirmed LTR anchor exists -> unavoidable IDR fallback.
             self.stats.idr_fallbacks += 1;
-            self.stats.total_idrs += 1;
-            let mark_slot = self.pick_promotion_slot(now_us, None, true);
-            if let Some(s) = mark_slot {
-                self.mark_slot_pending(s as usize, fid, now_us);
-            }
-            return EncodeDirective::ForceIdr {
-                mark_as_ltr_slot: mark_slot,
-            };
+            return self.force_idr(fid, now_us);
         }
 
         // 3. Steady-state P-frame: periodically refresh LTR pool while preserving confirmed anchors.
@@ -349,7 +331,7 @@ impl LtrController {
             && self.frames_since_ltr_mark >= self.config.refresh_interval_frames;
 
         let mark_slot = if needs_pool_fill || due_for_refresh {
-            let chosen = self.pick_promotion_slot(now_us, None, false);
+            let chosen = self.pick_promotion_slot(now_us, None);
             if let Some(s) = chosen {
                 self.mark_slot_pending(s as usize, fid, now_us);
                 self.frames_since_ltr_mark = 0;
@@ -361,6 +343,38 @@ impl LtrController {
 
         EncodeDirective::NormalPFrame {
             mark_as_ltr_slot: mark_slot,
+        }
+    }
+
+    fn force_idr(&mut self, fid: u32, now_us: u64) -> EncodeDirective {
+        self.begin_idr(fid, Some(0), now_us);
+        EncodeDirective::ForceIdr {
+            mark_as_ltr_slot: Some(0),
+        }
+    }
+
+    /// A hardware encoder may produce an IDR despite a P-frame directive.
+    /// Preserve only the slot actually marked on this output, if any.
+    pub fn on_unplanned_idr(&mut self, frame_id: u32, marked_slot: Option<u8>, now_us: u64) {
+        let fid = frame_id & FRAME_ID_MASK;
+        if self.last_sent_frame_id == Some(fid) {
+            self.begin_idr(fid, marked_slot, now_us);
+        }
+    }
+
+    // An IDR starts a new reference pool. A late ACK for an old pending
+    // frame must not resurrect it after the decoder has discarded it.
+    fn begin_idr(&mut self, fid: u32, marked_slot: Option<u8>, now_us: u64) {
+        self.slots.fill(LtrSlot::default());
+        self.last_good_frame_id = None;
+        self.last_recovery_frame_id = Some(fid);
+        self.frames_since_ltr_mark = 0;
+        self.recovery_needed = false;
+        self.stats.total_idrs += 1;
+        if let Some(slot) = marked_slot.map(usize::from)
+            && slot < self.slot_count
+        {
+            self.mark_slot_pending(slot, fid, now_us);
         }
     }
 
@@ -409,14 +423,8 @@ impl LtrController {
     }
 
     /// Selects a slot index for promoting a new LTR candidate without ever
-    /// evicting `protected_slot` or the sole remaining `Confirmed` anchor
-    /// (unless `allow_overwrite_sole_confirmed` is set on an IDR reset).
-    fn pick_promotion_slot(
-        &self,
-        now_us: u64,
-        protected_slot: Option<usize>,
-        allow_overwrite_sole_confirmed: bool,
-    ) -> Option<u8> {
+    /// evicting `protected_slot` or the sole remaining `Confirmed` anchor.
+    fn pick_promotion_slot(&self, now_us: u64, protected_slot: Option<usize>) -> Option<u8> {
         // 1. Prefer any Empty slot.
         for (idx, slot) in self.slots[..self.slot_count].iter().enumerate() {
             if Some(idx) != protected_slot && slot.state == LtrSlotState::Empty {
@@ -424,7 +432,7 @@ impl LtrController {
             }
         }
 
-        // 2. Next prefer the oldest timed-out (or any) PendingAck slot.
+        // 2. Next prefer the oldest timed-out PendingAck slot.
         let mut oldest_pending: Option<(usize, u64)> = None;
         for (idx, slot) in self.slots[..self.slot_count].iter().enumerate() {
             if Some(idx) == protected_slot || slot.state != LtrSlotState::PendingAck {
@@ -432,7 +440,7 @@ impl LtrController {
             }
             let timed_out =
                 now_us.saturating_sub(slot.marked_ts_us) >= self.config.pending_timeout_us;
-            if timed_out || allow_overwrite_sole_confirmed {
+            if timed_out {
                 match oldest_pending {
                     None => oldest_pending = Some((idx, slot.marked_ts_us)),
                     Some((_, ts)) if slot.marked_ts_us < ts => {
@@ -446,10 +454,8 @@ impl LtrController {
             return Some(idx as u8);
         }
 
-        // 3. Evict the oldest Confirmed slot ONLY if at least one other Confirmed slot remains
-        //    (or if an IDR explicitly resets references).
-        let confirmed_total = self.confirmed_count();
-        if confirmed_total >= 2 || (allow_overwrite_sole_confirmed && confirmed_total >= 1) {
+        // 3. Only evict a confirmed slot if another confirmed slot remains.
+        if self.confirmed_count() >= 2 {
             let mut oldest_confirmed: Option<(usize, u32)> = None;
             for (idx, slot) in self.slots[..self.slot_count].iter().enumerate() {
                 if Some(idx) == protected_slot || slot.state != LtrSlotState::Confirmed {

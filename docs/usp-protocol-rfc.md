@@ -46,7 +46,7 @@ Every USP v1 media datagram begins with the exact 16-byte header below. The 16 b
 | `2` | 1 B | `stream_id` / `key_epoch` | `(stream_id: 4b << 4) \| (key_epoch: 4b)`. Both in `0..=15`. |
 | `3` | 1 B | `slice_id` / `codec_mode` | `(slice_id: 4b << 4) \| (codec_mode: 4b)`. `slice_id` in `0..=15`. |
 | `4..6` | 2 B | `packet_seq` | `u16` LE per-stream wrapping packet sequence number. |
-| `6..9` | 3 B | `frame_id` | `u24` LE monotonic frame counter stored in `u32` masked to `0x00FF_FFFF` (wraps every 16,777,216 frames ≈ 38.8 hours at 120 fps). |
+| `6..9` | 3 B | `frame_id` | `u24` LE counter stored in `u32` masked to `0x00FF_FFFF`. Desktop and video share one counter that advances per FEC block and wraps after 16,777,216 blocks. |
 | `9` | 1 B | `sym_idx` | Frame-wide symbol index within the `(stream_id, frame_id)` FEC block: `0..data_k` for source symbols, `data_k..(data_k + parity_m)` for parity symbols. |
 | `10` | 1 B | `data_k` | Number of source data symbols in this FEC block (`0` for non-FEC packets, `1..=128` for FEC blocks). |
 | `11` | 1 B | `parity_m` | Number of Reed-Solomon parity symbols in this FEC block (`0..=64`). |
@@ -70,9 +70,9 @@ Every USP v1 media datagram begins with the exact 16-byte header below. The 16 b
 
 | Bit | Hex | Name | Meaning |
 | :---: | :---: | :--- | :--- |
-| `0` | `0x01` | `KEYFRAME` | Packet belongs to a random-access IDR / keyframe |
+| `0` | `0x01` | `KEYFRAME` | Packet belongs to an IDR or the first block of a desktop keyframe |
 | `1` | `0x02` | `END_OF_SLICE` | Final packet of the current sub-frame `slice_id` |
-| `2` | `0x04` | `END_OF_FRAME` | Final packet of the current `frame_id` |
+| `2` | `0x04` | `END_OF_FRAME` | Last source symbol and any parity symbols of the final block of a logical frame |
 | `3` | `0x08` | `LTR_CANDIDATE` | Frame is eligible for retention in decoder LTR reference pool |
 | `4` | `0x10` | `RETRANSMIT_HINT` | Advisory flag indicating recovery / retransmission emission |
 | `5` | `0x20` | `ENCRYPTED` | Payload is AEAD-encrypted with 16-byte tag appended |
@@ -167,7 +167,9 @@ All payload layouts below represent the plaintext payload following the 16-byte 
 
 ### 4.3 `PacketType::BlitOp` (`2`) — Packed 16-Byte Records (`BLIT_OP_LEN = 16`)
 
-A `BlitOp` packet payload contains `N >= 1` contiguous 16-byte `BlitOp` records (`payload.len() == N * 16`; non-multiples of 16 MUST be rejected). Receivers apply operations strictly in array order using **overlap-safe copy (`memmove`) semantics** before compositing any `DamageTile` patches for the same `frame_id`.
+A `BlitOp` packet payload contains `N >= 1` contiguous 16-byte `BlitOp` records (`payload.len() == N * 16`; non-multiples of 16 MUST be rejected). Receivers apply operations strictly in array order using **overlap-safe copy (`memmove`) semantics** before compositing any `DamageTile` patches for the same logical desktop update.
+
+The optional blit block and subsequent tile batches use consecutive `frame_id` values and share one `capture_ts_us`. A desktop keyframe starts with a `KEYFRAME` tile block. A delta requires a complete reference image. Receivers stage the blocks in order and publish one image only after decoding through `END_OF_FRAME`. A gap that outlasts the reorder window invalidates the reference and triggers `REQUEST_KEYFRAME`, even when the sender goes idle. See the [executable desktop model and regression cases](../formal/usp/README.md).
 
 ```text
 Offset  Size  Field        Description
@@ -266,6 +268,8 @@ All variants encode into a fixed 16-byte Little-Endian envelope (`kind: u8`, `su
 
 ## 5. FEC Block Framing & 0-RTT Recovery
 
+For a single-block update, skip empty encoder slices before assigning consecutive slice IDs starting at zero. If all slices are empty, transmit nothing. Select the raw or length-prefixed format from the resulting wire geometry. In particular, one nonempty slice that fits one uncoded packet carries no length prefix even when the encoder supplied additional empty slices. See the [FEC model, erasure tests and matrix argument](../formal/usp/README.md#第二阶段传输与纠删码).
+
 USP protects latency-sensitive frames using **Systematic Cauchy Reed-Solomon FEC over GF(2^8)** (irreducible polynomial `0x11D`):
 
 1. **Frame-Wide Block Identity & Slice Tagging:** Every FEC block is uniquely scoped to a **frame** `(stream_id, frame_id)` with `data_k in 1..=128` frame-wide source symbols (`sym_idx in 0..data_k`) and `parity_m in 0..=64` frame-wide Cauchy RS parity symbols (`sym_idx in data_k..(data_k + parity_m)`). Each source symbol also tags its 4-bit sub-frame `slice_id` (`0..=15`) in header byte 3, and the final source symbol of each slice sets `PacketFlags::END_OF_SLICE` (`0x02`). Scoping RS parity frame-wide protects against localized burst losses spanning an entire sub-frame slice without duplicating parity per slice.
@@ -277,6 +281,8 @@ USP protects latency-sensitive frames using **Systematic Cauchy Reed-Solomon FEC
    - Upon receiving any `data_k` out of `data_k + parity_m` symbols for `(stream_id, frame_id)`, the receiver recovers all missing source symbols in **0-RTT** and strips each symbol to its exact `valid_len`.
 4. **Incremental Sub-Frame Slice Pipelining (`SliceReady`):** Even while the frame's remaining symbols are still in flight, as soon as all contiguous source symbols belonging to `slice_id` (`prev_slice_end + 1 ..= slice_end`, delimited by `PacketFlags::END_OF_SLICE`) have arrived intact, the receiver (`FrameRingReassembler`) immediately emits `IngestEvent::SliceReady(SliceSpan)` so the decoder starts decoding slice `s` before later slices of the same frame even finish encoding or transmitting. If a slice suffers loss, frame-wide 0-RTT FEC completes all symbols on `IngestEvent::FrameReady(CompletedFrame)`.
 5. **LTR Recovery Escalation:** If more than `parity_m` symbols in a block are lost (extreme Wi-Fi outage), the receiver sets `FeedbackFlags::REQUEST_LTR_RECOVERY` (or sends `ControlSync::LtrRequest`) referencing the latest verified `ltr_frame_id`. The sender encodes a compact inter-frame delta from that LTR slot instead of bursting a massive IDR keyframe.
+
+A clean decode alone does not confirm retention. Only explicit LTR feedback for a pending candidate makes that candidate eligible for recovery. Each IDR starts a fresh reference pool, including scene cuts, encoder-initiated keyframes and IDR fallback after a loss. Discard prior candidates and confirmed slots even when an old acknowledgement arrives later. A decoder that flushes its reference buffer clears `LTR_ACK_VALID` until a new anchor is available. See the [LTR model and replay tests](../formal/usp/README.md#第三阶段长时参考帧恢复).
 
 ---
 

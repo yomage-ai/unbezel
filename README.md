@@ -98,6 +98,8 @@ Mac、Windows、Android、iPhone 和 iPad 都可以发起共享。选择对方�
 
 ## 仓库结构
 
+运行 `python3 scripts/verify-usp.py` 可验证远程串流的画面提交、分包重组、FEC 恢复、丢包统计和长时参考帧（LTR）恢复。参见 [TLA+ 模型、反例和验证范围](formal/usp/README.md)。
+
 ```text
 unbezel/
 ├── android/               # Android Jetpack Compose 应用与无障碍服务
@@ -107,7 +109,7 @@ unbezel/
 │   ├── personal-space.md  # 个人空间、多设备连接与升级设计
 │   └── perf-budget.md     # M0–M4 全阶段性能预算与门控规范
 ├── scripts/
-│   ├── gate.ps1           # Windows 一键全门控（clippy + test + release perf-gate）
+│   ├── gate.ps1           # Windows 一键全门控（形式化验证、静态检查、测试、性能）
 │   ├── gate.sh            # macOS/Linux 一键全门控
 │   ├── package-android-apk.sh
 │   ├── package-ios-ipa.sh
@@ -128,8 +130,6 @@ unbezel/
 
 ## 开发与质量门控
 
-```bash
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo run --release -p unbezel-perf -- check
-```
+在 macOS 或 Linux 上运行 `bash scripts/gate.sh`，在 Windows 上运行 `.\scripts\gate.ps1`。先准备 Rust、Python 3 和 Java（CI 使用 Java 21）。脚本依次运行 USP 形式化验证、Clippy、工作区测试和发布性能检查。首次运行会下载并校验 TLC，离线配置见[验证说明](formal/usp/README.md)。
+
+PR、合入 `main` 和发布流程都会运行 [USP 验证工作流](.github/workflows/usp.yml)。发布构建和单独的 TestFlight 上传依赖验证成功。

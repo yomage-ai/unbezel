@@ -28,6 +28,11 @@ permissions:
   contents: write
 
 jobs:
+  verify-usp:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/usp.yml
+
   checks-windows:
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: windows-latest
@@ -47,6 +52,7 @@ jobs:
   # onto a single macOS runner so a release only acquires one macOS runner instead of four.
   # Defaults to the self-hosted Mac mini runner; workflow_dispatch can fall back to GitHub-hosted.
   build-macos:
+    needs: verify-usp
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'unbezel-macmini' }}
     timeout-minutes: 60
     steps:
@@ -173,7 +179,7 @@ jobs:
           fi
 
   build-windows:
-    needs: checks-windows
+    needs: [verify-usp, checks-windows]
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: windows-latest
     steps:
@@ -208,7 +214,7 @@ jobs:
             dist/Unbezel-*-windows-x86_64.zip
 
   build-android:
-    needs: checks-windows
+    needs: [verify-usp, checks-windows]
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: ubuntu-latest
     steps:
@@ -247,7 +253,7 @@ jobs:
 
   publish:
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
-    needs: [checks-windows, build-macos, build-windows, build-android]
+    needs: [verify-usp, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
         Unbezel v0.3.0（统一工作空间 P1–P3）正式发布：
@@ -262,6 +268,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: release-artifacts
           merge-multiple: true
       - name: Generate SHA256SUMS.txt and latest.json

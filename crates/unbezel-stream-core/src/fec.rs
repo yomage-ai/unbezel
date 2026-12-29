@@ -970,6 +970,61 @@ impl FecDecoder {
         }
     }
 
+    /// Select independent parity rows for both decoder layouts.
+    fn select_symbols(
+        &mut self,
+        data_present: &[bool],
+        parity_present: &[bool],
+    ) -> Result<(usize, usize), FecError> {
+        let mut erased_count = 0usize;
+        let mut present_count = 0usize;
+        for (j, &is_present) in data_present.iter().enumerate() {
+            if is_present {
+                self.present_data[present_count] = j;
+                present_count += 1;
+            } else {
+                if erased_count >= self.max_parity_m {
+                    return Err(FecError::InsufficientSymbols {
+                        // The scratch array is full. Count the remaining data and
+                        // parity too, without writing past the scratch capacity.
+                        received: present_count
+                            + data_present[j..]
+                                .iter()
+                                .chain(parity_present)
+                                .filter(|&&present| present)
+                                .count(),
+                        required: data_present.len(),
+                    });
+                }
+                self.erased_data[erased_count] = j;
+                erased_count += 1;
+            }
+        }
+
+        if erased_count == 0 {
+            return Ok((0, present_count));
+        }
+
+        let mut used_parity_count = 0usize;
+        for (p_idx, &is_present) in parity_present.iter().enumerate() {
+            if is_present {
+                self.used_parity[used_parity_count] = p_idx;
+                used_parity_count += 1;
+                if used_parity_count == erased_count {
+                    break;
+                }
+            }
+        }
+        if used_parity_count < erased_count {
+            return Err(FecError::InsufficientSymbols {
+                received: present_count + used_parity_count,
+                required: data_present.len(),
+            });
+        }
+
+        Ok((erased_count, present_count))
+    }
+
     /// Recovers ANY up to `parity.len()` erased data symbols in-place using
     /// Cauchy matrix inversion over `GF(2^8)`.
     ///
@@ -1027,43 +1082,9 @@ impl FecDecoder {
             }
         }
 
-        let mut erased_count = 0usize;
-        let mut present_count = 0usize;
-        for (j, &is_present) in data_present.iter().enumerate() {
-            if is_present {
-                self.present_data[present_count] = j;
-                present_count += 1;
-            } else {
-                if erased_count >= self.max_parity_m {
-                    return Err(FecError::InsufficientSymbols {
-                        received: present_count,
-                        required: k,
-                    });
-                }
-                self.erased_data[erased_count] = j;
-                erased_count += 1;
-            }
-        }
-
+        let (erased_count, present_count) = self.select_symbols(data_present, parity_present)?;
         if erased_count == 0 {
             return Ok(0);
-        }
-
-        let mut used_parity_count = 0usize;
-        for (p_idx, &is_present) in parity_present.iter().enumerate() {
-            if is_present {
-                self.used_parity[used_parity_count] = p_idx;
-                used_parity_count += 1;
-                if used_parity_count == erased_count {
-                    break;
-                }
-            }
-        }
-        if used_parity_count < erased_count {
-            return Err(FecError::InsufficientSymbols {
-                received: present_count + used_parity_count,
-                required: k,
-            });
         }
 
         if sym_len == 0 {
@@ -1255,43 +1276,10 @@ impl FecDecoder {
             });
         }
 
-        let mut erased_count = 0usize;
-        let mut present_count = 0usize;
-        for (j, &is_present) in present[..data_k].iter().enumerate() {
-            if is_present {
-                self.present_data[present_count] = j;
-                present_count += 1;
-            } else {
-                if erased_count >= self.max_parity_m {
-                    return Err(FecError::InsufficientSymbols {
-                        received: present_count,
-                        required: data_k,
-                    });
-                }
-                self.erased_data[erased_count] = j;
-                erased_count += 1;
-            }
-        }
-
+        let (erased_count, present_count) =
+            self.select_symbols(&present[..data_k], &present[data_k..total])?;
         if erased_count == 0 {
             return Ok(0);
-        }
-
-        let mut used_parity_count = 0usize;
-        for (p_idx, &is_present) in present[data_k..total].iter().enumerate() {
-            if is_present {
-                self.used_parity[used_parity_count] = p_idx;
-                used_parity_count += 1;
-                if used_parity_count == erased_count {
-                    break;
-                }
-            }
-        }
-        if used_parity_count < erased_count {
-            return Err(FecError::InsufficientSymbols {
-                received: present_count + used_parity_count,
-                required: data_k,
-            });
         }
 
         if sym_len == 0 {
