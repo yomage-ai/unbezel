@@ -96,6 +96,7 @@ pub(crate) struct TraySnapshot {
     pub(crate) update_available_version: Option<String>,
     pub(crate) update_in_progress: bool,
     pub(crate) workspace_mode: WorkspaceModePref,
+    /// Ordered reachable personal peers as `(device_id, display_name, is_phone)`.
     pub(crate) reachable_peers: Vec<(String, String, bool)>,
 }
 
@@ -739,7 +740,13 @@ pub(crate) enum UiCommand {
     PromotePhysicalToSlide {
         edge: Option<Edge>,
     },
-    DemoteSlideToPhysical,
+    DemoteTargetToPhysical {
+        device_id: String,
+    },
+    SyncSlideViewportTarget {
+        device_id: String,
+        edge: Option<Edge>,
+    },
     SetPeerPortalSlot {
         device_id: String,
         slot: Option<EdgePortalSlot>,
@@ -1822,24 +1829,9 @@ impl BackendState {
         } else {
             "Unbezel — 点击打开主窗口".to_owned()
         };
-        let reachable_peers: Vec<(String, String, bool)> = self
-            .connected_peers
-            .iter()
-            .filter(|p| {
-                (p.connected || p.reachable)
-                    && self
-                        .personal
-                        .allows(&p.fingerprint.to_ascii_lowercase())
-            })
-            .take(6)
-            .map(|p| {
-                (
-                    p.device.id.as_str().to_owned(),
-                    p.fingerprint.clone(),
-                    matches!(p.device.platform, Platform::Android | Platform::Ios),
-                )
-            })
-            .collect();
+        let reachable_peers = build_tray_reachable_peers(&self.connected_peers, |fp| {
+            self.personal.allows(&fp.to_ascii_lowercase())
+        });
         let (update_available_version, update_in_progress) = self.tray_update_summary();
         let _ = self.proxy.send_event(UiPushEvent::TraySync(TraySnapshot {
             status_text,
@@ -1951,35 +1943,26 @@ impl BackendState {
             }
         }
 
-        // Remove stale dormant peers that went offline, paused, or disconnected from WAN presence.
-        let stale: Vec<(String, String)> = self
-            .synced_reachable_peers
-            .iter()
-            .filter(|(fp, _)| !desired.contains_key(*fp))
-            .map(|(fp, id)| (fp.clone(), id.clone()))
-            .collect();
-        for (fp, dev_id) in stale {
+        let ReachablePeerSyncPlan {
+            removals: stale_removals,
+            upserts: new_upserts,
+        } = plan_reachable_peer_sync(&self.synced_reachable_peers, desired);
+
+        // Always remove stale entries from both `synced_reachable_peers` and `DeskHubRuntime`
+        // (including peers that just transitioned to connected!), so `hub.dormant_peers` never
+        // retains an outdated record that would resurrect a ghost dormant peer after disconnect
+        // if WAN presence already dropped while connected.
+        for (fp, dev_id) in stale_removals {
             self.synced_reachable_peers.remove(&fp);
-            let is_connected = self
-                .connected_peers
-                .iter()
-                .any(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(&fp));
-            if !is_connected {
-                let _ = hub.remove_reachable_peer(DeviceId::new(dev_id.as_str()));
-            }
+            let _ = hub.remove_reachable_peer(DeviceId::new(dev_id.as_str()));
         }
 
         // Upsert newly WAN-reachable peers into the spatial hub.
-        for (fp, (device, full_fp)) in desired {
+        for (fp, device, full_fp) in new_upserts {
             let dev_id = device.id.as_str().to_owned();
-            let already = self
-                .synced_reachable_peers
-                .get(&fp)
-                .is_some_and(|existing| existing == &dev_id);
-            if !already
-                && hub
-                    .upsert_reachable_peer(device, full_fp, None, None, None)
-                    .is_ok()
+            if hub
+                .upsert_reachable_peer(device, full_fp, None, None, None)
+                .is_ok()
             {
                 self.synced_reachable_peers.insert(fp, dev_id);
             }
@@ -2058,22 +2041,39 @@ impl BackendState {
             .collect();
         for (fp, actual_id) in ready_entries {
             if let Some((_, as_window, _)) = self.pending_wan_slide.remove(&fp) {
-                if as_window {
+                let connected_peer = self
+                    .connected_peers
+                    .iter()
+                    .find(|p| p.connected && p.device.id.as_str() == actual_id)
+                    .cloned();
+                let is_asleep = connected_peer.as_ref().is_some_and(|p| p.screen_off);
+                if is_asleep {
+                    if let Some(ref hub) = self.hub_client {
+                        let _ =
+                            hub.wake_remote_display(DeviceId::new(actual_id.as_str()), !as_window);
+                    }
+                } else if as_window {
                     self.push_event(
                         "open_remote_viewer",
                         &json!({ "device_id": actual_id }),
                     );
                 } else if let Some(ref hub) = self.hub_client {
-                    let is_asleep = self
-                        .connected_peers
-                        .iter()
-                        .any(|p| p.device.id.as_str() == actual_id && p.screen_off);
-                    if is_asleep {
-                        let _ = hub.wake_remote_display(DeviceId::new(actual_id.as_str()), true);
-                    } else {
-                        let _ = hub.send(HubCommand::FocusDevice {
-                            target: DeviceId::new(actual_id.as_str()),
-                        });
+                    let is_slide = self.config.workspace_mode.is_portable()
+                        || connected_peer.as_ref().is_some_and(|p| {
+                            p.crossing_mode == CrossingMode::SlideScreen
+                                || p.connection_path.is_wan()
+                        })
+                        || self
+                            .config
+                            .is_slide_screen_peer(&actual_id, Some(fp.as_str()));
+                    if !is_slide {
+                        let _ = hub.set_slide_override_active(true);
+                    }
+                    let _ = hub.send(HubCommand::FocusDevice {
+                        target: DeviceId::new(actual_id.as_str()),
+                    });
+                    if !is_slide {
+                        let _ = hub.set_slide_override_active(false);
                     }
                 }
             }
@@ -4469,9 +4469,14 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 let _ = hub.promote_physical_to_slide(edge);
             }
         }
-        UiCommand::DemoteSlideToPhysical => {
+        UiCommand::DemoteTargetToPhysical { device_id } => {
             if let Some(ref hub) = st.hub_client {
-                let _ = hub.demote_slide_to_physical();
+                let _ = hub.demote_target_to_physical(DeviceId::new(device_id.as_str()));
+            }
+        }
+        UiCommand::SyncSlideViewportTarget { device_id, edge } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.sync_slide_viewport_target(DeviceId::new(device_id.as_str()), edge);
             }
         }
         UiCommand::SetPeerPortalSlot { device_id, slot } => {
@@ -4557,7 +4562,10 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     fp.clone(),
                     (device_id.clone(), as_window, time::Instant::now()),
                 );
-                st.connect_peer_via_relay(fp, as_window, true).await;
+                // `pending_wan_slide` owns auto-opening either slide-in or standalone viewer once
+                // connected (including wake-if-asleep); pass `open_viewer = false` to avoid
+                // duplicate `open_remote_viewer` pushes from `flush_pending_open_viewer`.
+                st.connect_peer_via_relay(fp, false, true).await;
             }
         }
         UiCommand::TriggerDragEdgeSlide { device_id, edge } => {
@@ -5043,6 +5051,19 @@ async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
         IpcCommand::RestoreCaller { caller_id } => {
             handle_ui_command(st, UiCommand::RestoreCaller { caller_id }).await;
             let _ = req.reply.send(Ok(json!({ "ok": true })));
+        }
+        IpcCommand::SetWorkspaceMode { mode } => {
+            let (parsed, label) = match parse_ipc_workspace_mode(&mode) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = req.reply.send(Err(err));
+                    return;
+                }
+            };
+            st.apply_workspace_mode(parsed, false);
+            let _ = req
+                .reply
+                .send(Ok(json!({ "ok": true, "workspace_mode": label })));
         }
         IpcCommand::Diagnostics => {
             let res = if let Some(ref hub) = st.hub_client {
@@ -5622,6 +5643,14 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
         }
         InternalEvent::GlobalShortcut(ev) => match ev.id {
             GlobalShortcutId::SpaceSwitcher => {
+                // Reclaim local input focus immediately if a remote peer currently holds physical
+                // focus so typing, Arrows, Enter, and Esc work locally in the Space Switcher.
+                if !st.active_focus.is_empty()
+                    && st.active_focus != st.local_device.id.as_str()
+                    && let Some(ref hub) = st.hub_client
+                {
+                    let _ = hub.send(HubCommand::FocusLocal);
+                }
                 let _ = st.proxy.send_event(UiPushEvent::ToggleSpaceSwitcher);
             }
             GlobalShortcutId::ToggleWorkspaceMode => {
@@ -5833,6 +5862,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 {
                     st.local_device.id.as_str().clone_into(&mut st.active_focus);
                 }
+                st.sync_reachable_peers_to_hub();
                 st.push_state();
                 st.flush_pending_open_viewer();
                 st.flush_pending_wan_actions();
@@ -5864,6 +5894,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 monitor_index,
                 needs_connect,
                 target_asleep,
+                file_drag,
             } => {
                 let _ = st.proxy.send_event(UiPushEvent::EdgeApproach {
                     device_id: device_id.as_str().to_owned(),
@@ -5875,7 +5906,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     monitor_index,
                     needs_connect,
                     target_asleep,
-                    file_drag: unbezel_platform::os_outbound_drag_active(),
+                    file_drag,
                 });
             }
             HubNotification::SlideFocusEntered {
@@ -7204,6 +7235,72 @@ fn start_local_download_and_install(st: &mut BackendState, release: AvailableRel
     });
 }
 
+/// Builds tray quick-enter menu items `(device_id, display_name, is_phone)` for reachable
+/// personal peers, using the human-readable device name instead of raw SHA-256 fingerprints.
+pub(crate) fn build_tray_reachable_peers(
+    peers: &[HubPeerSnapshot],
+    allows_fingerprint: impl Fn(&str) -> bool,
+) -> Vec<(String, String, bool)> {
+    peers
+        .iter()
+        .filter(|p| (p.connected || p.reachable) && allows_fingerprint(&p.fingerprint))
+        .take(6)
+        .map(|p| {
+            let trimmed_name = p.device.name.trim();
+            let display_name = if trimmed_name.is_empty() {
+                p.device.id.as_str().to_owned()
+            } else {
+                trimmed_name.to_owned()
+            };
+            (
+                p.device.id.as_str().to_owned(),
+                display_name,
+                matches!(p.device.platform, Platform::Android | Platform::Ios),
+            )
+        })
+        .collect()
+}
+
+fn parse_ipc_workspace_mode(mode: &str) -> Result<(WorkspaceMode, &'static str), String> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "desk" => Ok((WorkspaceMode::Desk, "desk")),
+        "portable" => Ok((WorkspaceMode::Portable, "portable")),
+        other => Err(format!(
+            "invalid workspace mode `{other}` (expected `desk` or `portable`)"
+        )),
+    }
+}
+
+struct ReachablePeerSyncPlan {
+    removals: Vec<(String, String)>,
+    upserts: Vec<(String, DeviceInfo, String)>,
+}
+
+/// Computes the exact `(removals, upserts)` diff between currently synced dormant WAN peers and
+/// the desired dormant set. Every peer leaving `desired` (including peers that just became
+/// connected) is returned in `removals` so `DeskHubRuntime::remove_reachable_peer` clears any
+/// stale `dormant_peers` entry before a later disconnect could resurrect a ghost dormant peer.
+fn plan_reachable_peer_sync(
+    synced: &HashMap<String, String>,
+    desired: HashMap<String, (DeviceInfo, String)>,
+) -> ReachablePeerSyncPlan {
+    let removals: Vec<(String, String)> = synced
+        .iter()
+        .filter(|(fp, _)| !desired.contains_key(*fp))
+        .map(|(fp, id)| (fp.clone(), id.clone()))
+        .collect();
+    let upserts: Vec<(String, DeviceInfo, String)> = desired
+        .into_iter()
+        .filter(|(fp, (device, _))| {
+            synced
+                .get(fp)
+                .is_none_or(|existing| existing != device.id.as_str())
+        })
+        .map(|(fp, (device, full_fp))| (fp, device, full_fp))
+        .collect();
+    ReachablePeerSyncPlan { removals, upserts }
+}
+
 const fn focus_reason_label(reason: FocusReason) -> &'static str {
     match reason {
         FocusReason::Initial => "初始状态",
@@ -7309,5 +7406,116 @@ mod tests {
         let (w, h, rgba) = decode_png_to_rgba(&png).expect("decode rgba");
         assert_eq!((w, h), (16, 12));
         assert_eq!(rgba.len(), 16 * 12 * 4);
+    }
+
+    #[test]
+    fn tray_reachable_peers_display_human_names_instead_of_sha256_fingerprints() {
+        let sha_mac = "a1b2c3d4".repeat(8);
+        let sha_phone = "f0e1d2c3".repeat(8);
+        let mut mac_peer = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("office-mac-id"),
+                "办公 Mac Studio",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 2.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            &sha_mac,
+            350.0,
+            0.0,
+            true,
+        );
+        mac_peer.reachable = true;
+
+        let mut phone_peer = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("pixel-9-id"),
+                "",
+                Platform::Android,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1080, 2400, 6.3, 3.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            &sha_phone,
+            -200.0,
+            0.0,
+            false,
+        );
+        phone_peer.reachable = true;
+
+        let entries = build_tray_reachable_peers(&[mac_peer, phone_peer], |_| true);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            entries[0],
+            (
+                "office-mac-id".to_owned(),
+                "办公 Mac Studio".to_owned(),
+                false
+            )
+        );
+        assert_ne!(entries[0].1, sha_mac);
+        assert_eq!(
+            entries[1],
+            ("pixel-9-id".to_owned(), "pixel-9-id".to_owned(), true)
+        );
+        assert_ne!(entries[1].1, sha_phone);
+    }
+
+    #[test]
+    fn reachable_peer_sync_plan_removes_connected_peers_to_prevent_ghost_dormant_resurrection() {
+        let fp = "ab".repeat(32);
+        let dev = DeviceInfo::new(
+            DeviceId::new("Office-Mac"),
+            "Office-Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2880, 1800, 14.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+
+        // 1. Initially WAN-reachable dormant peer -> upserted into hub.
+        let mut synced = HashMap::new();
+        let mut desired = HashMap::new();
+        desired.insert(fp.clone(), (dev.clone(), fp.clone()));
+        let step1 = plan_reachable_peer_sync(&synced, desired);
+        assert!(step1.removals.is_empty());
+        assert_eq!(step1.upserts.len(), 1);
+        synced.insert(fp.clone(), "Office-Mac".to_owned());
+
+        // 2. Peer connects (so `desired` no longer contains `fp`) -> MUST emit removal so
+        //    `hub.remove_reachable_peer` clears `hub.dormant_peers` even while connected.
+        let step2 = plan_reachable_peer_sync(&synced, HashMap::new());
+        assert_eq!(
+            step2.removals,
+            vec![(fp.clone(), "Office-Mac".to_owned())]
+        );
+        assert!(step2.upserts.is_empty());
+        synced.remove(&fp);
+
+        // 3. Peer later disconnects after WAN presence already dropped -> zero ghost resurrection!
+        let step3 = plan_reachable_peer_sync(&synced, HashMap::new());
+        assert!(step3.removals.is_empty());
+        assert!(step3.upserts.is_empty());
+
+        // 4. If WAN presence is still active on disconnect, it cleanly re-upserts.
+        let mut still_wan = HashMap::new();
+        still_wan.insert(fp.clone(), (dev, fp));
+        let step4 = plan_reachable_peer_sync(&synced, still_wan);
+        assert!(step4.removals.is_empty());
+        assert_eq!(step4.upserts.len(), 1);
+    }
+
+    #[test]
+    fn ipc_workspace_mode_parser_accepts_desk_and_portable_case_insensitively() {
+        assert_eq!(
+            parse_ipc_workspace_mode("desk"),
+            Ok((WorkspaceMode::Desk, "desk"))
+        );
+        assert_eq!(
+            parse_ipc_workspace_mode(" Portable "),
+            Ok((WorkspaceMode::Portable, "portable"))
+        );
+        assert!(parse_ipc_workspace_mode("invalid").is_err());
     }
 }

@@ -92,6 +92,8 @@ pub(crate) struct SpaceSwitcherState {
     pub(crate) open: bool,
     pub(crate) just_opened: bool,
     pub(crate) placed: bool,
+    pub(crate) placed_size: Option<(f32, f32)>,
+    pub(crate) saw_window_focus: bool,
     pub(crate) query: String,
     pub(crate) selected_index: usize,
     pub(crate) hovered_drop_target: Option<FileRecipient>,
@@ -103,6 +105,8 @@ impl SpaceSwitcherState {
         self.open = true;
         self.just_opened = true;
         self.placed = false;
+        self.placed_size = None;
+        self.saw_window_focus = false;
         self.query.clear();
         self.selected_index = 0;
         self.hovered_drop_target = None;
@@ -112,6 +116,8 @@ impl SpaceSwitcherState {
         self.open = false;
         self.just_opened = false;
         self.placed = false;
+        self.placed_size = None;
+        self.saw_window_focus = false;
         self.query.clear();
         self.hovered_drop_target = None;
     }
@@ -329,6 +335,16 @@ pub(crate) fn render_space_switcher_window(
         return None;
     }
 
+    // Dismiss cleanly when the user clicks outside and the floating switcher loses OS focus
+    // (guarded by `saw_window_focus` so initial activation never prematurely closes, and skipped
+    // while OS files are being dragged over the cards).
+    if ui.window_focused() {
+        state.saw_window_focus = true;
+    } else if state.saw_window_focus && !ui.files_hovering() && ui.dropped_files().is_empty() {
+        state.close();
+        return Some(SwitcherAction::Close);
+    }
+
     let entries = build_switcher_entries(snap, active_remote_id, &state.query);
     if entries.is_empty() {
         state.selected_index = 0;
@@ -336,18 +352,31 @@ pub(crate) fn render_space_switcher_window(
         state.selected_index = entries.len() - 1;
     }
 
-    // Center window once on primary monitor work area.
+    // Place window on primary monitor work area and dynamically resize whenever row count changes
+    // (e.g. search expands offline devices or narrows results) so bottom cards never clip.
     let rows = entries.len().div_ceil(CARD_COLS).max(1);
     let desired_card_h = (rows as f32 * 134.0 + 132.0).clamp(240.0, SWITCHER_MAX_H);
     let win_w = SWITCHER_W + SWITCHER_PAD * 2.0;
     let win_h = desired_card_h + SWITCHER_PAD * 2.0;
+    let size_changed = state
+        .placed_size
+        .is_none_or(|(pw, ph)| (pw - win_w).abs() > 0.5 || (ph - win_h).abs() > 0.5);
     if !state.placed {
         let primary_wa = ui.monitors().first().map(|m| m.work_area);
         let display = snap.local_device.as_ref().map(|d| d.display);
-        let (x, y) = resolve_switcher_origin(primary_wa, display, win_w, win_h);
+        let (x, y) = resolve_switcher_origin(
+            primary_wa,
+            display,
+            win_w,
+            SWITCHER_MAX_H + SWITCHER_PAD * 2.0,
+        );
         ui.set_window_size(win_w, win_h);
         ui.set_window_position(x, y);
         state.placed = true;
+        state.placed_size = Some((win_w, win_h));
+    } else if size_changed {
+        ui.set_window_size(win_w, win_h);
+        state.placed_size = Some((win_w, win_h));
     }
 
     // Keyboard contract: Esc closes cleanly, Arrows navigate grid, Tab/Enter/Shift+Enter activate.
@@ -917,5 +946,84 @@ mod tests {
                 physical_ok: false,
             })
         );
+    }
+
+    #[test]
+    fn switcher_dismisses_on_focus_loss_and_dynamically_resizes_rows_after_placement() {
+        struct SwitcherHarness {
+            snap: AppSnapshot,
+            state: SpaceSwitcherState,
+            commands: Vec<UiCommand>,
+            last_action: Option<SwitcherAction>,
+        }
+        impl cpui::App for SwitcherHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if let Some(act) = render_space_switcher_window(
+                    ui,
+                    &self.snap,
+                    None,
+                    &mut self.state,
+                    &mut self.commands,
+                ) {
+                    self.last_action = Some(act);
+                }
+            }
+        }
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface =
+            cpui::Offscreen::new(SWITCHER_W + 24.0, SWITCHER_MAX_H + 24.0, 1.0).unwrap();
+
+        let mut snap = sample_snapshot();
+        // Add offline members that appear when searching "offline", expanding row count!
+        for idx in 1..=4 {
+            snap.personal_devices.push(PersonalDevice {
+                name: format!("Offline-Node-{idx}"),
+                fingerprint: format!("{idx:02}").repeat(32),
+                platform: Platform::Windows,
+                paused: false,
+            });
+        }
+
+        let mut app = SwitcherHarness {
+            snap,
+            state: SpaceSwitcherState::default(),
+            commands: Vec::new(),
+            last_action: None,
+        };
+
+        // 1. Opening before OS delivers Focused(true) must NOT prematurely close.
+        ctx.set_window_focused(false);
+        app.state.open_fresh();
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.state.open);
+        assert!(!app.state.saw_window_focus);
+
+        // 2. Once OS focuses window, initial placement records 2-row height (4 entries).
+        ctx.set_window_focused(true);
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.state.saw_window_focus);
+        let two_row_size = app.state.placed_size.expect("placed size recorded");
+
+        // 3. Filtering down to 1 entry shrinks placed height dynamically after `placed == true`.
+        app.state.query = "office".to_owned();
+        ctx.frame(&mut surface, &mut app);
+        let one_row_size = app.state.placed_size.expect("shrunk size recorded");
+        assert!(one_row_size.1 < two_row_size.1);
+
+        // 4. Searching "offline" expands back to 2 rows dynamically after `placed == true`.
+        app.state.query = "offline".to_owned();
+        ctx.frame(&mut surface, &mut app);
+        let expanded_size = app.state.placed_size.expect("expanded size recorded");
+        assert!(expanded_size.1 > one_row_size.1);
+
+        // 5. Losing window focus (clicking outside) dismisses the Space Switcher cleanly.
+        app.last_action = None;
+        ctx.set_window_focused(false);
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.last_action, Some(SwitcherAction::Close));
+        assert!(!app.state.open);
     }
 }

@@ -35,12 +35,14 @@ pub(crate) fn control_banner_window() -> Window {
 pub(crate) struct ControlBannerState {
     pub(crate) collapsed: bool,
     pub(crate) placed: bool,
+    pub(crate) placed_size: Option<(f32, f32)>,
 }
 
 impl ControlBannerState {
     pub(crate) fn reset(&mut self) {
         self.collapsed = false;
         self.placed = false;
+        self.placed_size = None;
     }
 }
 
@@ -63,12 +65,8 @@ pub(crate) fn resolve_banner_origin(
 
 /// Window creation options for the non-focusing floating controlled-side banner.
 pub(crate) fn control_banner_window_options(snap: &AppSnapshot, collapsed: bool) -> Options {
-    let win_w = (if collapsed {
-        BANNER_COLLAPSED_W
-    } else {
-        BANNER_EXPANDED_W
-    }) + BANNER_PAD * 2.0;
-    let win_h = BANNER_H + BANNER_PAD * 2.0;
+    let has_sub_notice = format_host_control_sub_notice(snap).is_some();
+    let (win_w, win_h) = compute_control_banner_window_size(collapsed, has_sub_notice);
     let display = snap.local_device.as_ref().map(|d| d.display);
     let (x, y) = resolve_banner_origin(None, display, win_w);
     crate::desktop_window("Unbezel 远程控制状态")
@@ -80,6 +78,20 @@ pub(crate) fn control_banner_window_options(snap: &AppSnapshot, collapsed: bool)
         .resizable(false)
         .focused(false)
         .skip_taskbar(true)
+}
+
+pub(crate) fn compute_control_banner_window_size(collapsed: bool, has_sub_notice: bool) -> (f32, f32) {
+    let target_w = if collapsed {
+        BANNER_COLLAPSED_W
+    } else {
+        BANNER_EXPANDED_W
+    };
+    let target_h = if !collapsed && has_sub_notice {
+        BANNER_H + BANNER_EXTRA_H
+    } else {
+        BANNER_H
+    };
+    (target_w + BANNER_PAD * 2.0, target_h + BANNER_PAD * 2.0)
 }
 
 /// Formats the human-readable controlled-side status summary shown in both the floating banner
@@ -141,15 +153,18 @@ pub(crate) fn render_control_banner_window(
     } else {
         BANNER_H
     };
-    let win_w = target_w + BANNER_PAD * 2.0;
-    let win_h = target_h + BANNER_PAD * 2.0;
-    if !state.placed {
+    let (win_w, win_h) = compute_control_banner_window_size(state.collapsed, sub_notice.is_some());
+    let size_changed = state
+        .placed_size
+        .is_none_or(|(pw, ph)| (pw - win_w).abs() > 0.5 || (ph - win_h).abs() > 0.5);
+    if !state.placed || size_changed {
         let primary_wa = ui.monitors().first().map(|m| m.work_area);
         let display = snap.local_device.as_ref().map(|d| d.display);
         let (x, y) = resolve_banner_origin(primary_wa, display, win_w);
         ui.set_window_size(win_w, win_h);
         ui.set_window_position(x, y);
         state.placed = true;
+        state.placed_size = Some((win_w, win_h));
     }
 
     let theme = ui.theme();
@@ -431,5 +446,65 @@ mod tests {
         snap.local_display_adapted = false;
         let dismissed = format_host_control_sub_notice(&snap).unwrap();
         assert!(dismissed.contains("Esc × 3"));
+    }
+
+    #[test]
+    fn control_banner_dynamically_resizes_after_initial_placement_when_sub_notice_toggles() {
+        struct BannerApp {
+            snap: AppSnapshot,
+            state: ControlBannerState,
+            commands: Vec<UiCommand>,
+            closed: bool,
+        }
+        impl cpui::App for BannerApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                render_control_banner_window(
+                    ui,
+                    &self.snap,
+                    &mut self.state,
+                    &mut self.commands,
+                    &mut self.closed,
+                );
+            }
+        }
+
+        let snap = AppSnapshot {
+            controlled_by: Some(HostControlStatus {
+                peer_id: "mac-ctrl".to_owned(),
+                peer_name: "MacBook Pro".to_owned(),
+                streaming: true,
+                input_active: true,
+                audio_streaming: false,
+            }),
+            ..AppSnapshot::default()
+        };
+        let mut app = BannerApp {
+            snap,
+            state: ControlBannerState::default(),
+            commands: Vec::new(),
+            closed: false,
+        };
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(500.0, 120.0, 1.0).unwrap();
+
+        // Initial placement without sub-notice.
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.state.placed);
+        let base_size = compute_control_banner_window_size(false, false);
+        assert_eq!(app.state.placed_size, Some(base_size));
+
+        // Sub-notice appears mid-session after `placed == true` -> window height expands cleanly!
+        app.snap.local_display_adapted = true;
+        ctx.frame(&mut surface, &mut app);
+        let expanded_size = compute_control_banner_window_size(false, true);
+        assert!(expanded_size.1 > base_size.1);
+        assert_eq!(app.state.placed_size, Some(expanded_size));
+
+        // Sub-notice disappears -> shrinks back to base height.
+        app.snap.local_display_adapted = false;
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.state.placed_size, Some(base_size));
     }
 }

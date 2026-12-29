@@ -575,6 +575,10 @@ pub(crate) struct RemoteViewerState {
     pub(crate) user_muted_override: bool,
     pub(crate) transition_phase: RemoteTransitionPhase,
     pub(crate) adaptive_resolution_enabled: bool,
+    /// Tracks `(peer_id, display_index, session_id)` for which adaptive display profile negotiation
+    /// has already been emitted so remembered `adaptive_resolution_peers` auto-apply once on stream
+    /// readiness without re-sending every frame.
+    pub(crate) applied_adaptive_profile_key: Option<(String, u32, u64)>,
     pub(crate) remote_privacy_curtain_active: bool,
     pub(crate) remote_lock_on_disconnect: bool,
     pub(crate) pending_handoff_to_slide: bool,
@@ -645,6 +649,7 @@ impl Default for RemoteViewerState {
             user_muted_override: false,
             transition_phase: RemoteTransitionPhase::None,
             adaptive_resolution_enabled: false,
+            applied_adaptive_profile_key: None,
             remote_privacy_curtain_active: false,
             remote_lock_on_disconnect: false,
             pending_handoff_to_slide: false,
@@ -747,6 +752,10 @@ impl RemoteViewerState {
         dst.user_muted_override = self.user_muted_override;
         dst.transition_phase = std::mem::take(&mut self.transition_phase);
         dst.adaptive_resolution_enabled = self.adaptive_resolution_enabled;
+        // Clear applied key on viewport handoff so the destination viewport (e.g. standalone
+        // window vs full-display slide) negotiates its own logical dimensions cleanly.
+        dst.applied_adaptive_profile_key = None;
+        self.applied_adaptive_profile_key = None;
         dst.remote_privacy_curtain_active = self.remote_privacy_curtain_active;
         dst.remote_lock_on_disconnect = self.remote_lock_on_disconnect;
         dst.remote_cursor = self.remote_cursor.take();
@@ -833,6 +842,21 @@ impl RemoteViewerState {
         self.last_pointer_warp_at = None;
         self.last_pointer_warp_pos = None;
         cmds
+    }
+
+    /// Clears local control-tracking flags without emitting `SetRemoteWindowControl { target: None }`
+    /// (`FocusLeave`) or synthetic mouse-up commands. Used during lossless `"放回原屏"` demotion,
+    /// where `DeskEngine::handle_demote_slide_to_physical` atomically releases held inputs while
+    /// preserving the remote physical control lease intact.
+    pub(crate) fn clear_local_control_tracking_without_focus_leave(&mut self) {
+        self.pending_control_release.clear();
+        self.drag_left_down = false;
+        self.drag_middle_down = false;
+        self.relative_pointer_lock = false;
+        self.kb_passthrough_active = false;
+        self.kb_passthrough_target = None;
+        self.last_pointer_warp_at = None;
+        self.last_pointer_warp_pos = None;
     }
 
     pub(crate) fn clear_frame_state(&mut self) {
@@ -961,6 +985,7 @@ impl RemoteViewerState {
         self.stream_status = UspStreamStatus::Idle;
         self.stream_telemetry = None;
         self.remote_cursor = None;
+        self.applied_adaptive_profile_key = None;
         was_active.then_some(UiCommand::StopUspStream { session_id: sid })
     }
 
@@ -1010,6 +1035,7 @@ impl RemoteViewerState {
             self.bottom_input_focused = false;
             self.transition_phase = RemoteTransitionPhase::None;
             self.adaptive_resolution_enabled = false;
+            self.applied_adaptive_profile_key = None;
             self.remote_privacy_curtain_active = false;
             self.remote_lock_on_disconnect = false;
             self.clear_frame_state();
@@ -1943,18 +1969,22 @@ pub(crate) fn render_telemetry_quality_popover(
                                     enabled: adapt,
                                 });
                                 let (vw, vh) = ui.window_size();
-                                let scale = ui
-                                    .monitors()
-                                    .first()
-                                    .map_or(1.0, |m| m.scale.max(1.0));
-                                let req_w = (vw.max(640.0) * scale).round() as u32;
-                                let req_h = (vh.max(400.0) * scale).round() as u32;
+                                let scale = resolve_window_monitor_scale(ui, None);
+                                let (req_w, req_h, req_scale) =
+                                    resolve_adaptive_profile_logical_request(vw, vh, scale);
+                                viewer.applied_adaptive_profile_key = if adapt {
+                                    viewer
+                                        .active_stream_session_id
+                                        .map(|sid| (peer_id.clone(), viewer.display_index, sid))
+                                } else {
+                                    None
+                                };
                                 commands.push(UiCommand::SetRemoteDisplayProfile {
                                     device_id: peer_id,
                                     display_index: viewer.display_index,
                                     width: if adapt { req_w } else { 0 },
                                     height: if adapt { req_h } else { 0 },
-                                    scale_factor: if adapt { scale } else { 1.0 },
+                                    scale_factor: if adapt { req_scale } else { 1.0 },
                                     restore: !adapt,
                                 });
                             }
@@ -2302,14 +2332,22 @@ pub(crate) fn render_viewer_window(
         commands.push(cmd);
     }
     commands.extend(viewer.take_pending_control_release());
+    let target_connected = match viewer.target.as_ref() {
+        Some(UiTarget::Peer(id)) => snap.peer_by_id(id).is_none_or(|p| p.connected),
+        _ => true,
+    };
     if viewer.auto_stream_pending
         && viewer.is_remote_target()
+        && target_connected
+        && !viewer.transition_phase.is_in_progress()
+        && !viewer.transition_phase.is_failed()
         && !viewer.is_usp_active()
         && viewer.last_error.is_none()
         && let Some(cmd) = viewer.start_stream()
     {
         commands.push(cmd);
     }
+    sync_remembered_adaptive_display_profile(ui, snap, viewer, None, commands);
     if let Some(cmd) = viewer.poll_scheduled_capture(ui) {
         commands.push(cmd);
     }
@@ -2580,6 +2618,91 @@ pub(crate) fn render_viewer_window(
         });
 
     sync_remote_window_keyboard_passthrough(ui, viewer, commands);
+}
+
+/// Computes the **logical** width/height plus real DPI `scale_factor` sent in
+/// `SetRemoteDisplayProfile` so `unbezel_platform::display_profile` matches macOS Retina /
+/// Windows `HiDPI` logical modes accurately (never multiplying logical viewport dimensions by
+/// `scale_factor`).
+pub(crate) fn resolve_adaptive_profile_logical_request(
+    viewport_logical_w: f32,
+    viewport_logical_h: f32,
+    scale_factor: f32,
+) -> (u32, u32, f32) {
+    let w = if viewport_logical_w.is_finite() {
+        viewport_logical_w.max(640.0).round() as u32
+    } else {
+        1280
+    };
+    let h = if viewport_logical_h.is_finite() {
+        viewport_logical_h.max(480.0).round() as u32
+    } else {
+        720
+    };
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    (w, h, scale)
+}
+
+/// Resolves the DPI scale factor of the OS monitor hosting the current viewport window.
+pub(crate) fn resolve_window_monitor_scale(ui: &Ui<'_>, monitor_index: Option<usize>) -> f32 {
+    let monitors = ui.monitors();
+    if let Some(idx) = monitor_index
+        && let Some(m) = monitors.get(idx)
+    {
+        return m.scale.max(1.0);
+    }
+    if let Some((wx, wy)) = ui.window_position() {
+        let (ww, wh) = ui.window_size();
+        let cx = wx + ww * 0.5;
+        let cy = wy + wh * 0.5;
+        if let Some(m) = monitors.iter().find(|m| m.bounds.contains(cx, cy)) {
+            return m.scale.max(1.0);
+        }
+    }
+    monitors.first().map_or(1.0, |m| m.scale.max(1.0))
+}
+
+/// Emits `UiCommand::SetRemoteDisplayProfile` once per active USP stream session when a desktop
+/// peer is remembered in `snap.adaptive_resolution_peers` (`viewer.adaptive_resolution_enabled`).
+pub(crate) fn sync_remembered_adaptive_display_profile(
+    ui: &Ui<'_>,
+    snap: &AppSnapshot,
+    viewer: &mut RemoteViewerState,
+    monitor_index: Option<usize>,
+    commands: &mut Vec<UiCommand>,
+) {
+    if !viewer.adaptive_resolution_enabled
+        || viewer.stream_status != UspStreamStatus::Streaming
+        || is_phone_target(snap, viewer.target.as_ref())
+    {
+        return;
+    }
+    let Some(UiTarget::Peer(ref peer_id)) = viewer.target else {
+        return;
+    };
+    let Some(session_id) = viewer.active_stream_session_id else {
+        return;
+    };
+    let key = (peer_id.clone(), viewer.display_index, session_id);
+    if viewer.applied_adaptive_profile_key.as_ref() == Some(&key) {
+        return;
+    }
+    let (vw, vh) = ui.window_size();
+    let scale = resolve_window_monitor_scale(ui, monitor_index);
+    let (req_w, req_h, req_scale) = resolve_adaptive_profile_logical_request(vw, vh, scale);
+    viewer.applied_adaptive_profile_key = Some(key);
+    commands.push(UiCommand::SetRemoteDisplayProfile {
+        device_id: peer_id.clone(),
+        display_index: viewer.display_index,
+        width: req_w,
+        height: req_h,
+        scale_factor: req_scale,
+        restore: false,
+    });
 }
 
 /// Synchronizes OS-level physical keyboard passthrough & safety releases for an active remote window.
@@ -5254,5 +5377,106 @@ mod tests {
                 },
             } if device_id == "Office-Win"
         )));
+    }
+
+    #[test]
+    fn adaptive_display_profile_uses_logical_pixels_and_auto_applies_remembered_peer_on_stream_ready()
+    {
+        // 1. Logical pixel calculation never multiplies viewport dimensions by HiDPI scale factor.
+        assert_eq!(
+            resolve_adaptive_profile_logical_request(1440.0, 900.0, 2.0),
+            (1440, 900, 2.0)
+        );
+        assert_eq!(
+            resolve_adaptive_profile_logical_request(1920.0, 1080.0, 1.5),
+            (1920, 1080, 1.5)
+        );
+        assert_eq!(
+            resolve_adaptive_profile_logical_request(500.0, 320.0, 2.0),
+            (640, 480, 2.0)
+        );
+
+        // 2. Remembered `adaptive_resolution_peers` emits `SetRemoteDisplayProfile` once USP
+        //    stream becomes ready (`Streaming` + `session_id`), with logical viewport pixels,
+        //    and does not duplicate on subsequent frames.
+        let mut snap = make_remote_peer_snapshot("Studio-Win", Platform::Windows, Vec::new());
+        snap.adaptive_resolution_peers = vec!["Studio-Win".to_owned()];
+
+        let mut app = RemoteControlTestApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        let target = UiTarget::Peer("Studio-Win".into());
+        let _ = app.viewer.select_target(target.clone());
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut surface = cpui::Offscreen::new(1440.0, 900.0, 2.0).unwrap();
+
+        // Frame 1: auto-starts stream (`Starting`), toggle synced ON, no profile emit yet.
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.viewer.adaptive_resolution_enabled);
+        let req_id = app.viewer.active_stream_request_id;
+        assert!(
+            !app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::SetRemoteDisplayProfile { .. }))
+        );
+
+        // Stream starts -> next frame emits logical 1440x900 SetRemoteDisplayProfile exactly once!
+        app.commands.clear();
+        app.viewer
+            .on_usp_started(req_id, 55, &target, UspStreamMode::HybridAdaptive);
+        ctx.frame(&mut surface, &mut app);
+        let profile_cmds: Vec<_> = app
+            .commands
+            .iter()
+            .filter(|c| matches!(c, UiCommand::SetRemoteDisplayProfile { .. }))
+            .collect();
+        assert_eq!(profile_cmds.len(), 1);
+        assert!(matches!(
+            profile_cmds[0],
+            UiCommand::SetRemoteDisplayProfile {
+                device_id,
+                display_index: 0,
+                width: 1440,
+                height: 900,
+                scale_factor,
+                restore: false,
+            } if device_id == "Studio-Win" && (*scale_factor - 1.0).abs() < 0.01
+        ));
+
+        // Subsequent frame for same session must not spam duplicate requests.
+        app.commands.clear();
+        ctx.frame(&mut surface, &mut app);
+        assert!(
+            !app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::SetRemoteDisplayProfile { .. }))
+        );
+    }
+
+    #[test]
+    fn viewer_does_not_auto_start_stream_while_connecting_dormant_wan_peer() {
+        let mut snap = make_remote_peer_snapshot("Office-Mac", Platform::MacOs, Vec::new());
+        snap.connected_peers[0].connected = false;
+        snap.connected_peers[0].reachable = true;
+
+        let mut app = RemoteControlTestApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        let _ = app.viewer.select_target(UiTarget::Peer("Office-Mac".into()));
+        app.viewer.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
+
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut surface = cpui::Offscreen::new(1120.0, 720.0, 1.0).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        assert!(
+            !app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::StartUspStream { .. })),
+            "dormant/connecting peer must wait for WAN connect before starting USP stream"
+        );
     }
 }

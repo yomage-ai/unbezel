@@ -560,6 +560,10 @@ impl UnbezelApp {
         ) {
             self.send(cmd);
         }
+        self.send(UiCommand::SyncSlideViewportTarget {
+            device_id: id.clone(),
+            edge: Some(dock_edge),
+        });
         if let Some(cmd) = self.slide_viewport.apply_slide_audio_follow(&self.snap, true) {
             self.send(cmd);
         }
@@ -596,6 +600,7 @@ impl UnbezelApp {
                     self.send(cmd);
                 }
             }
+            self.viewer.auto_stream_pending = false;
             self.viewer.transition_phase = RemoteTransitionPhase::WakingDisplay;
             self.viewer.last_error = None;
             self.open_viewer_requested = true;
@@ -662,6 +667,7 @@ impl UnbezelApp {
                     self.send(cmd);
                 }
             }
+            self.viewer.auto_stream_pending = false;
             self.viewer.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
             self.viewer.last_error = None;
             self.open_viewer_requested = true;
@@ -703,6 +709,33 @@ impl UnbezelApp {
             self.close_switcher_requested = true;
             self.open_switcher_requested = false;
         } else {
+            // Reclaim local input focus / pause remote keyboard capture immediately when opening
+            // the Space Switcher so typing, Arrows, Enter, and Esc always work locally instead of
+            // being swallowed by an active remote peer.
+            if self.remote_focus_active() {
+                let local_id = self.snap.local_id().to_owned();
+                if !local_id.is_empty() {
+                    self.send(UiCommand::FocusDevice {
+                        device_id: local_id,
+                    });
+                }
+            }
+            for viewer in [&mut self.viewer, &mut self.slide_viewport.viewer] {
+                if viewer.relative_pointer_lock {
+                    viewer.relative_pointer_lock = false;
+                    let _ = self.backend_tx.send(UiCommand::SetRemoteWindowRelativeLock {
+                        target: None,
+                        locked: false,
+                    });
+                }
+                if viewer.kb_passthrough_active {
+                    viewer.kb_passthrough_active = false;
+                    let _ = self.backend_tx.send(UiCommand::SetRemoteWindowControl {
+                        target: viewer.kb_passthrough_target.clone(),
+                        keyboard_capture: false,
+                    });
+                }
+            }
             self.switcher.open_fresh();
             self.open_switcher_requested = true;
             self.close_switcher_requested = false;
@@ -714,10 +747,10 @@ impl UnbezelApp {
             if let Some(pid) = self.slide_viewport.active_peer_id().map(str::to_owned)
                 && self.snap.can_demote_to_physical(&pid)
             {
-                for cmd in self.slide_viewport.begin_slide_out(Instant::now()) {
+                for cmd in self.slide_viewport.begin_slide_out_for_demote(Instant::now()) {
                     self.send(cmd);
                 }
-                self.send(UiCommand::DemoteSlideToPhysical);
+                self.send(UiCommand::DemoteTargetToPhysical { device_id: pid });
             }
             return;
         }
@@ -725,13 +758,13 @@ impl UnbezelApp {
             && let Some(UiTarget::Peer(pid)) = self.viewer.target.clone()
         {
             if self.snap.can_demote_to_physical(&pid) {
-                self.send(UiCommand::DemoteSlideToPhysical);
-                for cmd in self.viewer.release_all_control_now() {
-                    self.send(cmd);
-                }
+                self.viewer
+                    .clear_local_control_tracking_without_focus_leave();
+                self.send(UiCommand::DemoteTargetToPhysical { device_id: pid });
                 if let Some(stop_cmd) = self.viewer.stop_stream() {
                     self.send(stop_cmd);
                 }
+                self.viewer_window_open = false;
                 self.close_viewer_requested = true;
                 self.sync_tray_menu();
             } else {
@@ -1119,9 +1152,10 @@ impl UnbezelApp {
                 UiPushEvent::ViewModeHandoff { device_id, to } => {
                     if to == CrossingMode::Physical
                         && self.slide_viewport.is_visible()
+                        && self.slide_viewport.phase != SlidePhase::SlidingOut
                         && self.slide_viewport.active_peer_id() == Some(device_id.as_str())
                     {
-                        for cmd in self.slide_viewport.begin_slide_out(Instant::now()) {
+                        for cmd in self.slide_viewport.begin_slide_out_for_demote(Instant::now()) {
                             self.send(cmd);
                         }
                     }
@@ -1217,12 +1251,15 @@ impl UnbezelApp {
                         self.snap.local_privacy_curtain = state;
                     } else {
                         let active = state.curtain_active;
+                        let lock_armed = state.lock_on_disconnect_armed;
                         let target = UiTarget::Peer(device_id);
                         if self.viewer.target.as_ref() == Some(&target) {
                             self.viewer.remote_privacy_curtain_active = active;
+                            self.viewer.remote_lock_on_disconnect = lock_armed;
                         }
                         if self.slide_viewport.target.as_ref() == Some(&target) {
                             self.slide_viewport.viewer.remote_privacy_curtain_active = active;
+                            self.slide_viewport.viewer.remote_lock_on_disconnect = lock_armed;
                         }
                     }
                 }
@@ -1877,6 +1914,8 @@ impl UnbezelApp {
         }
         let target = UiTarget::Peer(id.to_owned());
         if self.viewer_window_open && self.viewer.target.as_ref() == Some(&target) {
+            self.viewer.transition_phase = RemoteTransitionPhase::None;
+            self.viewer.last_error = None;
             self.open_viewer_requested = true;
             self.close_viewer_requested = false;
             if !self.viewer.is_usp_active()
@@ -7330,8 +7369,8 @@ impl UnbezelApp {
             self.handoff_slide_to_viewer();
             ui.close_window();
         } else if actions.demote_to_physical {
-            // Slide-out and `UiCommand::DemoteSlideToPhysical` were already emitted by the HUD;
-            // keep remote physical focus lease intact (do NOT send FocusDevice(local)).
+            // Lossless slide-out and `UiCommand::DemoteTargetToPhysical` were already emitted by
+            // the HUD; keep remote physical focus lease intact (do NOT send FocusDevice(local)).
         } else if actions.retry_connect {
             if let Some(UiTarget::Peer(id)) = self.slide_viewport.target.clone() {
                 self.retry_remote_entry(&id, false);
@@ -7464,16 +7503,17 @@ impl App for UnbezelApp {
                 self.handoff_viewer_to_slide();
                 ui.close_window();
             } else if std::mem::take(&mut self.viewer.pending_demote_to_physical) {
-                self.send(UiCommand::DemoteSlideToPhysical);
-                for cmd in self.viewer.release_all_control_now() {
-                    self.send(cmd);
+                if let Some(UiTarget::Peer(pid)) = self.viewer.target.clone() {
+                    self.viewer
+                        .clear_local_control_tracking_without_focus_leave();
+                    self.send(UiCommand::DemoteTargetToPhysical { device_id: pid });
+                    if let Some(stop_cmd) = self.viewer.stop_stream() {
+                        self.send(stop_cmd);
+                    }
+                    self.viewer_window_open = false;
+                    self.sync_tray_menu();
+                    ui.close_window();
                 }
-                if let Some(stop_cmd) = self.viewer.stop_stream() {
-                    self.send(stop_cmd);
-                }
-                self.viewer_window_open = false;
-                self.sync_tray_menu();
-                ui.close_window();
             } else if std::mem::take(&mut self.viewer.pending_return_to_local) {
                 self.viewer.transition_phase = RemoteTransitionPhase::None;
                 self.send(UiCommand::EmergencyEscape);
@@ -7542,7 +7582,7 @@ impl App for UnbezelApp {
             return true;
         }
         if window == slide_viewport_window() {
-            if self.slide_viewport.is_visible() {
+            if self.slide_viewport.is_visible() && !self.slide_viewport.demoting_to_physical {
                 let local_id = self.snap.local_id().to_owned();
                 if !local_id.is_empty() {
                     self.send(UiCommand::FocusDevice {
@@ -10304,10 +10344,15 @@ mod tests {
             Ok(UiCommand::PromotePhysicalToSlide { edge: None })
         ));
 
-        // 2. Global shortcut events toggle Space Switcher & pull/push remote screen cleanly.
+        // 2. Global shortcut events toggle Space Switcher (reclaiming remote focus when open)
+        //    & pull/push remote screen cleanly.
         sink.send_event(UiPushEvent::ToggleSpaceSwitcher).unwrap();
         let _ = app.drain_backend_events_inner();
         assert!(app.switcher.open && app.open_switcher_requested);
+        assert!(matches!(
+            cmds.try_recv(),
+            Ok(UiCommand::FocusDevice { ref device_id }) if device_id == "MacBook-Pro"
+        ));
         sink.send_event(UiPushEvent::ToggleSpaceSwitcher).unwrap();
         let _ = app.drain_backend_events_inner();
         assert!(!app.switcher.open && app.close_switcher_requested);
@@ -10388,5 +10433,144 @@ mod tests {
         let diag = collect_texts(&ctx);
         assert!(diag.iter().any(|t| t == "Office-Mac"));
         assert!(diag.iter().any(|t| t == "跨网待机 · 按需接通"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn three_state_handoff_demote_privacy_lock_sync_and_switcher_focus_reclaim_work() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, PrivacyCurtainState,
+        };
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+        while cmds.try_recv().is_ok() {}
+
+        let mut studio = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("Studio-Win"),
+                "工作室 Windows",
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "aa".repeat(32),
+            350.0,
+            0.0,
+            true,
+        );
+        studio.can_demote_to_physical = true;
+        let snap = AppSnapshot {
+            local_device: Some(DeviceInfo::new(
+                DeviceId::new("MacBook-Pro"),
+                "MacBook Pro",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1728, 1117, 16.0, 2.0),
+                DeviceCapabilities::desktop_full(),
+            )),
+            active_focus: "MacBook-Pro".into(),
+            personal_joined: true,
+            connected_peers: vec![studio],
+            ..AppSnapshot::default()
+        };
+        app.apply_snapshot(snap);
+
+        // 1. Standalone viewer -> `handoff_viewer_to_slide` emits `SyncSlideViewportTarget`.
+        app.viewer.target = Some(UiTarget::Peer("Studio-Win".into()));
+        app.viewer.active_stream_session_id = Some(404);
+        app.viewer.stream_status = crate::remote_viewer::UspStreamStatus::Streaming;
+        app.viewer_window_open = true;
+        app.handoff_viewer_to_slide();
+        let handoff_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(handoff_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::SyncSlideViewportTarget {
+                device_id,
+                edge: Some(Edge::Right),
+            } if device_id == "Studio-Win"
+        )));
+        assert!(
+            !handoff_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { .. }))
+        );
+
+        // 2. Incoming PrivacyCurtainChanged syncs both curtain_active AND remote_lock_on_disconnect.
+        sink.send_event(UiPushEvent::PrivacyCurtainChanged {
+            device_id: "Studio-Win".into(),
+            is_local: false,
+            state: PrivacyCurtainState {
+                supported: true,
+                curtain_active: true,
+                lock_on_disconnect_armed: true,
+                locally_dismissed: false,
+                error: None,
+            },
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(app.slide_viewport.viewer.remote_privacy_curtain_active);
+        assert!(app.slide_viewport.viewer.remote_lock_on_disconnect);
+
+        sink.send_event(UiPushEvent::PrivacyCurtainChanged {
+            device_id: "Studio-Win".into(),
+            is_local: false,
+            state: PrivacyCurtainState {
+                supported: true,
+                curtain_active: true,
+                lock_on_disconnect_armed: false,
+                locally_dismissed: false,
+                error: None,
+            },
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(app.slide_viewport.viewer.remote_privacy_curtain_active);
+        assert!(!app.slide_viewport.viewer.remote_lock_on_disconnect);
+
+        // 3. Space Switcher pauses remote keyboard passthrough when opened from slide viewport.
+        app.slide_viewport.viewer.kb_passthrough_active = true;
+        app.slide_viewport.viewer.kb_passthrough_target = Some(UiTarget::Peer("Studio-Win".into()));
+        app.toggle_space_switcher();
+        let switcher_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(app.switcher.open);
+        assert!(!app.slide_viewport.viewer.kb_passthrough_active);
+        assert!(switcher_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::SetRemoteWindowControl {
+                target: Some(UiTarget::Peer(id)),
+                keyboard_capture: false,
+            } if id == "Studio-Win"
+        )));
+        app.toggle_space_switcher();
+
+        // 4. `trigger_pull_or_push_screen` from Standalone Viewer emits DemoteTargetToPhysical
+        //    without emitting SetRemoteWindowControl(None) / FocusLeave.
+        app.handoff_slide_to_viewer();
+        while cmds.try_recv().is_ok() {}
+        app.viewer_window_open = true;
+        app.viewer.kb_passthrough_active = true;
+        app.viewer.kb_passthrough_target = Some(UiTarget::Peer("Studio-Win".into()));
+        app.trigger_pull_or_push_screen();
+        let demote_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(demote_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::DemoteTargetToPhysical { device_id } if device_id == "Studio-Win"
+        )));
+        assert!(
+            demote_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { session_id: Some(404) }))
+        );
+        assert!(
+            !demote_cmds.iter().any(|c| matches!(
+                c,
+                UiCommand::SetRemoteWindowControl { target: None, .. }
+            )),
+            "standalone viewer demote must not send FocusLeave: {demote_cmds:?}"
+        );
     }
 }

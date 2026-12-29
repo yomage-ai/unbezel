@@ -35,7 +35,8 @@ use crate::remote_viewer::{
     render_audio_toggle_button, render_control_mode_segmented, render_floating_ime_pill,
     render_hotkeys_menu_button, render_ime_toggle_button, render_phone_nav_bar,
     render_remote_frame_stage, render_stage_top_banners, render_telemetry_quality_popover,
-    sync_remote_window_keyboard_passthrough, target_monitors_for,
+    sync_remembered_adaptive_display_profile, sync_remote_window_keyboard_passthrough,
+    target_monitors_for,
 };
 use crate::state::AppSnapshot;
 
@@ -493,6 +494,9 @@ pub(crate) struct SlideViewportState {
     pub(crate) mac_elevated: bool,
     /// Tracks whether P1 Auto Audio Focus Follow is managing mute state for this slide session.
     pub(crate) audio_follow_active: bool,
+    /// Set during lossless `"放回原屏"` slide-out so local viewport dismissal never emits
+    /// `FocusDevice(local)` or `SetRemoteWindowControl { target: None }` (`FocusLeave`).
+    pub(crate) demoting_to_physical: bool,
     pub(crate) viewer: RemoteViewerState,
 }
 
@@ -540,6 +544,7 @@ impl Default for SlideViewportState {
             placed: false,
             mac_elevated: false,
             audio_follow_active: false,
+            demoting_to_physical: false,
             viewer: RemoteViewerState::default(),
         }
     }
@@ -745,6 +750,7 @@ impl SlideViewportState {
             }
         }
         self.phase = SlidePhase::SlidingIn;
+        self.demoting_to_physical = false;
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
@@ -811,6 +817,7 @@ impl SlideViewportState {
             self.mac_elevated = false;
         }
         self.phase = SlidePhase::SlidingIn;
+        self.demoting_to_physical = false;
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
@@ -901,6 +908,7 @@ impl SlideViewportState {
             self.mac_elevated = false;
         }
         self.phase = SlidePhase::SlidingIn;
+        self.demoting_to_physical = false;
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
@@ -947,6 +955,7 @@ impl SlideViewportState {
         self.monitor_switched_at = None;
         self.anim_t = 0.0;
         self.phase = SlidePhase::SlidingIn;
+        self.demoting_to_physical = false;
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
@@ -1022,6 +1031,47 @@ impl SlideViewportState {
             });
         }
         self.audio_follow_active = false;
+        self.demoting_to_physical = false;
+        self.hud_revealed = false;
+        self.hud_hide_at = None;
+        self.popover_open = false;
+        self.hotkeys_open = false;
+        self.ime_open = false;
+        self.viewer.ime_open = false;
+        self.viewer.bottom_input_focused = false;
+        self.esc_last_pressed_at = None;
+        self.return_edge_armed = false;
+        self.return_edge_dwell_since = None;
+        self.pending_edge_push = None;
+        self.pending_edge_progress = 0.0;
+        self.drawer_leave_since = None;
+        if self.phase != SlidePhase::Hidden {
+            self.phase = SlidePhase::SlidingOut;
+            self.last_frame_at = now;
+        }
+        cmds
+    }
+
+    /// Starts the 190 ms slide-out animation for lossless `"放回原屏"` demotion WITHOUT calling
+    /// `release_all_control_now()` (which would emit `SetRemoteWindowControl { target: None }` /
+    /// `FocusLeave`), preserving the remote physical control lease intact while `DeskEngine`
+    /// atomically releases held inputs and hands control back to the physical display.
+    pub(crate) fn begin_slide_out_for_demote(&mut self, now: Instant) -> Vec<UiCommand> {
+        self.viewer
+            .clear_local_control_tracking_without_focus_leave();
+        let mut cmds = Vec::new();
+        if self.audio_follow_active
+            && self.presentation == SlidePresentation::FullDisplay
+            && !self.viewer.audio_muted
+        {
+            self.viewer.audio_muted = true;
+            cmds.push(UiCommand::SetUspAudioMuted {
+                session_id: self.viewer.active_stream_session_id,
+                muted: true,
+            });
+        }
+        self.audio_follow_active = false;
+        self.demoting_to_physical = true;
         self.hud_revealed = false;
         self.hud_hide_at = None;
         self.popover_open = false;
@@ -1077,6 +1127,7 @@ impl SlideViewportState {
         self.placed = false;
         self.mac_elevated = false;
         self.audio_follow_active = false;
+        self.demoting_to_physical = false;
         cmds
     }
 
@@ -1113,6 +1164,7 @@ impl SlideViewportState {
         self.has_chained_parent = false;
         self.placed = false;
         self.mac_elevated = false;
+        self.demoting_to_physical = false;
         cmds
     }
 
@@ -1150,6 +1202,7 @@ impl SlideViewportState {
         self.placed = false;
         self.mac_elevated = false;
         self.audio_follow_active = false;
+        self.demoting_to_physical = false;
         cmds
     }
 
@@ -1991,9 +2044,11 @@ fn render_slide_hud_capsule(
 
     if demote_clicked {
         let now = Instant::now();
-        commands.extend(state.begin_slide_out(now));
-        commands.push(UiCommand::DemoteSlideToPhysical);
-        actions.demote_to_physical = true;
+        if let Some(peer_id) = state.active_peer_id().map(str::to_owned) {
+            commands.extend(state.begin_slide_out_for_demote(now));
+            commands.push(UiCommand::DemoteTargetToPhysical { device_id: peer_id });
+            actions.demote_to_physical = true;
+        }
     } else if handoff_clicked {
         actions.handoff_to_window = true;
     } else if return_clicked {
@@ -2457,9 +2512,16 @@ pub(crate) fn render_slide_viewport_window(
     if let Some(cmd) = state.viewer.poll_scheduled_capture(ui) {
         commands.push(cmd);
     }
+    let target_connected = match state.viewer.target.as_ref() {
+        Some(UiTarget::Peer(id)) => snap.peer_by_id(id).is_none_or(|p| p.connected),
+        _ => true,
+    };
     if state.viewer.auto_stream_pending
         && state.phase == SlidePhase::Active
         && state.viewer.is_remote_target()
+        && target_connected
+        && !state.viewer.transition_phase.is_in_progress()
+        && !state.viewer.transition_phase.is_failed()
         && !state.viewer.is_usp_active()
         && state.viewer.last_error.is_none()
         && let Some(cmd) = state.viewer.start_stream()
@@ -2470,6 +2532,16 @@ pub(crate) fn render_slide_viewport_window(
     if state.presentation == SlidePresentation::PhoneDrawer {
         render_phone_drawer_viewport(ui, snap, state, now, commands, &mut actions);
         return actions;
+    }
+
+    if state.phase == SlidePhase::Active {
+        sync_remembered_adaptive_display_profile(
+            ui,
+            snap,
+            &mut state.viewer,
+            Some(state.monitor_index),
+            commands,
+        );
     }
 
     // Place window cleanly onto the true signed logical OS monitor bounds on first frame or
@@ -4395,20 +4467,26 @@ mod tests {
             ctx.frame(&mut surface, &mut app);
         }
 
-        // Click 「放回原屏」 -> emits DemoteSlideToPhysical without EmergencyEscape!
+        // Click 「放回原屏」 -> emits DemoteTargetToPhysical without EmergencyEscape or FocusLeave!
         app.commands.clear();
         app.saw_demote = false;
         click_label(&mut ctx, &mut surface, &mut app, "放回原屏");
         assert!(app.saw_demote);
-        assert!(
-            app.commands
-                .iter()
-                .any(|c| matches!(c, UiCommand::DemoteSlideToPhysical))
-        );
+        assert!(app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::DemoteTargetToPhysical { device_id } if device_id == "win-desk"
+        )));
         assert!(
             !app.commands
                 .iter()
                 .any(|c| matches!(c, UiCommand::EmergencyEscape))
+        );
+        assert!(
+            !app.commands.iter().any(|c| matches!(
+                c,
+                UiCommand::SetRemoteWindowControl { target: None, .. }
+            )),
+            "demoting to physical must never emit SetRemoteWindowControl(None) / FocusLeave"
         );
 
         // Standalone viewer -> 「切为滑入」 handoff_from_viewer preserves live session with zero stop!
@@ -4481,5 +4559,53 @@ mod tests {
         st.configure_presentation(SlidePresentation::PhoneDrawer, 0.45, 0.5, t0);
         assert!(st.apply_slide_audio_follow(&snap, true).is_none());
         assert!(st.viewer.audio_muted);
+    }
+
+    #[test]
+    fn begin_slide_out_for_demote_never_emits_focus_leave_even_after_final_reset() {
+        let peer = UiTarget::Peer("win-lan".into());
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let t0 = Instant::now();
+
+        let mut st = SlideViewportState::default();
+        let _ = st.begin_slide_in(peer.clone(), Edge::Right, bounds, 0, t0);
+        st.phase = SlidePhase::Active;
+        st.viewer.active_stream_session_id = Some(88);
+        st.viewer.kb_passthrough_active = true;
+        st.viewer.kb_passthrough_target = Some(peer);
+        st.viewer.drag_left_down = true;
+        st.viewer.relative_pointer_lock = true;
+
+        // Lossless demote slide-out clears local control tracking without sending FocusLeave.
+        let demote_cmds = st.begin_slide_out_for_demote(t0 + Duration::from_millis(50));
+        assert!(st.demoting_to_physical);
+        assert_eq!(st.phase, SlidePhase::SlidingOut);
+        assert!(!st.viewer.kb_passthrough_active);
+        assert!(st.viewer.kb_passthrough_target.is_none());
+        assert!(
+            !demote_cmds.iter().any(|c| matches!(
+                c,
+                UiCommand::SetRemoteWindowControl { .. }
+                    | UiCommand::SetRemoteWindowRelativeLock { .. }
+                    | UiCommand::RemoteMouseButton { .. }
+            )),
+            "begin_slide_out_for_demote must preserve remote lease without sending FocusLeave: {demote_cmds:?}"
+        );
+
+        // Final reset when slide-out completes stops the stream but STILL emits zero FocusLeave.
+        let reset_cmds = st.reset();
+        assert!(!st.demoting_to_physical);
+        assert!(
+            reset_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { session_id: Some(88) }))
+        );
+        assert!(
+            !reset_cmds.iter().any(|c| matches!(
+                c,
+                UiCommand::SetRemoteWindowControl { .. }
+            )),
+            "reset after demote must not send SetRemoteWindowControl(None) / FocusLeave: {reset_cmds:?}"
+        );
     }
 }

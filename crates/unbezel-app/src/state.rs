@@ -458,16 +458,22 @@ pub(crate) fn layout_position_overlaps(
         if other.device.id.as_str() == moving_id {
             return false;
         }
-        // Proportional edge portal slots allow multiple SlideScreen peers to share an edge without
-        // physical millimeter overlap rejection.
-        if (moving.portal_slot.is_some() || other.portal_slot.is_some())
-            && moving.crossing_mode == CrossingMode::SlideScreen
-            && other.crossing_mode == CrossingMode::SlideScreen
-        {
-            return false;
-        }
         let ow = other.device.display.physical_width_mm.max(30.0);
         let oh = other.device.display.physical_height_mm.max(30.0);
+        // A portal-slotted SlideScreen peer visually occupies its proportional edge portal rect
+        // (not its legacy pre-slot `origin_x_mm`/`origin_y_mm`), so check overlap against that
+        // effective rect. This allows dragging a 3rd+ SlideScreen peer onto an already-slotted
+        // edge to detect the occupied edge and trigger `split_even(..., N)`, while freeing the
+        // peer's old legacy coordinates for unrelated edges.
+        if let Some(slot) = other.portal_slot
+            && (other.crossing_mode == CrossingMode::SlideScreen
+                || !other.physical_capable
+                || !other.connected)
+        {
+            let ((px, py), (pw, ph)) =
+                crate::stage::portal_slot_visual_rect_mm((lw, lh), (ow, oh), slot);
+            return overlaps(px, py, pw, ph);
+        }
         overlaps(other.origin_x_mm, other.origin_y_mm, ow, oh)
     })
 }
@@ -1271,5 +1277,73 @@ mod tests {
         assert!(p2p_snap.is_slide_screen("wan-win"));
         snap.connected_peers.push(relayed_peer);
         assert!(snap.is_slide_screen("wan-win"));
+    }
+
+    #[test]
+    fn layout_position_overlaps_checks_portal_slot_visual_rect_not_legacy_origin() {
+        use unbezel_proto::{Edge, EdgePortalSlot};
+
+        let local = DeviceInfo::new(
+            DeviceId::new("local"),
+            "Local",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2880, 1800, 14.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let lw = local.display.physical_width_mm;
+
+        let mk_slide = |id: &str, ox: f32, oy: f32, slot: Option<EdgePortalSlot>| {
+            let mut p = test_hub_peer(
+                DeviceInfo::new(
+                    DeviceId::new(id),
+                    id,
+                    Platform::Windows,
+                    DeviceRole::Control,
+                    DisplaySpec::from_diagonal_inches(1920, 1080, 14.0, 1.0),
+                    DeviceCapabilities::desktop_full(),
+                ),
+                format!("fp-{id}"),
+                ox,
+                oy,
+                true,
+            );
+            p.crossing_mode = CrossingMode::SlideScreen;
+            p.portal_slot = slot;
+            p
+        };
+
+        // Peer A had legacy origin on the LEFT (-310, 0), but now occupies Right portal [0..0.5].
+        let peer_a = mk_slide(
+            "PeerA",
+            -310.0,
+            0.0,
+            Some(EdgePortalSlot {
+                edge: Edge::Right,
+                start_ratio: 0.0,
+                end_ratio: 0.5,
+            }),
+        );
+        let peer_b = mk_slide(
+            "PeerB",
+            lw,
+            0.0,
+            Some(EdgePortalSlot {
+                edge: Edge::Right,
+                start_ratio: 0.5,
+                end_ratio: 1.0,
+            }),
+        );
+        let peer_c = mk_slide("PeerC", -310.0, 0.0, None);
+        let peers = vec![peer_a, peer_b, peer_c];
+
+        // Dragging 3rd SlideScreen peer onto Right edge MUST detect overlap with slotted edge.
+        assert!(layout_position_overlaps(&local, &peers, "PeerC", (lw, 0.0)));
+        // Dragging PeerC onto Left edge is free because PeerA's portal rect is on Right, not Left.
+        let cw = peers[2].device.display.physical_width_mm;
+        assert!(!layout_position_overlaps(&local, &peers, "PeerC", (-cw, 0.0)));
+        // Dragging portal-slotted PeerA away to free Left edge (with only PeerA & PeerB) does not
+        // collide with PeerB on Right.
+        assert!(!layout_position_overlaps(&local, &peers[..2], "PeerA", (-cw, 0.0)));
     }
 }

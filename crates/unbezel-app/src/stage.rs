@@ -510,8 +510,18 @@ impl UnbezelApp {
         let guides: Vec<SnapGuide> = active
             .filter(|d| d.moved)
             .map_or_default(|d| d.guides.clone());
-        let blocked =
-            moving.is_some_and(|i| overlaps(&self.snap, &boxes[i].id, boxes[i].origin_mm));
+        let blocked = moving.is_some_and(|i| {
+            matches!(
+                plan_stage_drag_drop(
+                    &self.snap,
+                    &boxes,
+                    &boxes[i].id,
+                    boxes[i].generation,
+                    boxes[i].origin_mm,
+                ),
+                StageDragOutcome::Blocked
+            )
+        });
         let ghost_slots = moving
             .map_or_default(|i| compute_ghost_slots(&self.snap, &boxes, &reachable, i));
 
@@ -1020,51 +1030,11 @@ impl UnbezelApp {
             if response.released()
                 && pointer.is_some()
                 && self.snap.screen_generation(&d.id) == Some(d.generation)
+                && let StageDragOutcome::Commit(cmds) =
+                    plan_stage_drag_drop(&self.snap, boxes, &d.id, d.generation, d.live_mm)
             {
-                if !overlaps(&self.snap, &d.id, d.live_mm) {
-                    self.send(UiCommand::UpdateDevicePosition {
-                        device_id: d.id,
-                        generation: d.generation,
-                        origin_x_mm: d.live_mm.0,
-                        origin_y_mm: d.live_mm.1,
-                    });
-                } else if self.snap.is_slide_screen(&d.id)
-                    && let Some(local) = boxes.first()
-                    && let Some(moving_box) = boxes.iter().find(|b| b.id == d.id)
-                {
-                    let mut preview_box = moving_box.clone();
-                    preview_box.origin_mm = d.live_mm;
-                    let (side, _, touching_local) = relative_side_and_align(&preview_box, local);
-                    if touching_local {
-                        let edge = match side {
-                            RelativeSide::Left => Edge::Left,
-                            RelativeSide::Right => Edge::Right,
-                            RelativeSide::Top => Edge::Top,
-                            RelativeSide::Bottom => Edge::Bottom,
-                        };
-                        let mut same_edge: Vec<String> = boxes
-                            .iter()
-                            .skip(1)
-                            .filter(|b| {
-                                b.id != d.id && b.is_slide_screen && {
-                                    let (s, _, tl) = relative_side_and_align(b, local);
-                                    b.portal_slot.is_some_and(|ps| ps.edge == edge)
-                                        || (tl && relative_side_matches_edge(s, edge))
-                                }
-                            })
-                            .map(|b| b.id.clone())
-                            .collect();
-                        if !same_edge.is_empty() && same_edge.len() < 4 {
-                            same_edge.push(d.id.clone());
-                            let splits = EdgePortalSlot::split_even(edge, same_edge.len());
-                            for (peer_id, slot) in same_edge.into_iter().zip(splits) {
-                                self.send(UiCommand::SetPeerPortalSlot {
-                                    device_id: peer_id,
-                                    slot: Some(slot),
-                                });
-                            }
-                        }
-                    }
+                for cmd in cmds {
+                    self.send(cmd);
                 }
             }
             ui.request_repaint();
@@ -2048,6 +2018,174 @@ struct Placement {
 
 fn overlaps(snap: &AppSnapshot, id: &str, origin: Point) -> bool {
     snap.screen_position_overlaps(id, origin)
+}
+
+#[derive(Debug)]
+enum StageDragOutcome {
+    Blocked,
+    Commit(Vec<UiCommand>),
+}
+
+fn rect_overlaps_mm(a_origin: Point, a_size: Point, b_origin: Point, b_size: Point) -> bool {
+    let eps = 0.01_f32;
+    (a_origin.0 + eps < b_origin.0 + b_size.0)
+        && (a_origin.0 + a_size.0 - eps > b_origin.0)
+        && (a_origin.1 + eps < b_origin.1 + b_size.1)
+        && (a_origin.1 + a_size.1 - eps > b_origin.1)
+}
+
+fn axis_center_for_edge(edge: Edge, origin: Point, size: Point) -> f32 {
+    match edge {
+        Edge::Left | Edge::Right => origin.1 + size.1 * 0.5,
+        Edge::Top | Edge::Bottom => origin.0 + size.0 * 0.5,
+    }
+}
+
+fn rebalance_remaining_portal_edge(
+    boxes: &[ScreenBox],
+    edge: Edge,
+    exclude_id: &str,
+    commands: &mut Vec<UiCommand>,
+) {
+    let mut remaining: Vec<(&str, f32)> = boxes
+        .iter()
+        .skip(1)
+        .filter(|b| b.id != exclude_id && b.is_slide_screen)
+        .filter_map(|b| {
+            let slot = b.portal_slot.filter(|s| s.edge == edge)?;
+            Some((b.id.as_str(), slot.start_ratio))
+        })
+        .collect();
+    if remaining.is_empty() {
+        return;
+    }
+    remaining.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+    let splits = EdgePortalSlot::split_even(edge, remaining.len());
+    for ((peer_id, _), slot) in remaining.into_iter().zip(splits) {
+        commands.push(UiCommand::SetPeerPortalSlot {
+            device_id: peer_id.to_owned(),
+            slot: Some(slot),
+        });
+    }
+}
+
+/// Plans the exact commands emitted when dropping `device_id` at `live_mm` on the 2D workspace
+/// stage:
+/// - Dragging a 2nd/3rd/4th `SlideScreen` peer onto an edge occupied by `SlideScreen` peer(s)
+///   (whether already portal-slotted or overlapping) splits that edge evenly via
+///   `EdgePortalSlot::split_even(..., N)`.
+/// - Dragging an existing portal-slotted peer to a different/free edge or detached position
+///   explicitly clears its `portal_slot` (`None`) before updating its millimeter position so it
+///   never snaps back, and rebalances any remaining portal peers left on its old edge.
+fn plan_stage_drag_drop(
+    snap: &AppSnapshot,
+    boxes: &[ScreenBox],
+    device_id: &str,
+    generation: u64,
+    live_mm: Point,
+) -> StageDragOutcome {
+    let Some(local) = boxes.first() else {
+        return StageDragOutcome::Blocked;
+    };
+    let Some(moving_box) = boxes.iter().find(|b| !b.is_local && b.id == device_id) else {
+        return StageDragOutcome::Blocked;
+    };
+
+    if rect_overlaps_mm(live_mm, moving_box.size_mm, local.origin_mm, local.size_mm) {
+        return StageDragOutcome::Blocked;
+    }
+
+    let is_slide = snap.is_slide_screen(device_id) || moving_box.is_slide_screen;
+    let mut preview_box = moving_box.clone();
+    preview_box.origin_mm = live_mm;
+    let (side, _, touching_local) = relative_side_and_align(&preview_box, local);
+    let target_edge = match side {
+        RelativeSide::Left => Edge::Left,
+        RelativeSide::Right => Edge::Right,
+        RelativeSide::Top => Edge::Top,
+        RelativeSide::Bottom => Edge::Bottom,
+    };
+
+    if is_slide && touching_local {
+        let same_edge_peers: Vec<&ScreenBox> = boxes
+            .iter()
+            .skip(1)
+            .filter(|b| {
+                b.id != device_id && b.is_slide_screen && {
+                    let (s, _, tl) = relative_side_and_align(b, local);
+                    b.portal_slot.is_some_and(|ps| ps.edge == target_edge)
+                        || (tl && relative_side_matches_edge(s, target_edge))
+                }
+            })
+            .collect();
+
+        let overlaps_unrelated = boxes.iter().skip(1).any(|other| {
+            if other.id == device_id || same_edge_peers.iter().any(|p| p.id == other.id) {
+                return false;
+            }
+            rect_overlaps_mm(live_mm, moving_box.size_mm, other.origin_mm, other.size_mm)
+        });
+        if overlaps_unrelated {
+            return StageDragOutcome::Blocked;
+        }
+
+        let edge_already_slotted = same_edge_peers.iter().any(|b| b.portal_slot.is_some());
+        let overlaps_same_edge = same_edge_peers.iter().any(|other| {
+            rect_overlaps_mm(live_mm, moving_box.size_mm, other.origin_mm, other.size_mm)
+        });
+        if !same_edge_peers.is_empty() && (edge_already_slotted || overlaps_same_edge) {
+            if same_edge_peers.len() >= 4 {
+                return StageDragOutcome::Blocked;
+            }
+            let mut ordered: Vec<(String, f32)> = same_edge_peers
+                .iter()
+                .map(|b| {
+                    let key = axis_center_for_edge(target_edge, b.origin_mm, b.size_mm);
+                    (b.id.clone(), key)
+                })
+                .collect();
+            ordered.push((
+                device_id.to_owned(),
+                axis_center_for_edge(target_edge, live_mm, moving_box.size_mm),
+            ));
+            ordered.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+            let mut cmds = Vec::new();
+            let splits = EdgePortalSlot::split_even(target_edge, ordered.len());
+            for ((peer_id, _), slot) in ordered.into_iter().zip(splits) {
+                cmds.push(UiCommand::SetPeerPortalSlot {
+                    device_id: peer_id,
+                    slot: Some(slot),
+                });
+            }
+            if let Some(old_slot) = moving_box.portal_slot
+                && old_slot.edge != target_edge
+            {
+                rebalance_remaining_portal_edge(boxes, old_slot.edge, device_id, &mut cmds);
+            }
+            return StageDragOutcome::Commit(cmds);
+        }
+    }
+
+    if overlaps(snap, device_id, live_mm) {
+        return StageDragOutcome::Blocked;
+    }
+
+    let mut cmds = Vec::new();
+    if let Some(old_slot) = moving_box.portal_slot {
+        cmds.push(UiCommand::SetPeerPortalSlot {
+            device_id: device_id.to_owned(),
+            slot: None,
+        });
+        rebalance_remaining_portal_edge(boxes, old_slot.edge, device_id, &mut cmds);
+    }
+    cmds.push(UiCommand::UpdateDevicePosition {
+        device_id: device_id.to_owned(),
+        generation,
+        origin_x_mm: live_mm.0,
+        origin_y_mm: live_mm.1,
+    });
+    StageDragOutcome::Commit(cmds)
 }
 
 fn nearest_placement(
@@ -4177,5 +4315,141 @@ mod tests {
         let boxes = vec![local, top_half, bridged];
         let reach = compute_reachable_screens(&boxes);
         assert_eq!(reach, vec![true, true, true]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stage_portal_drag_splits_third_peer_evenly_and_clears_slot_when_dragged_to_free_edge() {
+        use unbezel_runtime::CrossingMode;
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, EdgePortalSlot,
+        };
+
+        let local_info = DeviceInfo::new(
+            DeviceId::new("local"),
+            "Local",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2880, 1800, 14.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let lw = local_info.display.physical_width_mm;
+        let lh = local_info.display.physical_height_mm;
+
+        let mk_peer = |id: &str, ox: f32, oy: f32, slot: Option<EdgePortalSlot>| {
+            let mut p = crate::state::test_hub_peer(
+                DeviceInfo::new(
+                    DeviceId::new(id),
+                    id,
+                    Platform::Windows,
+                    DeviceRole::Control,
+                    DisplaySpec::from_diagonal_inches(1920, 1080, 14.0, 1.0),
+                    DeviceCapabilities::desktop_full(),
+                ),
+                format!("fp-{id}"),
+                ox,
+                oy,
+                true,
+            );
+            p.crossing_mode = CrossingMode::SlideScreen;
+            p.portal_slot = slot;
+            p
+        };
+
+        let slot_a = EdgePortalSlot {
+            edge: Edge::Right,
+            start_ratio: 0.0,
+            end_ratio: 0.5,
+        };
+        let slot_b = EdgePortalSlot {
+            edge: Edge::Right,
+            start_ratio: 0.5,
+            end_ratio: 1.0,
+        };
+        let peer_a = mk_peer("PeerA", lw, 0.0, Some(slot_a));
+        let peer_b = mk_peer("PeerB", lw, 0.0, Some(slot_b));
+        let peer_c = mk_peer("PeerC", -310.0, 0.0, None);
+        let pw = peer_a.device.display.physical_width_mm;
+        let ph = peer_a.device.display.physical_height_mm;
+
+        let snap = AppSnapshot {
+            local_device: Some(local_info),
+            connected_peers: vec![peer_a, peer_b, peer_c],
+            ..AppSnapshot::default()
+        };
+
+        let local_box = mk_box("local", (0.0, 0.0), (lw, lh), true);
+        let (oa, sa) = portal_slot_visual_rect_mm((lw, lh), (pw, ph), slot_a);
+        let mut box_a = mk_box("PeerA", oa, sa, true);
+        box_a.is_slide_screen = true;
+        box_a.portal_slot = Some(slot_a);
+        let (ob, sb) = portal_slot_visual_rect_mm((lw, lh), (pw, ph), slot_b);
+        let mut box_b = mk_box("PeerB", ob, sb, true);
+        box_b.is_slide_screen = true;
+        box_b.portal_slot = Some(slot_b);
+        let mut box_c = mk_box("PeerC", (-pw, 0.0), (pw, ph), true);
+        box_c.is_slide_screen = true;
+
+        let boxes = vec![local_box.clone(), box_a.clone(), box_b.clone(), box_c];
+
+        // 1. Dragging 3rd SlideScreen peer `PeerC` onto already-slotted Right edge triggers split_even(3)!
+        let StageDragOutcome::Commit(split_cmds) =
+            plan_stage_drag_drop(&snap, &boxes, "PeerC", 1, (lw, 0.0))
+        else {
+            panic!("dragging 3rd SlideScreen peer onto slotted edge must commit split_even(3)");
+        };
+        assert_eq!(split_cmds.len(), 3);
+        let mut assigned_ids: Vec<String> = Vec::new();
+        for cmd in &split_cmds {
+            match cmd {
+                UiCommand::SetPeerPortalSlot {
+                    device_id,
+                    slot: Some(slot),
+                } => {
+                    assert_eq!(slot.edge, Edge::Right);
+                    assert!((slot.span() - (1.0 / 3.0)).abs() < 0.01);
+                    assigned_ids.push(device_id.clone());
+                }
+                other => panic!("expected SetPeerPortalSlot(Some), got {other:?}"),
+            }
+        }
+        assert!(assigned_ids.contains(&"PeerA".to_owned()));
+        assert!(assigned_ids.contains(&"PeerB".to_owned()));
+        assert!(assigned_ids.contains(&"PeerC".to_owned()));
+
+        // 2. Dragging portal-slotted `PeerA` off Right edge to free Left edge clears its portal_slot
+        //    so it never snaps back, rebalances remaining `PeerB`, and updates `PeerA`'s position.
+        let mut moving_a_boxes = vec![local_box, box_a, box_b];
+        moving_a_boxes[1].size_mm = (pw, ph);
+        let snap_two = AppSnapshot {
+            local_device: snap.local_device.clone(),
+            connected_peers: snap.connected_peers[..2].to_vec(),
+            ..AppSnapshot::default()
+        };
+        let StageDragOutcome::Commit(leave_cmds) =
+            plan_stage_drag_drop(&snap_two, &moving_a_boxes, "PeerA", 7, (-pw, 0.0))
+        else {
+            panic!("dragging portal-slotted peer to free edge must commit");
+        };
+        assert!(leave_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::SetPeerPortalSlot { device_id, slot: None } if device_id == "PeerA"
+        )));
+        assert!(leave_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::SetPeerPortalSlot {
+                device_id,
+                slot: Some(s),
+            } if device_id == "PeerB" && s.edge == Edge::Right && (s.span() - 1.0).abs() < 0.01
+        )));
+        assert!(leave_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::UpdateDevicePosition {
+                device_id,
+                generation: 7,
+                origin_x_mm,
+                ..
+            } if device_id == "PeerA" && (*origin_x_mm - (-pw)).abs() < 0.01
+        )));
     }
 }
