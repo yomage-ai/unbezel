@@ -9,7 +9,7 @@ use unbezel_transport::{PeerSession, PersonalLink};
 
 use super::{
     MAX_BYTES, PersonalSpace, Receipts, Result, State,
-    layout::Position,
+    layout::{PortalSlotRecord, Position},
     roster::{Device, Ids, Record, Records, Roster, encode},
     updates::Report,
 };
@@ -39,6 +39,8 @@ struct Delta {
     reports: Vec<Report>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     positions: Vec<Position>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    portal_slots: Vec<PortalSlotRecord>,
     records: Records,
     receipts: Receipts,
 }
@@ -48,6 +50,7 @@ struct Delta {
 struct Published {
     roster: Arc<State>,
     positions: Option<Arc<State>>,
+    portal_slots: Option<Arc<State>>,
     reports: Option<Arc<State>>,
 }
 
@@ -147,6 +150,7 @@ impl PersonalSpace {
                 records: Records::new(),
                 receipts: Receipts::new(),
                 positions,
+                portal_slots: Vec::new(),
             })
             .await?;
             // Keep exactly what was sent. A concurrent edit must still be
@@ -158,6 +162,7 @@ impl PersonalSpace {
         let published = Published {
             roster,
             positions,
+            portal_slots: layouts.then(Arc::default),
             reports: reports.then(Arc::default),
         };
         let admitted = self.state.borrow().clone();
@@ -262,7 +267,10 @@ impl PersonalSpace {
         } else {
             read::<Delta>(rx).await?
         };
-        if !incoming.positions.is_empty() || !incoming.reports.is_empty() {
+        if !incoming.positions.is_empty()
+            || !incoming.reports.is_empty()
+            || !incoming.portal_slots.is_empty()
+        {
             return Err("成员确认前不能同步设备状态".into());
         }
         let received = incoming.records.keys().cloned().collect::<Ids>();
@@ -276,6 +284,7 @@ impl PersonalSpace {
                 Delta {
                     reports: Vec::new(),
                     positions: Vec::new(),
+                    portal_slots: Vec::new(),
                     records: Records::new(),
                     receipts: Receipts::new(),
                 }
@@ -307,6 +316,7 @@ impl PersonalSpace {
             self.ingest(Delta {
                 reports: Vec::new(),
                 positions: Vec::new(),
+                portal_slots: Vec::new(),
                 records: Records::new(),
                 receipts: reply.receipts,
             })
@@ -336,6 +346,7 @@ impl PersonalSpace {
                 s.roster.merge(delta.records)?;
                 s.apply_receipts(delta.receipts)?;
                 s.apply_positions(delta.positions)?;
+                s.apply_portal_slots(delta.portal_slots)?;
                 s.apply_reports(delta.reports)
             })
         })
@@ -394,7 +405,7 @@ impl PersonalSpace {
         let reader = async {
             loop {
                 let delta: Delta = read(&mut rx).await?;
-                if (!layouts && !delta.positions.is_empty())
+                if (!layouts && (!delta.positions.is_empty() || !delta.portal_slots.is_empty()))
                     || (!reports && !delta.reports.is_empty())
                 {
                     return Err("双方尚未协商设备状态同步".into());
@@ -430,6 +441,7 @@ impl Delta {
         self.records.is_empty()
             && self.receipts.is_empty()
             && self.positions.is_empty()
+            && self.portal_slots.is_empty()
             && self.reports.is_empty()
     }
 }
@@ -453,6 +465,20 @@ impl Published {
                     .iter()
                     .filter(|(id, p)| previous.layout.positions.get(*id) != Some(*p))
                     .map(|(_, p)| p.clone())
+                    .collect();
+            }
+            *previous = state.clone();
+        }
+        if let Some(previous) = &mut self.portal_slots {
+            if previous.layout_revision != state.layout_revision
+                || previous.layout.portal_slots.len() != state.layout.portal_slots.len()
+            {
+                delta.portal_slots = state
+                    .layout
+                    .portal_slots
+                    .iter()
+                    .filter(|(k, r)| previous.layout.portal_slots.get(*k) != Some(*r))
+                    .map(|(_, r)| r.clone())
                     .collect();
             }
             *previous = state.clone();
@@ -503,6 +529,7 @@ impl State {
         Delta {
             reports: Vec::new(),
             positions: Vec::new(),
+            portal_slots: Vec::new(),
             records,
             receipts,
         }
@@ -527,6 +554,7 @@ mod tests {
         let mut published = Published {
             roster: state.clone(),
             positions: Some(state.clone()),
+            portal_slots: Some(state.clone()),
             reports: Some(state.clone()),
         };
         let mut sent = Ids::new();

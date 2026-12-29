@@ -60,6 +60,8 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "clipboard" => rt.block_on(cmd_clipboard(&args[1..])),
         "focus" => rt.block_on(cmd_focus(&args[1..])),
         "escape" => rt.block_on(cmd_escape()),
+        "workspace-mode" => rt.block_on(cmd_workspace_mode(&args[1..])),
+        "wake" => rt.block_on(cmd_wake(&args[1..])),
         _ => {
             print_ctl_help();
             Ok(())
@@ -116,6 +118,8 @@ fn print_ctl_help() {
          \x20 keyboard --action <type|press|hotkey|release-all> [--target <t>] [--text <s>] [--key <k>] [--mods Ctrl,Shift]\n\
          \x20 clipboard --action <read|write|paste> [--target <t>] [--text <s>] [--mime text/plain]\n\
          \x20 focus --target <local|peer|<id>>                Switch KVM focus explicitly\n\
+         \x20 workspace-mode --mode <desk|portable>           Switch host workspace mode (Desk vs Portable)\n\
+         \x20 wake --target <id|fp:fingerprint> [--slide-in]  Wake a sleeping remote display\n\
          \x20 escape                                          Trigger emergency escape & release all keys"
     );
 }
@@ -872,6 +876,41 @@ async fn cmd_pull_file(args: &[String]) -> Result<(), String> {
     )
     .await?;
     println!("{}", serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+async fn cmd_workspace_mode(args: &[String]) -> Result<(), String> {
+    let mode = parse_flag(args, "--mode")
+        .or_else(|| args.first().filter(|a| !a.starts_with("--")).cloned())
+        .ok_or_else(|| "missing required --mode <desk|portable>".to_owned())?;
+    let val = call_daemon_as(
+        IpcCommand::SetWorkspaceMode { mode },
+        cli_caller(args),
+        None,
+    )
+    .await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+async fn cmd_wake(args: &[String]) -> Result<(), String> {
+    let target = parse_flag(args, "--target")
+        .or_else(|| args.first().filter(|a| !a.starts_with("--")).cloned())
+        .ok_or_else(|| "missing required --target <id|fp:fingerprint>".to_owned())?;
+    let slide_in = args.iter().any(|a| a == "--slide-in");
+    let val = call_daemon_as(
+        IpcCommand::WakeDisplay { target, slide_in },
+        cli_caller(args),
+        None,
+    )
+    .await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+    );
     Ok(())
 }
 

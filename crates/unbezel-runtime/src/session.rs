@@ -1453,6 +1453,68 @@ impl LivePeerRuntime {
                 };
                 let _ = self.enqueue_control(ControlMessage::StreamRejected { session_id, reason });
             }
+            ControlMessage::WakeDisplay(req) => {
+                let request_id = req.request_id;
+                let tx = self.control.clone();
+                tokio::spawn(async move {
+                    let res = tokio::task::spawn_blocking(unbezel_platform::wake_display)
+                        .await
+                        .unwrap_or_else(|e| Err(format!("wake_display task failed: {e}")));
+                    let ack = match res {
+                        Ok(()) => unbezel_proto::WakeDisplayResult {
+                            request_id,
+                            awake: true,
+                            screen_locked: false,
+                            error: None,
+                        },
+                        Err(err) => unbezel_proto::WakeDisplayResult {
+                            request_id,
+                            awake: false,
+                            screen_locked: false,
+                            error: Some(err),
+                        },
+                    };
+                    let _ = tx.try_send(ControlMessage::WakeDisplayResult(Box::new(ack)));
+                });
+            }
+            ControlMessage::WakeDisplayResult(result) => {
+                self.dispatch_engine(EngineInput::WakeDisplayResult {
+                    device: remote_id,
+                    result: *result,
+                    now_ms,
+                });
+            }
+            ControlMessage::DisplayProfileRequest(req) => {
+                let _ = self.enqueue_control(ControlMessage::DisplayProfileAck(Box::new(
+                    unbezel_proto::DisplayProfileAck {
+                        request_id: req.request_id,
+                        display_index: req.display_index,
+                        applied: false,
+                        restored: req.restore,
+                        actual_width: self.local_device.display.pixel_width,
+                        actual_height: self.local_device.display.pixel_height,
+                        actual_scale_factor: self.local_device.display.scale_factor,
+                        error: Some(
+                            "platform_unsupported: adaptive display profile requires DeskHubRuntime"
+                                .to_owned(),
+                        ),
+                    },
+                )));
+            }
+            ControlMessage::PrivacyCurtainRequest(_) => {
+                let _ = self.enqueue_control(ControlMessage::PrivacyCurtainState(Box::new(
+                    unbezel_proto::PrivacyCurtainState {
+                        curtain_active: false,
+                        lock_on_disconnect_armed: false,
+                        locally_dismissed: false,
+                        supported: false,
+                        error: Some(
+                            "platform_unsupported: privacy curtain requires DeskHubRuntime"
+                                .to_owned(),
+                        ),
+                    },
+                )));
+            }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
             | ControlMessage::StreamRouteUpdate(_)
@@ -1478,7 +1540,10 @@ impl LivePeerRuntime {
             | ControlMessage::ClipboardInline(_)
             | ControlMessage::UiTreeRequest(_)
             | ControlMessage::UiTreeResponse(_)
-            | ControlMessage::WanP2pSignal(_) => {}
+            | ControlMessage::WanP2pSignal(_)
+            | ControlMessage::DisplayProfileAck(_)
+            | ControlMessage::PrivacyCurtainState(_)
+            | ControlMessage::PortalLayoutSync(_) => {}
         }
     }
 
@@ -2002,7 +2067,9 @@ impl LivePeerRuntime {
             }
             EngineEffect::EdgeApproach { .. }
             | EngineEffect::SlideFocusEntered { .. }
-            | EngineEffect::SlideFocusExited { .. } => {}
+            | EngineEffect::SlideFocusExited { .. }
+            | EngineEffect::ViewModeHandoff { .. }
+            | EngineEffect::RequestDisplayWake { .. } => {}
             EngineEffect::FetchClipboardPayload {
                 offer_id,
                 mime_type,

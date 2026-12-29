@@ -28,6 +28,7 @@ const META_PROBE: &str = "\0unbezel/table-metadata/1";
 pub use table_drop::{DropReply, StagedTableFiles, TableMeter};
 pub mod telemetry;
 pub mod usp_stream;
+pub mod wan_relay;
 
 pub use agent_exec::execute_agent_action;
 pub use audit::{AuditAndCallerState, CallerRecord};
@@ -39,8 +40,8 @@ pub use diag_bundle::{
 pub use hub::{
     DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES,
     DeskHubClient, DeskHubHandle, DeskHubRuntime, DrawerPlacement, HostControlStatus, HubCommand,
-    HubConfig, HubNotification, HubPeerSnapshot, MAX_INLINE_CLIPBOARD_BYTES,
-    USP_PREWARM_REQUEST_ID,
+    HubConfig, HubEvent, HubNotification, HubPeerSnapshot, HubSnapshot,
+    MAX_INLINE_CLIPBOARD_BYTES, USP_PREWARM_REQUEST_ID,
 };
 pub use ipc::{
     AppIpcRequest, ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard,
@@ -70,12 +71,22 @@ pub use usp_stream::{
     StreamTelemetrySnapshot, UspCaptureMode, UspCursorShapeRgba, UspCursorUpdate, UspDecodedFrame,
     UspStreamMode, UspStreamRequest, derive_usp_exporter_secret, stream_mode_label,
 };
+pub use wan_relay::{
+    WanPeerReachability, WanPeerStatus, WanRelayClient, WanRelayConfig, WanRelayConnectionState,
+    WanRelayEvent, WanRelayHandle, WanRelaySecret, WanRelaySnapshot, WanRelayStatus,
+    apply_relay_uri, build_relay_endpoint, build_relay_endpoint_for_probe, format_relay_error,
+    format_relay_uri, parse_relay_uri, redact_relay_secret, relay_node_quic_config,
+};
 pub use unbezel_stream_transport::{
     RelayServerConfig, RelayServerStats, StunResponder, UdpRelayServer, discover_reflexive_addr,
     punch_udp_hole,
 };
 pub use unbezel_core::{
-    Alignment, CrossingMode, ExtractedOtp, SEAM_EPSILON_MM, default_alignment_for_edge,
-    extract_sms_otp, find_adjacent_monitor, monitor_edge_to_desktop_px, screens_can_cross,
-    select_entry_monitor_index,
+    Alignment, CrossingMode, ExtractedOtp, PeerAvailability, SEAM_EPSILON_MM, WorkspaceMode,
+    default_alignment_for_edge, extract_sms_otp, find_adjacent_monitor, monitor_edge_to_desktop_px,
+    screens_can_cross, select_entry_monitor_index,
+};
+pub use unbezel_proto::{
+    DisplayProfileAck, DisplayProfileRequest, EdgePortalSlot, PortalLayoutSync,
+    PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
 };

@@ -50,6 +50,8 @@ struct Stored {
     positions: Vec<layout::Position>,
     #[serde(default)]
     layout_clock: u64,
+    #[serde(default)]
+    portal_slots: Vec<layout::PortalSlotRecord>,
     records: Records,
     paused: BTreeMap<String, String>,
     receipts: Receipts,
@@ -163,6 +165,7 @@ impl State {
             reports: self.reports.values().cloned().collect(),
             positions: self.layout.positions.values().cloned().collect(),
             layout_clock: self.layout.clock,
+            portal_slots: self.layout.portal_slots.values().cloned().collect(),
             records: self.roster.records.clone(),
             paused: self.paused.clone(),
             receipts: self.receipts.clone(),
@@ -191,6 +194,7 @@ impl PersonalSpace {
             state.apply_reports(stored.reports)?;
             state.layout.clock = stored.layout_clock;
             state.apply_positions(stored.positions)?;
+            state.apply_portal_slots(stored.portal_slots)?;
             state.paused = stored.paused;
             state.apply_receipts(stored.receipts)?;
             state.reconcile(&owner, &identity)?;

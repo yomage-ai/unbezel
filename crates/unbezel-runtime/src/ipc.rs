@@ -234,6 +234,14 @@ pub enum IpcCommand {
         out_path: Option<String>,
         log_limit: Option<usize>,
     },
+    SetWorkspaceMode {
+        mode: String,
+    },
+    WakeDisplay {
+        target: String,
+        #[serde(default)]
+        slide_in: bool,
+    },
 }
 
 const fn default_use_shell() -> bool {
@@ -491,6 +499,8 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::TraceStop => "trace_stop",
         IpcCommand::TraceSnapshot => "trace_snapshot",
         IpcCommand::ExportDiagnostics { .. } => "export_diagnostics",
+        IpcCommand::SetWorkspaceMode { .. } => "set_workspace_mode",
+        IpcCommand::WakeDisplay { .. } => "wake_display",
     }
 }
 
@@ -526,7 +536,12 @@ async fn resolve_target(
     }
 
     if let Some(hub) = hub_opt.clone() {
-        let peers = hub.list_peers().await?;
+        let peers: Vec<_> = hub
+            .list_peers()
+            .await?
+            .into_iter()
+            .filter(|p| p.connected)
+            .collect();
         let found = if let Some(fp) = t.strip_prefix("fp:") {
             let mut matches = peers.iter().filter(|p| !fp.is_empty() && p.fingerprint == fp);
             let found = matches.next().ok_or("device_offline: fingerprint not connected")?;
@@ -629,16 +644,29 @@ async fn dispatch_ipc(
             let local_fp = state.local_fingerprint.read().await.clone();
             let ssh_hosts = list_ssh_hosts();
             if let Some(hub) = state.active_hub.read().await.clone() {
-                let peers = hub.list_peers().await.unwrap_or_default();
+                let all_peers = hub.list_peers().await.unwrap_or_default();
+                let peers: Vec<_> = all_peers.iter().filter(|p| p.connected).cloned().collect();
+                let reachable_peers: Vec<_> = all_peers
+                    .iter()
+                    .filter(|p| !p.connected && p.reachable)
+                    .cloned()
+                    .collect();
+                let workspace_mode = hub.snapshot().await.ok().map(|s| match s.workspace_mode {
+                    unbezel_core::WorkspaceMode::Desk => "desk",
+                    unbezel_core::WorkspaceMode::Portable => "portable",
+                });
                 let first_dev = peers.first().map(|p| p.device.clone());
+                let any_connected = !peers.is_empty();
                 return Ok(json!({
                     "personal_devices": personal_devices, "updates": updates,
                     "local": local_dev,
                     "local_fingerprint": local_fp,
                     "peer": first_dev,
                     "peers": peers,
+                    "reachable_peers": reachable_peers,
+                    "workspace_mode": workspace_mode,
                     "ssh_hosts": ssh_hosts,
-                    "connected": !peers.is_empty(),
+                    "connected": any_connected,
                     "allow_agent": state.allow_agent.load(Ordering::Relaxed),
                 }));
             }
@@ -1371,6 +1399,78 @@ async fn dispatch_ipc(
                 format!("exported diagnostic bundle ({} B)", report.bytes),
             );
             serde_json::to_value(report).map_err(|e| e.to_string())
+        }
+        IpcCommand::SetWorkspaceMode { mode } => {
+            let parsed = match mode.trim().to_ascii_lowercase().as_str() {
+                "desk" => unbezel_core::WorkspaceMode::Desk,
+                "portable" => unbezel_core::WorkspaceMode::Portable,
+                other => {
+                    return Err(format!(
+                        "invalid workspace mode `{other}` (expected `desk` or `portable`)"
+                    ));
+                }
+            };
+            let hub = state
+                .active_hub
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| "workspace mode requires running DeskHubRuntime".to_owned())?;
+            hub.set_workspace_mode(parsed)?;
+            let label = match parsed {
+                unbezel_core::WorkspaceMode::Desk => "desk",
+                unbezel_core::WorkspaceMode::Portable => "portable",
+            };
+            state.audit.record_activity(
+                caller,
+                "local",
+                "set_workspace_mode",
+                None,
+                "local",
+                true,
+                None,
+                format!("workspace_mode={label}"),
+            );
+            Ok(json!({ "ok": true, "workspace_mode": label }))
+        }
+        IpcCommand::WakeDisplay { target, slide_in } => {
+            let hub = state
+                .active_hub
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| "wake display requires running DeskHubRuntime".to_owned())?;
+            let peers = hub.list_peers().await?;
+            let t = target.trim();
+            let resolved_id = if let Some(fp) = t.strip_prefix("fp:") {
+                peers
+                    .iter()
+                    .find(|p| !fp.is_empty() && p.fingerprint.eq_ignore_ascii_case(fp))
+                    .map(|p| p.device.id.clone())
+            } else {
+                peers
+                    .iter()
+                    .find(|p| p.device.id.as_str() == t)
+                    .map(|p| p.device.id.clone())
+            }
+            .ok_or_else(|| {
+                format!(
+                    "{}: unknown target `{target}`",
+                    DenialReason::DeviceOffline.as_code()
+                )
+            })?;
+            hub.wake_remote_display(resolved_id.clone(), slide_in)?;
+            state.audit.record_activity(
+                caller,
+                resolved_id.as_str(),
+                "wake_display",
+                None,
+                "quic",
+                true,
+                None,
+                format!("wake requested (slide_in={slide_in})"),
+            );
+            Ok(json!({ "ok": true, "target": resolved_id.as_str(), "slide_in": slide_in }))
         }
         app_cmd @ (IpcCommand::Status
         | IpcCommand::Discovered

@@ -62,6 +62,7 @@ fn main() {
         "Carbon",
         "ScreenCaptureKit",
         "CoreGraphics",
+        "QuartzCore",
         "IOKit",
         "ImageIO",
         "CoreFoundation",

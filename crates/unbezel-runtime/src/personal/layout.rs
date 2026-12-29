@@ -4,7 +4,7 @@ use super::{PersonalSpace, Result, Roster, State, encode, sign};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use unbezel_core::SEAM_EPSILON_MM;
-use unbezel_proto::{DeviceInfo, Platform};
+use unbezel_proto::{DeviceInfo, Edge, EdgePortalSlot, Platform};
 use unbezel_transport::NodeIdentity;
 
 pub(crate) type Point = (f32, f32);
@@ -71,10 +71,112 @@ fn signing_bytes(body: &Body) -> Result<Vec<u8>> {
     encode(&("unbezel/screen-position/v1", body))
 }
 
+/// Persisted state of a proportional edge portal slot in `PersonalSpace`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PortalSlotRecordState {
+    Missing,
+    Cleared,
+    Bound(EdgePortalSlot),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct PortalSlotKey {
+    pub host: String,
+    pub target: String,
+}
+
+/// Deterministic integer-scaled proportional portal slot (`0..=10_000` => `0.0..=1.0`)
+/// persisted in `personal-space-v1.json` with `#[serde(default)]` for backward compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct StoredPortalSlot {
+    pub edge: Edge,
+    pub start_ten_thousandths: u16,
+    pub end_ten_thousandths: u16,
+}
+
+impl Default for StoredPortalSlot {
+    fn default() -> Self {
+        Self {
+            edge: Edge::Right,
+            start_ten_thousandths: 0,
+            end_ten_thousandths: 10_000,
+        }
+    }
+}
+
+impl StoredPortalSlot {
+    pub(crate) fn from_slot(slot: EdgePortalSlot) -> Option<Self> {
+        let norm = slot.normalized()?;
+        let start = (norm.start_ratio * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
+        let end = (norm.end_ratio * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
+        if end <= start || end > 10_000 {
+            return None;
+        }
+        Some(Self {
+            edge: norm.edge,
+            start_ten_thousandths: start,
+            end_ten_thousandths: end,
+        })
+    }
+
+    pub(crate) fn to_slot(self) -> Option<EdgePortalSlot> {
+        if self.end_ten_thousandths <= self.start_ten_thousandths
+            || self.end_ten_thousandths > 10_000
+        {
+            return None;
+        }
+        EdgePortalSlot::new(
+            self.edge,
+            f32::from(self.start_ten_thousandths) / 10_000.0,
+            f32::from(self.end_ten_thousandths) / 10_000.0,
+        )
+    }
+
+    fn cmp_key(self) -> (u8, u16, u16) {
+        let edge_ord = match self.edge {
+            Edge::Left => 0,
+            Edge::Right => 1,
+            Edge::Top => 2,
+            Edge::Bottom => 3,
+        };
+        (edge_ord, self.start_ten_thousandths, self.end_ten_thousandths)
+    }
+}
+
+/// Last-writer-wins persisted proportional edge portal slot binding (with `None` tombstone
+/// for deletions) replicated across Personal Space devices.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct PortalSlotRecord {
+    pub host: String,
+    pub target: String,
+    pub updated_at_ms: u64,
+    pub slot: Option<StoredPortalSlot>,
+}
+
+impl PortalSlotRecord {
+    fn key(&self) -> PortalSlotKey {
+        PortalSlotKey {
+            host: self.host.clone(),
+            target: self.target.clone(),
+        }
+    }
+
+    fn version(&self) -> (u64, bool, Option<(u8, u16, u16)>) {
+        (
+            self.updated_at_ms,
+            self.slot.is_some(),
+            self.slot.map(StoredPortalSlot::cmp_key),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Layout {
     pub clock: u64,
     pub positions: BTreeMap<ScreenId, Position>,
+    pub portal_slots: BTreeMap<PortalSlotKey, PortalSlotRecord>,
 }
 
 impl Layout {
@@ -103,6 +205,38 @@ impl Layout {
                 .is_none_or(|old| (pos.version(), b.origin) > (old.version(), old.body.origin))
             {
                 self.positions.insert(b.screen.clone(), pos);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn merge_portal_slots(
+        &mut self,
+        roster: &Roster,
+        incoming: Vec<PortalSlotRecord>,
+    ) -> Result<()> {
+        for rec in incoming {
+            if rec.host.is_empty()
+                || rec.target.is_empty()
+                || rec.host == rec.target
+                || rec.updated_at_ms == 0
+                || !roster.members.contains_key(&rec.host)
+                || !roster.members.contains_key(&rec.target)
+            {
+                continue;
+            }
+            if let Some(slot) = rec.slot
+                && slot.to_slot().is_none()
+            {
+                return Err("门户边段比例无效".into());
+            }
+            let key = rec.key();
+            if self
+                .portal_slots
+                .get(&key)
+                .is_none_or(|old| rec.version() > old.version())
+            {
+                self.portal_slots.insert(key, rec);
             }
         }
         Ok(())
@@ -138,6 +272,9 @@ impl Layout {
         for (id, xy, manual) in retained {
             self.write(roster, key, id, xy, manual)?;
         }
+        self.portal_slots.retain(|k, _| {
+            roster.members.contains_key(&k.host) && roster.members.contains_key(&k.target)
+        });
         Ok(())
     }
 
@@ -378,6 +515,193 @@ impl PersonalSpace {
         ScreenId::desktop(self.owner.clone())
     }
 
+    /// Returns the persisted relative `(x_mm, y_mm)` placement of `target_fp` relative to `local`
+    /// if both devices already have signed positions in the personal layout.
+    pub(crate) fn projected_position_for(
+        &self,
+        local: &DeviceInfo,
+        target_fp: &str,
+        target: &DeviceInfo,
+    ) -> Option<Point> {
+        let fp = target_fp.trim().to_ascii_lowercase();
+        if fp.is_empty() || fp == self.owner {
+            return None;
+        }
+        let screens = vec![
+            Screen::new(self.local_screen(), local),
+            Screen::new(ScreenId::desktop(fp.clone()), target),
+        ];
+        let proj = self.project(&screens);
+        proj.get(&ScreenId::desktop(fp)).map(|p| p.origin)
+    }
+
+    /// Persisted state of a proportional edge portal slot record in `PersonalSpace`.
+    pub(crate) fn portal_slot_record(
+        &self,
+        host_fp: &str,
+        target_fp: &str,
+    ) -> PortalSlotRecordState {
+        let state = self.state.borrow();
+        if !state.active(&self.owner) {
+            return PortalSlotRecordState::Missing;
+        }
+        let key = PortalSlotKey {
+            host: host_fp.trim().to_ascii_lowercase(),
+            target: target_fp.trim().to_ascii_lowercase(),
+        };
+        match state.layout.portal_slots.get(&key) {
+            None => PortalSlotRecordState::Missing,
+            Some(rec) => match rec.slot.and_then(StoredPortalSlot::to_slot) {
+                Some(slot) => PortalSlotRecordState::Bound(slot),
+                None => PortalSlotRecordState::Cleared,
+            },
+        }
+    }
+
+    /// Returns the persisted proportional edge portal slot for `(host_fp, target_fp)`, if any.
+    pub fn portal_slot(&self, host_fp: &str, target_fp: &str) -> Option<EdgePortalSlot> {
+        let state = self.state.borrow();
+        if !state.active(&self.owner) {
+            return None;
+        }
+        let key = PortalSlotKey {
+            host: host_fp.trim().to_ascii_lowercase(),
+            target: target_fp.trim().to_ascii_lowercase(),
+        };
+        state
+            .layout
+            .portal_slots
+            .get(&key)
+            .and_then(|rec| rec.slot)
+            .and_then(StoredPortalSlot::to_slot)
+    }
+
+    /// Returns all active proportional edge portal slots persisted for `host_fp`.
+    pub fn portal_slots_for_host(&self, host_fp: &str) -> Vec<(String, EdgePortalSlot)> {
+        let state = self.state.borrow();
+        if !state.active(&self.owner) {
+            return Vec::new();
+        }
+        let host = host_fp.trim().to_ascii_lowercase();
+        state
+            .layout
+            .portal_slots
+            .iter()
+            .filter_map(|(k, rec)| {
+                if k.host != host {
+                    return None;
+                }
+                let slot = rec.slot.and_then(StoredPortalSlot::to_slot)?;
+                Some((k.target.clone(), slot))
+            })
+            .collect()
+    }
+
+    /// Returns all active persisted `(host_fp, target_fp, EdgePortalSlot)` bindings.
+    pub fn all_portal_slots(&self) -> Vec<(String, String, EdgePortalSlot)> {
+        let state = self.state.borrow();
+        if !state.active(&self.owner) {
+            return Vec::new();
+        }
+        state
+            .layout
+            .portal_slots
+            .iter()
+            .filter_map(|(k, rec)| {
+                let slot = rec.slot.and_then(StoredPortalSlot::to_slot)?;
+                Some((k.host.clone(), k.target.clone(), slot))
+            })
+            .collect()
+    }
+
+    /// Returns the highest timestamp across all persisted portal slot records (`0` if none).
+    pub fn portal_layout_updated_at_ms(&self) -> u64 {
+        self.state
+            .borrow()
+            .layout
+            .portal_slots
+            .values()
+            .map(|r| r.updated_at_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Atomically persists (via `storage::write_atomic`) a portal slot binding or tombstone.
+    pub fn set_portal_slot(
+        &self,
+        host_fp: &str,
+        target_fp: &str,
+        slot: Option<EdgePortalSlot>,
+        updated_at_ms: u64,
+    ) -> Result<()> {
+        let host = host_fp.trim().to_ascii_lowercase();
+        let target = target_fp.trim().to_ascii_lowercase();
+        if host.is_empty() || target.is_empty() || host == target {
+            return Err("门户边段的目标设备无效".into());
+        }
+        let stored = match slot {
+            Some(s) => Some(StoredPortalSlot::from_slot(s).ok_or("门户边段比例无效")?),
+            None => None,
+        };
+        let ts = updated_at_ms.max(1);
+        self.commit(|state| {
+            if !state.active(&self.owner) {
+                return Err("尚未加入个人空间".into());
+            }
+            if !state.roster.members.contains_key(&host)
+                || !state.roster.members.contains_key(&target)
+            {
+                return Err("目标设备不在个人空间中".into());
+            }
+            let key = PortalSlotKey {
+                host: host.clone(),
+                target: target.clone(),
+            };
+            let next_ts = state
+                .layout
+                .portal_slots
+                .get(&key)
+                .map_or(ts, |old| ts.max(old.updated_at_ms.saturating_add(1)));
+            state.layout.portal_slots.insert(
+                key,
+                PortalSlotRecord {
+                    host,
+                    target,
+                    updated_at_ms: next_ts,
+                    slot: stored,
+                },
+            );
+            Ok(())
+        })
+    }
+
+    /// Merges remote portal slot bindings `(host_fp, target_fp, Option<EdgePortalSlot>)` using
+    /// last-writer-wins timestamps and persists atomically via `storage::write_atomic`.
+    pub fn apply_portal_slot_updates(
+        &self,
+        updates: Vec<(String, String, Option<EdgePortalSlot>)>,
+        updated_at_ms: u64,
+    ) -> Result<()> {
+        let ts = updated_at_ms.max(1);
+        let mut records = Vec::with_capacity(updates.len());
+        for (host, target, slot) in updates {
+            let stored = match slot {
+                Some(s) => Some(StoredPortalSlot::from_slot(s).ok_or("门户边段比例无效")?),
+                None => None,
+            };
+            records.push(PortalSlotRecord {
+                host: host.trim().to_ascii_lowercase(),
+                target: target.trim().to_ascii_lowercase(),
+                updated_at_ms: ts,
+                slot: stored,
+            });
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.commit(|state| state.apply_portal_slots(records))
+    }
+
     pub(crate) fn place_screens(
         &self,
         mut screens: Vec<Screen>,
@@ -434,5 +758,12 @@ impl PersonalSpace {
 impl State {
     pub(super) fn apply_positions(&mut self, positions: Vec<Position>) -> Result<()> {
         self.layout.merge(&self.roster, positions)
+    }
+
+    pub(super) fn apply_portal_slots(
+        &mut self,
+        portal_slots: Vec<PortalSlotRecord>,
+    ) -> Result<()> {
+        self.layout.merge_portal_slots(&self.roster, portal_slots)
     }
 }

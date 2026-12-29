@@ -67,6 +67,9 @@ pub(super) async fn summary(state: &DaemonControlState) -> Result<Value, String>
     let mut peers = Vec::new();
     if let Some(hub) = state.active_hub.read().await.clone() {
         for peer in hub.list_peers().await? {
+            if !peer.connected {
+                continue;
+            }
             let mut device = row(&peer.device, &peer.fingerprint);
             device["target"] = json!(format!("fp:{}", peer.fingerprint));
             peers.push(device);

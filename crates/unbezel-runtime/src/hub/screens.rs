@@ -12,14 +12,28 @@ use std::sync::{
 };
 use tokio::sync::mpsc;
 use unbezel_core::EngineInput;
-use unbezel_proto::{ControlMessage, DeviceId, DisplaySpec, MonitorRect, Platform};
+use unbezel_proto::{
+    ControlMessage, DeviceId, DeviceInfo, DisplaySpec, EdgePortalSlot, MonitorRect, Platform,
+};
 
 pub(super) const MONITOR_PROBE: &str = "__unbezel_cap_monitors_v1__";
 
-struct Job {
-    screens: Vec<Screen>,
-    edit: Option<(ScreenId, Point)>,
-    epoch: u64,
+enum Job {
+    Place {
+        screens: Vec<Screen>,
+        edit: Option<(ScreenId, Point)>,
+        epoch: u64,
+    },
+    PersistPortalSlot {
+        host_fp: String,
+        target_fp: String,
+        slot: Option<EdgePortalSlot>,
+        updated_at_ms: u64,
+    },
+    PersistPortalUpdates {
+        updates: Vec<(String, String, Option<EdgePortalSlot>)>,
+        updated_at_ms: u64,
+    },
 }
 
 pub(super) struct Desk {
@@ -43,16 +57,32 @@ impl Desk {
             while let Some(job) = rx.recv().await {
                 let replica = replica.clone();
                 let current = current.clone();
-                let manual = job.edit.is_some();
-                let result = tokio::task::spawn_blocking(move || {
-                    if current.load(Ordering::Acquire) != job.epoch {
-                        return if manual {
-                            Err("屏幕连接已变化，请重新调整".into())
-                        } else {
-                            Ok(())
-                        };
+                let result = tokio::task::spawn_blocking(move || match job {
+                    Job::Place {
+                        screens,
+                        edit,
+                        epoch,
+                    } => {
+                        let manual = edit.is_some();
+                        if current.load(Ordering::Acquire) != epoch {
+                            return if manual {
+                                Err("屏幕连接已变化，请重新调整".into())
+                            } else {
+                                Ok(())
+                            };
+                        }
+                        replica.place_screens(screens, edit)
                     }
-                    replica.place_screens(job.screens, job.edit)
+                    Job::PersistPortalSlot {
+                        host_fp,
+                        target_fp,
+                        slot,
+                        updated_at_ms,
+                    } => replica.set_portal_slot(&host_fp, &target_fp, slot, updated_at_ms),
+                    Job::PersistPortalUpdates {
+                        updates,
+                        updated_at_ms,
+                    } => replica.apply_portal_slot_updates(updates, updated_at_ms),
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -70,11 +100,44 @@ impl Desk {
     }
 
     fn submit(&self, screens: Vec<Screen>, edit: Option<(ScreenId, Point)>) {
-        let _ = self.tx.send(Job {
+        let _ = self.tx.send(Job::Place {
             screens,
             edit,
             epoch: self.topology.load(Ordering::Acquire),
         });
+    }
+
+    pub(super) fn submit_portal_slot(
+        &self,
+        host_fp: String,
+        target_fp: String,
+        slot: Option<EdgePortalSlot>,
+        updated_at_ms: u64,
+    ) {
+        let _ = self.tx.send(Job::PersistPortalSlot {
+            host_fp,
+            target_fp,
+            slot,
+            updated_at_ms,
+        });
+    }
+
+    pub(super) fn submit_portal_updates(
+        &self,
+        updates: Vec<(String, String, Option<EdgePortalSlot>)>,
+        updated_at_ms: u64,
+    ) {
+        if updates.is_empty() {
+            return;
+        }
+        let _ = self.tx.send(Job::PersistPortalUpdates {
+            updates,
+            updated_at_ms,
+        });
+    }
+
+    pub(super) fn space(&self) -> &PersonalSpace {
+        &self.space
     }
 }
 
@@ -235,11 +298,112 @@ impl DeskHubRuntime {
             self.release_control_lease();
         }
         self.engine.set_blocked_screens(blocked);
+        self.sync_personal_portal_slots();
         if reclaim {
             self.dispatch_engine(EngineInput::FocusDevice {
                 target: self.local_device.id.clone(),
                 now_ms: self.now_ms(),
             });
+        }
+    }
+
+    pub(super) fn personal_portal_slot_for(&self, peer_fp: &str) -> Option<EdgePortalSlot> {
+        let desk = self.personal_desk.as_ref()?;
+        let local_fp = desk.space().local_fingerprint().full_hex();
+        desk.space().portal_slot(&local_fp, peer_fp)
+    }
+
+    pub(super) fn personal_projected_position_for(
+        &self,
+        peer_fp: &str,
+        peer_dev: &DeviceInfo,
+    ) -> Option<Point> {
+        let desk = self.personal_desk.as_ref()?;
+        desk.space()
+            .projected_position_for(&self.local_device, peer_fp, peer_dev)
+    }
+
+    pub(super) fn persist_personal_portal_slot(
+        &self,
+        target_fp: &str,
+        slot: Option<EdgePortalSlot>,
+        updated_at_ms: u64,
+    ) {
+        let Some(desk) = self.personal_desk.as_ref() else {
+            return;
+        };
+        let fp = target_fp.trim().to_ascii_lowercase();
+        if fp.is_empty() || !desk.space().joined() || !desk.space().allows(&fp) {
+            return;
+        }
+        let local_fp = desk.space().local_fingerprint().full_hex();
+        desk.submit_portal_slot(local_fp, fp, slot, updated_at_ms);
+    }
+
+    pub(super) fn persist_personal_portal_updates(
+        &self,
+        updates: Vec<(String, String, Option<EdgePortalSlot>)>,
+        updated_at_ms: u64,
+    ) {
+        let Some(desk) = self.personal_desk.as_ref() else {
+            return;
+        };
+        if !desk.space().joined() {
+            return;
+        }
+        desk.submit_portal_updates(updates, updated_at_ms);
+    }
+
+    fn sync_personal_portal_slots(&mut self) {
+        let Some(desk) = self.personal_desk.as_ref() else {
+            return;
+        };
+        if !desk.space().joined() {
+            return;
+        }
+        let local_fp = desk.space().local_fingerprint().full_hex();
+        let mut updates: Vec<(DeviceId, Option<EdgePortalSlot>)> = Vec::new();
+        for (id, peer) in &self.peers {
+            if peer.session.personal_link().is_none() {
+                continue;
+            }
+            let fp = peer.session.peer_key().to_ascii_lowercase();
+            match desk.space().portal_slot_record(&local_fp, &fp) {
+                crate::personal::layout::PortalSlotRecordState::Bound(slot) => {
+                    updates.push((id.clone(), Some(slot)));
+                }
+                crate::personal::layout::PortalSlotRecordState::Cleared => {
+                    updates.push((id.clone(), None));
+                }
+                crate::personal::layout::PortalSlotRecordState::Missing => {}
+            }
+        }
+        for (id, dormant) in &self.dormant_peers {
+            if self.peers.contains_key(id) {
+                continue;
+            }
+            let fp = dormant.fingerprint.to_ascii_lowercase();
+            match desk.space().portal_slot_record(&local_fp, &fp) {
+                crate::personal::layout::PortalSlotRecordState::Bound(slot) => {
+                    updates.push((id.clone(), Some(slot)));
+                }
+                crate::personal::layout::PortalSlotRecordState::Cleared => {
+                    updates.push((id.clone(), None));
+                }
+                crate::personal::layout::PortalSlotRecordState::Missing => {}
+            }
+        }
+        for (id, slot) in updates {
+            if self.engine.peer_portal_slot(&id) != slot {
+                if let Some(s) = slot {
+                    if self.engine.set_peer_portal_slot(&id, s).is_ok() {
+                        self.remembered_portal_slots.insert(id, s);
+                    }
+                } else {
+                    let _ = self.engine.remove_peer_portal_slot(&id);
+                    self.remembered_portal_slots.remove(&id);
+                }
+            }
         }
     }
 }

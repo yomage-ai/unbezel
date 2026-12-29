@@ -855,10 +855,14 @@ struct ActiveViewerStream {
     worker: WorkerHandle,
 }
 
+type PendingSenderResize = Arc<Mutex<Option<(u32, u32, Option<f32>)>>>;
+
 struct ActiveSenderStream {
     session_id: u64,
+    display_index: u32,
     audio_enabled: bool,
     finished: Arc<AtomicBool>,
+    pending_resize: PendingSenderResize,
     worker: WorkerHandle,
 }
 
@@ -1036,6 +1040,30 @@ impl UspStreamManager {
             }
         }
         stopped
+    }
+
+    /// Requests an active outbound USP sender targeting `peer_id` on `display_index` to
+    /// reconfigure its resolution and/or DPI scale cleanly mid-stream without restarting the session.
+    pub(crate) fn reconfigure_sender_resolution(
+        &mut self,
+        peer_id: &DeviceId,
+        display_index: u32,
+        pixel_width: u32,
+        pixel_height: u32,
+        scale_factor: Option<f32>,
+    ) -> bool {
+        let _ = self.prune_finished_senders();
+        let Some(sender) = self.active_senders.get(peer_id) else {
+            return false;
+        };
+        if sender.display_index != display_index {
+            return false;
+        }
+        if let Ok(mut slot) = sender.pending_resize.lock() {
+            *slot = Some((pixel_width, pixel_height, scale_factor));
+            return true;
+        }
+        false
     }
 
     /// Updates live QUIC RTT estimates for active/pending remote viewer streams.
@@ -1228,8 +1256,6 @@ impl UspStreamManager {
             mode: effective_mode,
             codec_label: loopback_codec,
             transport_kind: TransportKind::RawUdp,
-            width,
-            height,
             logical_width,
             logical_height,
             display_index: eff_display_index,
@@ -1749,6 +1775,9 @@ impl UspStreamManager {
         let stop_for_thread = Arc::clone(&stop);
         let finished = Arc::new(AtomicBool::new(false));
         let finished_for_thread = Arc::clone(&finished);
+        let pending_resize: PendingSenderResize = Arc::new(Mutex::new(None));
+        let pending_resize_for_thread = Arc::clone(&pending_resize);
+        let display_index = u32::from(payload.offer.stream_id).min(15);
         let audio_enabled = payload.offer.audio.is_some();
         let active_workers = Arc::clone(&self.active_workers);
         let viewer_peer = params.viewer_peer.clone();
@@ -1767,6 +1796,7 @@ impl UspStreamManager {
             screen_capture: params.screen_capture,
             wan_relay_server: self.wan_relay_server,
             prebound_ubr3,
+            pending_resize: pending_resize_for_thread,
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
         };
@@ -1793,8 +1823,10 @@ impl UspStreamManager {
                     viewer_peer,
                     ActiveSenderStream {
                         session_id,
+                        display_index,
                         audio_enabled,
                         finished,
+                        pending_resize,
                         worker: WorkerHandle {
                             stop,
                             threads: vec![thread],
@@ -2065,8 +2097,6 @@ impl UspStreamManager {
             mode,
             codec_label,
             transport_kind: rx_transport_kind,
-            width,
-            height,
             logical_width,
             logical_height,
             display_index: pending.display_index,
@@ -3535,6 +3565,7 @@ struct SenderLifecycleParams {
     screen_capture: Arc<dyn ScreenCapture>,
     wan_relay_server: Option<SocketAddr>,
     prebound_ubr3: Option<PreboundUbr3Relay>,
+    pending_resize: PendingSenderResize,
     diag: Arc<UspDiagnosticsRegistry>,
     log_store: Option<Arc<UnbezelLogStore>>,
 }
@@ -3958,15 +3989,19 @@ fn run_remote_sender_lifecycle<F>(
 
     let send_err = Arc::clone(&send_control);
     let diag_for_stop = Arc::clone(&params.diag);
+    // Adaptive DisplayProfileRequest can switch a host display either smaller or larger than
+    // the initial offer width; clamp dynamic resizes to the protocol's MAX_STREAM_WIDTH envelope.
     run_sender_loop(
         width,
         height,
+        MAX_STREAM_WIDTH,
         fps,
         capture,
         cursor_source,
         audio_capture,
         sender,
         stop,
+        Some(&params.pending_resize),
         Some(&move |err_reason: String| {
             diag_for_stop.mark_stream_stopped("sender", session_id, Some(err_reason.clone()));
             let _ = send_err(ControlMessage::StreamStop {
@@ -4002,12 +4037,14 @@ fn spawn_sender_worker(args: SenderWorkerArgs) -> Result<JoinHandle<()>, String>
             run_sender_loop(
                 args.target_width,
                 args.target_height,
+                args.target_width,
                 args.fps,
                 args.capture,
                 args.cursor_source,
                 args.audio_capture,
                 args.sender,
                 &args.stop,
+                None,
                 args.on_fatal_error.as_deref(),
             );
         })
@@ -4162,16 +4199,39 @@ fn is_fatal_stream_error(err: &StreamError) -> bool {
     )
 }
 
+fn compute_resized_stream_dims(raw_w: u32, raw_h: u32, max_width: u32) -> (u32, u32) {
+    let cap_w = if max_width == 0 {
+        MAX_STREAM_WIDTH
+    } else {
+        max_width.clamp(MIN_STREAM_DIM, MAX_STREAM_WIDTH)
+    };
+    let mut w = raw_w.clamp(MIN_STREAM_DIM, MAX_STREAM_WIDTH);
+    let mut h = raw_h.clamp(MIN_STREAM_DIM, MAX_STREAM_HEIGHT);
+    if w > cap_w {
+        let ratio = f64::from(cap_w) / f64::from(w);
+        w = cap_w;
+        h = ((f64::from(h) * ratio).round() as u32).clamp(MIN_STREAM_DIM, MAX_STREAM_HEIGHT);
+    }
+    if h > MAX_STREAM_HEIGHT {
+        let ratio = f64::from(MAX_STREAM_HEIGHT) / f64::from(h);
+        h = MAX_STREAM_HEIGHT;
+        w = ((f64::from(w) * ratio).round() as u32).clamp(MIN_STREAM_DIM, cap_w);
+    }
+    ((w & !1).max(MIN_STREAM_DIM), (h & !1).max(MIN_STREAM_DIM))
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_sender_loop(
-    target_width: u32,
-    target_height: u32,
+    mut target_width: u32,
+    mut target_height: u32,
+    max_width: u32,
     fps: u32,
     mut capture: Box<dyn VideoCaptureSource>,
     mut cursor_source: Option<Box<dyn CursorCaptureSource>>,
     mut audio_capture: Option<Box<dyn AudioCaptureSource>>,
     mut sender: UspSender,
     stop: &AtomicBool,
+    pending_resize: Option<&PendingSenderResize>,
     on_fatal_error: Option<&(dyn Fn(String) + Send)>,
 ) {
     let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
@@ -4189,6 +4249,19 @@ fn run_sender_loop(
 
     while !stop.load(Ordering::Acquire) {
         let iter_start = Instant::now();
+        if let Some((req_w, req_h, req_scale)) = pending_resize
+            .and_then(|slot| slot.lock().ok().and_then(|mut guard| guard.take()))
+        {
+            let (new_w, new_h) = compute_resized_stream_dims(req_w, req_h, max_width);
+            if sender
+                .reconfigure_resolution(new_w, new_h, req_scale)
+                .is_ok()
+            {
+                target_width = new_w;
+                target_height = new_h;
+                last_captured_frame = None;
+            }
+        }
         if let Ok(fb) = sender.poll_feedback()
             && fb > 0
         {
@@ -5152,8 +5225,6 @@ struct ReceiverWorkerArgs {
     mode: StreamMode,
     codec_label: String,
     transport_kind: TransportKind,
-    width: u32,
-    height: u32,
     logical_width: u32,
     logical_height: u32,
     display_index: u32,
@@ -5287,10 +5358,11 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         let prep_start = Instant::now();
                         let visual_frame = match received {
                             ReceivedFrame::Desktop { frame_id, .. } => {
+                                let (cur_w, cur_h) = receiver.resolution();
                                 let rgba = receiver.compositor().and_then(|c| {
                                     let fb = c.framebuffer();
-                                    let expected = (args.width as usize)
-                                        .saturating_mul(args.height as usize)
+                                    let expected = (cur_w as usize)
+                                        .saturating_mul(cur_h as usize)
                                         .saturating_mul(4);
                                     if fb.len() != expected || expected == 0 {
                                         return None;
@@ -5302,7 +5374,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         })
                                         .ok()
                                 });
-                                Some((frame_id, args.width, args.height, 0u64, rgba))
+                                Some((frame_id, cur_w, cur_h, 0u64, rgba))
                             }
                             ReceivedFrame::Video {
                                 frame_id, decoded, ..
@@ -5591,6 +5663,16 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     push_hist,
                                 );
                                 let bgra_alias = Arc::clone(&rgba);
+                                let (eff_logical_w, eff_logical_h) =
+                                    if receiver.resolution_changes_applied() > 0 {
+                                        let scale = receiver.source_scale_factor().max(0.5);
+                                        (
+                                            ((width as f32) / scale).round().max(1.0) as u32,
+                                            ((height as f32) / scale).round().max(1.0) as u32,
+                                        )
+                                    } else {
+                                        (args.logical_width, args.logical_height)
+                                    };
                                 let decoded = UspDecodedFrame {
                                     request_id: args.request_id,
                                     session_id,
@@ -5598,8 +5680,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     frame_id,
                                     width,
                                     height,
-                                    logical_width: args.logical_width,
-                                    logical_height: args.logical_height,
+                                    logical_width: eff_logical_w,
+                                    logical_height: eff_logical_h,
                                     display_index: args.display_index,
                                     logical_origin_x: args.logical_origin_x,
                                     logical_origin_y: args.logical_origin_y,
@@ -6082,6 +6164,7 @@ mod tests {
                     screen_capture: bundle.screen_capture,
                     wan_relay_server: None,
                     prebound_ubr3: None,
+                    pending_resize: Arc::new(Mutex::new(None)),
                     diag: Arc::new(UspDiagnosticsRegistry::new()),
                     log_store: None,
                 };
@@ -6446,6 +6529,7 @@ mod tests {
             screen_capture: bundle.screen_capture,
             wan_relay_server: Some(relay_server.local_addr()),
             prebound_ubr3: None,
+            pending_resize: Arc::new(Mutex::new(None)),
             diag: Arc::new(UspDiagnosticsRegistry::new()),
             log_store: None,
         };
@@ -6748,6 +6832,7 @@ mod tests {
                     screen_capture: capture,
                     wan_relay_server: None,
                     prebound_ubr3: None,
+                    pending_resize: Arc::new(Mutex::new(None)),
                     diag: Arc::new(UspDiagnosticsRegistry::new()),
                     log_store: None,
                 },
@@ -6896,5 +6981,139 @@ mod tests {
         assert_ne!(s2, 0);
         assert_ne!(s1, s2, "independent peers must not collide on session_id=1");
         assert_eq!(mgr1.alloc_session_id(), s1 + 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mid_stream_reconfigure_sender_resolution_updates_viewer_dimensions_live() {
+        let (viewer_tx, mut viewer_rx) = mpsc::unbounded_channel();
+        let mut viewer_mgr = UspStreamManager::new(viewer_tx);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let initial_display = DisplaySpec {
+            pixel_width: 640,
+            pixel_height: 360,
+            physical_width_mm: 300.0,
+            physical_height_mm: 170.0,
+            scale_factor: 1.0,
+        };
+        let sender_fp = PeerFingerprint([0x5Cu8; 32]);
+        let prepared = viewer_mgr
+            .start_remote_offer(RemoteOfferParams {
+                viewer_id: DeviceId::new("mac-viewer"),
+                target_peer: DeviceId::new("win-sender"),
+                target_display: initial_display,
+                target_monitors: Vec::new(),
+                target_is_phone: false,
+                remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 50123)),
+                remote_cert_fp: sender_fp,
+                initial_rtt_us: 1_000,
+                request: UspStreamRequest {
+                    request_id: 99,
+                    mode: StreamMode::HybridAdaptive,
+                    max_width: 1920,
+                    target_fps: 60,
+                    display_index: 0,
+                    enable_audio: false,
+                },
+                reply: reply_tx,
+            })
+            .unwrap();
+
+        let payload: WireStreamOfferPayload = decode_frame(&prepared.offer_bytes).unwrap();
+        let stop_sender = Arc::new(AtomicBool::new(false));
+        let stop_sender_clone = Arc::clone(&stop_sender);
+        let pending_resize: PendingSenderResize = Arc::new(Mutex::new(None));
+        let pending_resize_for_sender = Arc::clone(&pending_resize);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (_mock, bundle) = unbezel_platform::MockPlatform::create();
+        let capture = bundle.screen_capture;
+
+        let sender_thread = std::thread::spawn(move || {
+            run_remote_sender_lifecycle(
+                SenderLifecycleParams {
+                    viewer_peer: DeviceId::new("mac-viewer"),
+                    viewer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    viewer_udp_port: prepared.udp_port,
+                    session_id: prepared.session_id,
+                    local_device_id: DeviceId::new("win-sender"),
+                    local_display: initial_display,
+                    local_monitors: Vec::new(),
+                    capture_mode: UspCaptureMode::Synthetic,
+                    screen_capture: capture,
+                    wan_relay_server: None,
+                    prebound_ubr3: None,
+                    pending_resize: pending_resize_for_sender,
+                    diag: Arc::new(UspDiagnosticsRegistry::new()),
+                    log_store: None,
+                },
+                &payload,
+                &stop_sender_clone,
+                UdpBindPolicy::PreferRawUdp,
+                None,
+                move |msg| ctrl_tx.send(msg).map_err(|e| e.to_string()),
+            );
+        });
+
+        let accept_msg = ctrl_rx
+            .blocking_recv()
+            .expect("sender must emit StreamAccept");
+        let (sid, sender_udp_port, accept_bytes) = match accept_msg {
+            ControlMessage::StreamAccept {
+                session_id,
+                udp_port,
+                accept_bytes,
+            } => (session_id, udp_port, accept_bytes),
+            other => panic!("expected StreamAccept, got {other:?}"),
+        };
+        assert!(
+            viewer_mgr
+                .handle_incoming_accept(
+                    &DeviceId::new("win-sender"),
+                    sid,
+                    sender_udp_port,
+                    &accept_bytes,
+                )
+                .unwrap()
+        );
+
+        // Wait for an initial 640x360 decoded frame.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_initial = false;
+        while Instant::now() < deadline {
+            if let Ok(HubNotification::UspStreamFrame(frame)) = viewer_rx.try_recv()
+                && frame.width == 640
+                && frame.height == 360
+            {
+                saw_initial = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_initial, "must decode initial 640x360 frame before resize");
+
+        // Trigger live mid-stream resolution + DPI reconfiguration to 800x450 @ 2.0x.
+        *pending_resize.lock().unwrap() = Some((800, 450, Some(2.0)));
+
+        let resize_deadline = Instant::now() + Duration::from_secs(5);
+        let mut resized_frame = None;
+        while Instant::now() < resize_deadline {
+            if let Ok(HubNotification::UspStreamFrame(frame)) = viewer_rx.try_recv()
+                && frame.width == 800
+                && frame.height == 450
+            {
+                resized_frame = Some(frame);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let frame = resized_frame.expect("viewer must receive live resized 800x450 frame");
+        assert_eq!(frame.width, 800);
+        assert_eq!(frame.height, 450);
+        assert_eq!(frame.logical_width, 400);
+        assert_eq!(frame.logical_height, 225);
+
+        stop_sender.store(true, Ordering::Release);
+        viewer_mgr.shutdown_all();
+        let _ = sender_thread.join();
     }
 }
