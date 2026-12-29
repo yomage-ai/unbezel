@@ -7108,6 +7108,10 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(clippy::unnecessary_wraps)
+)]
 fn open_folder(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -7124,6 +7128,10 @@ fn open_folder(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(clippy::unnecessary_wraps)
+)]
 fn reveal_file_in_os(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
     {

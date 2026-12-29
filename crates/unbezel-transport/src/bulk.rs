@@ -2396,7 +2396,8 @@ fn map_read_error(err: quinn::ReadError) -> TransportError {
     }
 }
 
-/// Rejects path traversal, absolute roots, and Windows drive prefixes to confine landed files to `inbox_dir`.
+/// Rejects path traversal, absolute roots, Windows drive/ADS colons, control characters, and
+/// reserved DOS device names so landed files stay strictly confined to `inbox_dir` on all OSes.
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf, TransportError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(TransportError::Handshake(
@@ -2404,8 +2405,7 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf, TransportError> {
         ));
     }
     let normalized = raw.replace('\\', "/");
-    let bytes = normalized.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if normalized.starts_with('/') {
         return Err(TransportError::Handshake(format!(
             "unsafe relative shelf path rejected: `{raw}`"
         )));
@@ -2413,7 +2413,19 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf, TransportError> {
     let mut clean = PathBuf::new();
     for comp in Path::new(&normalized).components() {
         match comp {
-            Component::Normal(seg) => clean.push(seg),
+            Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    return Err(TransportError::Handshake(format!(
+                        "unsafe relative shelf path rejected: `{raw}`"
+                    )));
+                };
+                if !is_safe_path_segment(seg_str) {
+                    return Err(TransportError::Handshake(format!(
+                        "unsafe relative shelf path rejected: `{raw}`"
+                    )));
+                }
+                clean.push(seg_str);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(TransportError::Handshake(format!(
@@ -2427,12 +2439,115 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf, TransportError> {
             "empty normalized shelf path: `{raw}`"
         )));
     }
+    if clean.is_absolute()
+        || !clean
+            .components()
+            .all(|comp| matches!(comp, Component::Normal(_)))
+    {
+        return Err(TransportError::Handshake(format!(
+            "unsafe relative shelf path rejected: `{raw}`"
+        )));
+    }
     Ok(clean)
+}
+
+fn is_safe_path_segment(seg: &str) -> bool {
+    if seg.is_empty()
+        || seg.contains([':', '/', '\\'])
+        || seg.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if seg.trim_matches([' ', '.']).is_empty() || matches!(seg.trim(), "." | "..") {
+        return false;
+    }
+    let stem = seg
+        .trim_end_matches([' ', '.'])
+        .split('.')
+        .next()
+        .unwrap_or("");
+    !is_windows_reserved_device_name(stem)
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let bytes = stem.as_bytes();
+    match bytes.len() {
+        3 => {
+            stem.eq_ignore_ascii_case("CON")
+                || stem.eq_ignore_ascii_case("PRN")
+                || stem.eq_ignore_ascii_case("AUX")
+                || stem.eq_ignore_ascii_case("NUL")
+        }
+        4 => {
+            let prefix = &stem[..3];
+            let last = bytes[3];
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && (b'1'..=b'9').contains(&last)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_relative_path_rejects_colon_ads_reserved_and_accepts_valid_paths() {
+        for bad in [
+            "sub中文/C:",
+            "sub中文/C:evil.txt",
+            "C:/foo",
+            "C:\\foo",
+            "c:relative.txt",
+            "foo:bar",
+            "file.txt:zone.identifier",
+            "dir/file.txt:$DATA",
+            ":stream",
+            "\\\\?\\C:\\Users\\admin",
+            "\\\\.\\COM1",
+            "CON",
+            "sub/con.txt",
+            "sub/NUL",
+            "sub/COM1.log",
+            "sub/lpt9",
+            "...",
+            "sub/.. ",
+            "   ",
+            "foo\0bar.txt",
+            "foo\nbar.txt",
+        ] {
+            assert!(
+                sanitize_relative_path(bad).is_err(),
+                "expected `{bad:?}` to be rejected"
+            );
+        }
+
+        assert_eq!(
+            sanitize_relative_path("clips/demo.mp4").unwrap(),
+            PathBuf::from("clips").join("demo.mp4")
+        );
+        assert_eq!(
+            sanitize_relative_path("相册/周末/02.jpg").unwrap(),
+            PathBuf::from("相册").join("周末").join("02.jpg")
+        );
+        assert_eq!(
+            sanitize_relative_path("./docs/report (2).bin").unwrap(),
+            PathBuf::from("docs").join("report (2).bin")
+        );
+        assert_eq!(
+            sanitize_relative_path(".gitignore").unwrap(),
+            PathBuf::from(".gitignore")
+        );
+        assert_eq!(
+            sanitize_relative_path("sub/console.txt").unwrap(),
+            PathBuf::from("sub").join("console.txt")
+        );
+        assert_eq!(
+            sanitize_relative_path("sub/com10.txt").unwrap(),
+            PathBuf::from("sub").join("com10.txt")
+        );
+    }
 
     #[test]
     fn parallel_blake3_subtree_merge_matches_standard_hash_across_sizes() {

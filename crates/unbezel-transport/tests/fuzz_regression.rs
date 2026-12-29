@@ -13,6 +13,8 @@ fn sanitize_relative_path_rejects_traversal_absolute_and_windows_drive_escapes()
         "",
         ".",
         "..",
+        "...",
+        "   ",
         "../secret.txt",
         "..\\secret.txt",
         "a/../../etc/passwd",
@@ -21,10 +23,26 @@ fn sanitize_relative_path_rejects_traversal_absolute_and_windows_drive_escapes()
         "\\Windows\\win.ini",
         "//server/share/file.txt",
         "\\\\server\\share\\file.txt",
+        "\\\\?\\C:\\Windows\\win.ini",
+        "\\\\.\\COM1",
         "C:\\Users\\admin\\file.txt",
         "C:/Users/admin/file.txt",
         "c:relative-drive.txt",
+        "sub中文/C:",
+        "sub中文/C:evil.txt",
+        "nested/d:/escape.txt",
+        "foo:bar",
+        "file.txt:zone.identifier",
+        "sub/file.txt:$DATA",
+        ":stream",
+        "CON",
+        "sub/con.txt",
+        "sub/NUL",
+        "sub/COM1.log",
+        "sub/lpt9",
+        "sub/.. ",
         "foo\0bar.txt",
+        "foo\nbar.txt",
         "foo/bar/..",
     ];
 
@@ -35,8 +53,23 @@ fn sanitize_relative_path_rejects_traversal_absolute_and_windows_drive_escapes()
         );
     }
 
+    for valid in [
+        "clips/demo.mp4",
+        "相册/周末/02.jpg",
+        "nested/report (2).bin",
+        ".gitignore",
+        "./docs/a.txt",
+        "sub/console.txt",
+        "sub/com10.txt",
+    ] {
+        assert!(
+            sanitize_relative_path(valid).is_ok(),
+            "valid path `{valid:?}` must be accepted"
+        );
+    }
+
     // Also fuzz thousands of generated path strings: any accepted path MUST contain strictly
-    // `Component::Normal` segments and never `ParentDir`/`RootDir`/`Prefix`.
+    // `Component::Normal` segments and never `ParentDir`/`RootDir`/`Prefix` or colon/NUL forms.
     let alphabet = [
         "a", "b", ".", "..", "/", "\\", ":", "C:", "\0", " ", "~", "中文", "sub",
     ];
@@ -51,9 +84,15 @@ fn sanitize_relative_path_rejects_traversal_absolute_and_windows_drive_escapes()
         if let Ok(clean) = sanitize_relative_path(&s) {
             assert!(!clean.is_absolute(), "accepted absolute path from `{s:?}`");
             for comp in clean.components() {
+                let Component::Normal(seg) = comp else {
+                    panic!("accepted non-normal component {comp:?} from `{s:?}`");
+                };
+                let seg_str = seg
+                    .to_str()
+                    .unwrap_or_else(|| panic!("non-UTF8 segment from `{s:?}`"));
                 assert!(
-                    matches!(comp, Component::Normal(_)),
-                    "accepted non-normal component {comp:?} from `{s:?}`"
+                    !seg_str.contains([':', '/', '\\']) && !seg_str.chars().any(char::is_control),
+                    "accepted unsafe segment `{seg_str:?}` from `{s:?}`"
                 );
             }
         }
