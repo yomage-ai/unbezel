@@ -1,7 +1,7 @@
 //! Wave-2 performance and stability gates:
 //! - `net.zero_rtt_reconnect_ms`: warm session-ticket QUIC reconnect + first Pong (median of 3 cycles)
-//! - `m3.compressible_bulk_mib_s`: 32 MiB structured JSONL log disk->QUIC->BLAKE3->disk throughput (best of 3)
-//! - `m3.large_file_64mb_mib_s`: 64 MiB incompressible xorshift64* binary disk->QUIC->BLAKE3->disk throughput (best of 3)
+//! - `m3.compressible_bulk_mib_s`: 32 MiB structured JSONL log disk->QUIC->BLAKE3->disk throughput (best of 2)
+//! - `m3.large_file_64mb_mib_s`: 64 MiB incompressible xorshift64* binary disk->QUIC->BLAKE3->disk throughput (best of 2)
 //! - `stability.chaos_loss_reorder_anomalies`: deterministic in-process UDP Chaos Proxy (3% drop, 5% reorder, 2-8ms jitter)
 //! - `stability.glare_reconnect_convergence_ms`: 3 consecutive simultaneous A<->B reconnect glare races
 //! - `platform.native_capture_ms`: real local OS screen capture (`max_width=1280`, warmup + median of 3)
@@ -44,7 +44,7 @@ const ZERO_RTT_TIMEOUT: Duration = Duration::from_secs(3);
 
 const COMPRESSIBLE_BULK_BYTES: usize = 32 * 1024 * 1024;
 const LARGE_FILE_64MB_BYTES: usize = 64 * 1024 * 1024;
-const BULK_TRANSFER_RUNS: usize = 3;
+const BULK_TRANSFER_RUNS: usize = 2;
 const BULK_TRANSFER_TIMEOUT: Duration = Duration::from_secs(20);
 
 const CHAOS_FILE_BYTES: usize = 4 * 1024 * 1024;

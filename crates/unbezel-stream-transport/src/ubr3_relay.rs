@@ -15,6 +15,7 @@
 
 use std::{
     fmt,
+    io::IoSliceMut,
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex,
@@ -24,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use quinn::udp::{UdpSockRef, UdpSocketState};
+use quinn::udp::{RecvMeta, UdpSockRef, UdpSocketState};
 use unbezel_relay_proto::{
     CONTROL_PACKET, Circuit, ControlFrame, ControlOp, ControlPacket, MAX_PACKET, MTU as UBR3_MTU,
     OVERHEAD as UBR3_OVERHEAD, TAG as UBR3_TAG, Ticket,
@@ -62,6 +63,8 @@ const TX_IDLE_WAIT: Duration = Duration::from_millis(10);
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(25);
 const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_millis(50);
 const RX_SCRATCH_BYTES: usize = MAX_PACKET + 256;
+/// Maximum UDP GRO super-packet size on Linux/Android when `UdpSocketState::new` enables `UDP_GRO`.
+const MAX_GRO_RX_BYTES: usize = 65_536;
 
 /// Configuration for [`Ubr3MediaTransport`].
 #[derive(Debug, Clone)]
@@ -150,9 +153,9 @@ impl Ubr3MediaTransport {
             ));
         }
         let local_addr = socket.local_addr()?;
-        tune_existing_udp_socket(&socket);
+        let udp_state = tune_existing_udp_socket(&socket);
         // Reset non-blocking state explicitly: `validate_relay_path` clones the fd into Tokio and
-        // sets `O_NONBLOCK` on the shared open file description.
+        // `UdpSocketState::new` sets `O_NONBLOCK` on the shared open file description.
         socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(SOCKET_READ_TIMEOUT))?;
         let _ = socket.set_write_timeout(Some(SOCKET_WRITE_TIMEOUT));
@@ -190,6 +193,7 @@ impl Ubr3MediaTransport {
 
         let rx_thread = spawn_ubr3_rx_thread(RxThreadArgs {
             socket: rx_socket,
+            udp_state,
             rx_queue: Arc::clone(&rx_queue),
             pool: pool.clone(),
             telemetry: Arc::clone(&telemetry),
@@ -259,25 +263,25 @@ impl Ubr3MediaTransport {
     }
 }
 
-fn tune_existing_udp_socket(socket: &UdpSocket) {
-    if let Ok(state) = UdpSocketState::new(UdpSockRef::from(socket)) {
-        for target in UDP_SOCKET_BUFFER_TARGETS {
-            if state
-                .set_recv_buffer_size(UdpSockRef::from(socket), target)
-                .is_ok()
-            {
-                break;
-            }
-        }
-        for target in UDP_SOCKET_BUFFER_TARGETS {
-            if state
-                .set_send_buffer_size(UdpSockRef::from(socket), target)
-                .is_ok()
-            {
-                break;
-            }
+fn tune_existing_udp_socket(socket: &UdpSocket) -> Option<UdpSocketState> {
+    let state = UdpSocketState::new(UdpSockRef::from(socket)).ok()?;
+    for target in UDP_SOCKET_BUFFER_TARGETS {
+        if state
+            .set_recv_buffer_size(UdpSockRef::from(socket), target)
+            .is_ok()
+        {
+            break;
         }
     }
+    for target in UDP_SOCKET_BUFFER_TARGETS {
+        if state
+            .set_send_buffer_size(UdpSockRef::from(socket), target)
+            .is_ok()
+        {
+            break;
+        }
+    }
+    Some(state)
 }
 
 struct TxThreadArgs {
@@ -459,6 +463,7 @@ fn pace_wait_interruptible(delay: Duration, shutdown: &AtomicBool) {
 
 struct RxThreadArgs {
     socket: UdpSocket,
+    udp_state: Option<UdpSocketState>,
     rx_queue: Arc<BoundedRing<ReceivedPacket>>,
     pool: PacketPool,
     telemetry: Arc<TransportTelemetry>,
@@ -468,12 +473,109 @@ struct RxThreadArgs {
     relay_addr: SocketAddr,
 }
 
+#[inline]
+fn is_transient_rx_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_ubr3_rx_segments(
+    buf: &[u8],
+    stride: usize,
+    src: SocketAddr,
+    relay_addr: SocketAddr,
+    rx_cipher: &mut MediaRxCipher,
+    pool: &PacketPool,
+    rx_queue: &BoundedRing<ReceivedPacket>,
+    telemetry: &TransportTelemetry,
+    control_frames_ignored: &AtomicU64,
+) {
+    if src != relay_addr || buf.is_empty() {
+        return;
+    }
+    let step = if stride == 0 { buf.len() } else { stride };
+    let mut offset = 0usize;
+    let mut valid_in_wake = 0u64;
+
+    while offset < buf.len() {
+        let seg_end = (offset + step).min(buf.len());
+        let datagram = &buf[offset..seg_end];
+        offset = seg_end;
+
+        // Silently drop 60-byte `UBRC` control frames (e.g. `BindAck` keepalive replies).
+        if ControlPacket::is_control(datagram) {
+            control_frames_ignored.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let n = datagram.len();
+        if !(USP_CRYPTO_OVERHEAD..=UBR3_MTU).contains(&n) || (datagram[0] >> 4) != USP_VERSION {
+            telemetry
+                .rx_decrypt_failures
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let Some(mut pkt) = pool.try_acquire() else {
+            telemetry.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        if n > pkt.capacity() {
+            telemetry
+                .rx_decrypt_failures
+                .fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        pkt.as_full_mut()[..n].copy_from_slice(datagram);
+        match rx_cipher.open_in_place(&mut pkt.as_full_mut()[..n]) {
+            Ok(plain_payload_len) => {
+                pkt.set_len(USP_HEADER_LEN + plain_payload_len);
+                telemetry.rx_packets.fetch_add(1, Ordering::Relaxed);
+                telemetry.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                telemetry
+                    .rx_plaintext_bytes
+                    .fetch_add(plain_payload_len as u64, Ordering::Relaxed);
+                valid_in_wake += 1;
+                let received = ReceivedPacket {
+                    buf: pkt,
+                    from: relay_addr,
+                    recv_at: Instant::now(),
+                };
+                if rx_queue.try_push(received).is_err() {
+                    telemetry.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(crate::error::CryptoError::ReplayDetected { .. }) => {
+                telemetry.rx_replay_drops.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                telemetry
+                    .rx_decrypt_failures
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    if valid_in_wake > 0 {
+        telemetry.rx_batches.fetch_add(1, Ordering::Relaxed);
+        telemetry
+            .rx_max_batch_size
+            .fetch_max(valid_in_wake, Ordering::Relaxed);
+    }
+}
+
 fn spawn_ubr3_rx_thread(args: RxThreadArgs) -> Result<JoinHandle<()>, std::io::Error> {
     thread::Builder::new()
         .name("usp-ubr3-rx".to_owned())
         .spawn(move || {
             let RxThreadArgs {
                 socket,
+                udp_state,
                 rx_queue,
                 pool,
                 telemetry,
@@ -483,80 +585,48 @@ fn spawn_ubr3_rx_thread(args: RxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                 relay_addr,
             } = args;
 
-            let mut raw = [0u8; RX_SCRATCH_BYTES];
+            // `UdpSocketState::new` enables `UDP_GRO` on Linux/Android so a single wake can
+            // deliver up to 64 coalesced datagrams (e.g. from `unbezel-relay`'s GSO forwarder).
+            // Pre-allocate once before entering the loop to keep steady-state RX zero-alloc.
+            let rx_cap = if udp_state.as_ref().is_some_and(|st| st.gro_segments() > 1) {
+                MAX_GRO_RX_BYTES
+            } else {
+                RX_SCRATCH_BYTES
+            };
+            let mut raw = vec![0u8; rx_cap];
+            let mut metas = [RecvMeta::default(); 1];
+
             while !shutdown.load(Ordering::Acquire) {
-                let (n, src) = match socket.recv_from(&mut raw) {
-                    Ok(pair) => pair,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock
-                                | std::io::ErrorKind::TimedOut
-                                | std::io::ErrorKind::Interrupted
-                                | std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::ConnectionRefused
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(_) => break,
-                };
-                if src != relay_addr {
-                    continue;
-                }
-                let datagram = &raw[..n];
-                // Silently drop 60-byte `UBRC` control frames (e.g. `BindAck` keepalive replies).
-                if ControlPacket::is_control(datagram) {
-                    control_frames_ignored.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                if !(USP_CRYPTO_OVERHEAD..=UBR3_MTU).contains(&n)
-                    || (datagram[0] >> 4) != USP_VERSION
-                {
-                    telemetry
-                        .rx_decrypt_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                let Some(mut pkt) = pool.try_acquire() else {
-                    telemetry.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                };
-                if n > pkt.capacity() {
-                    telemetry
-                        .rx_decrypt_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                pkt.as_full_mut()[..n].copy_from_slice(datagram);
-                match rx_cipher.open_in_place(&mut pkt.as_full_mut()[..n]) {
-                    Ok(plain_payload_len) => {
-                        pkt.set_len(USP_HEADER_LEN + plain_payload_len);
-                        telemetry.rx_packets.fetch_add(1, Ordering::Relaxed);
-                        telemetry.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
-                        telemetry
-                            .rx_plaintext_bytes
-                            .fetch_add(plain_payload_len as u64, Ordering::Relaxed);
-                        telemetry.rx_batches.fetch_add(1, Ordering::Relaxed);
-                        telemetry.rx_max_batch_size.fetch_max(1, Ordering::Relaxed);
-                        let received = ReceivedPacket {
-                            buf: pkt,
-                            from: relay_addr,
-                            recv_at: Instant::now(),
-                        };
-                        if rx_queue.try_push(received).is_err() {
-                            telemetry.rx_queue_drops.fetch_add(1, Ordering::Relaxed);
+                let (n, stride, src) = if let Some(ref state) = udp_state {
+                    let mut io_slices = [IoSliceMut::new(&mut raw)];
+                    match state.recv(UdpSockRef::from(&socket), &mut io_slices, &mut metas) {
+                        Ok(0) => continue,
+                        Ok(_) => {
+                            let meta = metas[0];
+                            let total = meta.len.min(raw.len());
+                            (total, meta.stride, meta.addr)
                         }
+                        Err(e) if is_transient_rx_error(&e) => continue,
+                        Err(_) => break,
                     }
-                    Err(crate::error::CryptoError::ReplayDetected { .. }) => {
-                        telemetry.rx_replay_drops.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    match socket.recv_from(&mut raw) {
+                        Ok((n, src)) => (n, n, src),
+                        Err(e) if is_transient_rx_error(&e) => continue,
+                        Err(_) => break,
                     }
-                    Err(_) => {
-                        telemetry
-                            .rx_decrypt_failures
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                };
+                process_ubr3_rx_segments(
+                    &raw[..n],
+                    stride,
+                    src,
+                    relay_addr,
+                    &mut rx_cipher,
+                    &pool,
+                    &rx_queue,
+                    &telemetry,
+                    &control_frames_ignored,
+                );
             }
         })
 }
@@ -1128,6 +1198,181 @@ mod tests {
         assert!(pacer.total_bytes.load(Ordering::Relaxed) >= 6 * (UBR3_OVERHEAD as u64 + 13));
 
         sender.shutdown();
+        viewer.shutdown();
+    }
+
+    #[test]
+    fn ubr3_rx_splits_gro_coalesced_segments_and_short_tail() {
+        let relay_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 4433));
+        let exporter = [0x88u8; 32];
+        let sid = b"ubr3-gro-split-unit";
+        let (tx_cipher, _) = MediaCipher::from_exporter_secret(
+            &exporter,
+            sid,
+            SessionRole::Initiator,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap()
+        .split();
+        let (_, mut rx_cipher) = MediaCipher::from_exporter_secret(
+            &exporter,
+            sid,
+            SessionRole::Responder,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap()
+        .split();
+
+        let pool = PacketPool::new(32, MAX_PACKET);
+        let rx_queue = BoundedRing::<ReceivedPacket>::with_capacity(32);
+        let telemetry = TransportTelemetry::new();
+        let control_frames_ignored = AtomicU64::new(0);
+
+        let full_payload_len = UBR3_SAFE_INNER_MTU - USP_CRYPTO_OVERHEAD;
+        let tail_payload_len = 256usize;
+        let stride = UBR3_SAFE_INNER_MTU;
+        let mut gro_buf = Vec::new();
+        let mut expected_payloads = Vec::new();
+
+        for idx in 0..4u16 {
+            let len = if idx < 3 {
+                full_payload_len
+            } else {
+                tail_payload_len
+            };
+            let payload = vec![0x30u8.wrapping_add(idx as u8); len];
+            let mut pkt = make_usp_packet(&pool, idx + 1, &payload);
+            let sealed_len = tx_cipher.seal_in_place(pkt.as_full_mut(), len).unwrap();
+            if idx < 3 {
+                assert_eq!(sealed_len, stride);
+            } else {
+                assert!(sealed_len < stride);
+            }
+            gro_buf.extend_from_slice(&pkt.as_full_slice()[..sealed_len]);
+            expected_payloads.push(payload);
+        }
+
+        assert!(gro_buf.len() > UBR3_MTU);
+        process_ubr3_rx_segments(
+            &gro_buf,
+            stride,
+            relay_addr,
+            relay_addr,
+            &mut rx_cipher,
+            &pool,
+            &rx_queue,
+            &telemetry,
+            &control_frames_ignored,
+        );
+
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.rx_packets, 4);
+        assert_eq!(snap.rx_decrypt_failures, 0);
+        assert_eq!(snap.rx_batches, 1);
+        assert_eq!(snap.rx_max_batch_size, 4);
+        for expected in expected_payloads {
+            let got = rx_queue.try_pop().expect("coalesced segment decoded");
+            assert_eq!(got.payload(), expected.as_slice());
+            assert_eq!(got.from, relay_addr);
+        }
+        assert!(rx_queue.try_pop().is_none());
+    }
+
+    #[test]
+    fn ubr3_live_gso_coalesced_burst_delivers_all_segments() {
+        let circuit = Circuit {
+            id: 0x9090,
+            generation: 1,
+        };
+        let secret_b = [0x77u8; 32];
+        let exporter = [0x5Cu8; 32];
+        let sid = b"ubr3-live-gso-gro";
+
+        let relay_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let relay_udp = UdpSocketState::new(UdpSockRef::from(&relay_sock)).unwrap();
+
+        let viewer_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let viewer_addr = viewer_sock.local_addr().unwrap();
+        let viewer = Ubr3MediaTransport::from_validated_socket(
+            viewer_sock,
+            Ubr3TransportConfig::new(relay_addr, 1),
+            Ticket::new(circuit, &secret_b),
+            MediaCipher::from_exporter_secret(
+                &exporter,
+                sid,
+                SessionRole::Responder,
+                CipherSuite::Aes128Gcm,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (tx_cipher, _) = MediaCipher::from_exporter_secret(
+            &exporter,
+            sid,
+            SessionRole::Initiator,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap()
+        .split();
+        let scratch_pool = PacketPool::new(16, MAX_PACKET);
+        let payload_len = UBR3_SAFE_INNER_MTU - USP_CRYPTO_OVERHEAD;
+        let seg_size = UBR3_SAFE_INNER_MTU;
+        let burst_count = 8u16;
+        let mut coalesced = Vec::with_capacity(seg_size * usize::from(burst_count));
+        for seq in 1..=burst_count {
+            let payload = vec![0xA0u8.wrapping_add(seq as u8); payload_len];
+            let mut pkt = make_usp_packet(&scratch_pool, seq, &payload);
+            let sealed_len = tx_cipher
+                .seal_in_place(pkt.as_full_mut(), payload_len)
+                .unwrap();
+            assert_eq!(sealed_len, seg_size);
+            coalesced.extend_from_slice(&pkt.as_full_slice()[..sealed_len]);
+        }
+
+        // Transmit via `quinn::udp::Transmit` GSO (`UDP_SEGMENT` on Linux), matching
+        // `unbezel-relay`'s `send_coalesced_run`. Fall back to individual sends only if the host
+        // OS/NIC rejects GSO.
+        let transmit = quinn::udp::Transmit {
+            destination: viewer_addr,
+            ecn: None,
+            contents: &coalesced,
+            segment_size: Some(seg_size),
+            src_ip: None,
+        };
+        if relay_udp
+            .try_send(UdpSockRef::from(&relay_sock), &transmit)
+            .is_err()
+        {
+            let _ = relay_sock.set_nonblocking(false);
+            for chunk in coalesced.chunks(seg_size) {
+                relay_sock.send_to(chunk, viewer_addr).unwrap();
+            }
+        }
+
+        let mut received_tags = Vec::with_capacity(usize::from(burst_count));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while received_tags.len() < usize::from(burst_count) && Instant::now() < deadline {
+            if let Some(pkt) = viewer
+                .recv_packet_timeout(Duration::from_millis(50))
+                .unwrap()
+            {
+                let payload = pkt.payload();
+                assert_eq!(payload.len(), payload_len);
+                let tag = payload[0];
+                assert!(payload.iter().all(|&b| b == tag));
+                received_tags.push(tag);
+            }
+        }
+        assert_eq!(received_tags.len(), usize::from(burst_count));
+        assert_eq!(viewer.telemetry().rx_decrypt_failures, 0);
+        received_tags.sort_unstable();
+        let expected_tags: Vec<u8> = (1..=burst_count)
+            .map(|seq| 0xA0u8.wrapping_add(seq as u8))
+            .collect();
+        assert_eq!(received_tags, expected_tags);
+
         viewer.shutdown();
     }
 }
