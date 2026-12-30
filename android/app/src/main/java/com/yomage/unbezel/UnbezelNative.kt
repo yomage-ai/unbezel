@@ -66,7 +66,7 @@ object UnbezelNative {
     )
     external fun nativeSetEnhancedModeReady(ready: Boolean)
     external fun nativeSetEnhancedDaemonEndpoint(socketName: String, token: String)
-    external fun nativePushClipboard(text: String)
+    external fun nativePushClipboard(text: String, manual: Boolean): Boolean
     external fun nativeExtractOtp(rawText: String): String
     external fun nativePushOtp(code: String, sender: String): String
     external fun nativeCompleteScreenshot(

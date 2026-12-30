@@ -266,16 +266,14 @@ pub extern "C" fn unbezel_ios_get_snapshot() -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_push_clipboard(text: *const c_char) {
-    catch_ffi_void(|| {
+pub extern "C" fn unbezel_ios_push_clipboard(text: *const c_char, manual: bool) -> bool {
+    catch_ffi(false, || {
         let val = read_c_str(text);
         if val.is_empty() {
-            return;
+            return false;
         }
-        if let Ok(eng) = current_engine() {
-            eng.push_clipboard(val);
-        }
-    });
+        current_engine().is_ok_and(|eng| eng.push_clipboard(val, manual))
+    })
 }
 
 #[unsafe(no_mangle)]

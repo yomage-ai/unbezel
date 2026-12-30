@@ -52,6 +52,7 @@ struct MockState {
     clipboard_data: HashMap<String, Vec<u8>>,
     remote_lazy_offers: Vec<PayloadOffer>,
     clipboard_reads: usize,
+    clipboard_writes: usize,
     active_edge: Option<Edge>,
     shelf_count: usize,
 }
@@ -134,6 +135,10 @@ impl MockPlatform {
 
     pub fn clipboard_read_count(&self) -> usize {
         self.state.lock().expect("lock").clipboard_reads
+    }
+
+    pub fn clipboard_write_count(&self) -> usize {
+        self.state.lock().expect("lock").clipboard_writes
     }
 
     pub fn get_clipboard_bytes(&self, mime_type: &str) -> Option<Vec<u8>> {
@@ -359,6 +364,7 @@ impl ClipboardBackend for MockPlatform {
     fn write_local_bytes(&self, mime_type: &str, bytes: &[u8]) -> Result<(), PlatformError> {
         let mut guard = self.state.lock().expect("lock");
         guard.clipboard_seq += 1;
+        guard.clipboard_writes += 1;
         guard
             .clipboard_data
             .insert(mime_type.to_owned(), bytes.to_vec());

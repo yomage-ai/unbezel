@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use unbezel_core::{LockRank, OrderedMutex};
@@ -139,6 +139,17 @@ pub trait MobileHostSink: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// Suppression window for platform clipboard callbacks echoing back text just written by Unbezel.
+const REMOTE_CLIPBOARD_ECHO_WINDOW: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Default)]
+struct MobileClipboardCache {
+    sequence: u64,
+    text: String,
+    written_by_unbezel: bool,
+    written_at: Option<Instant>,
+}
+
 /// Shared mobile bridge implementing all `unbezel-platform` traits.
 pub struct MobilePlatformBridge {
     sink: Arc<dyn MobileHostSink>,
@@ -149,7 +160,7 @@ pub struct MobilePlatformBridge {
     cursor: OrderedMutex<(f32, f32)>,
     held_keys: OrderedMutex<Vec<KeyCode>>,
     held_buttons: OrderedMutex<Vec<MouseButton>>,
-    clipboard: OrderedMutex<(u64, String)>,
+    clipboard: OrderedMutex<MobileClipboardCache>,
     pending_shots: OrderedMutex<PendingShots>,
     pending_ui_trees: OrderedMutex<PendingMap<Result<UiTreeResponse, String>>>,
     pending_ui_actions: OrderedMutex<PendingMap<Result<(), String>>>,
@@ -201,7 +212,7 @@ impl MobilePlatformBridge {
                 "MobilePlatformBridge::held_buttons",
             ),
             clipboard: OrderedMutex::new(
-                (0, String::new()),
+                MobileClipboardCache::default(),
                 LockRank::MOBILE_BRIDGE,
                 "MobilePlatformBridge::clipboard",
             ),
@@ -307,9 +318,46 @@ impl MobilePlatformBridge {
 
     pub fn update_local_clipboard(&self, text: String) -> u64 {
         let mut guard = self.clipboard.lock().expect("clipboard lock");
-        guard.0 = guard.0.saturating_add(1);
-        guard.1 = text;
-        guard.0
+        guard.sequence = guard.sequence.saturating_add(1);
+        guard.text = text;
+        guard.written_by_unbezel = false;
+        guard.written_at = None;
+        guard.sequence
+    }
+
+    /// Updates the local clipboard cache for an outgoing publish while suppressing rapid automatic
+    /// echo-backs of identical text that Unbezel just materialized from a remote peer or local
+    /// sensitive write. Explicit manual pushes (`manual = true`) always bypass echo suppression.
+    pub fn update_local_clipboard_for_publish(
+        &self,
+        text: String,
+        manual: bool,
+        now: Instant,
+    ) -> Option<u64> {
+        let mut guard = self.clipboard.lock().expect("clipboard lock");
+        if !manual
+            && guard.written_by_unbezel
+            && guard.text == text
+            && guard
+                .written_at
+                .is_some_and(|at| now.saturating_duration_since(at) < REMOTE_CLIPBOARD_ECHO_WINDOW)
+        {
+            return None;
+        }
+        guard.sequence = guard.sequence.saturating_add(1);
+        guard.text = text;
+        guard.written_by_unbezel = false;
+        guard.written_at = None;
+        Some(guard.sequence)
+    }
+
+    fn record_unbezel_clipboard_write(&self, text: String, now: Instant) -> u64 {
+        let mut guard = self.clipboard.lock().expect("clipboard lock");
+        guard.sequence = guard.sequence.saturating_add(1);
+        guard.text = text;
+        guard.written_by_unbezel = true;
+        guard.written_at = Some(now);
+        guard.sequence
     }
 
     pub fn complete_screenshot(
@@ -376,7 +424,7 @@ impl MobilePlatformBridge {
         sensitive: bool,
         auto_sync: bool,
     ) {
-        let _ = self.update_local_clipboard(text.to_owned());
+        let _ = self.record_unbezel_clipboard_write(text.to_owned(), Instant::now());
         if let Some(hook) = self.clipboard_hook.lock().expect("clipboard hook lock").clone() {
             hook(text, sensitive, auto_sync);
         }
@@ -645,13 +693,13 @@ impl InputInjector for MobilePlatformBridge {
 impl ClipboardBackend for MobilePlatformBridge {
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
         let guard = self.clipboard.lock().expect("clipboard lock");
-        if guard.0 == 0 || guard.1.is_empty() {
+        if guard.sequence == 0 || guard.text.is_empty() {
             return Ok(None);
         }
         Ok(Some(LocalClipboardMeta {
-            sequence: guard.0,
+            sequence: guard.sequence,
             mime_types: vec!["text/plain".to_owned()],
-            total_bytes: guard.1.len() as u64,
+            total_bytes: guard.text.len() as u64,
         }))
     }
 
@@ -666,7 +714,7 @@ impl ClipboardBackend for MobilePlatformBridge {
             .clipboard
             .lock()
             .expect("clipboard lock")
-            .1
+            .text
             .as_bytes()
             .to_vec())
     }
@@ -1157,5 +1205,105 @@ mod tests {
         assert_eq!(cmd_resp.request_id, 99);
         assert_eq!(cmd_resp.execution_account, "shell");
         assert!(cmd_resp.stdout.contains("uid=2000"));
+    }
+
+    #[test]
+    fn remote_clipboard_write_suppresses_echo_publish_and_allows_genuine_local_changes() {
+        let sink = Arc::new(CountingSink::default());
+        let bridge = test_bridge(sink);
+
+        bridge
+            .write_remote_clipboard(
+                &DeviceId::new("mac-1"),
+                PayloadId(1),
+                "text/plain",
+                b"from-desktop",
+                false,
+                true,
+            )
+            .expect("write remote clipboard");
+        let after_remote_seq = bridge
+            .read_local_meta()
+            .expect("meta")
+            .expect("some")
+            .sequence;
+
+        let now = Instant::now();
+        assert_eq!(
+            bridge.update_local_clipboard_for_publish("from-desktop".to_owned(), false, now),
+            None,
+            "immediate automatic echo of remote-written clipboard text must be suppressed"
+        );
+        assert_eq!(
+            bridge
+                .read_local_meta()
+                .expect("meta")
+                .expect("some")
+                .sequence,
+            after_remote_seq,
+            "suppressed echo must not advance bridge sequence"
+        );
+
+        // Explicit manual push must bypass the echo suppression window immediately.
+        let manual_seq = bridge
+            .update_local_clipboard_for_publish("from-desktop".to_owned(), true, now)
+            .expect("explicit manual push must bypass echo suppression");
+        assert!(manual_seq > after_remote_seq);
+
+        // Re-write remotely so we can verify automatic distinct local copy & re-copy behavior.
+        bridge
+            .write_remote_clipboard(
+                &DeviceId::new("mac-1"),
+                PayloadId(99),
+                "text/plain",
+                b"from-desktop",
+                false,
+                true,
+            )
+            .expect("re-write remote clipboard");
+        let after_second_remote_seq = bridge
+            .read_local_meta()
+            .expect("meta")
+            .expect("some")
+            .sequence;
+
+        // Copying genuinely different text on mobile publishes immediately and clears remote-origin state.
+        let local_seq = bridge
+            .update_local_clipboard_for_publish("copied-on-phone".to_owned(), false, now)
+            .expect("distinct local copy must publish");
+        assert!(local_seq > after_second_remote_seq);
+
+        // Re-copying the earlier text after a distinct local copy is allowed.
+        let recopy_seq = bridge
+            .update_local_clipboard_for_publish("from-desktop".to_owned(), false, now)
+            .expect("re-copy after distinct local clipboard change must publish");
+        assert!(recopy_seq > local_seq);
+
+        // After a fresh remote write, waiting past the echo window allows automatic publish again.
+        bridge
+            .write_remote_clipboard(
+                &DeviceId::new("mac-1"),
+                PayloadId(2),
+                "text/plain",
+                b"from-desktop-2",
+                false,
+                true,
+            )
+            .expect("second remote write");
+        assert_eq!(
+            bridge.update_local_clipboard_for_publish(
+                "from-desktop-2".to_owned(),
+                false,
+                Instant::now() + REMOTE_CLIPBOARD_ECHO_WINDOW + Duration::from_millis(10),
+            ),
+            Some(
+                bridge
+                    .read_local_meta()
+                    .expect("meta")
+                    .expect("some")
+                    .sequence
+            ),
+            "publish after echo suppression window must succeed"
+        );
     }
 }

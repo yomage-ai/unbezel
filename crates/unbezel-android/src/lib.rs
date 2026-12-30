@@ -271,16 +271,21 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePushClipboard
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     text: JString<'_>,
-) {
-    catch_jni_void(|| {
+    manual: jboolean,
+) -> jboolean {
+    catch_jni(0, || {
         let Ok(val) = env.get_string(&text) else {
-            return;
+            return 0;
         };
         let s: String = val.into();
-        if let Ok(eng) = current_engine() {
-            eng.push_clipboard(s);
+        if s.is_empty() {
+            return 0;
         }
-    });
+        match current_engine() {
+            Ok(eng) => u8::from(eng.push_clipboard(s, manual != 0)),
+            Err(_) => 0,
+        }
+    })
 }
 
 #[unsafe(no_mangle)]

@@ -35,6 +35,7 @@ import androidx.core.content.edit
 import org.json.JSONObject
 import java.io.File
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -66,11 +67,120 @@ class UnbezelService : Service(), UnbezelCallback {
         private const val CHANNEL_ID = "unbezel_live"
         private const val NOTIF_ID = 1001
         private const val LOCAL_CLIP_BURST_DEBOUNCE_MS = 800L
+        internal const val OWN_CLIP_ECHO_WINDOW_MS = 10_000L
+        private const val MAX_RECENT_OWN_WRITES = 8
 
         internal const val EXTRA_UNBEZEL_WRITE_ORIGIN = "com.yomage.unbezel.clipboard_write_origin"
         internal const val EXTRA_UNBEZEL_WRITE_ID = "com.yomage.unbezel.clipboard_write_id"
         private val processOriginToken: String = java.util.UUID.randomUUID().toString()
         private val nextWriteSeq = java.util.concurrent.atomic.AtomicLong(0L)
+
+        private data class OwnClipboardWriteRecord(
+            val digestHex: String,
+            val recordedAtMs: Long,
+        )
+
+        private val ownClipLock = Any()
+        private var ownWriteDepth: Int = 0
+        private var ownWriteGeneration: Long = 0L
+        private val recentOwnWrites = ArrayDeque<OwnClipboardWriteRecord>()
+        private var matchedOwnDigestHex: String = ""
+        private var matchedOwnClipTimestamp: Long = 0L
+
+        private fun sha256Hex(text: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            val hex = "0123456789abcdef"
+            val chars = CharArray(digest.size * 2)
+            for (i in digest.indices) {
+                val v = digest[i].toInt() and 0xFF
+                chars[i * 2] = hex[v ushr 4]
+                chars[i * 2 + 1] = hex[v and 0x0F]
+            }
+            return String(chars)
+        }
+
+        private fun pruneExpiredOwnWritesLocked(nowMs: Long) {
+            while (recentOwnWrites.isNotEmpty()) {
+                val age = nowMs - recentOwnWrites.first().recordedAtMs
+                if (age < 0L || age >= OWN_CLIP_ECHO_WINDOW_MS) {
+                    recentOwnWrites.removeFirst()
+                } else {
+                    break
+                }
+            }
+        }
+
+        private fun appendOwnWriteLocked(digestHex: String, nowMs: Long) {
+            pruneExpiredOwnWritesLocked(nowMs)
+            recentOwnWrites.removeAll { it.digestHex == digestHex }
+            while (recentOwnWrites.size >= MAX_RECENT_OWN_WRITES) {
+                recentOwnWrites.removeFirst()
+            }
+            recentOwnWrites.addLast(OwnClipboardWriteRecord(digestHex, nowMs))
+            ownWriteGeneration += 1L
+        }
+
+        internal fun clearOwnClipboardState() {
+            synchronized(ownClipLock) {
+                recentOwnWrites.clear()
+                matchedOwnDigestHex = ""
+                matchedOwnClipTimestamp = 0L
+                ownWriteGeneration += 1L
+            }
+        }
+
+        internal fun resetClipboardGuardForTest() {
+            synchronized(ownClipLock) {
+                ownWriteDepth = 0
+                ownWriteGeneration = 0L
+                recentOwnWrites.clear()
+                matchedOwnDigestHex = ""
+                matchedOwnClipTimestamp = 0L
+            }
+        }
+
+        internal fun recordOwnClipboardWrite(
+            text: String,
+            nowMs: Long = SystemClock.elapsedRealtime()
+        ) {
+            if (text.isEmpty()) return
+            val digestHex = sha256Hex(text)
+            synchronized(ownClipLock) {
+                appendOwnWriteLocked(digestHex, nowMs)
+            }
+        }
+
+        internal fun writeOwnClipboard(
+            cm: ClipboardManager,
+            label: String,
+            text: String,
+            sensitive: Boolean,
+            nowMs: Long = SystemClock.elapsedRealtime()
+        ) {
+            val clip = buildOwnClip(label, text, sensitive)
+            val digestHex = sha256Hex(text)
+            synchronized(ownClipLock) {
+                ownWriteDepth += 1
+                appendOwnWriteLocked(digestHex, nowMs)
+                matchedOwnDigestHex = digestHex
+                matchedOwnClipTimestamp = 0L
+            }
+            try {
+                cm.setPrimaryClip(clip)
+                val ts = runCatching { cm.primaryClipDescription?.timestamp ?: 0L }.getOrDefault(0L)
+                if (ts > 0L) {
+                    synchronized(ownClipLock) {
+                        if (matchedOwnDigestHex == digestHex) {
+                            matchedOwnClipTimestamp = ts
+                        }
+                    }
+                }
+            } finally {
+                synchronized(ownClipLock) {
+                    ownWriteDepth = (ownWriteDepth - 1).coerceAtLeast(0)
+                }
+            }
+        }
 
         internal fun shouldSuppressDuplicateLocalPublish(
             text: String,
@@ -99,18 +209,119 @@ class UnbezelService : Service(), UnbezelCallback {
                 extras.getLong(EXTRA_UNBEZEL_WRITE_ID, 0L) > 0L
         }
 
+        private sealed interface ClipReadOutcome {
+            data object OwnTagged : ClipReadOutcome
+            data object EmptyOrUnreadable : ClipReadOutcome
+            data class ExternalText(val text: String, val timestamp: Long) : ClipReadOutcome
+        }
+
+        private fun readClipOutcome(context: Context, cm: ClipboardManager): ClipReadOutcome {
+            val desc = cm.primaryClipDescription ?: return ClipReadOutcome.EmptyOrUnreadable
+            if (isOwnClipboardDescription(desc)) return ClipReadOutcome.OwnTagged
+            val clip = cm.primaryClip ?: return ClipReadOutcome.EmptyOrUnreadable
+            if (isOwnClipboardDescription(clip.description)) return ClipReadOutcome.OwnTagged
+            if (clip.itemCount == 0) return ClipReadOutcome.EmptyOrUnreadable
+            val text = clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
+            if (text.isEmpty()) return ClipReadOutcome.EmptyOrUnreadable
+            val clipTs = clip.description?.timestamp ?: desc.timestamp
+            return ClipReadOutcome.ExternalText(text, clipTs)
+        }
+
         internal fun extractPublishableLocalClipboard(
             context: Context,
             cm: ClipboardManager,
             connected: Boolean
         ): String? {
             if (!connected) return null
-            if (isOwnClipboardDescription(cm.primaryClipDescription)) return null
-            val clip = cm.primaryClip ?: return null
-            if (isOwnClipboardDescription(clip.description)) return null
-            if (clip.itemCount == 0) return null
-            val text = clip.getItemAt(0).coerceToText(context)?.toString().orEmpty()
-            return text.ifEmpty { null }
+            return when (val outcome = readClipOutcome(context, cm)) {
+                is ClipReadOutcome.ExternalText -> outcome.text
+                ClipReadOutcome.OwnTagged, ClipReadOutcome.EmptyOrUnreadable -> null
+            }
+        }
+    }
+
+    internal class LocalClipboardPublishGuard {
+        private var lastPublishedClipText: String = ""
+        private var lastPublishedClipAtMs: Long = 0L
+        private var lastPublishedClipTimestamp: Long = 0L
+        private var observedOwnWriteGen: Long = 0L
+
+        fun reset() {
+            lastPublishedClipText = ""
+            lastPublishedClipAtMs = 0L
+            lastPublishedClipTimestamp = 0L
+            observedOwnWriteGen = 0L
+        }
+
+        fun resolvePublishable(
+            context: Context,
+            cm: ClipboardManager,
+            connected: Boolean,
+            nowMs: Long = SystemClock.elapsedRealtime()
+        ): String? {
+            if (synchronized(ownClipLock) { ownWriteDepth > 0 }) return null
+            if (!connected) {
+                // Without reading `primaryClip` (no privacy toast), invalidate fallback own-write
+                // suppression if the clipboard changed to a non-Unbezel clip or was cleared while
+                // disconnected so a later explicit copy after reconnect is never dropped.
+                if (!isOwnClipboardDescription(cm.primaryClipDescription)) {
+                    clearOwnClipboardState()
+                    reset()
+                }
+                return null
+            }
+            val (text, clipTs) = when (val outcome = readClipOutcome(context, cm)) {
+                ClipReadOutcome.OwnTagged -> return null
+                ClipReadOutcome.EmptyOrUnreadable -> {
+                    clearOwnClipboardState()
+                    reset()
+                    return null
+                }
+                is ClipReadOutcome.ExternalText -> outcome.text to outcome.timestamp
+            }
+            val digestHex = sha256Hex(text)
+            val (isOwnTextEcho, ownGen) = synchronized(ownClipLock) {
+                pruneExpiredOwnWritesLocked(nowMs)
+                val matchesRecentWindow = recentOwnWrites.any { it.digestHex == digestHex }
+                val matchesExactStrippedClip =
+                    clipTs > 0L &&
+                        clipTs == matchedOwnClipTimestamp &&
+                        matchedOwnDigestHex == digestHex
+                if (matchesRecentWindow || matchesExactStrippedClip) {
+                    if (clipTs > 0L) {
+                        matchedOwnDigestHex = digestHex
+                        matchedOwnClipTimestamp = clipTs
+                    }
+                    true to ownWriteGeneration
+                } else {
+                    recentOwnWrites.clear()
+                    matchedOwnDigestHex = ""
+                    matchedOwnClipTimestamp = 0L
+                    false to ownWriteGeneration
+                }
+            }
+            if (isOwnTextEcho) return null
+            if (ownGen != observedOwnWriteGen) {
+                // An Unbezel write replaced the clipboard since our last local publish; drop stale
+                // local dedup state so a genuine re-copy of earlier text is not suppressed.
+                lastPublishedClipText = ""
+                lastPublishedClipAtMs = 0L
+                lastPublishedClipTimestamp = 0L
+                observedOwnWriteGen = ownGen
+            }
+            if (text == lastPublishedClipText && clipTs > 0L && clipTs == lastPublishedClipTimestamp) {
+                return null
+            }
+            if (shouldSuppressDuplicateLocalPublish(text, nowMs, lastPublishedClipText, lastPublishedClipAtMs)) {
+                if (clipTs > 0L) {
+                    lastPublishedClipTimestamp = clipTs
+                }
+                return null
+            }
+            lastPublishedClipText = text
+            lastPublishedClipAtMs = nowMs
+            lastPublishedClipTimestamp = clipTs
+            return text
         }
     }
 
@@ -137,8 +348,7 @@ class UnbezelService : Service(), UnbezelCallback {
     private var nsdManager: NsdDiscoveryManager? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var smsInboxObserver: OtpSyncManager.SmsInboxObserver? = null
-    private var lastPublishedClipText: String = ""
-    private var lastPublishedClipAtMs: Long = 0L
+    private val clipboardPublishGuard = LocalClipboardPublishGuard()
     @Volatile private var initializedRole: String? = null
     @Volatile private var currentEngineId: Long = 0L
     @Volatile private var engineGeneration = 0L
@@ -177,14 +387,13 @@ class UnbezelService : Service(), UnbezelCallback {
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val text = extractPublishableLocalClipboard(this, cm, UnbezelState.isConnected)
+        val text = clipboardPublishGuard.resolvePublishable(
+            context = this,
+            cm = cm,
+            connected = UnbezelState.isConnected,
+        )
         if (text != null) {
-            val nowMs = SystemClock.elapsedRealtime()
-            if (!shouldSuppressDuplicateLocalPublish(text, nowMs, lastPublishedClipText, lastPublishedClipAtMs)) {
-                lastPublishedClipText = text
-                lastPublishedClipAtMs = nowMs
-                UnbezelNative.nativePushClipboard(text)
-            }
+            UnbezelNative.nativePushClipboard(text, manual = false)
         }
     }
 
@@ -299,8 +508,11 @@ class UnbezelService : Service(), UnbezelCallback {
                 }
                 val text = readLocalClipboardText()
                 if (text.isNotEmpty()) {
-                    UnbezelNative.nativePushClipboard(text)
-                    MobileActions.reportClipboardPush(ok = true, charCount = text.length)
+                    val pushed = UnbezelNative.nativePushClipboard(text, manual = true)
+                    MobileActions.reportClipboardPush(
+                        ok = pushed,
+                        charCount = if (pushed) text.length else 0
+                    )
                 } else {
                     MobileActions.reportClipboardPush(ok = false, charCount = 0)
                 }
@@ -364,6 +576,8 @@ class UnbezelService : Service(), UnbezelCallback {
         enhancedTouchDown = false
         lastUspFrameSeq = 0L
         pendingUspFrame = null
+        clearOwnClipboardState()
+        clipboardPublishGuard.reset()
         UnbezelNative.nativeReleaseAllInput()
         UnbezelNative.nativeSetEnhancedDaemonEndpoint("", "")
         UnbezelNative.nativeShutdown()
@@ -695,7 +909,7 @@ class UnbezelService : Service(), UnbezelCallback {
                     if (uri.isNotBlank()) {
                         runCatching {
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(buildOwnClip("Unbezel 跨网配置", uri, sensitive = true))
+                            writeOwnClipboard(cm, "Unbezel 跨网配置", uri, sensitive = true)
                             UnbezelState.emitNotice("ok", "已复制跨网配置链接")
                         }.onFailure {
                             UnbezelState.emitNotice("error", "复制跨网配置链接失败")
@@ -963,12 +1177,15 @@ class UnbezelService : Service(), UnbezelCallback {
         if (EnhancedShellManager.isReady()) {
             val isPureAscii = text.all { it.code in 0x20..0x7E }
             if (!isPureAscii) {
+                // Record synchronously before the UID 2000 shell daemon writes the system clipboard,
+                // because the shell process cannot attach our processOriginToken to ClipDescription.extras.
+                recordOwnClipboardWrite(text)
                 // Populate local clipboard tagged as own-origin (no echo back to desktop) as backup
                 // before the daemon injects KEYCODE_PASTE.
                 mainHandler.post {
                     runCatching {
                         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(buildOwnClip("Unbezel", text, sensitive = false))
+                        writeOwnClipboard(cm, "Unbezel", text, sensitive = false)
                     }
                 }
             }
@@ -981,12 +1198,12 @@ class UnbezelService : Service(), UnbezelCallback {
     override fun onClipboardWrite(text: String, sensitive: Boolean, autoSync: Boolean) {
         mainHandler.post {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = buildOwnClip(
+            writeOwnClipboard(
+                cm = cm,
                 label = if (sensitive) "Unbezel 验证码" else "Unbezel",
                 text = text,
                 sensitive = sensitive
             )
-            cm.setPrimaryClip(clip)
         }
     }
 

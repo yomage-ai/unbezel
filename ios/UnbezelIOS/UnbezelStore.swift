@@ -1276,7 +1276,7 @@ final class UnbezelStore: ObservableObject {
     func pasteboardDidChange() {
         guard foreground, UIApplication.shared.applicationState == .active, canShare else { return }
         if let text = PasteboardCoordinator.shared.consumeExternalChange() {
-            bridge.pushClipboard(text)
+            bridge.pushClipboard(text, manual: false)
         }
     }
 
@@ -1285,8 +1285,8 @@ final class UnbezelStore: ObservableObject {
             dispatchAction("report_clipboard_push", ["ok": false, "char_count": 0])
             return
         }
-        bridge.pushClipboard(text)
-        dispatchAction("report_clipboard_push", ["ok": true, "char_count": text.count])
+        let ok = bridge.pushClipboard(text, manual: true)
+        dispatchAction("report_clipboard_push", ["ok": ok, "char_count": ok ? text.count : 0])
     }
 
     func pullRemoteClipboard() {

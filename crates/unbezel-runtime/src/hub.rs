@@ -2175,6 +2175,49 @@ enum ClipboardFetchOrigin {
     Manual,
 }
 
+/// Time window within which identical auto-synced clipboard payloads are skipped to prevent
+/// repeated OS clipboard rewrites / notification spam from multi-device or OEM bounces.
+const AUTO_CLIPBOARD_DEDUP_WINDOW: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone)]
+struct ServedClipboardDigest {
+    write_epoch: u64,
+    sequence: u64,
+    mime_type: String,
+    blake3_hex: String,
+}
+
+#[derive(Debug, Default)]
+struct ServedClipboardGuard {
+    write_epoch: u64,
+    active_local_offer: Option<PayloadId>,
+    digest: Option<ServedClipboardDigest>,
+}
+
+#[derive(Debug, Clone)]
+struct MaterializedClipboardDigest {
+    mime_type: String,
+    blake3_hex: String,
+    at: Instant,
+}
+
+impl MaterializedClipboardDigest {
+    fn matches_auto_dedup(&self, mime_type: &str, blake3_hex: &str, now: Instant) -> bool {
+        self.mime_type == mime_type
+            && self.blake3_hex == blake3_hex
+            && now.saturating_duration_since(self.at) < AUTO_CLIPBOARD_DEDUP_WINDOW
+    }
+}
+
+struct ClipboardSampleResult {
+    observed_gen: u64,
+    previous_seq: u64,
+    observed_write_epoch: u64,
+    expected_sequence: Option<u64>,
+    advance_baseline: bool,
+    sample: Option<unbezel_platform::LocalClipboardMeta>,
+}
+
 struct PendingInlineClipboard {
     offer_id: PayloadId,
     source: DeviceId,
@@ -2295,7 +2338,12 @@ pub struct DeskHubRuntime {
     origin: Instant,
     datagram_seq: u32,
     last_clipboard_seq: u64,
+    clipboard_write_epoch: u64,
     clipboard_sampled_through: u64,
+    clipboard_guard: Arc<OrderedMutex<ServedClipboardGuard>>,
+    last_materialized_clipboard: Option<MaterializedClipboardDigest>,
+    cb_tx: mpsc::UnboundedSender<ClipboardSampleResult>,
+    cb_rx: Option<mpsc::UnboundedReceiver<ClipboardSampleResult>>,
     last_clipboard_offer: Option<PayloadOffer>,
     clipboard_offer_recipients: HashMap<PayloadId, HashSet<DeviceId>>,
     pending_clipboard_fetches: HashMap<(DeviceId, u64, PayloadId, String), ClipboardFetchOrigin>,
@@ -2504,6 +2552,7 @@ impl DeskHubRuntime {
         let use_null_audio_sink = config.usp_capture_mode == UspCaptureMode::Synthetic;
         let wan_stun_server = config.wan_stun_server;
         let wan_relay_server = config.wan_relay_server;
+        let (cb_tx, cb_rx) = mpsc::unbounded_channel::<ClipboardSampleResult>();
         let runtime = Self {
             personal_desk: config.personal_space.clone().map(|space| screens::Desk::start(space, notify_tx.clone())),
             drawer_screen: unbezel_platform::DrawerScreen::query(local_device.display),
@@ -2538,7 +2587,16 @@ impl DeskHubRuntime {
             origin: now,
             datagram_seq: 0,
             last_clipboard_seq: 0,
+            clipboard_write_epoch: 0,
             clipboard_sampled_through: 0,
+            clipboard_guard: Arc::new(OrderedMutex::new(
+                ServedClipboardGuard::default(),
+                LockRank::LEAF,
+                "DeskHubRuntime::clipboard_guard",
+            )),
+            last_materialized_clipboard: None,
+            cb_tx,
+            cb_rx: Some(cb_rx),
             last_clipboard_offer: None,
             clipboard_offer_recipients: HashMap::new(),
             pending_clipboard_fetches: HashMap::new(),
@@ -2674,8 +2732,10 @@ impl DeskHubRuntime {
 
         let mut cb_tick = time::interval(Duration::from_millis(300));
         cb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let (cb_tx, mut cb_rx) =
-            mpsc::unbounded_channel::<(u64, u64, Option<unbezel_platform::LocalClipboardMeta>)>();
+        let mut cb_rx = self
+            .cb_rx
+            .take()
+            .expect("DeskHubRuntime::run called at most once");
         let cb_inflight = Arc::new(AtomicBool::new(false));
 
         loop {
@@ -2712,22 +2772,42 @@ impl DeskHubRuntime {
                         }
                     }
                 }
-                Some((observed_gen, previous_seq, sample)) = cb_rx.recv() => {
-                    // The first sample after a signed connection establishes a
-                    // baseline. Existing peers still receive a new local copy.
-                    if let Some(meta) = sample
-                        && previous_seq == self.last_clipboard_seq
-                        && !self.peers.is_empty()
-                        && self.config.device_mode != DeviceMode::Shared
-                    {
-                        self.publish_local_clipboard_change(
-                            meta.sequence,
-                            meta.mime_types,
-                            meta.total_bytes,
-                            false,
-                        );
+                Some(result) = cb_rx.recv() => {
+                    // Discard stale poll/event metadata samples if a remote clipboard write
+                    // occurred while the blocking metadata inspection was in flight (on
+                    // macOS/Windows, echo-suppressed writes leave `last_clipboard_seq` unchanged).
+                    if result.observed_write_epoch == self.clipboard_write_epoch {
+                        let matches_expected = result.expected_sequence.is_none_or(|expected| {
+                            result
+                                .sample
+                                .as_ref()
+                                .is_some_and(|meta| meta.sequence == expected)
+                        });
+                        if matches_expected {
+                            if result.expected_sequence.is_some() && result.advance_baseline {
+                                self.clipboard_sampled_through =
+                                    self.clipboard_sampled_through.max(result.observed_gen);
+                            }
+                            // The first poll sample after a signed connection establishes a
+                            // baseline. Existing peers still receive a new local copy.
+                            if let Some(meta) = result.sample
+                                && result.previous_seq == self.last_clipboard_seq
+                                && !self.peers.is_empty()
+                                && self.config.device_mode != DeviceMode::Shared
+                            {
+                                self.publish_local_clipboard_change(
+                                    meta.sequence,
+                                    meta.mime_types,
+                                    meta.total_bytes,
+                                    false,
+                                );
+                            }
+                            if result.expected_sequence.is_none() && result.advance_baseline {
+                                self.clipboard_sampled_through =
+                                    self.clipboard_sampled_through.max(result.observed_gen);
+                            }
+                        }
                     }
-                    self.clipboard_sampled_through = self.clipboard_sampled_through.max(observed_gen);
                 }
                 _ = cb_tick.tick(), if self.config.poll_local_clipboard && self.config.device_mode != DeviceMode::Shared && !self.peers.is_empty() => {
                     if cb_inflight
@@ -2735,15 +2815,23 @@ impl DeskHubRuntime {
                         .is_ok()
                     {
                         let clipboard = Arc::clone(&self.clipboard);
-                        let tx = cb_tx.clone();
+                        let tx = self.cb_tx.clone();
                         let observed_gen = self.next_conn_gen;
                         let previous_seq = self.last_clipboard_seq;
+                        let observed_write_epoch = self.clipboard_write_epoch;
                         let inflight = Arc::clone(&cb_inflight);
                         tokio::spawn(async move {
                             let res = tokio::task::spawn_blocking(move || clipboard.read_local_meta()).await;
                             inflight.store(false, Ordering::Release);
                             if let Ok(Ok(sample)) = res {
-                                let _ = tx.send((observed_gen, previous_seq, sample));
+                                let _ = tx.send(ClipboardSampleResult {
+                                    observed_gen,
+                                    previous_seq,
+                                    observed_write_epoch,
+                                    expected_sequence: None,
+                                    advance_baseline: true,
+                                    sample,
+                                });
                             }
                         });
                     }
@@ -4053,17 +4141,37 @@ impl DeskHubRuntime {
             }
             PlatformEvent::ClipboardChanged {
                 sequence,
-                mime_types,
-                total_bytes,
+                mime_types: _,
+                total_bytes: _,
             } => {
-                if !self.peers.is_empty() && self.config.device_mode != DeviceMode::Shared {
-                    // Only advance the baseline when polling is disabled; when polling is active,
-                    // `cb_rx` establishes the post-connect baseline so a busy/failed baseline read
-                    // on Windows cannot replay offline clipboard text to a newly connected peer.
-                    if !self.config.poll_local_clipboard {
-                        self.clipboard_sampled_through = self.next_conn_gen;
-                    }
-                    self.publish_local_clipboard_change(sequence, mime_types, total_bytes, false);
+                if sequence != self.last_clipboard_seq
+                    && !self.peers.is_empty()
+                    && self.config.device_mode != DeviceMode::Shared
+                {
+                    // Re-verify queued platform notifications off-thread against live clipboard
+                    // metadata and `clipboard_write_epoch` so a Windows notification enqueued
+                    // before an intervening remote write cannot publish stale metadata or trigger
+                    // an echo fetch of the just-materialized remote text.
+                    let clipboard = Arc::clone(&self.clipboard);
+                    let tx = self.cb_tx.clone();
+                    let observed_gen = self.next_conn_gen;
+                    let previous_seq = self.last_clipboard_seq;
+                    let observed_write_epoch = self.clipboard_write_epoch;
+                    let advance_baseline = !self.config.poll_local_clipboard;
+                    tokio::spawn(async move {
+                        if let Ok(Ok(sample)) =
+                            tokio::task::spawn_blocking(move || clipboard.read_local_meta()).await
+                        {
+                            let _ = tx.send(ClipboardSampleResult {
+                                observed_gen,
+                                previous_seq,
+                                observed_write_epoch,
+                                expected_sequence: Some(sequence),
+                                advance_baseline,
+                                sample,
+                            });
+                        }
+                    });
                 }
             }
             PlatformEvent::EdgeFilesDropped {
@@ -4511,6 +4619,7 @@ impl DeskHubRuntime {
                 text,
                 clear_pending_offer,
             } => {
+                self.begin_local_clipboard_write();
                 if let Err(e) = self.clipboard.write_local_text(&text, true) {
                     let _ = self.notify_tx.send(HubNotification::Warning(format!(
                         "write clipboard failed: {e}"
@@ -4524,9 +4633,7 @@ impl DeskHubRuntime {
                     {
                         self.pending_inline_clipboard = None;
                     }
-                    if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
-                        self.last_clipboard_seq = meta.sequence;
-                    }
+                    self.finish_local_clipboard_write(None);
                 }
             }
             HubCommand::PublishInlineClipboard {
@@ -5684,6 +5791,10 @@ impl DeskHubRuntime {
                 }
                 self.pending_inline_clipboard = None;
                 self.last_clipboard_offer = Some(offer.clone());
+                self.clipboard_guard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active_local_offer = None;
                 let _ = self.clipboard.advertise_remote_lazy(&offer);
                 let _ = self
                     .notify_tx
@@ -6448,6 +6559,44 @@ impl DeskHubRuntime {
                     bytes.len() as u64,
                     "clipboard",
                 );
+                if auto_sync {
+                    let matches_served_local = self
+                        .clipboard_guard
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .digest
+                        .as_ref()
+                        .is_some_and(|served| {
+                            served.write_epoch == self.clipboard_write_epoch
+                                && served.sequence == self.last_clipboard_seq
+                                && served.mime_type == mime_type
+                                && served.blake3_hex == blake3_hex
+                        });
+                    let matches_recent_remote = self
+                        .last_materialized_clipboard
+                        .as_ref()
+                        .is_some_and(|prev| {
+                            prev.matches_auto_dedup(&mime_type, &blake3_hex, Instant::now())
+                        });
+                    if matches_served_local || matches_recent_remote {
+                        if matches!(
+                            self.local_device.platform,
+                            Platform::Android | Platform::Ios
+                        ) {
+                            let _ = self
+                                .notify_tx
+                                .send(HubNotification::ClipboardMaterialized {
+                                    offer_id,
+                                    mime_type,
+                                    bytes_len: bytes.len(),
+                                    blake3_hex,
+                                    elapsed,
+                                });
+                        }
+                        return;
+                    }
+                }
+                self.begin_local_clipboard_write();
                 if let Err(e) = self.clipboard.write_remote_clipboard(
                     peer_id,
                     offer_id,
@@ -6461,9 +6610,7 @@ impl DeskHubRuntime {
                     )));
                     return;
                 }
-                if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
-                    self.last_clipboard_seq = meta.sequence;
-                }
+                self.finish_local_clipboard_write(Some((mime_type.clone(), blake3_hex.clone())));
                 let _ = self
                     .notify_tx
                     .send(HubNotification::ClipboardMaterialized {
@@ -7901,6 +8048,7 @@ impl DeskHubRuntime {
                 pending.sensitive,
             )
         };
+        self.begin_local_clipboard_write();
         if let Err(e) = self.clipboard.write_remote_clipboard(
             &source,
             offer_id,
@@ -7917,9 +8065,13 @@ impl DeskHubRuntime {
             return true;
         }
         self.pending_inline_clipboard = None;
-        if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
-            self.last_clipboard_seq = meta.sequence;
-        }
+        let digest = (!sensitive).then(|| {
+            (
+                "text/plain".to_owned(),
+                blake3::hash(text.as_bytes()).to_hex().to_string(),
+            )
+        });
+        self.finish_local_clipboard_write(digest);
         let _ = self
             .notify_tx
             .send(HubNotification::ClipboardMaterialized {
@@ -7930,6 +8082,30 @@ impl DeskHubRuntime {
                 elapsed: Duration::ZERO,
             });
         true
+    }
+
+    fn begin_local_clipboard_write(&mut self) {
+        self.clipboard_write_epoch = self.clipboard_write_epoch.wrapping_add(1);
+        let mut guard = self
+            .clipboard_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.write_epoch = self.clipboard_write_epoch;
+        guard.active_local_offer = None;
+        guard.digest = None;
+    }
+
+    fn finish_local_clipboard_write(&mut self, materialized: Option<(String, String)>) {
+        self.last_materialized_clipboard = materialized.map(|(mime_type, blake3_hex)| {
+            MaterializedClipboardDigest {
+                mime_type,
+                blake3_hex,
+                at: Instant::now(),
+            }
+        });
+        if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
+            self.last_clipboard_seq = meta.sequence;
+        }
     }
 
     fn publish_local_clipboard_change(
@@ -7943,6 +8119,7 @@ impl DeskHubRuntime {
             return;
         }
         self.pending_inline_clipboard = None;
+        self.last_materialized_clipboard = None;
         self.last_clipboard_seq = sequence;
         self.dispatch_engine(EngineInput::LocalClipboardChanged {
             mime_types,
@@ -8025,6 +8202,7 @@ impl DeskHubRuntime {
         }
 
         self.pending_inline_clipboard = None;
+        self.last_materialized_clipboard = None;
         self.clipboard_sampled_through = self.next_conn_gen;
         if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
             self.last_clipboard_seq = meta.sequence;
@@ -8172,6 +8350,10 @@ impl DeskHubRuntime {
             .get(peer_id)
             .map_or_default(|p| p.session.remote_fingerprint().full_hex());
         self.last_clipboard_offer = Some(offer.clone());
+        self.clipboard_guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_local_offer = None;
         let _ = self.clipboard.advertise_remote_lazy(&offer);
         self.dispatch_engine(EngineInput::RemoteClipboardOffer(offer));
 
@@ -8185,6 +8367,7 @@ impl DeskHubRuntime {
 
         let mut materialized = false;
         if self.config.auto_materialize_clipboard_max_bytes > 0 {
+            self.begin_local_clipboard_write();
             match self.clipboard.write_remote_clipboard(
                 peer_id,
                 inline.id,
@@ -8196,9 +8379,13 @@ impl DeskHubRuntime {
                 Ok(()) => {
                     materialized = true;
                     self.pending_inline_clipboard = None;
-                    if let Ok(Some(meta)) = self.clipboard.read_local_meta() {
-                        self.last_clipboard_seq = meta.sequence;
-                    }
+                    let digest = (!inline.sensitive).then(|| {
+                        (
+                            "text/plain".to_owned(),
+                            blake3::hash(inline.text.as_bytes()).to_hex().to_string(),
+                        )
+                    });
+                    self.finish_local_clipboard_write(digest);
                 }
                 Err(e) => {
                     let _ = self.notify_tx.send(HubNotification::Warning(format!(
@@ -8417,25 +8604,64 @@ impl DeskHubRuntime {
             .remove(&(peer_id.clone(), conn_gen, offer_id))
             .map(|(_, tx)| tx);
         let expected_sequence = self.last_clipboard_seq;
+        let expected_write_epoch = self.clipboard_write_epoch;
         let clipboard = Arc::clone(&self.clipboard);
+        let clipboard_guard = Arc::clone(&self.clipboard_guard);
         let session = peer.session.clone();
         let notify = self.notify_tx.clone();
         let bulk_tx_counter = self.flight.bulk_bytes_tx_counter();
+        let record_served = inline_payload.is_none();
         tokio::spawn(async move {
             let bytes = if let Some(inline_bytes) = inline_payload {
                 (mime_type, inline_bytes)
             } else {
                 match tokio::task::spawn_blocking(move || {
-                    if signed
-                        && clipboard
-                            .read_local_meta()?
-                            .is_some_and(|m| m.sequence != expected_sequence)
                     {
-                        return Err(unbezel_platform::PlatformError::Clipboard(
-                            "剪贴板已更新".into(),
-                        ));
+                        let guard = clipboard_guard
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.write_epoch != expected_write_epoch
+                            || (signed && guard.active_local_offer != Some(offer_id))
+                        {
+                            return Err(unbezel_platform::PlatformError::Clipboard(
+                                "剪贴板已更新".into(),
+                            ));
+                        }
                     }
-                    clipboard.read_local_bytes(&mime_type).map(|b| (mime_type, b))
+                    if signed {
+                        match clipboard.read_local_meta()? {
+                            Some(m) if m.sequence == expected_sequence => {}
+                            _ => {
+                                return Err(unbezel_platform::PlatformError::Clipboard(
+                                    "剪贴板已更新".into(),
+                                ));
+                            }
+                        }
+                    }
+                    let raw = clipboard.read_local_bytes(&mime_type)?;
+                    let served_hash =
+                        record_served.then(|| blake3::hash(&raw).to_hex().to_string());
+                    {
+                        let mut guard = clipboard_guard
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.write_epoch != expected_write_epoch
+                            || (signed && guard.active_local_offer != Some(offer_id))
+                        {
+                            return Err(unbezel_platform::PlatformError::Clipboard(
+                                "剪贴板已更新".into(),
+                            ));
+                        }
+                        if let Some(blake3_hex) = served_hash {
+                            guard.digest = Some(ServedClipboardDigest {
+                                write_epoch: expected_write_epoch,
+                                sequence: expected_sequence,
+                                mime_type: mime_type.clone(),
+                                blake3_hex,
+                            });
+                        }
+                    }
+                    Ok((mime_type, raw))
                 })
                 .await
                 {
@@ -9497,6 +9723,14 @@ impl DeskHubRuntime {
                     let recipient_set: HashSet<DeviceId> = eligible.iter().cloned().collect();
                     self.clipboard_offer_recipients
                         .insert(offer.id, recipient_set);
+                    {
+                        let mut guard = self
+                            .clipboard_guard
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.active_local_offer = Some(offer.id);
+                        guard.digest = None;
+                    }
                     let wire = ControlMessage::ClipboardOffer(offer);
                     for peer_id in eligible {
                         let _ = self.enqueue_control(&peer_id, wire.clone());
@@ -14667,5 +14901,27 @@ mod tests {
             vec![(peer_d.id.clone(), Edge::Left, 0.0, 0, false)],
             "clear_drag_edge_approach must use stored monitor_index, not current cursor monitor"
         );
+    }
+
+    #[test]
+    fn auto_clipboard_dedup_window_expires_and_distinguishes_mime_and_digest() {
+        let t0 = Instant::now();
+        let entry = MaterializedClipboardDigest {
+            mime_type: "text/plain".to_owned(),
+            blake3_hex: "abc123".to_owned(),
+            at: t0,
+        };
+        assert!(entry.matches_auto_dedup(
+            "text/plain",
+            "abc123",
+            t0 + AUTO_CLIPBOARD_DEDUP_WINDOW.saturating_sub(Duration::from_millis(1)),
+        ));
+        assert!(!entry.matches_auto_dedup(
+            "text/plain",
+            "abc123",
+            t0 + AUTO_CLIPBOARD_DEDUP_WINDOW,
+        ));
+        assert!(!entry.matches_auto_dedup("image/png", "abc123", t0));
+        assert!(!entry.matches_auto_dedup("text/plain", "def456", t0));
     }
 }

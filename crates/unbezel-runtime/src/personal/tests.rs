@@ -1051,5 +1051,591 @@ async fn sequence_bound_publish_legacy_ack_and_replacement_freshness_reset() {
     let _ = hub_mac.shutdown().await;
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn clipboard_echo_and_duplicate_auto_offers_are_suppressed_while_manual_pull_works() {
+    let mac = Peer::new("mac-dedup", Platform::MacOs);
+    let phone = Peer::new("android-dedup", Platform::Android);
+
+    let mut cfg_mac = HubConfig::new(Edge::Right, mac.dir.path().to_owned());
+    cfg_mac.personal_space = Some(mac.space.clone());
+    cfg_mac.auto_materialize_clipboard_max_bytes = 4096;
+    let (mock_mac, bundle_mac) = MockPlatform::create();
+    let (svc_mac, rx_mac) = crate::split_platform_bundle(bundle_mac).unwrap();
+    let mut hub_mac = DeskHubRuntime::spawn(mac.info.clone(), svc_mac, rx_mac, cfg_mac).unwrap();
+
+    let mut cfg_phone = HubConfig::new(Edge::Left, phone.dir.path().to_owned());
+    cfg_phone.personal_space = Some(phone.space.clone());
+    cfg_phone.poll_local_clipboard = false;
+    cfg_phone.auto_materialize_clipboard_max_bytes = 4096;
+    let (mock_phone, bundle_phone) = MockPlatform::create();
+    let (svc_phone, rx_phone) = crate::split_platform_bundle(bundle_phone).unwrap();
+    let mut hub_phone =
+        DeskHubRuntime::spawn(phone.info.clone(), svc_phone, rx_phone, cfg_phone).unwrap();
+
+    let (mp, pm) = mac.connect(&phone, PersonalLink::Pair).await.unwrap();
+    add(&hub_mac, mp);
+    add(&hub_phone, pm);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    while hub_mac.notifications.try_recv().is_ok() {}
+    while hub_phone.notifications.try_recv().is_ok() {}
+
+    // 1. Desktop copies text -> Android auto-materializes once.
+    mock_mac.set_local_clipboard("text/plain", b"hello-no-loop".to_vec());
+    eventually(|| mock_phone.get_clipboard_bytes("text/plain").as_deref() == Some(b"hello-no-loop"))
+        .await;
+    timeout(PATIENCE, async {
+        loop {
+            if let Some(HubNotification::ClipboardMaterialized { .. }) =
+                hub_phone.notifications.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mobile receives first ClipboardMaterialized");
+    assert_eq!(mock_phone.clipboard_write_count(), 1);
+    assert_eq!(mock_mac.clipboard_write_count(), 0);
+
+    // 2. Pure 5s dedup branch (no intervening local publish on Android, so Android's served digest
+    //    is empty): Desktop re-broadcasting identical text must NOT rewrite Android's OS clipboard,
+    //    yet must still emit ClipboardMaterialized so UI state leaves the syncing spinner.
+    while hub_phone.notifications.try_recv().is_ok() {}
+    mock_mac.set_local_clipboard("text/plain", b"hello-no-loop".to_vec());
+    eventually(|| mock_phone.remote_lazy_offers().len() == 2).await;
+    timeout(PATIENCE, async {
+        loop {
+            if let Some(HubNotification::ClipboardMaterialized { .. }) =
+                hub_phone.notifications.recv().await
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("mobile receives ClipboardMaterialized completion for deduplicated offer");
+    assert_eq!(
+        mock_phone.clipboard_write_count(),
+        1,
+        "mobile must skip duplicate OS clipboard write for identical auto-synced text"
+    );
+
+    // 3. Explicit manual pull MUST still write to the mobile clipboard even for identical text.
+    hub_phone
+        .send(HubCommand::RequestRemoteClipboardPaste {
+            mime_type: "text/plain".to_owned(),
+        })
+        .unwrap();
+    eventually(|| mock_phone.clipboard_write_count() == 2).await;
+
+    // 4. Simulate an older/OEM-broken Android echoing the exact same text back to Desktop.
+    //    Desktop already served this exact content for its current sequence, so it must NOT
+    //    overwrite its OS clipboard or emit a spurious ClipboardMaterialized toast.
+    //    We wait for Android to serve the bulk bytes (`clipboard_read_count >= 1`) and then send
+    //    a distinct sentinel text from Android so we deterministically verify Desktop wrote ONLY
+    //    the sentinel (count == 1, not 2).
+    let phone_reads_before = mock_phone.clipboard_read_count();
+    hub_phone
+        .send(HubCommand::PublishLocalClipboardNow)
+        .unwrap();
+    eventually(|| {
+        !mock_mac.remote_lazy_offers().is_empty()
+            && mock_phone.clipboard_read_count() > phone_reads_before
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        mock_mac.clipboard_write_count(),
+        0,
+        "desktop must not overwrite local OS clipboard on an echo of its own served content"
+    );
+    let mut mac_materialized = false;
+    while let Ok(note) = hub_mac.notifications.try_recv() {
+        if matches!(note, HubNotification::ClipboardMaterialized { .. }) {
+            mac_materialized = true;
+        }
+    }
+    assert!(
+        !mac_materialized,
+        "desktop must not emit ClipboardMaterialized toast on an ignored echo"
+    );
+
+    // Sentinel: genuinely different text from Android materializes on Desktop (write count becomes 1).
+    mock_phone.set_local_clipboard("text/plain", b"sentinel-from-phone".to_vec());
+    hub_phone
+        .send(HubCommand::PublishLocalClipboardNow)
+        .unwrap();
+    eventually(|| {
+        mock_mac.get_clipboard_bytes("text/plain").as_deref() == Some(b"sentinel-from-phone")
+    })
+    .await;
+    assert_eq!(
+        mock_mac.clipboard_write_count(),
+        1,
+        "desktop must only have written the sentinel, never the suppressed echo"
+    );
+
+    // 5. Genuinely different desktop text immediately materializes on mobile.
+    mock_mac.set_local_clipboard("text/plain", b"fresh-text".to_vec());
+    eventually(|| mock_phone.get_clipboard_bytes("text/plain").as_deref() == Some(b"fresh-text"))
+        .await;
+    assert_eq!(mock_phone.clipboard_write_count(), 3);
+
+    let _ = hub_phone.shutdown().await;
+    let _ = hub_mac.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn inflight_clipboard_poll_invalidated_by_remote_write_never_republishes_remote_text() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use unbezel_core::{LockRank, OrderedMutex};
+    use unbezel_platform::{ClipboardBackend, LocalClipboardMeta, PlatformError};
+    use unbezel_proto::PayloadOffer;
+
+    /// Mimics `MacClipboardBackend`/`WinClipboardBackend` echo suppression where
+    /// `read_local_meta()` returns `Ok(None)` immediately after `write_local_bytes()`,
+    /// while letting the test pause one in-flight `cb_tick` poll across a remote write.
+    #[derive(Debug)]
+    struct BlockingDesktopClipboard {
+        state: OrderedMutex<(u64, Option<u64>, Vec<u8>)>, // (seq, suppressed_seq, bytes)
+        arm_block: AtomicBool,
+        poll_entered: AtomicBool,
+        release_rx: OrderedMutex<std::sync::mpsc::Receiver<()>>,
+        writes: AtomicU64,
+    }
+
+    impl BlockingDesktopClipboard {
+        fn new() -> (Self, std::sync::mpsc::SyncSender<()>) {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            (
+                Self {
+                    state: OrderedMutex::new(
+                        (0, None, Vec::new()),
+                        LockRank::LEAF,
+                        "BlockingDesktopClipboard::state",
+                    ),
+                    arm_block: AtomicBool::new(false),
+                    poll_entered: AtomicBool::new(false),
+                    release_rx: OrderedMutex::new(
+                        rx,
+                        LockRank::LEAF,
+                        "BlockingDesktopClipboard::release_rx",
+                    ),
+                    writes: AtomicU64::new(0),
+                },
+                tx,
+            )
+        }
+
+        fn set_local(&self, bytes: &[u8]) {
+            let mut g = self.state.lock().unwrap();
+            g.0 += 1;
+            g.1 = None;
+            g.2 = bytes.to_vec();
+        }
+    }
+
+    impl ClipboardBackend for BlockingDesktopClipboard {
+        fn read_local_meta(&self) -> std::result::Result<Option<LocalClipboardMeta>, PlatformError> {
+            let meta = {
+                let g = self.state.lock().unwrap();
+                if g.2.is_empty() || g.1 == Some(g.0) {
+                    return Ok(None);
+                }
+                LocalClipboardMeta {
+                    sequence: g.0,
+                    mime_types: vec!["text/plain".to_owned()],
+                    total_bytes: g.2.len() as u64,
+                }
+            };
+            if self
+                .arm_block
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.poll_entered.store(true, Ordering::Release);
+                let _ = self.release_rx.lock().unwrap().recv();
+            }
+            Ok(Some(meta))
+        }
+
+        fn read_local_bytes(&self, mime_type: &str) -> std::result::Result<Vec<u8>, PlatformError> {
+            assert_eq!(mime_type, "text/plain");
+            Ok(self.state.lock().unwrap().2.clone())
+        }
+
+        fn advertise_remote_lazy(&self, _offer: &PayloadOffer) -> std::result::Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn write_local_bytes(
+            &self,
+            mime_type: &str,
+            bytes: &[u8],
+        ) -> std::result::Result<(), PlatformError> {
+            assert_eq!(mime_type, "text/plain");
+            let mut g = self.state.lock().unwrap();
+            g.0 += 1;
+            g.1 = Some(g.0);
+            g.2 = bytes.to_vec();
+            self.writes.fetch_add(1, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    let mac = Peer::new("mac-race", Platform::MacOs);
+    let phone = Peer::new("android-race", Platform::Android);
+
+    let (custom_mac_cb, release_tx) = BlockingDesktopClipboard::new();
+    let custom_mac_cb = Arc::new(custom_mac_cb);
+    let mut cfg_mac = HubConfig::new(Edge::Right, mac.dir.path().to_owned());
+    cfg_mac.personal_space = Some(mac.space.clone());
+    cfg_mac.auto_materialize_clipboard_max_bytes = 4096;
+    let (_mock_mac, bundle_mac) = MockPlatform::create();
+    let (mut svc_mac, rx_mac) = crate::split_platform_bundle(bundle_mac).unwrap();
+    svc_mac.clipboard = Arc::clone(&custom_mac_cb) as Arc<dyn ClipboardBackend>;
+    let hub_mac = DeskHubRuntime::spawn(mac.info.clone(), svc_mac, rx_mac, cfg_mac).unwrap();
+
+    let mut cfg_phone = HubConfig::new(Edge::Left, phone.dir.path().to_owned());
+    cfg_phone.personal_space = Some(phone.space.clone());
+    cfg_phone.poll_local_clipboard = false;
+    cfg_phone.auto_materialize_clipboard_max_bytes = 4096;
+    let (mock_phone, bundle_phone) = MockPlatform::create();
+    let (svc_phone, rx_phone) = crate::split_platform_bundle(bundle_phone).unwrap();
+    let hub_phone =
+        DeskHubRuntime::spawn(phone.info.clone(), svc_phone, rx_phone, cfg_phone).unwrap();
+
+    let (mp, pm) = mac.connect(&phone, PersonalLink::Pair).await.unwrap();
+    add(&hub_mac, mp);
+    add(&hub_phone, pm);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // Arm a blocking desktop poll right as a local change appears, then deliver a remote write
+    // from Android before that stale poll completes.
+    custom_mac_cb.arm_block.store(true, Ordering::Release);
+    custom_mac_cb.set_local(b"stale-local");
+    eventually(|| custom_mac_cb.poll_entered.load(Ordering::Acquire)).await;
+
+    mock_phone.set_local_clipboard("text/plain", b"from-android".to_vec());
+    hub_phone
+        .send(HubCommand::PublishLocalClipboardNow)
+        .unwrap();
+    eventually(|| custom_mac_cb.writes.load(Ordering::Acquire) == 1).await;
+    assert_eq!(
+        custom_mac_cb.read_local_bytes("text/plain").unwrap(),
+        b"from-android"
+    );
+
+    // Release the stale poll; because a remote write happened while it was in flight,
+    // Desktop must discard the stale sample and NEVER echo `from-android` back to Android.
+    let _ = release_tx.send(());
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert!(
+        mock_phone.remote_lazy_offers().is_empty(),
+        "stale in-flight desktop clipboard poll must not echo back a remote write"
+    );
+
+    let _ = hub_phone.shutdown().await;
+    let _ = hub_mac.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stale_windows_clipboard_changed_event_after_remote_write_never_publishes_or_echoes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use unbezel_core::{LockRank, OrderedMutex};
+    use unbezel_platform::{ClipboardBackend, LocalClipboardMeta, PlatformError, PlatformEvent};
+    use unbezel_proto::PayloadOffer;
+
+    /// Echo-suppressing Windows-like clipboard where `write_local_bytes` makes `read_local_meta`
+    /// return `Ok(None)`, leaving the hub's `last_clipboard_seq` unchanged.
+    #[derive(Debug)]
+    struct EchoSuppressedWinClipboard {
+        state: OrderedMutex<(u64, Option<u64>, Vec<u8>)>,
+        writes: AtomicU64,
+    }
+
+    impl EchoSuppressedWinClipboard {
+        fn new() -> Self {
+            Self {
+                state: OrderedMutex::new(
+                    (0, None, Vec::new()),
+                    LockRank::LEAF,
+                    "EchoSuppressedWinClipboard::state",
+                ),
+                writes: AtomicU64::new(0),
+            }
+        }
+
+        fn set_local(&self, bytes: &[u8]) -> u64 {
+            let mut g = self.state.lock().unwrap();
+            g.0 += 1;
+            g.1 = None;
+            g.2 = bytes.to_vec();
+            g.0
+        }
+    }
+
+    impl ClipboardBackend for EchoSuppressedWinClipboard {
+        fn read_local_meta(&self) -> std::result::Result<Option<LocalClipboardMeta>, PlatformError> {
+            let g = self.state.lock().unwrap();
+            if g.2.is_empty() || g.1 == Some(g.0) {
+                return Ok(None);
+            }
+            Ok(Some(LocalClipboardMeta {
+                sequence: g.0,
+                mime_types: vec!["text/plain".to_owned()],
+                total_bytes: g.2.len() as u64,
+            }))
+        }
+
+        fn read_local_bytes(&self, mime_type: &str) -> std::result::Result<Vec<u8>, PlatformError> {
+            assert_eq!(mime_type, "text/plain");
+            Ok(self.state.lock().unwrap().2.clone())
+        }
+
+        fn advertise_remote_lazy(&self, _offer: &PayloadOffer) -> std::result::Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn write_local_bytes(
+            &self,
+            mime_type: &str,
+            bytes: &[u8],
+        ) -> std::result::Result<(), PlatformError> {
+            assert_eq!(mime_type, "text/plain");
+            let mut g = self.state.lock().unwrap();
+            g.0 += 1;
+            g.1 = Some(g.0);
+            g.2 = bytes.to_vec();
+            self.writes.fetch_add(1, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    let win = Peer::new("win-stale-ev", Platform::Windows);
+    let phone = Peer::new("android-stale-ev", Platform::Android);
+
+    let win_cb = Arc::new(EchoSuppressedWinClipboard::new());
+    let mut cfg_win = HubConfig::new(Edge::Right, win.dir.path().to_owned());
+    cfg_win.personal_space = Some(win.space.clone());
+    cfg_win.poll_local_clipboard = false;
+    cfg_win.auto_materialize_clipboard_max_bytes = 4096;
+    let (mock_win, bundle_win) = MockPlatform::create();
+    let (mut svc_win, rx_win) = crate::split_platform_bundle(bundle_win).unwrap();
+    svc_win.clipboard = Arc::clone(&win_cb) as Arc<dyn ClipboardBackend>;
+    let hub_win = DeskHubRuntime::spawn(win.info.clone(), svc_win, rx_win, cfg_win).unwrap();
+
+    let mut cfg_phone = HubConfig::new(Edge::Left, phone.dir.path().to_owned());
+    cfg_phone.personal_space = Some(phone.space.clone());
+    cfg_phone.poll_local_clipboard = false;
+    cfg_phone.auto_materialize_clipboard_max_bytes = 4096;
+    let (mock_phone, bundle_phone) = MockPlatform::create();
+    let (svc_phone, rx_phone) = crate::split_platform_bundle(bundle_phone).unwrap();
+    let hub_phone =
+        DeskHubRuntime::spawn(phone.info.clone(), svc_phone, rx_phone, cfg_phone).unwrap();
+
+    let (wp, pw) = win.connect(&phone, PersonalLink::Pair).await.unwrap();
+    add(&hub_win, wp);
+    add(&hub_phone, pw);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Local copy A happens on Windows (captured by win.rs worker as stale_seq), then remote write B
+    // arrives from Android and overwrites Windows clipboard BEFORE the queued event is consumed.
+    let stale_seq = win_cb.set_local(b"local-A");
+    mock_phone.set_local_clipboard("text/plain", b"remote-B".to_vec());
+    hub_phone
+        .send(HubCommand::PublishLocalClipboardNow)
+        .unwrap();
+    eventually(|| win_cb.writes.load(Ordering::Acquire) == 1).await;
+    assert_eq!(win_cb.read_local_bytes("text/plain").unwrap(), b"remote-B");
+
+    // Deliver the stale queued PlatformEvent::ClipboardChanged for local-A via MockPlatform::emit_event.
+    mock_win.emit_event(PlatformEvent::ClipboardChanged {
+        sequence: stale_seq,
+        mime_types: vec!["text/plain".to_owned()],
+        total_bytes: 7,
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        mock_phone.remote_lazy_offers().is_empty(),
+        "stale queued Windows ClipboardChanged event after remote write must not publish or echo"
+    );
+
+    // A genuine subsequent local copy C on Windows with a matching PlatformEvent still publishes.
+    let fresh_seq = win_cb.set_local(b"local-C");
+    mock_win.emit_event(PlatformEvent::ClipboardChanged {
+        sequence: fresh_seq,
+        mime_types: vec!["text/plain".to_owned()],
+        total_bytes: 7,
+    });
+    eventually(|| mock_phone.get_clipboard_bytes("text/plain").as_deref() == Some(b"local-C")).await;
+
+    let _ = hub_phone.shutdown().await;
+    let _ = hub_win.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn inflight_clipboard_fetch_aborted_on_remote_write_never_restores_stale_served_digest() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use unbezel_core::{LockRank, OrderedMutex};
+    use unbezel_platform::{ClipboardBackend, LocalClipboardMeta, PlatformError};
+    use unbezel_proto::PayloadOffer;
+
+    /// Echo-suppressing desktop clipboard that pauses `read_local_bytes` across an intervening
+    /// remote clipboard write so we can verify an in-flight fetch worker neither serves replacement
+    /// bytes nor resurrects a stale served digest.
+    #[derive(Debug)]
+    struct BlockingFetchClipboard {
+        state: OrderedMutex<(u64, Option<u64>, Vec<u8>)>,
+        arm_read_block: AtomicBool,
+        read_entered: AtomicBool,
+        release_rx: OrderedMutex<std::sync::mpsc::Receiver<()>>,
+        writes: AtomicU64,
+    }
+
+    impl BlockingFetchClipboard {
+        fn new() -> (Self, std::sync::mpsc::SyncSender<()>) {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            (
+                Self {
+                    state: OrderedMutex::new(
+                        (0, None, Vec::new()),
+                        LockRank::LEAF,
+                        "BlockingFetchClipboard::state",
+                    ),
+                    arm_read_block: AtomicBool::new(false),
+                    read_entered: AtomicBool::new(false),
+                    release_rx: OrderedMutex::new(
+                        rx,
+                        LockRank::LEAF,
+                        "BlockingFetchClipboard::release_rx",
+                    ),
+                    writes: AtomicU64::new(0),
+                },
+                tx,
+            )
+        }
+
+        fn set_local(&self, bytes: &[u8]) {
+            let mut g = self.state.lock().unwrap();
+            g.0 += 1;
+            g.1 = None;
+            g.2 = bytes.to_vec();
+        }
+    }
+
+    impl ClipboardBackend for BlockingFetchClipboard {
+        fn read_local_meta(&self) -> std::result::Result<Option<LocalClipboardMeta>, PlatformError> {
+            let g = self.state.lock().unwrap();
+            if g.2.is_empty() || g.1 == Some(g.0) {
+                return Ok(None);
+            }
+            Ok(Some(LocalClipboardMeta {
+                sequence: g.0,
+                mime_types: vec!["text/plain".to_owned()],
+                total_bytes: g.2.len() as u64,
+            }))
+        }
+
+        fn read_local_bytes(&self, mime_type: &str) -> std::result::Result<Vec<u8>, PlatformError> {
+            assert_eq!(mime_type, "text/plain");
+            let snapshot = self.state.lock().unwrap().2.clone();
+            if self
+                .arm_read_block
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.read_entered.store(true, Ordering::Release);
+                let _ = self.release_rx.lock().unwrap().recv();
+            }
+            Ok(snapshot)
+        }
+
+        fn advertise_remote_lazy(&self, _offer: &PayloadOffer) -> std::result::Result<(), PlatformError> {
+            Ok(())
+        }
+
+        fn write_local_bytes(
+            &self,
+            mime_type: &str,
+            bytes: &[u8],
+        ) -> std::result::Result<(), PlatformError> {
+            assert_eq!(mime_type, "text/plain");
+            let mut g = self.state.lock().unwrap();
+            g.0 += 1;
+            g.1 = Some(g.0);
+            g.2 = bytes.to_vec();
+            self.writes.fetch_add(1, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    let mac = Peer::new("mac-fetch-race", Platform::MacOs);
+    let phone = Peer::new("android-fetch-race", Platform::Android);
+
+    let (mac_cb, release_tx) = BlockingFetchClipboard::new();
+    let mac_cb = Arc::new(mac_cb);
+    let mut cfg_mac = HubConfig::new(Edge::Right, mac.dir.path().to_owned());
+    cfg_mac.personal_space = Some(mac.space.clone());
+    cfg_mac.auto_materialize_clipboard_max_bytes = 4096;
+    let (_mock_mac, bundle_mac) = MockPlatform::create();
+    let (mut svc_mac, rx_mac) = crate::split_platform_bundle(bundle_mac).unwrap();
+    svc_mac.clipboard = Arc::clone(&mac_cb) as Arc<dyn ClipboardBackend>;
+    let hub_mac = DeskHubRuntime::spawn(mac.info.clone(), svc_mac, rx_mac, cfg_mac).unwrap();
+
+    let mut cfg_phone = HubConfig::new(Edge::Left, phone.dir.path().to_owned());
+    cfg_phone.personal_space = Some(phone.space.clone());
+    cfg_phone.poll_local_clipboard = false;
+    cfg_phone.auto_materialize_clipboard_max_bytes = 4096;
+    let (mock_phone, bundle_phone) = MockPlatform::create();
+    let (svc_phone, rx_phone) = crate::split_platform_bundle(bundle_phone).unwrap();
+    let hub_phone =
+        DeskHubRuntime::spawn(phone.info.clone(), svc_phone, rx_phone, cfg_phone).unwrap();
+
+    let (mp, pm) = mac.connect(&phone, PersonalLink::Pair).await.unwrap();
+    add(&hub_mac, mp);
+    add(&hub_phone, pm);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+
+    // 1. Desktop copies local-A; Android auto-fetches it and pauses inside Desktop's read_local_bytes.
+    mac_cb.arm_read_block.store(true, Ordering::Release);
+    mac_cb.set_local(b"text-A");
+    eventually(|| mac_cb.read_entered.load(Ordering::Acquire)).await;
+
+    // 2. Before Desktop's fetch worker finishes, Android sends remote text-B -> Desktop writes text-B.
+    mock_phone.set_local_clipboard("text/plain", b"text-B".to_vec());
+    hub_phone
+        .send(HubCommand::PublishLocalClipboardNow)
+        .unwrap();
+    eventually(|| mac_cb.writes.load(Ordering::Acquire) == 1).await;
+    assert_eq!(mac_cb.read_local_bytes("text/plain").unwrap(), b"text-B");
+
+    // 3. Release Desktop's paused fetch worker for text-A: it must abort without sending bytes to
+    //    Android and without resurrecting text-A in Desktop's served-digest cache.
+    let _ = release_tx.send(());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        mock_phone.clipboard_write_count(),
+        0,
+        "aborted fetch worker must not deliver stale bytes after intervening remote write"
+    );
+
+    // 4. Now Android legitimately copies text-A and publishes it: Desktop MUST accept and write
+    //    text-A (write count == 2), proving text-A's aborted fetch did NOT restore a stale digest.
+    mock_phone.set_local_clipboard("text/plain", b"text-A".to_vec());
+    hub_phone
+        .send(HubCommand::PublishLocalClipboardNow)
+        .unwrap();
+    eventually(|| mac_cb.writes.load(Ordering::Acquire) == 2).await;
+    assert_eq!(mac_cb.read_local_bytes("text/plain").unwrap(), b"text-A");
+
+    let _ = hub_phone.shutdown().await;
+    let _ = hub_mac.shutdown().await;
+}
+
 mod screens;
 mod updates;

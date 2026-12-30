@@ -249,8 +249,7 @@ object OtpSyncManager {
         mainHandler.post {
             runCatching {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = UnbezelService.buildOwnClip("Unbezel 验证码", text, sensitive = true)
-                cm.setPrimaryClip(clip)
+                UnbezelService.writeOwnClipboard(cm, "Unbezel 验证码", text, sensitive = true)
             }
         }
     }

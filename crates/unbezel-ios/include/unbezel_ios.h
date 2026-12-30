@@ -42,7 +42,9 @@ char * _Nonnull unbezel_ios_dispatch_action(const char * _Nonnull action_json);
 char * _Nonnull unbezel_ios_get_snapshot(void);
 
 /// Updates local clipboard text cache and immediately publishes a lazy offer to the peer.
-void unbezel_ios_push_clipboard(const char * _Nonnull text);
+/// When `manual` is false, rapid echo-backs of text just materialized by Unbezel are suppressed.
+/// Returns true if a publish request was dispatched to the live engine.
+bool unbezel_ios_push_clipboard(const char * _Nonnull text, bool manual);
 
 /// Extracts an SMS verification code from raw text.
 /// Returns JSON `{"found":true,"code":"...","sender":"..."}` or `{"found":false}`.

@@ -139,9 +139,10 @@ final class UnbezelCoreBridge {
         return raw.data(using: .utf8)
     }
 
-    func pushClipboard(_ text: String) {
+    @discardableResult
+    func pushClipboard(_ text: String, manual: Bool = false) -> Bool {
         text.withCString { cText in
-            unbezel_ios_push_clipboard(cText)
+            unbezel_ios_push_clipboard(cText, manual)
         }
     }
 

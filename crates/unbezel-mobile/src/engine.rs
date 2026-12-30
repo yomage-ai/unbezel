@@ -9,7 +9,7 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle, ThreadId},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -468,11 +468,16 @@ impl MobileEngine {
         self.personal.request(raw)
     }
 
-    pub fn push_clipboard(&self, text: String) {
-        let seq = self.bridge.update_local_clipboard(text);
-        let _ = self
-            .personal
-            .request(&json!({ "action": "publish", "sequence": seq }).to_string());
+    pub fn push_clipboard(&self, text: String, manual: bool) -> bool {
+        let Some(seq) = self
+            .bridge
+            .update_local_clipboard_for_publish(text, manual, Instant::now())
+        else {
+            return false;
+        };
+        self.personal
+            .request(&json!({ "action": "publish", "sequence": seq }).to_string())
+            .is_ok()
     }
 
     pub fn set_allow_agent(&self, allow: bool, enabled_log: &str, disabled_log: &str) {
