@@ -5,13 +5,14 @@
 //! - Zero heap allocations on steady-state forwarding and control hot paths.
 //! - Stateless 1-RTT return-routability challenge/confirm (`UBRC`, strict 60B 1:1
 //!   symmetry) prevents IP spoofing, UDP reflection/amplification, and pending-state `DoS`.
-//! - Backward-shift flat open-addressed table with 2-step OS-seeded 64-bit avalanche
+//! - Backward-shift flat open-addressed table with a randomized per-table
 //!   hash preserves O(1) lookup without tombstone decay across millions of circuit churns.
 //! - Explicit IPv4 / IPv6 canonical separation prevents `[::1]` vs `127.0.0.1` confusion.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::RandomState},
     fmt,
+    hash::BuildHasher,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     time::Instant,
 };
@@ -243,40 +244,31 @@ struct AccountSlot {
     budget: Budget,
 }
 
-/// Open-addressed flat table with 2-step OS-seeded 64-bit avalanche hash and
+/// Open-addressed flat table with a randomized per-table hash and
 /// tombstone-free backward-shift deletion.
 #[derive(Debug)]
 struct IdTable {
     keys: Vec<u64>,
     slots: Vec<u16>,
     mask: usize,
-    hash_xor: u64,
-    hash_seed: u64,
-    hash_seed2: u64,
-    hash_shift: u32,
+    hash_state: RandomState,
 }
 
 impl IdTable {
-    fn new(min_entries: usize) -> Result<Self, &'static str> {
+    fn new(min_entries: usize) -> Self {
         let cap = (min_entries.max(8) * 2).next_power_of_two();
-        let (hash_xor, hash_seed, hash_seed2) = random_hash_seeds()?;
-        Ok(Self {
+        Self {
             keys: vec![0; cap],
             slots: vec![EMPTY_SLOT; cap],
             mask: cap - 1,
-            hash_xor,
-            hash_seed,
-            hash_seed2,
-            hash_shift: 64 - cap.trailing_zeros(),
-        })
+            hash_state: RandomState::new(),
+        }
     }
 
+    // Keep linear probing here: backward-shift deletion needs contiguous chains.
     #[inline]
     fn bucket(&self, id: u64) -> usize {
-        let mut x = (id ^ self.hash_xor).wrapping_mul(self.hash_seed);
-        x ^= x >> 33;
-        x = x.wrapping_mul(self.hash_seed2);
-        (x >> self.hash_shift) as usize
+        self.hash_state.hash_one(id) as usize & self.mask
     }
 
     #[inline]
@@ -372,7 +364,7 @@ impl DynamicRouter {
         {
             return Err("invalid dynamic relay configuration");
         }
-        let table = IdTable::new(config.max_circuits)?;
+        let table = IdTable::new(config.max_circuits);
         let mut routes = Vec::with_capacity(config.max_circuits);
         routes.resize_with(config.max_circuits, || None);
         let free_slots: Vec<u16> = (0..config.max_circuits as u16).rev().collect();
@@ -947,17 +939,6 @@ fn random_key() -> Result<Key, &'static str> {
     Ok(Key::new(&secret))
 }
 
-fn random_hash_seeds() -> Result<(u64, u64, u64), &'static str> {
-    let mut raw = [0u8; 24];
-    SystemRandom::new()
-        .fill(&mut raw)
-        .map_err(|_| "system entropy unavailable")?;
-    let xor = u64::from_ne_bytes(raw[0..8].try_into().expect("8 bytes"));
-    let s1 = u64::from_ne_bytes(raw[8..16].try_into().expect("8 bytes")) | 1;
-    let s2 = u64::from_ne_bytes(raw[16..24].try_into().expect("8 bytes")) | 1;
-    Ok((xor, s1, s2))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1131,6 +1112,24 @@ mod tests {
         let fwd = router.prepare_forward_ns(3_000, addr_a_roam, p4).unwrap();
         assert_eq!(fwd.dest, addr_b_v6);
         assert_eq!(fwd.payload, b"new-ip");
+    }
+
+    #[test]
+    fn sparse_ids_survive_backward_shift_removals() {
+        let mut table = IdTable::new(1024);
+        let id = |i: u16| (u64::from(i) << 45) | 1;
+        let mut buckets = vec![false; table.slots.len()];
+        for i in 0..1024 {
+            buckets[table.bucket(id(i))] = true;
+            table.insert(id(i), i).unwrap();
+        }
+        assert!(buckets.into_iter().filter(|&used| used).count() >= 500);
+        for i in (0..1024).step_by(2) {
+            assert_eq!(table.remove(id(i)), Some(i));
+        }
+        for i in 0..1024 {
+            assert_eq!(table.get(id(i)), (i % 2 == 1).then_some(i));
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub use worker::Worker;
 use std::{
     collections::hash_map::RandomState,
     fmt,
-    hash::{BuildHasher, Hasher},
+    hash::BuildHasher,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     time::{Duration, Instant},
 };
@@ -218,14 +218,9 @@ pub struct Router {
     slots: Box<[u16]>,
     /// Non-zero power-of-two mask in hashed mode; `0` in direct-indexed mode.
     slot_mask: usize,
-    /// Right-shift (`64 - log2(slots.len())`) for top-bit multiply-shift hashing.
-    hash_shift: u32,
     /// Minimum circuit id in direct-indexed mode; unused in hashed mode.
     direct_base: u64,
-    /// Per-router OS-seeded hash keys (2-step avalanche; anti-HashDoS across all 64 bits).
-    hash_seed: u64,
-    hash_seed2: u64,
-    hash_xor: u64,
+    hash_state: RandomState,
     budgets: Box<[Budget]>,
     rate_bytes: u64,
     rate_packets: u64,
@@ -343,28 +338,18 @@ impl Router {
         ]
         .into_boxed_slice();
 
-        // Generate per-router OS-seeded hash parameters for open-addressed table.
-        let rs = RandomState::new();
-        let mut h1 = rs.build_hasher();
-        h1.write_u64(0x9E37_79B9_7F4A_7C15);
-        let hash_seed = h1.finish() | 1;
-        let mut h2 = rs.build_hasher();
-        h2.write_u64(0xBF58_476D_1CE4_E5B9);
-        let hash_seed2 = h2.finish() | 1;
-        let mut h3 = rs.build_hasher();
-        h3.write_u64(0x94D0_49BB_1331_11EB);
-        let hash_xor = h3.finish();
+        let hash_state = RandomState::new();
 
         // Use direct-index table when circuit ids span a compact range; otherwise
         // use a flat power-of-two open-addressed index table (load factor <= 0.5).
         let span = max_id.saturating_sub(min_id);
         let direct_limit = (channels * 2).clamp(16, MAX_GRANTS * 2) as u64;
         let use_direct = span < direct_limit;
-        let (mut slots, slot_mask, hash_shift, direct_base) = if use_direct {
-            (vec![EMPTY_SLOT; (span + 1) as usize], 0, 0, min_id)
+        let (mut slots, slot_mask, direct_base) = if use_direct {
+            (vec![EMPTY_SLOT; (span + 1) as usize], 0, min_id)
         } else {
             let cap = (channels * 2).next_power_of_two().max(8);
-            (vec![EMPTY_SLOT; cap], cap - 1, 64 - cap.trailing_zeros(), 0)
+            (vec![EMPTY_SLOT; cap], cap - 1, 0)
         };
 
         let mut routes: Vec<Route> = Vec::with_capacity(channels);
@@ -378,7 +363,7 @@ impl Router {
                 }
                 *slot = idx_u16;
             } else {
-                let mut pos = Self::hash_raw(id, hash_xor, hash_seed, hash_seed2, hash_shift);
+                let (mut pos, step) = Self::probe(&hash_state, id, slot_mask);
                 loop {
                     let cur = slots[pos];
                     if cur == EMPTY_SLOT {
@@ -388,7 +373,7 @@ impl Router {
                     if routes[usize::from(cur)].id == id {
                         return Err("duplicate channel");
                     }
-                    pos = (pos + 1) & slot_mask;
+                    pos = (pos + step) & slot_mask;
                 }
             }
             let [p0, p1] = grant.peers;
@@ -410,11 +395,8 @@ impl Router {
             routes: routes.into_boxed_slice(),
             slots: slots.into_boxed_slice(),
             slot_mask,
-            hash_shift,
             direct_base,
-            hash_seed,
-            hash_seed2,
-            hash_xor,
+            hash_state,
             budgets,
             rate_bytes,
             rate_packets,
@@ -427,14 +409,13 @@ impl Router {
         })
     }
 
-    /// 2-step keyed multiply-shift avalanche mixing all 64 input bits (including
-    /// bits `45..63`) into the top `log2(cap)` bucket bits.
+    /// Sparse circuit IDs can differ only in their high bits. Use the standard
+    /// per-table hasher and an independent odd stride so a collision does not
+    /// create a shared linear chain. Every odd stride visits all power-of-two slots.
     #[inline]
-    fn hash_raw(id: u64, hash_xor: u64, hash_seed: u64, hash_seed2: u64, shift: u32) -> usize {
-        let mut x = (id ^ hash_xor).wrapping_mul(hash_seed);
-        x ^= x >> 33;
-        x = x.wrapping_mul(hash_seed2);
-        (x >> shift) as usize
+    fn probe(state: &RandomState, id: u64, mask: usize) -> (usize, usize) {
+        let hash = state.hash_one(id);
+        (hash as usize & mask, ((hash >> 32) as usize & mask) | 1)
     }
 
     #[inline]
@@ -444,13 +425,7 @@ impl Router {
             let idx = *self.slots.get(off)?;
             return (idx != EMPTY_SLOT).then_some(usize::from(idx));
         }
-        let mut pos = Self::hash_raw(
-            id,
-            self.hash_xor,
-            self.hash_seed,
-            self.hash_seed2,
-            self.hash_shift,
-        );
+        let (mut pos, step) = Self::probe(&self.hash_state, id, self.slot_mask);
         loop {
             let idx = self.slots[pos];
             if idx == EMPTY_SLOT {
@@ -460,7 +435,7 @@ impl Router {
             if self.routes[idx_usize].id == id {
                 return Some(idx_usize);
             }
-            pos = (pos + 1) & self.slot_mask;
+            pos = (pos + step) & self.slot_mask;
         }
     }
 
@@ -671,13 +646,7 @@ mod tests {
         let mut max_probe = 0_usize;
         for k in 0..n as u64 {
             let id = (k << 45) | 1;
-            let start = Router::hash_raw(
-                id,
-                router.hash_xor,
-                router.hash_seed,
-                router.hash_seed2,
-                router.hash_shift,
-            );
+            let (start, step) = Router::probe(&router.hash_state, id, router.slot_mask);
             buckets[start] = true;
             let mut pos = start;
             let mut probes = 1_usize;
@@ -687,11 +656,12 @@ mod tests {
                 if router.routes[usize::from(idx)].id == id {
                     break;
                 }
-                pos = (pos + 1) & router.slot_mask;
+                pos = (pos + step) & router.slot_mask;
                 probes += 1;
             }
             max_probe = max_probe.max(probes);
             assert_eq!(router.lookup_index(id), Some(k as usize));
+            assert_eq!(router.lookup_index(id + 1), None);
         }
         let distinct = buckets.into_iter().filter(|&b| b).count();
         // With 1024 keys in 2048 slots, expected distinct initial buckets is ~806 (vs 1 on blind spot).
