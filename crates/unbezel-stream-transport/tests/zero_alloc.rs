@@ -364,7 +364,8 @@ fn verify_live_ubr3_loopback_zero_alloc(exporter: &[u8; 32], session_id: &[u8]) 
     )
     .unwrap();
 
-    // Warm up TX, relay, and RX threads before enabling CountingAllocator.
+    // Warm up BOTH directions so all 4 OS threads (sender TX/RX + viewer TX/RX) and the relay
+    // thread finish OS startup/TLS initialization before enabling CountingAllocator.
     let mut warm = sender.pool().try_acquire().unwrap();
     WireHeader {
         packet_seq: 1,
@@ -379,6 +380,21 @@ fn verify_live_ubr3_loopback_zero_alloc(exporter: &[u8; 32], session_id: &[u8]) 
         .recv_packet_timeout(Duration::from_secs(2))
         .unwrap()
         .expect("warmup UBR3 packet delivered");
+
+    let mut warm_rev = viewer.pool().try_acquire().unwrap();
+    WireHeader {
+        packet_seq: 1,
+        frame_id: 1,
+        ..WireHeader::default()
+    }
+    .encode_into(warm_rev.as_full_mut())
+    .unwrap();
+    warm_rev.set_len(USP_HEADER_LEN + 64);
+    viewer.send_packet(warm_rev).unwrap();
+    let _ = sender
+        .recv_packet_timeout(Duration::from_secs(2))
+        .unwrap()
+        .expect("reverse warmup UBR3 packet delivered");
 
     let payload_len = UBR3_SAFE_INNER_MTU - USP_CRYPTO_OVERHEAD;
     let count = 300u16;
@@ -461,7 +477,8 @@ fn verify_live_udp_loopback_zero_alloc(exporter: &[u8; 32], session_id: &[u8]) {
     let client = UdpMediaTransport::bind(c_cfg, c_cipher).unwrap();
     server.set_peer_addr(client.local_addr());
 
-    // Send 1 warmup packet so both dedicated OS threads finish startup and enter steady-state loops.
+    // Warm up BOTH directions so all 4 OS threads (client TX/RX + server TX/RX) finish startup
+    // and enter steady-state loops before enabling the global CountingAllocator.
     let mut warm = client.pool().try_acquire().unwrap();
     WireHeader {
         packet_seq: 1,
@@ -476,6 +493,21 @@ fn verify_live_udp_loopback_zero_alloc(exporter: &[u8; 32], session_id: &[u8]) {
         .recv_packet_timeout(Duration::from_secs(1))
         .unwrap()
         .expect("warmup packet delivered");
+
+    let mut warm_rev = server.pool().try_acquire().unwrap();
+    WireHeader {
+        packet_seq: 1,
+        frame_id: 1,
+        ..WireHeader::default()
+    }
+    .encode_into(warm_rev.as_full_mut())
+    .unwrap();
+    warm_rev.set_len(USP_HEADER_LEN + 64);
+    server.send_packet(warm_rev).unwrap();
+    let _ = client
+        .recv_packet_timeout(Duration::from_secs(1))
+        .unwrap()
+        .expect("reverse warmup packet delivered");
 
     // Measure 500 live encrypted UDP packets end-to-end across TX thread + kernel + RX thread.
     let payload_len = 1200usize;

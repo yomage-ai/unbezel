@@ -1734,6 +1734,7 @@ impl RemoteViewerState {
     }
 
     /// Hides the native macOS `CALayer` video presenter and releases its displayed `IOSurface`.
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
     pub(crate) fn hide_mac_video_layer(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(ref mut layer) = self.mac_video_layer {
@@ -1744,6 +1745,7 @@ impl RemoteViewerState {
     /// Returns `true` when the active stage is eligible for zero-copy macOS `CALayer` presentation
     /// (independent of whether the currently held `last_frame` already carried a `gpu_surface`, so
     /// the receiver worker can switch cleanly back from CPU animation frames to zero-copy GPU).
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
     pub(crate) fn wants_mac_gpu_layer(
         &self,
         ui: &Ui<'_>,

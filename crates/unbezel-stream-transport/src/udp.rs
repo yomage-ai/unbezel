@@ -1226,6 +1226,10 @@ impl UdpMediaTransport {
             let tx_epoch_rotations = Arc::clone(&tx_epoch_rotations);
             let shutdown = Arc::clone(&shutdown);
             let poll_mode = config.poll_mode;
+            // Pre-allocate steady-state TX working buffers on the caller thread before spawning
+            // so `bind()` never leaves lazy startup heap allocations racing with steady-state loops.
+            let gso_batch = GsoTxBatch::new(initial_max_gso, MAX_GSO_PAYLOAD_BYTES);
+            let batch: Vec<TxJob> = Vec::with_capacity(TX_BATCH_MAX);
             thread::Builder::new()
                 .name("usp-udp-tx".to_owned())
                 .spawn(move || {
@@ -1241,32 +1245,28 @@ impl UdpMediaTransport {
                         &tx_epoch_rotations,
                         &shutdown,
                         poll_mode,
+                        gso_batch,
+                        batch,
                     );
                 })?
         };
 
-        let rx_handle = {
-            let mut rx_ctx = RxLoopContext {
-                socket: rx_socket,
-                udp_state: shared_udp_state,
-                processor: RxPacketProcessor {
-                    rx_cipher,
-                    pool: pool.clone(),
-                    rx_ring: Arc::clone(&rx_ring),
-                    telemetry: Arc::clone(&telemetry),
-                    peer_addr: Arc::clone(&peer_addr),
-                    max_rx_burst,
-                    allow_peer_roaming: config.allow_peer_roaming,
-                },
-                shutdown: Arc::clone(&shutdown),
-                poll_mode: config.poll_mode,
-            };
-            thread::Builder::new()
-                .name("usp-udp-rx".to_owned())
-                .spawn(move || {
-                    rx_ctx.run();
-                })?
-        };
+        let rx_handle = RxLoopContext {
+            socket: rx_socket,
+            udp_state: shared_udp_state,
+            processor: RxPacketProcessor {
+                rx_cipher,
+                pool: pool.clone(),
+                rx_ring: Arc::clone(&rx_ring),
+                telemetry: Arc::clone(&telemetry),
+                peer_addr: Arc::clone(&peer_addr),
+                max_rx_burst,
+                allow_peer_roaming: config.allow_peer_roaming,
+            },
+            shutdown: Arc::clone(&shutdown),
+            poll_mode: config.poll_mode,
+        }
+        .spawn()?;
 
         Ok(Self {
             local_addr,
@@ -2265,11 +2265,10 @@ fn run_tx_loop(
     tx_epoch_rotations: &AtomicU64,
     shutdown: &AtomicBool,
     poll_mode: PollMode,
+    mut gso_batch: GsoTxBatch,
+    mut batch: Vec<TxJob>,
 ) {
     let sender = UdpGsoSender { socket, udp_state };
-    let initial_max_gso = sender.max_gso_segments();
-    let mut gso_batch = GsoTxBatch::new(initial_max_gso, MAX_GSO_PAYLOAD_BYTES);
-    let mut batch: Vec<TxJob> = Vec::with_capacity(TX_BATCH_MAX);
     let mut applied_rotations = 0u64;
     let (spin_iters, wait_timeout) = match poll_mode {
         PollMode::SpinYield {
@@ -2814,17 +2813,30 @@ struct RxLoopContext {
 }
 
 impl RxLoopContext {
-    fn run(&mut self) {
+    fn spawn(mut self) -> Result<JoinHandle<()>, std::io::Error> {
         let batch_cap = quinn::udp::BATCH_SIZE
             .min(self.processor.max_rx_burst)
             .max(1);
-        // Dedicated 64 KiB GRO receive scratch buffers allocated once before entering steady state
+        // Dedicated 64 KiB GRO receive scratch buffers allocated synchronously before spawning
         // (completely independent of `PacketPool` buffer size; zero steady-state allocations).
-        let mut rx_scratch: Box<[u8]> =
+        let rx_scratch: Box<[u8]> =
             vec![0u8; batch_cap * RX_GRO_BUFFER_BYTES].into_boxed_slice();
-        let mut metas = [RecvMeta::default(); quinn::udp::BATCH_SIZE];
-        let mut decrypted_batch: Vec<ReceivedPacket> =
+        let decrypted_batch: Vec<ReceivedPacket> =
             Vec::with_capacity(self.processor.max_rx_burst);
+        thread::Builder::new()
+            .name("usp-udp-rx".to_owned())
+            .spawn(move || {
+                self.run(batch_cap, rx_scratch, decrypted_batch);
+            })
+    }
+
+    fn run(
+        &mut self,
+        batch_cap: usize,
+        mut rx_scratch: Box<[u8]>,
+        mut decrypted_batch: Vec<ReceivedPacket>,
+    ) {
+        let mut metas = [RecvMeta::default(); quinn::udp::BATCH_SIZE];
         let mut idle_polls: u32 = 0;
 
         let mut source = SocketUdpRecvSource {

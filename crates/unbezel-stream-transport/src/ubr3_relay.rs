@@ -327,6 +327,8 @@ fn send_keepalive(
 
 #[allow(clippy::too_many_lines)]
 fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::Error> {
+    // Pre-allocate before spawning so steady-state callers never race with thread-startup heap allocs.
+    let mut batch: Vec<PacketBuf> = Vec::with_capacity(TX_BATCH_MAX);
     thread::Builder::new()
         .name("usp-ubr3-tx".to_owned())
         .spawn(move || {
@@ -346,7 +348,6 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
 
             let mut wire = [0u8; MAX_PACKET];
             let mut ctrl_wire = [0u8; CONTROL_PACKET];
-            let mut batch: Vec<PacketBuf> = Vec::with_capacity(TX_BATCH_MAX);
             let mut data_seq: u64 = 1;
             let mut ctrl_seq: u64 = UBR3_KEEPALIVE_INITIAL_SEQ;
             let mut last_keepalive = Instant::now();
@@ -625,6 +626,19 @@ fn process_ubr3_rx_segments(
 }
 
 fn spawn_ubr3_rx_thread(args: RxThreadArgs) -> Result<JoinHandle<()>, std::io::Error> {
+    // `UdpSocketState::new` enables `UDP_GRO` on Linux/Android so a single wake can
+    // deliver up to 64 coalesced datagrams (e.g. from `unbezel-relay`'s GSO forwarder).
+    // Pre-allocate synchronously before spawning to keep steady-state RX zero-alloc.
+    let rx_cap = if args
+        .udp_state
+        .as_ref()
+        .is_some_and(|st| st.gro_segments() > 1)
+    {
+        MAX_GRO_RX_BYTES
+    } else {
+        RX_SCRATCH_BYTES
+    };
+    let mut raw = vec![0u8; rx_cap];
     thread::Builder::new()
         .name("usp-ubr3-rx".to_owned())
         .spawn(move || {
@@ -640,15 +654,6 @@ fn spawn_ubr3_rx_thread(args: RxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                 relay_addr,
             } = args;
 
-            // `UdpSocketState::new` enables `UDP_GRO` on Linux/Android so a single wake can
-            // deliver up to 64 coalesced datagrams (e.g. from `unbezel-relay`'s GSO forwarder).
-            // Pre-allocate once before entering the loop to keep steady-state RX zero-alloc.
-            let rx_cap = if udp_state.as_ref().is_some_and(|st| st.gro_segments() > 1) {
-                MAX_GRO_RX_BYTES
-            } else {
-                RX_SCRATCH_BYTES
-            };
-            let mut raw = vec![0u8; rx_cap];
             let mut metas = [RecvMeta::default(); 1];
 
             while !shutdown.load(Ordering::Acquire) {
