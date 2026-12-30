@@ -55,6 +55,18 @@ fn fill_high_entropy_pattern(buf: &mut [u8], seed: u32) {
     }
 }
 
+/// Busy-waits for `dur` without invoking OS timer sleep (`thread::sleep` / `Condvar::wait_timeout`).
+///
+/// On Windows runners without `timeBeginPeriod(1)`, the default 15.625 ms OS timer tick can round
+/// 2–5 ms sleeps past `UspReceiver`'s 15 ms LAN `hybrid_reorder_timeout()`, causing premature
+/// desync/keyframe fallback before the 3 ms hybrid NACK stall/retry window finishes.
+fn wait_precise(dur: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < dur {
+        std::hint::spin_loop();
+    }
+}
+
 #[derive(Debug)]
 struct CountingRectSurface {
     width: u32,
@@ -229,7 +241,7 @@ fn sender_uses_partial_readback_for_sparse_dirty_rects_and_falls_back_safely() {
     assert_eq!(full_reads.load(Ordering::Relaxed), 1);
     assert_eq!(partial_reads.load(Ordering::Relaxed), 0);
     assert!(matches!(
-        receiver.poll_frame(Duration::from_millis(5)).unwrap(),
+        receiver.poll_frame(Duration::ZERO).unwrap(),
         Some(ReceivedFrame::Desktop { .. })
     ));
     assert_eq!(receiver.compositor().unwrap().framebuffer(), buf.as_slice());
@@ -295,7 +307,7 @@ fn sender_uses_partial_readback_for_sparse_dirty_rects_and_falls_back_safely() {
     assert!(rep7.is_keyframe);
     assert_eq!(full_reads.load(Ordering::Relaxed), 4);
     assert!(matches!(
-        receiver.poll_frame(Duration::from_millis(5)).unwrap(),
+        receiver.poll_frame(Duration::ZERO).unwrap(),
         Some(ReceivedFrame::Desktop { .. })
     ));
 
@@ -334,7 +346,7 @@ fn sender_uses_partial_readback_for_sparse_dirty_rects_and_falls_back_safely() {
         "post-deferral frame must perform full readback + scan to avoid dropping R1"
     );
     assert!(matches!(
-        receiver.poll_frame(Duration::from_millis(5)).unwrap(),
+        receiver.poll_frame(Duration::ZERO).unwrap(),
         Some(ReceivedFrame::Desktop { .. })
     ));
     assert_eq!(
@@ -400,7 +412,7 @@ fn hybrid_desktop_single_packet_loss_with_zero_fec_recovers_via_nack_without_key
         rx_in.send_datagram(pkt).unwrap();
     }
     assert!(matches!(
-        receiver.poll_frame(Duration::from_millis(5)).unwrap(),
+        receiver.poll_frame(Duration::ZERO).unwrap(),
         Some(ReceivedFrame::Desktop { .. })
     ));
     assert_eq!(
@@ -526,13 +538,11 @@ fn hybrid_desktop_single_packet_loss_with_zero_fec_recovers_via_nack_without_key
     for pkt in f2_pkts {
         rx_in.send_datagram(pkt).unwrap();
     }
-    // Wait 5 ms (< 15 ms desync timeout, > 3 ms stall timer) so stall NACK fires!
-    assert!(
-        receiver
-            .poll_frame(Duration::from_millis(5))
-            .unwrap()
-            .is_none()
-    );
+    // Ingest all non-tail packets first, then wait 4 ms (> 3 ms stall timer, < 15 ms LAN desync
+    // timeout) with a precise busy-wait so Windows' 15.625 ms timer tick cannot overshoot 15 ms.
+    assert!(receiver.poll_frame(Duration::ZERO).unwrap().is_none());
+    wait_precise(Duration::from_millis(4));
+    assert!(receiver.poll_frame(Duration::ZERO).unwrap().is_none());
     let mut saw_tail_nack = false;
     while let Some(fb) = rx_in.try_recv_datagram().unwrap() {
         let hdr = decode_header(&fb).unwrap();
@@ -561,7 +571,7 @@ fn hybrid_desktop_single_packet_loss_with_zero_fec_recovers_via_nack_without_key
         rx_in.send_datagram(pkt).unwrap();
     }
     assert!(matches!(
-        receiver.poll_frame(Duration::from_millis(5)).unwrap(),
+        receiver.poll_frame(Duration::ZERO).unwrap(),
         Some(ReceivedFrame::Desktop { .. })
     ));
     assert_eq!(
@@ -674,12 +684,7 @@ fn large_over_64_packet_frame_nack_with_real_aead_and_replay_window() {
 
     // Receiver decrypts all remaining packets (advancing ReplayWindow > 64 past orig sym 3!),
     // detects BOTH holes (sym 3 in 0..64 and sym 70 in 64..128), and emits encrypted NACKs!
-    assert!(
-        receiver
-            .poll_frame(Duration::from_millis(5))
-            .unwrap()
-            .is_none()
-    );
+    assert!(receiver.poll_frame(Duration::ZERO).unwrap().is_none());
     assert!(
         receiver.nack_requests_sent() >= 2,
         "must emit at least 2 NACKs covering symbols <64 and >=64, got {}",
@@ -725,7 +730,7 @@ fn large_over_64_packet_frame_nack_with_real_aead_and_replay_window() {
     // Receiver decrypts both retransmitted packets cleanly past its 64-packet ReplayWindow
     // and completes the entire >64-packet desktop frame bit-exact!
     let completed = receiver
-        .poll_frame(Duration::from_millis(5))
+        .poll_frame(Duration::ZERO)
         .unwrap()
         .expect(">64-packet frame must complete via NACK");
     assert!(matches!(
@@ -819,7 +824,7 @@ fn dropped_single_packet_blit_recovers_via_unseen_block_nack_before_damage_tile(
         rx_in.send_datagram(p).unwrap();
     }
     assert!(matches!(
-        receiver.poll_frame(Duration::from_millis(5)).unwrap(),
+        receiver.poll_frame(Duration::ZERO).unwrap(),
         Some(ReceivedFrame::Desktop { .. })
     ));
     assert_eq!(receiver.compositor().unwrap().framebuffer(), f0.as_slice());
@@ -923,7 +928,7 @@ fn unrecoverable_nack_retries_are_bounded_and_fall_back_to_keyframe() {
 
     let start = Instant::now();
     let mut saw_keyframe_req = false;
-    while start.elapsed() < Duration::from_millis(60) {
+    while start.elapsed() < Duration::from_millis(200) {
         let _ = receiver.poll_frame(Duration::from_millis(2)).unwrap();
         while let Some(fb) = rx_in.try_recv_datagram().unwrap() {
             let hdr = decode_header(&fb).unwrap();
@@ -1010,7 +1015,7 @@ fn on_capture_skipped_recovers_disjoint_dirty_edits_and_static_idle_followup() {
     assert!(r0.is_keyframe);
     assert_eq!(full_reads.load(Ordering::Relaxed), 1);
     assert!(matches!(
-        receiver.poll_frame(Duration::from_millis(5)).unwrap(),
+        receiver.poll_frame(Duration::ZERO).unwrap(),
         Some(ReceivedFrame::Desktop { .. })
     ));
     assert_eq!(receiver.compositor().unwrap().framebuffer(), buf.as_slice());
@@ -1042,7 +1047,7 @@ fn on_capture_skipped_recovers_disjoint_dirty_edits_and_static_idle_followup() {
     assert!(!rep2.is_idle);
     assert_eq!(full_reads.load(Ordering::Relaxed), full_before + 1);
     assert!(matches!(
-        receiver.poll_frame(Duration::from_millis(5)).unwrap(),
+        receiver.poll_frame(Duration::ZERO).unwrap(),
         Some(ReceivedFrame::Desktop { .. })
     ));
     assert_eq!(
@@ -1072,7 +1077,7 @@ fn on_capture_skipped_recovers_disjoint_dirty_edits_and_static_idle_followup() {
     );
     assert_eq!(full_reads.load(Ordering::Relaxed), full_before_idle + 1);
     assert!(matches!(
-        receiver.poll_frame(Duration::from_millis(5)).unwrap(),
+        receiver.poll_frame(Duration::ZERO).unwrap(),
         Some(ReceivedFrame::Desktop { .. })
     ));
     assert_eq!(
@@ -1406,7 +1411,7 @@ fn split_recovery_keyframe_repairs_partial_and_completely_lost_continuation_bloc
     }
     let _ = receiver.poll_frame(Duration::ZERO).unwrap();
     std::thread::sleep(Duration::from_millis(18));
-    let _ = receiver.poll_frame(Duration::from_millis(2)).unwrap();
+    let _ = receiver.poll_frame(Duration::ZERO).unwrap();
     // Forward receiver FeedbackAck(REQUEST_KEYFRAME) to sender so sender emits recovery keyframe!
     while let Some(fb) = rx_in.try_recv_datagram().unwrap() {
         tx_out.send_datagram(fb).unwrap();
@@ -1442,12 +1447,7 @@ fn split_recovery_keyframe_repairs_partial_and_completely_lost_continuation_bloc
             rx_in.send_datagram(pkt.clone()).unwrap();
         }
     }
-    assert!(
-        receiver
-            .poll_frame(Duration::from_millis(5))
-            .unwrap()
-            .is_none()
-    );
+    assert!(receiver.poll_frame(Duration::ZERO).unwrap().is_none());
     let mut saw_cont_nack_a = false;
     while let Some(fb) = rx_in.try_recv_datagram().unwrap() {
         let hdr = decode_header(&fb).unwrap();
@@ -1473,7 +1473,7 @@ fn split_recovery_keyframe_repairs_partial_and_completely_lost_continuation_bloc
         rx_in.send_datagram(pkt).unwrap();
     }
     let completed_a = receiver
-        .poll_frame(Duration::from_millis(5))
+        .poll_frame(Duration::ZERO)
         .unwrap()
         .expect("split recovery keyframe must commit after partial continuation NACK repair");
     assert!(matches!(completed_a, ReceivedFrame::Desktop { .. }));
@@ -1523,12 +1523,7 @@ fn split_recovery_keyframe_repairs_partial_and_completely_lost_continuation_bloc
         }
     }
 
-    assert!(
-        receiver
-            .poll_frame(Duration::from_millis(5))
-            .unwrap()
-            .is_none()
-    );
+    assert!(receiver.poll_frame(Duration::ZERO).unwrap().is_none());
     let mut saw_missing_cont_nack = false;
     while let Some(fb) = rx_in.try_recv_datagram().unwrap() {
         let hdr = decode_header(&fb).unwrap();
@@ -1551,7 +1546,7 @@ fn split_recovery_keyframe_repairs_partial_and_completely_lost_continuation_bloc
         rx_in.send_datagram(pkt).unwrap();
     }
     let completed_b = receiver
-        .poll_frame(Duration::from_millis(5))
+        .poll_frame(Duration::ZERO)
         .unwrap()
         .expect("post-resize recovery keyframe must commit after missing continuation NACK repair");
     assert!(matches!(completed_b, ReceivedFrame::Desktop { .. }));
@@ -1658,7 +1653,7 @@ fn receiver_nack_enforces_strict_round_cap_and_coalesces_progressive_holes_acros
 
     // Wait past HYBRID_NACK_RETRY_INTERVAL (3 ms) -> Round 2 fires ONCE covering BOTH halves
     // (lo + hi = 2 NACK packets; total for block = 3 packets across 2 rounds).
-    std::thread::sleep(Duration::from_millis(4));
+    wait_precise(Duration::from_millis(4));
     assert!(receiver.poll_frame(Duration::ZERO).unwrap().is_none());
     let after_round2 = receiver.nack_requests_sent();
     assert_eq!(
@@ -1669,7 +1664,7 @@ fn receiver_nack_enforces_strict_round_cap_and_coalesces_progressive_holes_acros
 
     // Even after another >= 4 ms AND another brand-new hole exposed in hi (sym 72 exposing sym 71),
     // the strict 2-round / 4-packet cap MUST suppress any 3rd round!
-    std::thread::sleep(Duration::from_millis(4));
+    wait_precise(Duration::from_millis(4));
     send_sym(72);
     assert!(receiver.poll_frame(Duration::ZERO).unwrap().is_none());
     assert_eq!(
@@ -2101,7 +2096,7 @@ fn missing_block_nack_budget_carries_over_on_transition_to_partial() {
         }
         assert!(rx.poll_frame(Duration::ZERO).unwrap().is_none());
         assert_eq!(rx.nack_requests_sent(), 1);
-        std::thread::sleep(Duration::from_millis(4));
+        wait_precise(Duration::from_millis(4));
         assert!(rx.poll_frame(Duration::ZERO).unwrap().is_none());
         assert_eq!(rx.nack_requests_sent(), 2);
 
@@ -2118,7 +2113,7 @@ fn missing_block_nack_budget_carries_over_on_transition_to_partial() {
             2,
             "exhausted unseen-block budget must carry over when block transitions to partial"
         );
-        std::thread::sleep(Duration::from_millis(4));
+        wait_precise(Duration::from_millis(4));
         assert!(rx.poll_frame(Duration::ZERO).unwrap().is_none());
         assert_eq!(
             rx.nack_requests_sent(),
@@ -2156,12 +2151,12 @@ fn missing_block_nack_budget_carries_over_on_transition_to_partial() {
         );
 
         // After >= 3 ms, Round 2 fires ONCE for the partial block -> total 2!
-        std::thread::sleep(Duration::from_millis(4));
+        wait_precise(Duration::from_millis(4));
         assert!(rx.poll_frame(Duration::ZERO).unwrap().is_none());
         assert_eq!(rx.nack_requests_sent(), 2);
 
         // After another >= 3 ms, cap holds at 2!
-        std::thread::sleep(Duration::from_millis(4));
+        wait_precise(Duration::from_millis(4));
         assert!(rx.poll_frame(Duration::ZERO).unwrap().is_none());
         assert_eq!(rx.nack_requests_sent(), 2);
     }
