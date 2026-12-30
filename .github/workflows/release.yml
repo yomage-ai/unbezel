@@ -269,11 +269,11 @@ jobs:
     needs: [verify-usp, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.2 正式发布：
+        Unbezel v0.3.3 正式发布：
 
-        • 跨端剪贴板同步防回声与重复覆写修复：针对 Android 国产 ROM / 输入法抹除 `ClipDescription.extras` 或延迟重复回调导致的死循环，新增基于摘要队列、时间戳与生命周期失效的防回声守卫；移动端区分自动回调与手动推送，桌面/移动端 Runtime 增加在途轮询、Windows 事件及异步拉取 worker 竞态校验与 5 秒重复自动同步去重。
-        • 多显示器统一槽位与并发滑入视口：支持多屏独立滑入栈与边缘路由、已占用返回边一键切回与顶部微胶囊提示、单焦点/音频自动跟随，以及 `Ctrl/Cmd+Shift+S` 快速恢复与跨屏空闲轮询退避。
-        • 实时串流内核与稳定性加固：升级 `UspStreamManager` 并发多观看器管理与隔离预热/保活机制，强化 Media Foundation LTR / GSO / 混合 NACK 恢复；新增脱敏崩溃日志落盘、`MainThreadWatchdog` 主线程卡顿监测与全仓锁序/静态不变量门禁。
+        • 跨网 QUIC 串流限速防卡顿与打字无损清晰度修复：将 Quinn 不可靠数据报发送缓冲区由 64 KiB 扩容至 2 MiB，新增微秒限速器、有界优先队列、`send_buffer_space` 余量守卫与真实背压（经 `QuicPacing.tla` 模型检验与 428 条 Rust 重放验证）；修复打字/光标闪烁等稀疏编辑饿死静止图块 4:4:4 渐进无损修复的问题，限制单帧 `SettleRefine` 字节预算并在低动态静止帧退出有损 GPU 快路径。
+        • 多显示器邻屏退出光带与跨屏交互优化：鼠标滑入相邻物理屏时在边缘呈现 3 秒钴蓝退出光带（靠近高亮暂停倒计时，点击一键收起远程画面并还原源屏），移除顶部微胶囊回落与 `Ctrl/Cmd+Shift+S` 全局快捷键，统一以 `Esc × 2` 退出；对齐 macOS 跨屏滚轮阻尼（`36.0 pt/unit`），兼顾 Windows 滚轮与 macOS 触控板手感。
+        • 被控端断开清理与边缘预热诊断增强：被控端主动断开时立即清空残留远程定格画面并收回键鼠焦点；在性能分析日志、Flight Recorder、15s 延迟追踪与导出诊断包中新增边缘预热重置归因、UI 蓝条窗口重建监测与连发重入统计。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
