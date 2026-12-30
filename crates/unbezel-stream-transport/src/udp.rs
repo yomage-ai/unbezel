@@ -5276,17 +5276,55 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn microsecond_pacer_preserves_spacing_when_paced_interactive_preempts_bulk() {
-        struct InjectTileOnFirstSend {
+        // Drive the real pacer with a logical clock. Only a requested wait can
+        // advance it, so host scheduling cannot consume or skip a packet slot.
+        #[derive(Debug)]
+        struct TestPacer {
+            inner: MicrosecondPacer,
+            clock: Mutex<(Instant, Option<Instant>)>,
+            commits: Mutex<Vec<Instant>>,
+        }
+
+        impl PacerHook for TestPacer {
+            fn peek_delay(&self, bytes: usize, now: Instant) -> Option<Duration> {
+                let mut clock = self.clock.lock().unwrap();
+                let (logical, deadline) = &mut *clock;
+                let wait = self.inner.peek_delay(bytes, *logical)?;
+                if wait.is_zero() {
+                    return Some(wait);
+                }
+                // Preemption reuses the pending deadline. Advance exactly one
+                // slot only once the real wait has elapsed, ignoring oversleep.
+                let until = *deadline.get_or_insert(now + wait);
+                if now < until {
+                    return Some(until - now);
+                }
+                *deadline = None;
+                *logical += wait;
+                self.inner.peek_delay(bytes, *logical)
+            }
+
+            fn pace_delay(&self, bytes: usize, _now: Instant) -> Duration {
+                let now = self.clock.lock().unwrap().0;
+                let delay = self.inner.pace_delay(bytes, now);
+                assert_eq!(delay, Duration::ZERO, "reserved a slot before it was ready");
+                self.commits.lock().unwrap().push(now);
+                delay
+            }
+        }
+
+        struct InjectTileOnFirstSend<'a> {
+            pacer: &'a TestPacer,
             inner: MockGsoSender,
             injected: AtomicBool,
             tx_ring: Arc<PriorityTxQueue<TxJob>>,
             pool: PacketPool,
             dst: SocketAddr,
             tile_payload_len: usize,
-            departures: Mutex<Vec<(u16, Instant)>>,
+            departures: Mutex<Vec<(u16, usize)>>,
         }
 
-        impl GsoSender for InjectTileOnFirstSend {
+        impl GsoSender for InjectTileOnFirstSend<'_> {
             fn max_gso_segments(&self) -> usize {
                 self.inner.max_gso_segments()
             }
@@ -5296,11 +5334,11 @@ mod tests {
             }
 
             fn send_single(&self, buf: &[u8], dst: SocketAddr) -> io::Result<usize> {
-                let sent_at = Instant::now();
+                let slot = self.pacer.commits.lock().unwrap().len();
                 let seq = WireHeader::decode(&buf[..USP_HEADER_LEN])
                     .unwrap()
                     .packet_seq;
-                self.departures.lock().unwrap().push((seq, sent_at));
+                self.departures.lock().unwrap().push((seq, slot));
                 let res = self.inner.send_single(buf, dst);
                 if !self.injected.swap(true, Ordering::AcqRel) {
                     // Right as Bulk #1 departs (before Bulk #2 begins its pacer wait),
@@ -5351,7 +5389,13 @@ mod tests {
         let wire_len = 1000usize;
         let payload_len = wire_len - USP_CRYPTO_OVERHEAD;
         // 1000 bytes (8000 bits) at 533,333 bps -> ~15.0 ms per packet, zero burst credit.
-        let pacer = MicrosecondPacer::new(533_333, 0);
+        let inner = MicrosecondPacer::new(533_333, 0);
+        let start = inner.epoch;
+        let pacer = TestPacer {
+            inner,
+            clock: Mutex::new((start, None)),
+            commits: Mutex::new(Vec::new()),
+        };
 
         let pool = PacketPool::jumbo(16);
         let tx_ring = Arc::new(PriorityTxQueue::<TxJob>::with_capacity(16));
@@ -5359,6 +5403,7 @@ mod tests {
         let mtu = Mutex::new(MtuDiscovery::new(MtuConfig::default()));
         let shutdown = AtomicBool::new(false);
         let sender = InjectTileOnFirstSend {
+            pacer: &pacer,
             inner: MockGsoSender::new(64, MockGsoBehavior::DeliverViaSocket),
             injected: AtomicBool::new(false),
             tx_ring: Arc::clone(&tx_ring),
@@ -5387,22 +5432,16 @@ mod tests {
             &shutdown,
         );
 
-        let deps = sender.departures.lock().unwrap().clone();
         assert_eq!(
-            deps.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-            vec![1, 10, 2],
-            "paced Interactive DamageTile (10) must take the earlier slot before Bulk (2)"
+            *sender.departures.lock().unwrap(),
+            [(1, 1), (10, 2), (2, 3)],
+            "Interactive must take slot 2 and displace Bulk to slot 3"
         );
-        let gap_bulk1_to_interactive = deps[1].1.saturating_duration_since(deps[0].1);
-        let gap_interactive_to_bulk2 = deps[2].1.saturating_duration_since(deps[1].1);
-        assert!(
-            gap_bulk1_to_interactive >= Duration::from_millis(12)
-                && gap_bulk1_to_interactive < Duration::from_millis(25),
-            "Interactive must depart at the ~15ms slot (not delayed to 30ms behind Bulk #2); got {gap_bulk1_to_interactive:?}"
-        );
-        assert!(
-            gap_interactive_to_bulk2 >= Duration::from_millis(12),
-            "Displaced Bulk #2 must preserve ~15ms pacing gap after Interactive (not depart back-to-back); got {gap_interactive_to_bulk2:?}"
+        let interval = Duration::from_nanos(8_000_000_000_000 / 533_333);
+        assert_eq!(
+            *pacer.commits.lock().unwrap(),
+            [start, start + interval, start + interval * 2],
+            "each datagram must consume exactly one 1000-byte slot"
         );
 
         let mut rx_buf = vec![0u8; 2048];
