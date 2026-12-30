@@ -235,9 +235,15 @@ fn dark_screen_keeps_its_place_and_double_click_triggers_remote_wake() {
 
         // Double-clicking an asleep screen dispatches P1 Remote Display Wake immediately
         // instead of blocking with a dead-end warning toast.
+        // Keep the two presses separated by only a single release frame so busy CI runners never
+        // exceed cpui's double-click interval across redundant idle frames.
         let (x, y) = desk.center(CANVAS);
-        desk.click((x + 70., y));
-        desk.click((x + 70., y));
+        let target = (x + 70., y);
+        desk.pointer(target, false);
+        desk.pointer(target, true);
+        desk.pointer(target, false);
+        desk.pointer(target, true);
+        desk.pointer(target, false);
         desk.render();
         let mut saw_wake = false;
         while let Ok(cmd) = desk.commands.try_recv() {
