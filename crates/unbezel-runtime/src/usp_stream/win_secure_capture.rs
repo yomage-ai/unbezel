@@ -403,7 +403,7 @@ mod win_backend {
 
     /// Wraps Windows DXGI capture with seamless `LocalSystem` Secure Desktop (`Winlogon` / UAC)
     /// fallback and automatic zero-copy DXGI recovery.
-    pub(super) fn wrap_windows_capture(
+    pub fn wrap_windows_capture(
         primary: Box<dyn VideoCaptureSource>,
         display_index: u32,
         max_width: u32,
