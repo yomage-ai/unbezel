@@ -11,9 +11,10 @@ vars == <<View,path>>
 Init == /\ pending={} /\ ready={} /\ lossy={} /\ path=0
         /\ copied=FALSE /\ stable=FALSE /\ staleBlit=FALSE
 
-\* 1 full video, 2/3 single-pixel edit, 4 move left to right, 5 video
-\* patch on left, 6 idle, 7 backpressure, 8 regional motion routed to
-\* a full-size hardware encoder, 9 stable image and network.
+\* 1 full video, 2/3 single-pixel edit (sparse typing), 4 move left to right,
+\* 5 video patch on left, 6 idle, 7 backpressure, 8 regional motion routed to
+\* a full-size hardware encoder, 9 heavy motion and network stabilize (sparse
+\* typing on tile 1 may continue indefinitely).
 Step(op) ==
     LET video == op \in {1,5,8}
         covered == IF op=5 THEN {1} ELSE Tiles
@@ -23,14 +24,18 @@ Step(op) ==
         blit == (move /\ (1 \notin pending \/ Mode="blit"))
                 \/ (Mode="stale" /\ copied /\ edit#{})
         nowDirty == edit \cup (IF move /\ ~blit THEN {2} ELSE {})
-        repair == IF op#6 \/ ready={} THEN {}
-                  ELSE IF 1 \in ready THEN {1} ELSE {2}
+        classify == op \in {2,3,4,6}
+        defer == blit \/ (Mode="starve" /\ nowDirty#{})
+        cleanPending == pending \ nowDirty
+        cleanReady == ready \ nowDirty
+        repair == IF ~classify \/ defer \/ cleanReady={} THEN {}
+                  ELSE IF 1 \in cleanReady THEN {1} ELSE {2}
         full == IF Mode="tight" THEN nowDirty \ edit ELSE nowDirty
         damage == IF blit /\ 1 \in lossy THEN {2} ELSE {}
-    IN /\ pending'=(IF video THEN pending \cup marked ELSE pending \ (nowDirty \cup repair))
+    IN /\ pending'=(IF video THEN pending \cup marked ELSE cleanPending \ repair)
        /\ ready'=CASE video -> ready \ marked
-                   [] nowDirty#{} -> {}
-                   [] op=6 -> pending \ repair
+                   [] classify /\ defer -> {}
+                   [] classify -> cleanPending \ repair
                    [] OTHER -> ready
        /\ lossy'=(IF video THEN lossy \cup covered ELSE (lossy \ (full \cup repair)) \cup damage)
        /\ copied'=(copied \/ move)
@@ -39,9 +44,10 @@ Step(op) ==
        /\ path'=10*path+op
        /\ IF Mode="fixed" THEN PrintT(<<path',Mask(pending'),Mask(lossy'),Mask(repair),blit>>)
           ELSE TRUE
+Typing == Step(2)
 Idle == Step(6)
 Heal == ~stable /\ Step(9)
-Next == Idle \/ Heal \/ (~stable /\ \E op \in {1,2,3,4,5,7,8} :
+Next == Idle \/ Typing \/ Heal \/ (~stable /\ \E op \in {1,3,4,5,7,8} :
     /\ (op=4 => ~copied /\ 2 \notin pending)
     /\ (op=8 => pending={} /\ ~copied)
     /\ Step(op))

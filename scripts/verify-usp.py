@@ -20,6 +20,7 @@ PHASE6 = OUT / "phase6"
 PHASE7 = OUT / "phase7"
 PHASE8 = OUT / "phase8"
 PHASE9 = OUT / "phase9"
+PHASE10 = OUT / "phase10"
 URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
 SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
@@ -64,11 +65,14 @@ MODELS = {
                         "consume": "Obligation"}),
     "TileHistory": (4, {"overflow": "Mirrored", "clone": "Mirrored"}),
     "Settle": (5, {"tight": "Tracked", "blit": "Tracked", "region": "Tracked",
-                   "stale": "CurrentMove"}),
+                   "stale": "CurrentMove", "starve": "Recovery"}),
     "StreamPermission": (4, {"snapshot": "ContinuousGrant", "allPeers": "PreserveValid"}),
     "SenderRevocation": (4, {"probe": "NoCapture", "checkedEarlier": "NoAccept",
                              "frame": "NoMedia", "reopen": "NoCapture", "leak": "Recovery"}),
+    "QuicPacing": (6, {"unpaced": "NoSelfEviction", "headroom": "NoSelfEviction",
+                       "blind": "NoQueueOverflow", "oversize": "BoundedSettle"}),
 }
+PACING_MODELS = ("QuicPacing",)
 PERMISSION_MODELS = ("StreamPermission", "SenderRevocation")
 TILE_MODELS = ("TileHistory", "Settle")
 SENDER_MODELS = ("HybridCommit", "VideoCommit")
@@ -83,6 +87,7 @@ MODEL_DIRS = {
     **dict.fromkeys(SENDER_MODELS, PHASE7),
     **dict.fromkeys(TILE_MODELS, PHASE8),
     **dict.fromkeys(PERMISSION_MODELS, PHASE9),
+    **dict.fromkeys(PACING_MODELS, PHASE10),
 }
 
 
@@ -131,7 +136,9 @@ def check(jar, model, mode, prop=None):
                              "Ltr": generated - 2, "ControlLease": generated - 2,
                              "InputFocus": generated - 1, "HybridCommit": generated - 2,
                              "VideoCommit": generated - 1}.get(model)
-            if model in RUNTIME_MODELS + DISPLAY_MODELS + TILE_MODELS + PERMISSION_MODELS:
+            if model in (
+                RUNTIME_MODELS + DISPLAY_MODELS + TILE_MODELS + PERMISSION_MODELS + PACING_MODELS
+            ):
                 expected_rows = generated - 1
             if expected_rows is not None and len(rows) != expected_rows:
                 raise SystemExit(f"Incomplete {model} export: {len(rows)} of {expected_rows}")
@@ -162,6 +169,7 @@ def main():
     PHASE7.mkdir(parents=True, exist_ok=True)
     PHASE8.mkdir(parents=True, exist_ok=True)
     PHASE9.mkdir(parents=True, exist_ok=True)
+    PHASE10.mkdir(parents=True, exist_ok=True)
     jar = tools()
     tables = {}
     for model, (_, controls) in MODELS.items():
@@ -174,6 +182,7 @@ def main():
     lease, lease_count = tables.pop("ControlLease")
     focus, focus_count = tables.pop("InputFocus")
     permissions = {name: tables.pop(name)[1] for name in PERMISSION_MODELS}
+    pacing = {name: tables.pop(name)[1] for name in PACING_MODELS}
     tiles = {name: tables.pop(name)[1] for name in TILE_MODELS}
     sender = {name: tables.pop(name)[1] for name in SENDER_MODELS}
     display = {name: tables.pop(name)[1] for name in DISPLAY_MODELS}
@@ -205,6 +214,9 @@ def main():
            {"USP_PERMISSION_DIR": str(PHASE9)},
            [f"Checked {n} TLC cases for {model}" for model, n in permissions.items()],
            package="unbezel-runtime")
+    replay(["--test", "quic_pacing"], "tlc_quic_pacing",
+           {"USP_PACING_DIR": str(PHASE10)},
+           [f"Checked {n} TLC cases for {model}" for model, n in pacing.items()])
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-runtime", "--test", "usp_stream_e2e"],
                    cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-core", "--test", "input_focus"],
@@ -221,13 +233,14 @@ def main():
                     "--test", "zero_alloc", "--", "--nocapture"], cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-stream", "--lib",
                     "--test", "desktop_commit", "--test", "fec_contract",
-                    "--test", "ltr_contract", "--test", "refinement"], cwd=ROOT, check=True)
+                    "--test", "ltr_contract", "--test", "refinement",
+                    "--test", "quic_pacing"], cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-stream-hybrid",
                     "--test", "zero_alloc"], cwd=ROOT, check=True)
     total = (count + ltr_count + lease_count + focus_count
              + sum(n for _, n in tables.values()) + sum(runtime.values())
              + sum(display.values()) + sum(sender.values()) + sum(tiles.values())
-             + sum(permissions.values()))
+             + sum(permissions.values()) + sum(pacing.values()))
     print(f"USP verification passed ({len(MODELS)} models, {total} Rust replay cases)")
 
 

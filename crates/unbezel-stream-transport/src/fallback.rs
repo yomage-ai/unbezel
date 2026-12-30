@@ -5,6 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -20,8 +21,15 @@ use crate::{
     error::{CryptoError, TransportError},
     mtu::SAFE_MIN_MTU,
     pool::{LAN_JUMBO_MTU_BYTES, PacketBuf, PacketPool},
-    udp::{BoundedRing, ReceivedPacket, TelemetrySnapshot, TransportTelemetry, UdpMediaTransport},
+    udp::{
+        BoundedRing, MicrosecondPacer, NoopPacer, PacerHook, PriorityTxQueue, ReceivedPacket,
+        TelemetrySnapshot, TransportTelemetry, TxPriority, UdpMediaTransport,
+        classify_usp_packet_priority, usp_packet_bypasses_pacer,
+    },
 };
+
+const QUIC_TX_IDLE_WAIT: Duration = Duration::from_millis(10);
+const QUIC_TX_BACKPRESSURE_WAIT: Duration = Duration::from_micros(500);
 
 /// Active transport backing a [`MediaDatagramTransport`] instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +71,13 @@ pub trait MediaDatagramTransport: Send + Sync + fmt::Debug {
     #[inline]
     fn tx_queue_capacity(&self) -> usize {
         0
+    }
+
+    /// Returns the live [`MicrosecondPacer`] attached to this transport, if any, so congestion
+    /// control can continuously adjust its pacing rate across all fallback/relay paths.
+    #[inline]
+    fn pacing_controller(&self) -> Option<Arc<MicrosecondPacer>> {
+        None
     }
 
     /// Monotonic generation counter incremented whenever TX AEAD key-epoch rotation is requested
@@ -194,6 +209,13 @@ pub trait QuicDatagramBackend: Send + Sync + fmt::Debug {
     /// Maximum datagram size supported by the QUIC connection right now.
     fn max_datagram_size(&self) -> usize;
 
+    /// Remaining byte headroom in the underlying QUIC send buffer before older unsent datagrams
+    /// would be silently evicted (`None` when the backend does not expose buffer headroom).
+    #[inline]
+    fn send_buffer_space(&self) -> Option<usize> {
+        None
+    }
+
     /// Remote peer socket address associated with this QUIC connection.
     fn peer_addr(&self) -> SocketAddr;
 
@@ -291,6 +313,11 @@ impl QuicDatagramBackend for QuinnConnectionBackend {
     }
 
     #[inline]
+    fn send_buffer_space(&self) -> Option<usize> {
+        Some(self.conn.datagram_send_buffer_space())
+    }
+
+    #[inline]
     fn peer_addr(&self) -> SocketAddr {
         self.conn.remote_address()
     }
@@ -330,17 +357,91 @@ impl Default for QuicDatagramConfig {
     }
 }
 
+/// Paced priority-queue transmit configuration for [`QuicDatagramFallback::new_paced`].
+#[derive(Debug, Clone)]
+pub struct QuicPacedTxConfig {
+    /// Bounded outbound priority TX queue capacity in packets (`tx_queue_capacity`).
+    pub tx_queue_capacity: usize,
+    /// Transmit pacer smoothing WAN/P2P bursts (e.g. [`MicrosecondPacer`]).
+    pub pacer: Arc<dyn PacerHook>,
+    /// Optional live [`MicrosecondPacer`] handle surfaced via
+    /// [`MediaDatagramTransport::pacing_controller`] so sender CC updates the pacing rate.
+    pub pacer_controller: Option<Arc<MicrosecondPacer>>,
+    /// Minimum QUIC send-buffer headroom reserved for urgent/KVM datagrams when sending
+    /// non-urgent media packets (prevents video bursts from silently evicting input or ACKs).
+    pub headroom_reserve_bytes: usize,
+    /// Whether to spawn the background paced TX worker thread (`false` for deterministic
+    /// step-by-step formal-verification replays driven via
+    /// [`QuicDatagramFallback::try_pump_one_tx_packet`]).
+    pub spawn_tx_thread: bool,
+}
+
+impl Default for QuicPacedTxConfig {
+    fn default() -> Self {
+        Self {
+            tx_queue_capacity: 2048,
+            pacer: Arc::new(NoopPacer),
+            pacer_controller: None,
+            headroom_reserve_bytes: 0,
+            spawn_tx_thread: true,
+        }
+    }
+}
+
+impl QuicPacedTxConfig {
+    /// Creates a paced TX configuration attached to a live [`MicrosecondPacer`] controller.
+    pub fn with_microsecond_pacer(
+        tx_queue_capacity: usize,
+        pacer: Arc<MicrosecondPacer>,
+        headroom_reserve_bytes: usize,
+    ) -> Self {
+        let hook: Arc<dyn PacerHook> = Arc::clone(&pacer) as Arc<dyn PacerHook>;
+        Self {
+            tx_queue_capacity,
+            pacer: hook,
+            pacer_controller: Some(pacer),
+            headroom_reserve_bytes,
+            spawn_tx_thread: true,
+        }
+    }
+}
+
+/// Outcome of one deterministic step of [`QuicDatagramFallback::try_pump_one_tx_packet`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuicTxPumpOutcome {
+    /// Queue was empty; nothing transmitted.
+    Idle,
+    /// One packet was dequeued and handed to `QuicDatagramBackend::send_datagram`.
+    Sent,
+    /// Next packet is waiting on the transmit pacer for `delay` (left in queue).
+    PacingWait { priority: TxPriority, delay: Duration },
+    /// Underlying QUIC send buffer lacked headroom for the next packet (left in queue to avoid
+    /// silent oldest-first datagram eviction).
+    Backpressured(TxPriority),
+    /// Transport is closed.
+    Closed,
+}
+
+struct PacedTxState {
+    queue: Arc<PriorityTxQueue<PacketBuf>>,
+    pacer: Arc<dyn PacerHook>,
+    pacer_controller: Option<Arc<MicrosecondPacer>>,
+    headroom_reserve_bytes: usize,
+    tx_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
 /// Fallback [`MediaDatagramTransport`] running USP frames over RFC 9221 QUIC datagrams.
 ///
 /// By default (`cipher: None`), relies on QUIC's native TLS 1.3 AEAD encryption (16-byte USP
 /// header only, avoiding double encryption). Pass `Some(MediaCipher)` if end-to-end inner USP
 /// AEAD authentication and anti-replay are also desired.
 pub struct QuicDatagramFallback<B: QuicDatagramBackend> {
-    backend: B,
+    backend: Arc<B>,
     pool: PacketPool,
-    cipher: Option<Mutex<MediaCipher>>,
+    cipher: Option<Arc<Mutex<MediaCipher>>>,
     telemetry: Arc<TransportTelemetry>,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
+    paced: Option<PacedTxState>,
 }
 
 impl<B: QuicDatagramBackend> fmt::Debug for QuicDatagramFallback<B> {
@@ -348,6 +449,7 @@ impl<B: QuicDatagramBackend> fmt::Debug for QuicDatagramFallback<B> {
         f.debug_struct("QuicDatagramFallback")
             .field("backend", &self.backend)
             .field("inner_cipher_enabled", &self.cipher.is_some())
+            .field("paced_tx_enabled", &self.paced.is_some())
             .field("closed", &self.closed.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
@@ -355,20 +457,101 @@ impl<B: QuicDatagramBackend> fmt::Debug for QuicDatagramFallback<B> {
 
 impl<B: QuicDatagramBackend> QuicDatagramFallback<B> {
     /// Wraps any [`QuicDatagramBackend`] with a pre-allocated [`PacketPool`] and optional
-    /// inner [`MediaCipher`].
+    /// inner [`MediaCipher`] using synchronous direct datagram sends.
     pub fn new(backend: B, config: QuicDatagramConfig, cipher: Option<MediaCipher>) -> Self {
         Self {
-            backend,
+            backend: Arc::new(backend),
             pool: PacketPool::new(config.pool_capacity, config.pool_buf_size),
-            cipher: cipher.map(Mutex::new),
+            cipher: cipher.map(|c| Arc::new(Mutex::new(c))),
             telemetry: Arc::new(TransportTelemetry::new()),
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
+            paced: None,
         }
+    }
+
+    /// Wraps any `'static` [`QuicDatagramBackend`] with a bounded priority TX queue, transmit
+    /// pacing, and QUIC send-buffer headroom backpressure to prevent silent oldest-first datagram
+    /// eviction on large bursts.
+    pub fn new_paced(
+        backend: B,
+        config: QuicDatagramConfig,
+        cipher: Option<MediaCipher>,
+        tx_config: QuicPacedTxConfig,
+    ) -> Self
+    where
+        B: 'static,
+    {
+        let backend = Arc::new(backend);
+        let pool = PacketPool::new(config.pool_capacity, config.pool_buf_size);
+        let cipher = cipher.map(|c| Arc::new(Mutex::new(c)));
+        let telemetry = Arc::new(TransportTelemetry::new());
+        let closed = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(PriorityTxQueue::with_exact_capacity(
+            tx_config.tx_queue_capacity,
+        ));
+        let tx_thread = if tx_config.spawn_tx_thread {
+            let t_backend = Arc::clone(&backend);
+            let t_queue = Arc::clone(&queue);
+            let t_cipher = cipher.clone();
+            let t_pacer = Arc::clone(&tx_config.pacer);
+            let t_telemetry = Arc::clone(&telemetry);
+            let t_closed = Arc::clone(&closed);
+            let reserve = tx_config.headroom_reserve_bytes;
+            thread::Builder::new()
+                .name("usp-quic-tx".to_owned())
+                .spawn(move || {
+                    run_quic_tx_loop(
+                        &*t_backend,
+                        &t_queue,
+                        t_cipher.as_deref(),
+                        t_pacer.as_ref(),
+                        reserve,
+                        &t_telemetry,
+                        &t_closed,
+                    );
+                })
+                .ok()
+        } else {
+            None
+        };
+        Self {
+            backend,
+            pool,
+            cipher,
+            telemetry,
+            closed,
+            paced: Some(PacedTxState {
+                queue,
+                pacer: tx_config.pacer,
+                pacer_controller: tx_config.pacer_controller,
+                headroom_reserve_bytes: tx_config.headroom_reserve_bytes,
+                tx_thread: Mutex::new(tx_thread),
+            }),
+        }
+    }
+
+    /// Executes one non-blocking transmit pump step when configured via [`Self::new_paced`].
+    ///
+    /// Used both by the internal paced TX worker thread and by deterministic formal-verification
+    /// replays (`spawn_tx_thread: false`).
+    pub fn try_pump_one_tx_packet(&self) -> QuicTxPumpOutcome {
+        let Some(ref paced) = self.paced else {
+            return QuicTxPumpOutcome::Idle;
+        };
+        pump_one_tx_packet_inner(
+            &*self.backend,
+            &paced.queue,
+            self.cipher.as_deref(),
+            paced.pacer.as_ref(),
+            paced.headroom_reserve_bytes,
+            &self.telemetry,
+            &self.closed,
+        )
     }
 
     /// Borrows the underlying QUIC datagram backend.
     #[inline]
-    pub const fn backend(&self) -> &B {
+    pub fn backend(&self) -> &B {
         &self.backend
     }
 
@@ -479,6 +662,207 @@ impl QuicDatagramFallback<QuinnConnectionBackend> {
         let backend = QuinnConnectionBackend::new(conn, runtime, config.pool_capacity);
         Self::new(backend, config, cipher)
     }
+
+    /// Convenience constructor plugging directly into a `quinn::Connection` with a paced priority TX
+    /// queue and send-buffer headroom backpressure.
+    pub fn from_quinn_connection_paced(
+        conn: Connection,
+        runtime: &Handle,
+        config: QuicDatagramConfig,
+        cipher: Option<MediaCipher>,
+        tx_config: QuicPacedTxConfig,
+    ) -> Self {
+        let backend = QuinnConnectionBackend::new(conn, runtime, config.pool_capacity);
+        Self::new_paced(backend, config, cipher, tx_config)
+    }
+}
+
+fn validate_outbound_packet<B: QuicDatagramBackend>(
+    backend: &B,
+    has_cipher: bool,
+    packet: &PacketBuf,
+) -> Result<usize, TransportError> {
+    let plain_frame_len = packet.len();
+    if plain_frame_len < USP_HEADER_LEN {
+        return Err(TransportError::Crypto(CryptoError::PacketTooShort {
+            actual: plain_frame_len,
+            minimum: USP_HEADER_LEN,
+        }));
+    }
+    let max_wire = backend.max_datagram_size();
+    if has_cipher {
+        let needed = plain_frame_len + USP_AEAD_TAG_LEN;
+        if needed > max_wire {
+            return Err(TransportError::PacketTooLarge {
+                len: needed,
+                max: max_wire,
+            });
+        }
+        Ok(needed)
+    } else {
+        if plain_frame_len > max_wire {
+            return Err(TransportError::PacketTooLarge {
+                len: plain_frame_len,
+                max: max_wire,
+            });
+        }
+        let version = packet.as_slice()[0] >> 4;
+        if version != USP_VERSION {
+            return Err(TransportError::Crypto(CryptoError::UnsupportedVersion(
+                version,
+            )));
+        }
+        Ok(plain_frame_len)
+    }
+}
+
+fn send_packet_direct<B: QuicDatagramBackend>(
+    backend: &B,
+    cipher: Option<&Mutex<MediaCipher>>,
+    telemetry: &TransportTelemetry,
+    mut packet: PacketBuf,
+) -> Result<(), TransportError> {
+    let plain_frame_len = packet.len();
+    let payload_len = plain_frame_len - USP_HEADER_LEN;
+    let wire_len = if let Some(cipher_mutex) = cipher {
+        let Ok(cipher) = cipher_mutex.lock() else {
+            return Err(TransportError::Closed);
+        };
+        let sealed = cipher.seal_in_place(packet.as_full_mut(), payload_len)?;
+        packet.set_len(sealed);
+        sealed
+    } else {
+        // Clear inner ENCRYPTED bit because QUIC TLS 1.3 provides wire encryption.
+        packet.as_mut_slice()[1] &= !FLAG_ENCRYPTED;
+        plain_frame_len
+    };
+
+    let bytes = Bytes::copy_from_slice(packet.as_slice());
+    match backend.send_datagram(bytes) {
+        Ok(()) => {
+            telemetry.tx_packets.fetch_add(1, Ordering::Relaxed);
+            telemetry
+                .tx_bytes
+                .fetch_add(wire_len as u64, Ordering::Relaxed);
+            telemetry
+                .tx_plaintext_bytes
+                .fetch_add(payload_len as u64, Ordering::Relaxed);
+            Ok(())
+        }
+        Err(err) => {
+            telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
+            Err(err)
+        }
+    }
+}
+
+fn pump_one_tx_packet_inner<B: QuicDatagramBackend>(
+    backend: &B,
+    tx_queue: &PriorityTxQueue<PacketBuf>,
+    cipher: Option<&Mutex<MediaCipher>>,
+    pacer: &dyn PacerHook,
+    headroom_reserve_bytes: usize,
+    telemetry: &TransportTelemetry,
+    closed: &AtomicBool,
+) -> QuicTxPumpOutcome {
+    if closed.load(Ordering::Acquire) {
+        return QuicTxPumpOutcome::Closed;
+    }
+    let cipher_overhead = if cipher.is_some() {
+        USP_AEAD_TAG_LEN
+    } else {
+        0
+    };
+    // Query QUIC send buffer space outside the TX queue lock to avoid lock nesting.
+    let space = backend.send_buffer_space();
+    let now = Instant::now();
+    let mut blocked = None;
+
+    match tx_queue.try_pop_if(|priority, pkt| {
+        let wire_len = pkt.len().saturating_add(cipher_overhead);
+        let reserve = if priority == TxPriority::Urgent {
+            0
+        } else {
+            headroom_reserve_bytes
+        };
+        if let Some(avail) = space
+            && avail < wire_len.saturating_add(reserve)
+        {
+            blocked = Some(QuicTxPumpOutcome::Backpressured(priority));
+            return false;
+        }
+        if !usp_packet_bypasses_pacer(pkt.as_slice()) {
+            let delay = pacer.peek_delay(wire_len, now).unwrap_or(Duration::ZERO);
+            if !delay.is_zero() {
+                blocked = Some(QuicTxPumpOutcome::PacingWait { priority, delay });
+                return false;
+            }
+        }
+        true
+    }) {
+        Ok(None) => QuicTxPumpOutcome::Idle,
+        Err(_) => blocked.unwrap_or(QuicTxPumpOutcome::Idle),
+        Ok(Some((_priority, pkt))) => {
+            if !usp_packet_bypasses_pacer(pkt.as_slice()) {
+                let wire_len = pkt.len().saturating_add(cipher_overhead);
+                let _ = pacer.pace_delay(wire_len, Instant::now());
+            }
+            if validate_outbound_packet(backend, cipher.is_some(), &pkt).is_err() {
+                telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
+                return QuicTxPumpOutcome::Sent;
+            }
+            let _ = send_packet_direct(backend, cipher, telemetry, pkt);
+            QuicTxPumpOutcome::Sent
+        }
+    }
+}
+
+fn run_quic_tx_loop<B: QuicDatagramBackend>(
+    backend: &B,
+    tx_queue: &PriorityTxQueue<PacketBuf>,
+    cipher: Option<&Mutex<MediaCipher>>,
+    pacer: &dyn PacerHook,
+    headroom_reserve_bytes: usize,
+    telemetry: &TransportTelemetry,
+    closed: &AtomicBool,
+) {
+    while !closed.load(Ordering::Acquire) {
+        match pump_one_tx_packet_inner(
+            backend,
+            tx_queue,
+            cipher,
+            pacer,
+            headroom_reserve_bytes,
+            telemetry,
+            closed,
+        ) {
+            QuicTxPumpOutcome::Sent => {}
+            QuicTxPumpOutcome::Idle => {
+                tx_queue.wait_until_non_empty(QUIC_TX_IDLE_WAIT, closed);
+            }
+            QuicTxPumpOutcome::PacingWait { priority, delay } => {
+                tx_queue.wait_for_higher_priority_or_deadline(
+                    priority,
+                    Instant::now() + delay,
+                    closed,
+                );
+            }
+            QuicTxPumpOutcome::Backpressured(priority) => {
+                tx_queue.wait_for_higher_priority_or_deadline(
+                    priority,
+                    Instant::now() + QUIC_TX_BACKPRESSURE_WAIT,
+                    closed,
+                );
+            }
+            QuicTxPumpOutcome::Closed => break,
+        }
+    }
+}
+
+impl<B: QuicDatagramBackend> Drop for QuicDatagramFallback<B> {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl<B: QuicDatagramBackend> MediaDatagramTransport for QuicDatagramFallback<B> {
@@ -507,70 +891,48 @@ impl<B: QuicDatagramBackend> MediaDatagramTransport for QuicDatagramFallback<B> 
         self.backend.max_datagram_size()
     }
 
-    fn send_packet(&self, mut packet: PacketBuf) -> Result<(), TransportError> {
+    #[inline]
+    fn tx_queue_len(&self) -> usize {
+        self.paced.as_ref().map_or(0, |p| p.queue.len())
+    }
+
+    #[inline]
+    fn tx_queue_capacity(&self) -> usize {
+        self.paced.as_ref().map_or(0, |p| p.queue.capacity())
+    }
+
+    #[inline]
+    fn pacing_controller(&self) -> Option<Arc<MicrosecondPacer>> {
+        self.paced
+            .as_ref()
+            .and_then(|p| p.pacer_controller.as_ref().map(Arc::clone))
+    }
+
+    fn send_packet(&self, packet: PacketBuf) -> Result<(), TransportError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
         }
-        let plain_frame_len = packet.len();
-        if plain_frame_len < USP_HEADER_LEN {
-            return Err(TransportError::Crypto(CryptoError::PacketTooShort {
-                actual: plain_frame_len,
-                minimum: USP_HEADER_LEN,
-            }));
-        }
-        let payload_len = plain_frame_len - USP_HEADER_LEN;
-
-        let wire_len = if let Some(ref cipher_mutex) = self.cipher {
-            let max_wire = self.backend.max_datagram_size();
-            let needed = plain_frame_len + USP_AEAD_TAG_LEN;
-            if needed > max_wire {
-                return Err(TransportError::PacketTooLarge {
-                    len: needed,
-                    max: max_wire,
+        validate_outbound_packet(&*self.backend, self.cipher.is_some(), &packet)?;
+        if let Some(ref paced) = self.paced {
+            let priority = classify_usp_packet_priority(packet.as_slice());
+            if paced.queue.try_push(priority, packet).is_err() {
+                self.telemetry
+                    .tx_queue_drops
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(if self.closed.load(Ordering::Acquire) {
+                    TransportError::Closed
+                } else {
+                    TransportError::QueueFull
                 });
             }
-            let Ok(cipher) = cipher_mutex.lock() else {
-                return Err(TransportError::Closed);
-            };
-            let sealed = cipher.seal_in_place(packet.as_full_mut(), payload_len)?;
-            packet.set_len(sealed);
-            sealed
-        } else {
-            let max_wire = self.backend.max_datagram_size();
-            if plain_frame_len > max_wire {
-                return Err(TransportError::PacketTooLarge {
-                    len: plain_frame_len,
-                    max: max_wire,
-                });
-            }
-            let version = packet.as_slice()[0] >> 4;
-            if version != USP_VERSION {
-                return Err(TransportError::Crypto(CryptoError::UnsupportedVersion(
-                    version,
-                )));
-            }
-            // Clear inner ENCRYPTED bit because QUIC TLS 1.3 provides wire encryption.
-            packet.as_mut_slice()[1] &= !FLAG_ENCRYPTED;
-            plain_frame_len
-        };
-
-        let bytes = Bytes::copy_from_slice(packet.as_slice());
-        match self.backend.send_datagram(bytes) {
-            Ok(()) => {
-                self.telemetry.tx_packets.fetch_add(1, Ordering::Relaxed);
-                self.telemetry
-                    .tx_bytes
-                    .fetch_add(wire_len as u64, Ordering::Relaxed);
-                self.telemetry
-                    .tx_plaintext_bytes
-                    .fetch_add(payload_len as u64, Ordering::Relaxed);
-                Ok(())
-            }
-            Err(err) => {
-                self.telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
-                Err(err)
-            }
+            return Ok(());
         }
+        send_packet_direct(
+            &*self.backend,
+            self.cipher.as_deref(),
+            &self.telemetry,
+            packet,
+        )
     }
 
     fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
@@ -625,7 +987,17 @@ impl<B: QuicDatagramBackend> MediaDatagramTransport for QuicDatagramFallback<B> 
 
     fn shutdown(&self) {
         self.closed.store(true, Ordering::Release);
+        if let Some(ref paced) = self.paced {
+            paced.queue.close();
+        }
         self.backend.close();
+        if let Some(ref paced) = self.paced
+            && let Ok(mut guard) = paced.tx_thread.lock()
+            && let Some(handle) = guard.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -852,6 +1224,130 @@ mod tests {
         // Execute synchronous `MediaDatagramTransport` operations on a blocking thread!
         tokio::task::spawn_blocking(move || {
             send_and_verify_via_trait(&tx_fallback, &rx_fallback, b"real-quinn-dgram-ok", 42);
+            tx_fallback.shutdown();
+            rx_fallback.shutdown();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn real_quinn_paced_large_frames_never_self_evict() {
+        use std::sync::Arc;
+
+        use quinn::{
+            ClientConfig, Endpoint, ServerConfig, TransportConfig,
+            crypto::rustls::{QuicClientConfig, QuicServerConfig},
+        };
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_der = CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
+
+        // Mirror `QuicConfig::default().datagram_buffer_bytes` (2 MiB) so multi-hundred-KB
+        // 2K/4K keyframes and 4:4:4 settle bursts flow cleanly without self-eviction.
+        let mut transport_cfg = TransportConfig::default();
+        transport_cfg.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
+        transport_cfg.datagram_send_buffer_size(2 * 1024 * 1024);
+        let transport_cfg = Arc::new(transport_cfg);
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server_tls = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        let mut server_cfg =
+            ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap()));
+        server_cfg.transport_config(Arc::clone(&transport_cfg));
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client_cfg =
+            ClientConfig::new(Arc::new(QuicClientConfig::try_from(client_tls).unwrap()));
+        client_cfg.transport_config(transport_cfg);
+
+        let server_ep = Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+        let mut client_ep = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+
+        let (client_conn, server_conn) = tokio::join!(
+            async {
+                client_ep
+                    .connect(server_addr, "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+            async { server_ep.accept().await.unwrap().await.unwrap() }
+        );
+
+        let handle = tokio::runtime::Handle::current();
+        let pacer = Arc::new(MicrosecondPacer::new(40_000_000, 20_000));
+        let tx_cfg = QuicPacedTxConfig::with_microsecond_pacer(2048, pacer, 32 * 1024);
+        let pool_cfg = QuicDatagramConfig {
+            pool_capacity: 2048,
+            pool_buf_size: 2048,
+        };
+        let tx_fallback = QuicDatagramFallback::from_quinn_connection_paced(
+            client_conn,
+            &handle,
+            pool_cfg,
+            None,
+            tx_cfg,
+        );
+        let rx_fallback =
+            QuicDatagramFallback::from_quinn_connection(server_conn, &handle, pool_cfg, None);
+
+        assert_eq!(tx_fallback.tx_queue_capacity(), 2048);
+        assert!(tx_fallback.pacing_controller().is_some());
+
+        // Transmit 3 consecutive 200 KiB frames (3 x 170 = 510 MTU datagrams) over real Quinn
+        // loopback; previously a 64 KiB buffer without pacing dropped >65% of every burst.
+        tokio::task::spawn_blocking(move || {
+            let total_pkts: u16 = 510;
+            let payload_len = tx_fallback.max_datagram_payload().min(1100);
+            for seq in 0..total_pkts {
+                let mut pkt = tx_fallback.pool().try_acquire().unwrap();
+                let hdr = WireHeader {
+                    packet_type: 0, // VideoSlice (paced Bulk)
+                    stream_id: 1,
+                    packet_seq: seq,
+                    frame_id: u32::from(seq / 170),
+                    ..WireHeader::default()
+                };
+                hdr.encode_into(pkt.as_full_mut()).unwrap();
+                pkt.as_full_mut()[USP_HEADER_LEN..USP_HEADER_LEN + payload_len]
+                    .fill((seq & 0xFF) as u8);
+                pkt.set_len(USP_HEADER_LEN + payload_len);
+                tx_fallback.send_packet(pkt).unwrap();
+            }
+
+            let mut received = 0u16;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while received < total_pkts && Instant::now() < deadline {
+                if let Some(_pkt) = rx_fallback
+                    .recv_packet_timeout(Duration::from_millis(50))
+                    .unwrap()
+                {
+                    received += 1;
+                }
+            }
+            assert_eq!(
+                received, total_pkts,
+                "paced 2 MiB QUIC fallback must deliver all 510 large-frame datagrams without self-eviction"
+            );
+            assert_eq!(tx_fallback.telemetry().tx_queue_drops, 0);
             tx_fallback.shutdown();
             rx_fallback.shutdown();
         })

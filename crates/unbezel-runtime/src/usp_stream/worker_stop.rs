@@ -9,8 +9,8 @@ use std::{
 use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::ControlMessage;
 use unbezel_stream_transport::{
-    MediaDatagramTransport, PacketBuf, PacketPool, ReceivedPacket, TelemetrySnapshot,
-    TransportError, TransportKind,
+    MediaDatagramTransport, MicrosecondPacer, PacketBuf, PacketPool, ReceivedPacket,
+    TelemetrySnapshot, TransportError, TransportKind,
 };
 
 #[derive(Debug)]
@@ -109,6 +109,9 @@ impl MediaDatagramTransport for SenderTransport {
     }
     fn tx_queue_capacity(&self) -> usize {
         self.inner.tx_queue_capacity()
+    }
+    fn pacing_controller(&self) -> Option<Arc<MicrosecondPacer>> {
+        self.inner.pacing_controller()
     }
     fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
         self.inner.try_recv_packet()

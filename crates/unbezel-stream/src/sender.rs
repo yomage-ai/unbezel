@@ -1419,8 +1419,8 @@ impl UspSender {
             return Ok(None);
         }
         let _ = self.poll_feedback();
-        if self.config.cc.profile == LinkProfile::WanRelay && self.transport.tx_queue_len() > 96 {
-            // Let the WAN pacer drain existing packets before emitting the next 4:4:4 settle
+        if self.should_defer_wan_non_keyframe(true) {
+            // Let the WAN/QUIC pacer drain existing packets before emitting the next 4:4:4 settle
             // refinement batch so text converges cleanly without overflowing the TX queue.
             return Ok(None);
         }
@@ -2090,21 +2090,34 @@ impl UspSender {
         }
         self.settle_idle_ticks = 0;
 
-        // If only tiny regions have changed for >= 12 consecutive frames while staying on GPU
-        // video (e.g. continuous typing right after switching windows), sync `HybridEncoder` once
-        // so subsequent tiny edits return to crisp 4:4:4 `DamageTile`s cleanly.
+        // If only tiny regions have changed for >= `resync_threshold` consecutive frames while
+        // staying on GPU video (e.g. continuous typing right after switching windows), sync
+        // `HybridEncoder` once so subsequent tiny edits return to crisp 4:4:4 `DamageTile`s.
+        //
+        // When OS capture omits `dirty_rects` (common on macOS ScreenCaptureKit or CGDisplay),
+        // also treat tiny non-keyframe P-frames as sparse updates so pure typing cannot stay
+        // trapped in 4:2:0 video indefinitely.
+        let low_motion_pframe_bytes = ((total_pixels / 512) as usize).clamp(2_048, 12_288);
         let is_small_dirty = !frame.dirty_rects.is_empty() && !large_dirty;
+        let is_empty_dirty_low_motion = frame.dirty_rects.is_empty()
+            && !video_rep.is_keyframe
+            && video_rep.payload_bytes > 0
+            && video_rep.payload_bytes <= low_motion_pframe_bytes;
+        let is_sparse_update = is_small_dirty || is_empty_dirty_low_motion;
         let resync_threshold = if self.config.cc.profile == LinkProfile::WanRelay {
             5
         } else {
             12
         };
-        let should_resync =
-            self.hybrid_prev_stale && !cpu_tripped && !initial_gpu_keyframe && is_small_dirty && {
+        let should_resync = self.hybrid_prev_stale
+            && !cpu_tripped
+            && !initial_gpu_keyframe
+            && is_sparse_update
+            && {
                 self.small_dirty_while_stale = self.small_dirty_while_stale.saturating_add(1);
                 self.small_dirty_while_stale >= resync_threshold
             };
-        if !is_small_dirty {
+        if !is_sparse_update {
             self.small_dirty_while_stale = 0;
         }
 
@@ -2277,17 +2290,38 @@ impl UspSender {
         Ok(false)
     }
 
-    fn should_defer_wan_non_keyframe(&self, is_settle_frame: bool) -> bool {
-        if self.config.cc.profile != LinkProfile::WanRelay || self.pending_hybrid_keyframe {
+    /// Evaluates WAN/QUIC queue-depth backpressure for a non-keyframe delta or settle frame.
+    ///
+    /// Returns `true` when the sender should defer emitting the frame so the paced TX queue
+    /// drains without overflowing or evicting in-flight packets.
+    #[must_use]
+    pub fn should_defer_wan_frame(
+        profile: LinkProfile,
+        pending_keyframe: bool,
+        is_settle_frame: bool,
+        tx_queue_len: usize,
+        tx_queue_capacity: usize,
+    ) -> bool {
+        if profile != LinkProfile::WanRelay || pending_keyframe {
             return false;
         }
-        let q_len = self.transport.tx_queue_len();
-        let q_cap = self.transport.tx_queue_capacity();
+        let half_cap =
+            tx_queue_capacity > 0 && tx_queue_len.saturating_mul(2) >= tx_queue_capacity;
         if is_settle_frame {
-            q_len > 96
+            tx_queue_len > 96 || half_cap
         } else {
-            q_len >= 192 || (q_cap > 0 && q_len.saturating_mul(2) >= q_cap)
+            tx_queue_len >= 192 || half_cap
         }
+    }
+
+    fn should_defer_wan_non_keyframe(&self, is_settle_frame: bool) -> bool {
+        Self::should_defer_wan_frame(
+            self.config.cc.profile,
+            self.pending_hybrid_keyframe,
+            is_settle_frame,
+            self.transport.tx_queue_len(),
+            self.transport.tx_queue_capacity(),
+        )
     }
 
     fn send_video_captured_frame(
@@ -5037,5 +5071,160 @@ mod tests {
                 "following frame after native LTR recovery dropout must emit a verified IDR"
             );
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gpu_fast_path_exits_stale_on_low_motion_empty_dirty_rects_typing() {
+        use std::any::Any;
+        use unbezel_stream_hw::{
+            BitstreamFormat, EncodeConfig, EncodedSlice, FrameSurface, HwError, HwResult,
+            NativeSurfaceHandle, PixelFormat as HwPixelFormat, VideoCodec,
+        };
+        use unbezel_stream_transport::QuicDatagramBackend;
+
+        #[derive(Debug)]
+        struct TinyPFrameGpuSurface {
+            width: u32,
+            height: u32,
+            bgra: Vec<u8>,
+        }
+        impl FrameSurface for TinyPFrameGpuSurface {
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn pixel_format(&self) -> HwPixelFormat {
+                HwPixelFormat::Bgra8
+            }
+            fn is_zero_copy_gpu(&self) -> bool {
+                true
+            }
+            fn native_handle(&self) -> NativeSurfaceHandle {
+                NativeSurfaceHandle::CpuBuffer
+            }
+            fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()> {
+                if dst.len() != self.bgra.len() {
+                    return Err(HwError::InvalidConfig(
+                        "mismatched bgra readback buffer length".to_owned(),
+                    ));
+                }
+                dst.copy_from_slice(&self.bgra);
+                Ok(())
+            }
+            fn as_any(&self) -> &(dyn Any + 'static) {
+                self
+            }
+        }
+
+        #[derive(Debug)]
+        struct TinyTypingMockEncoder {
+            cfg: EncodeConfig,
+            frame_idx: u64,
+        }
+        impl HardwareVideoEncoder for TinyTypingMockEncoder {
+            fn config(&self) -> &EncodeConfig {
+                &self.cfg
+            }
+            fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
+                let is_keyframe = self.frame_idx == 0;
+                self.frame_idx += 1;
+                // Initial IDR is large; subsequent typing P-frames are tiny (~512 B).
+                let payload_len = if is_keyframe { 16_384 } else { 512 };
+                let mut payload = vec![0x22u8; payload_len];
+                payload[0..4].copy_from_slice(&[0, 0, 0, 1]);
+                Ok(vec![EncodedSlice {
+                    frame_id: frame.frame_id,
+                    slice_id: 0,
+                    slice_count: 1,
+                    codec: self.cfg.codec,
+                    format: BitstreamFormat::AnnexB,
+                    is_keyframe,
+                    is_ltr: is_keyframe,
+                    capture_ts_us: frame.capture_ts_us,
+                    encode_done_ts_us: frame.capture_ts_us,
+                    encode_latency_us: 100,
+                    payload,
+                    parameter_sets: None,
+                }])
+            }
+            fn force_keyframe(&mut self) {}
+            fn set_bitrate(&mut self, bps: u32) -> HwResult<()> {
+                self.cfg.bitrate_bps = bps;
+                Ok(())
+            }
+            fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
+                Ok(Vec::new())
+            }
+            fn is_hardware_accelerated(&self) -> bool {
+                true
+            }
+        }
+
+        let width = 1280u32;
+        let height = 720u32;
+        let (tx_ep, rx_ep) = InMemoryQuicDatagramPair::connected(512, 1452);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            tx_ep,
+            QuicDatagramConfig {
+                pool_capacity: 512,
+                pool_buf_size: 2048,
+            },
+            None,
+        ));
+        let mut cfg = SenderConfig::new(width, height, 60, StreamMode::HybridAdaptive);
+        cfg.cc.profile = LinkProfile::WanRelay;
+        cfg.max_fec_parity_m = 0;
+        let enc = TinyTypingMockEncoder {
+            cfg: EncodeConfig::low_latency(width, height, 60, VideoCodec::H264),
+            frame_idx: 0,
+        };
+        let mut sender =
+            UspSender::with_transport(cfg, transport, None, Some(Box::new(enc))).unwrap();
+
+        let mut bgra = vec![0x20u8; (width as usize) * (height as usize) * 4];
+        let make_frame = |fid: u64, pixels: &[u8]| CapturedFrame {
+            frame_id: fid,
+            capture_ts_us: fid * 16_666,
+            width,
+            height,
+            pixel_format: HwPixelFormat::Bgra8,
+            dirty_rects: Vec::new(), // Simulates macOS SCK omitting dirty_rects during typing.
+            move_rects: Vec::new(),
+            surface: Arc::new(TinyPFrameGpuSurface {
+                width,
+                height,
+                bgra: pixels.to_vec(),
+            }),
+            is_idle: false,
+        };
+
+        // Frame 0: initial 720p+ keyframe takes GPU fast path -> sets `hybrid_prev_stale = true`.
+        let r0 = sender.send_captured_frame(&make_frame(0, &bgra)).unwrap();
+        assert!(r0.is_keyframe);
+        assert!(sender.hybrid_prev_stale);
+        while rx_ep.try_recv_datagram().unwrap().is_some() {}
+
+        // Frames 1..=5: 5 low-motion typing P-frames with empty `dirty_rects` exit stale GPU mode.
+        for fid in 1..=5u64 {
+            bgra[(fid as usize) * 4] ^= 0xFF;
+            let rep = sender.send_captured_frame(&make_frame(fid, &bgra)).unwrap();
+            assert!(!rep.is_idle);
+            while rx_ep.try_recv_datagram().unwrap().is_some() {}
+        }
+        assert!(
+            !sender.hybrid_prev_stale,
+            "low-motion typing with empty dirty_rects must exit stale GPU 4:2:0 fast path"
+        );
+
+        // Frame 6: next typed character routes through lossless 4:4:4 DamageTile!
+        bgra[64] ^= 0xAA;
+        let r6 = sender.send_captured_frame(&make_frame(6, &bgra)).unwrap();
+        assert!(
+            r6.damage_tile_count > 0,
+            "post-resync typing frame must emit crisp 4:4:4 DamageTiles"
+        );
     }
 }

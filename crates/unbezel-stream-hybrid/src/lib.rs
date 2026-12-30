@@ -895,12 +895,14 @@ fn encode_core_fields(
         config.max_tile_merge_area,
         config.coalesce_slack_area,
     );
-    merge_adjacent_rects(
-        settle_rects,
-        config.max_tile_merge_width,
-        config.max_tile_merge_height,
-        config.max_tile_merge_area,
-    );
+    if config.classifier.max_settle_bytes_per_frame == 0 {
+        merge_adjacent_rects(
+            settle_rects,
+            config.max_tile_merge_width,
+            config.max_tile_merge_height,
+            config.max_tile_merge_area,
+        );
+    }
     merge_adjacent_rects(
         video_regions,
         curr.width,
@@ -918,32 +920,37 @@ fn encode_core_fields(
 
     // Step 5: Encode lossless 4:4:4 YCoCg-R DamageTiles (or 4-byte HistoryRef cache hits) into
     // the contiguous zero-alloc arena.
-    encode_rect_batch(
+    let _ = encode_rect_batch(
         codec,
         curr,
         text_rects,
         config.max_tile_merge_area,
         config.enable_tile_history_cache,
         false,
+        0,
         codec_scratch,
         history_cache,
         tile_tmp_buf,
         tile_payload_arena,
         damage_tiles,
     )?;
-    encode_rect_batch(
+    let settle_encoded = encode_rect_batch(
         codec,
         curr,
         settle_rects,
         config.max_tile_merge_area,
         config.enable_tile_history_cache,
         true,
+        config.classifier.max_settle_bytes_per_frame,
         codec_scratch,
         history_cache,
         tile_tmp_buf,
         tile_payload_arena,
         damage_tiles,
     )?;
+    for &deferred in &settle_rects[settle_encoded..] {
+        classifier.requeue_settle_rect(grid, deferred);
+    }
 
     Ok(false)
 }
@@ -975,7 +982,7 @@ fn retain_exact_blits(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn encode_rect_batch(
     codec: TileCodec,
     curr: FrameView<'_>,
@@ -983,21 +990,29 @@ fn encode_rect_batch(
     max_tile_area: u64,
     enable_history_cache: bool,
     is_settle_refine: bool,
+    max_wire_bytes: usize,
     codec_scratch: &mut TileCodecScratch,
     history_cache: &mut SenderTileHistoryCache,
     tile_tmp_buf: &mut Vec<u8>,
     tile_payload_arena: &mut Vec<u8>,
     damage_tiles: &mut Vec<EncodedTileRef>,
-) -> Result<(), HybridError> {
+) -> Result<usize, HybridError> {
+    const TILE_WIRE_HEADER_BYTES: usize = 12;
     let extra_flags = if is_settle_refine {
         TileFlags::SETTLE_REFINEMENT
     } else {
         TileFlags::NONE
     };
     let area_cap = max_tile_area.max(64);
-    for &rect in rects {
+    let mut emitted_bytes = 0usize;
+    let mut encoded_rects = 0usize;
+    for (rect_idx, &rect) in rects.iter().enumerate() {
         if rect.is_empty() {
+            encoded_rects += 1;
             continue;
+        }
+        if max_wire_bytes > 0 && encoded_rects > 0 && emitted_bytes >= max_wire_bytes {
+            return Ok(rect_idx);
         }
         // Guarantee even individual grid tiles never exceed `max_tile_merge_area` (e.g. when a
         // constrained FEC block size caps single-tile payload bytes below 64x64 incompressible raw).
@@ -1017,6 +1032,14 @@ fn encode_rect_batch(
             if cache_eligible {
                 match history_cache.lookup(curr, sub) {
                     SenderHistoryLookup::Hit { slot, tag16 } => {
+                        let wire_cost = TILE_WIRE_HEADER_BYTES + TILE_HISTORY_REF_PAYLOAD_LEN;
+                        if max_wire_bytes > 0
+                            && encoded_rects > 0
+                            && y == rect.y
+                            && emitted_bytes.saturating_add(wire_cost) > max_wire_bytes
+                        {
+                            return Ok(rect_idx);
+                        }
                         let ref_bytes = encode_history_ref_payload(slot, tag16);
                         let offset = tile_payload_arena.len();
                         tile_payload_arena.extend_from_slice(&ref_bytes);
@@ -1035,6 +1058,7 @@ fn encode_rect_batch(
                             len: TILE_HISTORY_REF_PAYLOAD_LEN,
                             is_settle_refine,
                         });
+                        emitted_bytes = emitted_bytes.saturating_add(wire_cost);
                         y += h;
                         continue;
                     }
@@ -1046,6 +1070,14 @@ fn encode_rect_batch(
                             codec_scratch,
                             tile_tmp_buf,
                         )?;
+                        let wire_cost = TILE_WIRE_HEADER_BYTES + tile_tmp_buf.len();
+                        if max_wire_bytes > 0
+                            && encoded_rects > 0
+                            && y == rect.y
+                            && emitted_bytes.saturating_add(wire_cost) > max_wire_bytes
+                        {
+                            return Ok(rect_idx);
+                        }
                         // Solid fills are already 4-7 bytes on wire; skip caching them so all
                         // 1024 slots stay dedicated to complex text/UI tiles.
                         if header.encoding != TileEncoding::SolidFill
@@ -1067,6 +1099,7 @@ fn encode_rect_batch(
                             len: tile_tmp_buf.len(),
                             is_settle_refine,
                         });
+                        emitted_bytes = emitted_bytes.saturating_add(wire_cost);
                         y += h;
                         continue;
                     }
@@ -1080,6 +1113,14 @@ fn encode_rect_batch(
                 codec_scratch,
                 tile_tmp_buf,
             )?;
+            let wire_cost = TILE_WIRE_HEADER_BYTES + tile_tmp_buf.len();
+            if max_wire_bytes > 0
+                && encoded_rects > 0
+                && y == rect.y
+                && emitted_bytes.saturating_add(wire_cost) > max_wire_bytes
+            {
+                return Ok(rect_idx);
+            }
             let offset = tile_payload_arena.len();
             tile_payload_arena.extend_from_slice(tile_tmp_buf);
             damage_tiles.push(EncodedTileRef {
@@ -1088,10 +1129,12 @@ fn encode_rect_batch(
                 len: tile_tmp_buf.len(),
                 is_settle_refine,
             });
+            emitted_bytes = emitted_bytes.saturating_add(wire_cost);
             y += h;
         }
+        encoded_rects += 1;
     }
-    Ok(())
+    Ok(rects.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1445,5 +1488,62 @@ mod resize_tests {
                 .is_idle()
         );
         let _ = partial_elapsed;
+    }
+
+    #[test]
+    fn settle_byte_budget_caps_each_tick_and_converges_losslessly() {
+        let w = 256u32;
+        let h = 128u32; // 4 x 2 = 8 tiles of 64x64
+        let fmt = PixelFormat::Bgra8;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut state = 0xCAFE_BABEu32;
+        for px in buf.as_chunks_mut::<4>().0 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px[0] = (state >> 24) as u8;
+            px[1] = (state >> 16) as u8;
+            px[2] = (state >> 8) as u8;
+            px[3] = 255;
+        }
+        let budget = 24 * 1024; // ~1-2 incompressible 64x64 tiles per tick
+        let cfg = HybridConfig {
+            enable_scroll_detection: false,
+            enable_tile_history_cache: false,
+            classifier: ClassifierConfig {
+                settle_delay_frames: 1,
+                max_settle_tiles_per_frame: 0,
+                max_settle_bytes_per_frame: budget,
+                ..ClassifierConfig::default()
+            },
+            ..HybridConfig::default()
+        };
+        let mut enc = HybridEncoder::new(w, h, fmt, cfg).unwrap();
+        let mut comp = Compositor::new(w, h, fmt).unwrap();
+        let view = FrameView::new(&buf, w, h, fmt).unwrap();
+        apply_frame_plan(&mut comp, enc.encode_frame(view, &[]).unwrap()).unwrap();
+
+        // Simulate full-frame lossy video overwriting the canvas.
+        enc.mark_video_fallback_for_settle();
+        comp.apply_raw_rect(Rect::new(0, 0, w, h), &vec![0x55; buf.len()], (w as usize) * 4)
+            .unwrap();
+
+        let mut ticks = 0usize;
+        while enc.has_pending_settle() {
+            let plan = enc.encode_frame(view, &[]).unwrap();
+            let FramePlan::Update(u) = plan else {
+                panic!("expected budgeted settle update on tick {ticks}");
+            };
+            assert!(u.settle_refine_count() > 0);
+            let wire_bytes: usize = u.damage_tiles().map(|(_, p, _)| 12 + p.len()).sum();
+            assert!(
+                wire_bytes <= budget,
+                "tick {ticks} emitted {wire_bytes} bytes, exceeding settle budget {budget}"
+            );
+            apply_frame_plan(&mut comp, plan).unwrap();
+            ticks += 1;
+            assert!(ticks <= 16, "byte-budgeted settle failed to converge");
+        }
+        assert!(ticks >= 4, "8 high-entropy tiles should split across multiple ticks");
+        assert_eq!(comp.pixel_diff_count(&buf), 0);
+        assert!(enc.encode_frame(view, &[]).unwrap().is_idle());
     }
 }

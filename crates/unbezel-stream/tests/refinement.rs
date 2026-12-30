@@ -34,6 +34,7 @@ fn config() -> HybridConfig {
             settle_delay_frames: 2,
             max_settle_tiles_per_frame: 1,
             defer_settle_during_motion: true,
+            max_concurrent_settle_dirty_tiles: 1,
             ..ClassifierConfig::default()
         },
         tile_history_arena_bytes: 65_536,
@@ -156,6 +157,15 @@ fn idle_repairs_one_tile_at_a_time_after_the_delay() {
     settle([16, 3, 3, 0, 0]);
     settle([166, 2, 2, 1, 0]);
     settle([1666, 0, 0, 2, 0]);
+}
+
+#[test]
+fn continuous_sparse_typing_repairs_stationary_lossy_tiles_without_idle() {
+    // Full video marks both tiles lossy; typing on the left tile twice repairs the left tile
+    // immediately and advances + emits SettleRefine on the stationary right tile without needing
+    // a pause in typing.
+    settle([122, 0, 0, 2, 0]);
+    settle([162, 0, 0, 2, 0]);
 }
 
 #[test]

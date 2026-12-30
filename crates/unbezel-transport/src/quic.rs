@@ -287,7 +287,10 @@ impl Default for QuicConfig {
             accept_table_links: false,
             heartbeat_interval: Duration::from_millis(250),
             idle_timeout: Duration::from_millis(6_000),
-            datagram_buffer_bytes: 64 * 1024,
+            // 2 MiB QUIC datagram send/receive buffer (~1,700 MTU-sized USP packets) so large
+            // 2K/4K keyframes and 4:4:4 settle bursts never silently evict their own leading
+            // datagrams inside Quinn's ring buffer (`make_space_for`).
+            datagram_buffer_bytes: 2 * 1024 * 1024,
             control_stream_priority: 100,
             bulk_stream_priority: -100,
         }
@@ -2419,6 +2422,12 @@ impl PeerSession {
     /// Lane 1: Returns the current maximum QUIC datagram payload size advertised by the connection.
     pub fn max_datagram_size(&self) -> Option<usize> {
         self.connection.max_datagram_size()
+    }
+
+    /// Lane 1: Returns the bytes currently available in Quinn's outgoing datagram buffer before
+    /// older unsent datagrams would be silently evicted.
+    pub fn datagram_send_buffer_space(&self) -> usize {
+        self.connection.datagram_send_buffer_space()
     }
 
     /// Lane 2: Sends a high-priority reliable control message on the interactive connection.

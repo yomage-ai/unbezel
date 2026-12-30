@@ -16,6 +16,7 @@ pub mod relay;
 pub mod ubr3_relay;
 pub mod udp;
 
+pub use bytes::Bytes;
 pub use crypto::{
     CipherSuite, FLAG_ENCRYPTED, FLAG_END_OF_FRAME, FLAG_END_OF_SLICE, FLAG_IDLE_HEARTBEAT,
     FLAG_JUMBO_MTU, FLAG_KEYFRAME, FLAG_LTR_CANDIDATE, FLAG_RETRANSMIT_HINT, MediaCipher,
@@ -25,7 +26,8 @@ pub use crypto::{
 pub use error::{CryptoError, TransportError};
 pub use fallback::{
     InMemoryQuicDatagramPair, MediaDatagramTransport, QuicDatagramBackend, QuicDatagramConfig,
-    QuicDatagramFallback, QuinnConnectionBackend, TransportKind,
+    QuicDatagramFallback, QuicPacedTxConfig, QuicTxPumpOutcome, QuinnConnectionBackend,
+    TransportKind,
 };
 pub use mtu::{
     JUMBO_MTU, MTU_PROBE_LADDER, MtuAction, MtuConfig, MtuDiscovery, MtuDiscoveryState, MtuProbe,

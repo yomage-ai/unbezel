@@ -120,8 +120,11 @@ const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2: u32 = 94;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
 const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
-/// CoreGraphics default scale between line-based and pixel-based scrolling (~10 pt/line).
-const MAC_TRACKPAD_POINTS_PER_UNIT: f32 = 10.0;
+/// CoreGraphics default scale between line-based and point-based scroll fields (`~10 pt/line`).
+const MAC_COREGRAPHICS_POINTS_PER_LINE: f32 = 10.0;
+/// Canonical Unbezel scroll scale on macOS (`36 pt` per `1.0` canonical wheel-notch unit,
+/// matching `remote_viewer.rs`'s `SCROLL_PIXELS_PER_UNIT` and Windows's 3-line `WHEEL_DELTA`).
+const MAC_SCROLL_POINTS_PER_UNIT: f32 = 36.0;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const UNBEZEL_EVENT_TAG: i64 = 0x554E_425A;
 
@@ -1343,7 +1346,7 @@ unsafe extern "C" fn mac_passive_tap_callback(
 const MAC_DISCRETE_WHEEL_MIN_FIXED_DELTA: f64 = 0.05;
 
 /// Normalizes a single macOS scroll axis independently into canonical Unbezel scroll units
-/// (`1.0` ≈ one discrete mouse-wheel notch / ~10 macOS trackpad points).
+/// (`1.0` ≈ one discrete 3-line mouse-wheel notch / `36` macOS trackpad points).
 fn normalize_mac_scroll_axis(
     is_continuous: bool,
     line_delta: i64,
@@ -1352,9 +1355,9 @@ fn normalize_mac_scroll_axis(
 ) -> f32 {
     let raw = if is_continuous {
         if point_delta != 0 {
-            (point_delta as f32) / MAC_TRACKPAD_POINTS_PER_UNIT
+            (point_delta as f32) / MAC_SCROLL_POINTS_PER_UNIT
         } else if fixed_delta.is_finite() && fixed_delta.abs() >= 1e-3 {
-            fixed_delta as f32
+            (fixed_delta as f32) * (MAC_COREGRAPHICS_POINTS_PER_LINE / MAC_SCROLL_POINTS_PER_UNIT)
         } else {
             0.0
         }
@@ -1377,7 +1380,7 @@ fn normalize_mac_scroll_axis(
         (fixed_delta.signum() as f32) * (fixed_delta.abs() as f32).max(1.0)
     } else if point_delta != 0 {
         (point_delta.signum() as f32)
-            * ((point_delta.abs() as f32) / MAC_TRACKPAD_POINTS_PER_UNIT).max(1.0)
+            * ((point_delta.abs() as f32) / MAC_SCROLL_POINTS_PER_UNIT).max(1.0)
     } else {
         0.0
     };
@@ -1385,8 +1388,8 @@ fn normalize_mac_scroll_axis(
 }
 
 /// Normalizes a macOS `kCGEventScrollWheel` event into canonical Unbezel scroll units
-/// (`1.0` ≈ one discrete line / ~10 macOS trackpad points) while preserving smooth sub-line
-/// trackpad pixel deltas independently per axis and dropping zero-delta gesture boundary frames.
+/// (`1.0` ≈ one discrete 3-line wheel notch / `36` macOS trackpad points) while preserving smooth
+/// sub-point trackpad pixel deltas independently per axis and dropping zero-delta gesture frames.
 fn normalize_mac_scroll_delta(
     is_continuous: bool,
     line_dx: i64,
@@ -1418,7 +1421,7 @@ impl MacScrollAccumulator {
         if (*rem * delta) < 0.0 {
             *rem = 0.0;
         }
-        let total = *rem + delta * f64::from(MAC_TRACKPAD_POINTS_PER_UNIT);
+        let total = *rem + delta * f64::from(MAC_SCROLL_POINTS_PER_UNIT);
         let biased = if total >= 0.0 {
             total + 1e-5
         } else {
@@ -3993,25 +3996,29 @@ mod tests {
         let (dx, dy) = normalize_mac_scroll_delta(true, 0, 0, 0, -3, 0.0, -0.3)
             .expect("continuous trackpad pixel delta must not be dropped");
         assert!((dx - 0.0).abs() < 1e-5);
-        assert!((dy - (-0.3)).abs() < 1e-5);
+        assert!((dy - (-3.0 / 36.0)).abs() < 1e-5);
+        // Round-tripping macOS trackpad deltas back into macOS injection preserves exact 1:1 points.
+        let mut rt = MacScrollAccumulator::default();
+        assert_eq!(rt.accumulate(dx, dy), Some((0, -3)));
 
-        // Two-axis continuous trackpad scroll scales 10 points -> 1.0 canonical scroll unit.
+        // Two-axis continuous trackpad scroll scales 36 points -> 1.0 canonical scroll unit.
         let (dx, dy) = normalize_mac_scroll_delta(true, 0, -1, 5, -15, 0.5, -1.5)
             .expect("two-axis continuous delta");
-        assert!((dx - 0.5).abs() < 1e-5);
-        assert!((dy - (-1.5)).abs() < 1e-5);
+        assert!((dx - (5.0 / 36.0)).abs() < 1e-5);
+        assert!((dy - (-15.0 / 36.0)).abs() < 1e-5);
+        assert_eq!(rt.accumulate(dx, dy), Some((5, -15)));
 
         // Mixed-axis continuous fallback preserves sub-point movement on the zero-point axis.
         let (dx, dy) = normalize_mac_scroll_delta(true, 0, 0, 0, -3, 0.04, -0.3)
             .expect("mixed-axis continuous delta must preserve both axes");
-        assert!((dx - 0.04).abs() < 1e-5);
-        assert!((dy - (-0.3)).abs() < 1e-5);
+        assert!((dx - (0.04 * 10.0 / 36.0)).abs() < 1e-5);
+        assert!((dy - (-3.0 / 36.0)).abs() < 1e-5);
 
         // Sub-point continuous fallback uses fixed-point field when point deltas are zero.
         let (dx, dy) = normalize_mac_scroll_delta(true, 0, 0, 0, 0, 0.0, 0.05)
             .expect("fixed-point fallback");
         assert!((dx - 0.0).abs() < 1e-5);
-        assert!((dy - 0.05).abs() < 1e-5);
+        assert!((dy - (0.05 * 10.0 / 36.0)).abs() < 1e-5);
 
         // Phase-boundary frames (MayBegin / Ended / MomentumEnd) with zero deltas are dropped.
         assert!(normalize_mac_scroll_delta(true, 0, 0, 0, 0, 0.0, 0.0).is_none());
@@ -4040,29 +4047,40 @@ mod tests {
         assert!((dx - 0.0).abs() < 1e-5);
         assert!((dy - (-2.0)).abs() < 1e-5);
 
+        // Windows discrete mouse-wheel notches (1.0 KVM unit = 36 pt; 60/36 viewer unit = 60 pt)
+        // inject responsive native-sized scroll distances instead of tiny 10-16 px ticks.
+        let mut accum_win = MacScrollAccumulator::default();
+        assert_eq!(accum_win.accumulate(0.0, -1.0), Some((0, -36)));
+        assert_eq!(accum_win.accumulate(0.0, -(60.0 / 36.0)), Some((0, -60)));
+
         // Mac pixel accumulator preserves cumulative fractional displacement without rounding bias.
         let mut accum = MacScrollAccumulator::default();
-        let mut total_004 = 0;
+        let mut total_sub = 0;
+        let step_04_px = 0.4 / 36.0;
         for _ in 0..5 {
-            if let Some((_, py)) = accum.accumulate(0.0, 0.04) {
-                total_004 += py;
+            if let Some((_, py)) = accum.accumulate(0.0, step_04_px) {
+                total_sub += py;
             }
         }
-        assert_eq!(total_004, 2, "5 * 0.04 units (= 2.0 px) must emit 2 px total");
+        assert_eq!(total_sub, 2, "5 * 0.4 px must emit 2 px total");
 
         let mut accum_half = MacScrollAccumulator::default();
-        let mut total_005 = 0;
+        let mut total_half = 0;
+        let step_05_px = 0.5 / 36.0;
         for _ in 0..10 {
-            if let Some((_, py)) = accum_half.accumulate(0.0, 0.05) {
-                total_005 += py;
+            if let Some((_, py)) = accum_half.accumulate(0.0, step_05_px) {
+                total_half += py;
             }
         }
-        assert_eq!(total_005, 5, "10 * 0.05 units (= 5.0 px) must emit 5 px total without 2x overshoot");
+        assert_eq!(
+            total_half, 5,
+            "10 * 0.5 px must emit 5 px total without 2x overshoot"
+        );
 
         // Reversing direction clears opposite-sign fractional carry immediately.
         let mut accum_rev = MacScrollAccumulator::default();
-        assert_eq!(accum_rev.accumulate(0.0, 0.08), None);
-        assert_eq!(accum_rev.accumulate(0.0, -0.1), Some((0, -1)));
+        assert_eq!(accum_rev.accumulate(0.0, 0.8 / 36.0), None);
+        assert_eq!(accum_rev.accumulate(0.0, -(1.0 / 36.0)), Some((0, -1)));
         assert_eq!(accum_rev.accumulate(f32::NAN, 1.0), None);
     }
 }

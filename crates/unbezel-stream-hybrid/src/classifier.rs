@@ -71,10 +71,19 @@ pub struct ClassifierConfig {
     /// progressively across stationary frames so every settle burst stays within one FEC block
     /// without causing Wi-Fi bufferbloat or UDP pool exhaustion.
     pub max_settle_tiles_per_frame: usize,
-    /// When `true`, defer `SettleRefine` emission on frames that also have active dirty tiles
-    /// (e.g. ongoing window dragging or scrolling) so motion stays ultra-low-latency and lossless
-    /// sharpening resumes automatically once the screen stops moving.
+    /// Maximum wire bytes (header + payload) emitted by `SettleRefine` tiles in a single frame
+    /// (`0` = unlimited). When non-zero, at least one settle tile is always emitted for progress
+    /// and any remaining settle tiles above the byte cap stay marked pending for the next tick.
+    pub max_settle_bytes_per_frame: usize,
+    /// When `true`, defer `SettleRefine` emission on frames with heavy motion (scroll `BlitOp`s
+    /// or more than `max_concurrent_settle_dirty_tiles` dirty tiles) so window dragging and
+    /// scrolling stay ultra-low-latency while lossless sharpening resumes automatically.
     pub defer_settle_during_motion: bool,
+    /// Maximum number of non-scroll dirty tiles that still allow stationary lossy tiles to
+    /// advance `SettleRefine` when `defer_settle_during_motion` is `true` (`0` = defer on any
+    /// dirty tile). Prevents sparse edits (typing, blinking cursor) from starving lossless
+    /// sharpening on the rest of the stationary screen.
+    pub max_concurrent_settle_dirty_tiles: usize,
 }
 
 impl Default for ClassifierConfig {
@@ -88,7 +97,9 @@ impl Default for ClassifierConfig {
             enable_settle_refinement: true,
             settle_delay_frames: 1,
             max_settle_tiles_per_frame: 0,
+            max_settle_bytes_per_frame: 0,
             defer_settle_during_motion: false,
+            max_concurrent_settle_dirty_tiles: 0,
         }
     }
 }
@@ -208,6 +219,32 @@ impl TileClassifier {
         self.was_video[index]
     }
 
+    /// Re-queues tiles intersecting `rect` as immediately ready for `SettleRefine` on the next
+    /// tick (used when a per-frame settle byte budget defers trailing settle tiles without losing
+    /// tracking of lossy pixels).
+    pub(crate) fn requeue_settle_rect(&mut self, grid: &TileGrid, rect: Rect) {
+        if !self.config.enable_settle_refinement || rect.is_empty() {
+            return;
+        }
+        debug_assert_eq!(self.cols, grid.cols());
+        debug_assert_eq!(self.rows, grid.rows());
+        let cols = grid.cols() as usize;
+        let ready_streak = self.config.settle_delay_frames.max(1);
+        for ty in 0..grid.rows() {
+            let base = (ty as usize) * cols;
+            for tx in 0..grid.cols() {
+                if grid.tile_rect(tx, ty).intersects(rect) {
+                    let idx = base + tx as usize;
+                    if !self.was_video[idx] {
+                        self.was_video[idx] = true;
+                        self.active_video_count += 1;
+                    }
+                    self.still_streak[idx] = ready_streak;
+                }
+            }
+        }
+    }
+
     /// Only queried for `TextUi` tiles from the current classification.
     pub(crate) fn needs_full_damage(&self, index: usize) -> bool {
         self.full_damage[index]
@@ -288,7 +325,9 @@ impl TileClassifier {
         let ts = grid.tile_size();
         let settle_delay = self.config.settle_delay_frames.max(1);
         let settle_cap = self.config.max_settle_tiles_per_frame;
-        let defer_settle = self.config.defer_settle_during_motion && !grid.dirty_tiles().is_empty();
+        let defer_settle = self.config.defer_settle_during_motion
+            && (!scroll_blits.is_empty()
+                || grid.dirty_tiles().len() > self.config.max_concurrent_settle_dirty_tiles);
         let mut settle_emitted = 0usize;
         let mut next_video_count = 0usize;
 
@@ -712,5 +751,65 @@ mod tests {
         // Fully converged -> subsequent stationary frame is 100% idle.
         assert_eq!(grid.diff_frame(still).unwrap(), 0);
         assert!(classifier.classify_frame(still, &grid, &[]).is_empty());
+    }
+
+    #[test]
+    fn sparse_typing_allows_concurrent_settle_while_heavy_motion_still_defers() {
+        let width = 512u32;
+        let height = 256u32;
+        let mut grid = TileGrid::new(width, height, 64).unwrap(); // 8x4 = 32 tiles
+        let cfg = ClassifierConfig {
+            settle_delay_frames: 2,
+            max_settle_tiles_per_frame: 8,
+            defer_settle_during_motion: true,
+            max_concurrent_settle_dirty_tiles: 2,
+            ..ClassifierConfig::default()
+        };
+        let mut classifier = TileClassifier::new(grid.cols(), grid.rows(), cfg);
+        let mut buf = vec![32u8; (width * height * 4) as usize];
+        let view = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+        let _ = grid.diff_frame(view).unwrap();
+        classifier.mark_all_as_video_for_settle();
+
+        // Heavy motion (3 dirty tiles > 2) must still defer SettleRefine.
+        for step in 1u8..=4 {
+            for tile_x in 0..3usize {
+                buf[tile_x * 64 * 4] = step.wrapping_mul(19);
+            }
+            let mv = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+            assert_eq!(grid.diff_frame(mv).unwrap(), 3);
+            let classified = classifier.classify_frame(mv, &grid, &[]);
+            assert!(
+                classified.iter().all(|t| t.class != TileClass::SettleRefine),
+                "heavy motion (> max_concurrent_settle_dirty_tiles) must defer settle"
+            );
+        }
+
+        // Scroll BlitOp must also defer SettleRefine even with 0 dirty tiles.
+        let blit = [BlitOp::new(0, 64, 0, 0, 512, 128)];
+        let still_view = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+        assert_eq!(grid.diff_frame(still_view).unwrap(), 0);
+        let scroll_cls = classifier.classify_frame(still_view, &grid, &blit);
+        assert!(scroll_cls.iter().all(|t| t.class != TileClass::SettleRefine));
+        assert!(classifier.has_active_video());
+
+        // Continuous sparse typing (1 dirty tile <= 2 every frame, zero idle frames!) must NOT
+        // starve SettleRefine on the remaining 29 stationary lossy tiles.
+        let mut settle_emitted = 0usize;
+        for step in 1u8..=10 {
+            buf[0] = step.wrapping_mul(41).wrapping_add(7);
+            let mv = FrameView::new(&buf, width, height, PixelFormat::Bgra8).unwrap();
+            assert_eq!(grid.diff_frame(mv).unwrap(), 1);
+            let classified = classifier.classify_frame(mv, &grid, &[]);
+            settle_emitted += classified
+                .iter()
+                .filter(|t| t.class == TileClass::SettleRefine)
+                .count();
+        }
+        assert!(
+            settle_emitted >= 29,
+            "continuous sparse typing must allow all stationary lossy tiles to settle, got {settle_emitted}"
+        );
+        assert!(!classifier.has_active_video());
     }
 }

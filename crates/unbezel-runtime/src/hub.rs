@@ -77,7 +77,7 @@ use crate::{
         StartedLocalStream, StreamTelemetrySnapshot, USP_RELAY_QUIC_FALLBACK_PREFIX,
         UdpBindPolicy, UspCaptureMode, UspCursorUpdate, UspDecodedFrame, UspStreamManager,
         UspStreamMode, UspStreamRequest, WAN_RELAY_DEFAULT_MAX_WIDTH, announce_quic_fallback,
-        build_peer_quic_fallback, prepare_ubr3_media_socket,
+        build_peer_quic_fallback, build_peer_quic_fallback_sender, prepare_ubr3_media_socket,
     },
 };
 
@@ -7449,8 +7449,9 @@ impl DeskHubRuntime {
         let viewer_ip = peer.session.remote_addr().ip();
         let control = peer.control.clone();
         let is_p2p_wan = peer.session.connection_path().is_p2p_wan();
-        let p2p_quic_transport = is_p2p_wan
-            .then(|| build_peer_quic_fallback(peer.session.clone(), peer.quic_media_inbox.clone()));
+        let p2p_quic_transport = is_p2p_wan.then(|| {
+            build_peer_quic_fallback_sender(peer.session.clone(), peer.quic_media_inbox.clone())
+        });
         let local_monitors = self
             .engine
             .layout()
@@ -7534,7 +7535,7 @@ impl DeskHubRuntime {
         let viewer_ip = peer.session.remote_addr().ip();
         let control = peer.control.clone();
         let quic_fallback =
-            build_peer_quic_fallback(peer.session.clone(), peer.quic_media_inbox.clone());
+            build_peer_quic_fallback_sender(peer.session.clone(), peer.quic_media_inbox.clone());
         let local_monitors = self
             .engine
             .layout()

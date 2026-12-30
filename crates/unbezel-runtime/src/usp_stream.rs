@@ -55,7 +55,8 @@ use unbezel_stream_hw::{
 use unbezel_stream_proto::StreamRejectReason;
 use unbezel_stream_transport::{
     LAN_JUMBO_MTU_BYTES, MicrosecondPacer, MtuConfig, NoopPacer, PacerHook, QuicDatagramBackend,
-    QuicDatagramConfig, QuicDatagramFallback, RelayMediaTransport, RelayTransportConfig,
+    QuicDatagramConfig, QuicDatagramFallback, QuicPacedTxConfig, RelayMediaTransport,
+    RelayTransportConfig,
     SAFE_ETHERNET_MTU, SessionRole, TransportError, TransportKind, Ubr3MediaTransport,
     Ubr3TransportConfig, UdpMediaTransport, UdpTransportConfig, derive_relay_session_id,
 };
@@ -425,6 +426,10 @@ const WAN_RELAY_PACER_BURST_US: u64 = 20_000;
 /// `UspSender`) so static text converges to lossless clarity in ~0.5 s without queue overflow.
 const WAN_RELAY_SETTLE_DELAY_FRAMES: u16 = 6;
 const WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME: usize = 48;
+/// Strict per-frame wire byte cap (`48 KiB`, ~40 packets @ 1200 B MTU) for WAN/QUIC `SettleRefine`
+/// bursts so lossless desktop sharpening stays inside a single FEC block without saturating QUIC
+/// or relay buffers.
+const WAN_RELAY_MAX_SETTLE_BYTES_PER_FRAME: usize = 48 * 1024;
 /// WAN relay receiver/sender packet reordering tolerance and FEC parity overhead ceiling.
 const WAN_RELAY_REORDER_WINDOW: u8 = 64;
 const WAN_RELAY_FEC_MAX_OVERHEAD_RATIO: f64 = 0.35;
@@ -449,6 +454,11 @@ const PRODUCTION_SETTLE_DELAY_FRAMES: u16 = 10;
 /// Progressive `SettleRefine` per-frame tile cap tuned so 3342×2160 / 3440×1440 screens settle
 /// in ~0.3 s (~19 ticks) while keeping typical desktop settle batches within 1–2 FEC blocks.
 const PRODUCTION_MAX_SETTLE_TILES_PER_FRAME: usize = 96;
+/// Strict per-frame wire byte cap (`128 KiB`) for LAN/Wi-Fi `SettleRefine` batches.
+const PRODUCTION_MAX_SETTLE_BYTES_PER_FRAME: usize = 128 * 1024;
+/// Sparse localized edits (typing, blinking cursor, status clock) touching at most this many
+/// `64x64` tiles without scroll blits allow stationary lossy tiles to keep sharpening concurrently.
+const PRODUCTION_MAX_CONCURRENT_SETTLE_DIRTY_TILES: usize = 8;
 /// How long to retain the latest captured frame during static idle so an immediate
 /// `REQUEST_KEYFRAME` from the viewer can be served even when OS capture emits zero frames.
 const STATIC_IDLE_KEYFRAME_HOLD: Duration = Duration::from_secs(2);
@@ -472,7 +482,12 @@ const QUIC_FALLBACK_DEFAULT_MTU: usize = 1200;
 /// How long to remember that direct UDP failed for a peer before retrying raw UDP.
 const UDP_UNREACHABLE_REMEMBER_TTL: Duration = Duration::from_secs(120);
 /// Maximum queued raw QUIC fallback media datagrams buffered per peer session.
-const PEER_QUIC_MEDIA_QUEUE_CAPACITY: usize = 512;
+const PEER_QUIC_MEDIA_QUEUE_CAPACITY: usize = 2048;
+/// Per-packet buffer size for QUIC datagram fallback pools (`<= 1500 B` MTU, avoids 9 KiB jumbo waste).
+const PEER_QUIC_POOL_BUF_SIZE: usize = 2048;
+/// Reserved QUIC datagram send-buffer headroom (`32 KiB`) kept free for KVM input and urgent ACKs
+/// while pacing bulk video/settle datagrams over a shared `PeerSession`.
+const PEER_QUIC_URGENT_HEADROOM_BYTES: usize = 32 * 1024;
 /// Ordered control-stream capability hint prefix indicating a relayed peer fell back to
 /// `QuicDatagramFallback` for a given `session_id` (ignored harmlessly by older peers).
 pub(crate) const USP_RELAY_QUIC_FALLBACK_PREFIX: &str = "__unbezel_usp_quic_fallback_v1__:";
@@ -765,6 +780,10 @@ impl QuicDatagramBackend for PeerQuicDatagramBackend {
             .unwrap_or(QUIC_FALLBACK_DEFAULT_MTU)
     }
 
+    fn send_buffer_space(&self) -> Option<usize> {
+        Some(self.session.datagram_send_buffer_space())
+    }
+
     fn peer_addr(&self) -> SocketAddr {
         self.session.remote_addr()
     }
@@ -782,7 +801,8 @@ impl Drop for PeerQuicDatagramBackend {
     }
 }
 
-/// Builds a [`QuicDatagramFallback`] transport riding over an existing mTLS [`PeerSession`].
+/// Builds a viewer-side [`QuicDatagramFallback`] transport riding over an existing mTLS
+/// [`PeerSession`] with sufficient pool capacity for 2K/4K receive bursts.
 pub(crate) fn build_peer_quic_fallback(
     session: PeerSession,
     inbox: PeerQuicMediaInbox,
@@ -790,8 +810,40 @@ pub(crate) fn build_peer_quic_fallback(
     let backend = PeerQuicDatagramBackend::new(session, inbox);
     Arc::new(QuicDatagramFallback::new(
         backend,
-        QuicDatagramConfig::default(),
+        QuicDatagramConfig {
+            pool_capacity: PEER_QUIC_MEDIA_QUEUE_CAPACITY,
+            pool_buf_size: PEER_QUIC_POOL_BUF_SIZE,
+        },
         None,
+    ))
+}
+
+/// Builds a sender-side paced [`QuicDatagramFallback`] transport riding over an existing mTLS
+/// [`PeerSession`] with a bounded priority TX queue, live [`MicrosecondPacer`], and QUIC
+/// send-buffer headroom backpressure so large frames never self-evict inside Quinn.
+pub(crate) fn build_peer_quic_fallback_sender(
+    session: PeerSession,
+    inbox: PeerQuicMediaInbox,
+) -> Arc<dyn MediaDatagramTransport> {
+    let backend = PeerQuicDatagramBackend::new(session, inbox);
+    let initial_pace = (WAN_RELAY_INITIAL_BITRATE_BPS * 125) / 100;
+    let pacer = Arc::new(MicrosecondPacer::new(
+        initial_pace,
+        WAN_RELAY_PACER_BURST_US,
+    ));
+    let tx_cfg = QuicPacedTxConfig::with_microsecond_pacer(
+        PEER_QUIC_MEDIA_QUEUE_CAPACITY,
+        pacer,
+        PEER_QUIC_URGENT_HEADROOM_BYTES,
+    );
+    Arc::new(QuicDatagramFallback::new_paced(
+        backend,
+        QuicDatagramConfig {
+            pool_capacity: PEER_QUIC_MEDIA_QUEUE_CAPACITY,
+            pool_buf_size: PEER_QUIC_POOL_BUF_SIZE,
+        },
+        None,
+        tx_cfg,
     ))
 }
 
@@ -4760,8 +4812,10 @@ fn run_remote_sender_lifecycle<F>(
         || (accept.selected_transport == TransportMode::QuicDatagramFallback
             && quic_fallback.is_none()
             && params.wan_relay_server.is_some());
-    let mut fallback_pacer: Option<Arc<MicrosecondPacer>> = None;
-    let effective_fallback = if let Some(prebound) = params.prebound_ubr3.take() {
+    let (effective_fallback, fallback_pacer): (
+        Option<Arc<dyn MediaDatagramTransport>>,
+        Option<Arc<MicrosecondPacer>>,
+    ) = if let Some(prebound) = params.prebound_ubr3.take() {
         let ubr3_pacer = sender_cfg.enable_pacer.then(|| {
             let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 125) / 100;
             Arc::new(MicrosecondPacer::new(initial_pace, WAN_RELAY_PACER_BURST_US))
@@ -4772,11 +4826,10 @@ fn run_remote_sender_lifecycle<F>(
         if let Ok(ubr3) =
             attach_ubr3_relay_transport(prebound, &creds, SessionRole::Initiator, pacer_hook)
         {
-            fallback_pacer = ubr3_pacer;
             if let Some(unused_quic) = quic_fallback {
                 shutdown_transport_in_background(unused_quic);
             }
-            Some(ubr3)
+            (Some(ubr3), ubr3_pacer)
         } else {
             if let Some(backup) = &quic_fallback
                 && let Err(err) = announce_quic_fallback(session_id, &*send_control)
@@ -4786,7 +4839,13 @@ fn run_remote_sender_lifecycle<F>(
                 reject(format!("quic_fallback_announcement_failed: {err}"));
                 return;
             }
-            quic_fallback
+            let quic_pacer = quic_fallback
+                .as_ref()
+                .and_then(|t| t.pacing_controller());
+            if let Some(ref p) = quic_pacer {
+                p.set_target_bps((sender_cfg.cc.initial_bitrate_bps * 125) / 100);
+            }
+            (quic_fallback, quic_pacer)
         }
     } else if need_relay_now {
         if let Some(unused_quic) = quic_fallback {
@@ -4811,10 +4870,7 @@ fn run_remote_sender_lifecycle<F>(
             relay_addr,
             Some(pacer_hook),
         ) {
-            Ok(relay) => {
-                fallback_pacer = Some(relay_pacer);
-                Some(relay)
-            }
+            Ok(relay) => (Some(relay), Some(relay_pacer)),
             Err(reason) => {
                 let _ = capture.stop();
                 reject(reason);
@@ -4822,7 +4878,13 @@ fn run_remote_sender_lifecycle<F>(
             }
         }
     } else {
-        quic_fallback
+        let quic_pacer = quic_fallback
+            .as_ref()
+            .and_then(|t| t.pacing_controller());
+        if let Some(ref p) = quic_pacer {
+            p.set_target_bps((sender_cfg.cc.initial_bitrate_bps * 125) / 100);
+        }
+        (quic_fallback, quic_pacer)
     };
     let resolved_tx = match resolve_sender_transport(
         &accept,
@@ -5154,7 +5216,10 @@ fn configure_production_sender(cfg: &mut SenderConfig) {
     if cfg.mode == StreamMode::HybridAdaptive {
         cfg.hybrid.classifier.settle_delay_frames = PRODUCTION_SETTLE_DELAY_FRAMES;
         cfg.hybrid.classifier.max_settle_tiles_per_frame = PRODUCTION_MAX_SETTLE_TILES_PER_FRAME;
+        cfg.hybrid.classifier.max_settle_bytes_per_frame = PRODUCTION_MAX_SETTLE_BYTES_PER_FRAME;
         cfg.hybrid.classifier.defer_settle_during_motion = true;
+        cfg.hybrid.classifier.max_concurrent_settle_dirty_tiles =
+            PRODUCTION_MAX_CONCURRENT_SETTLE_DIRTY_TILES;
     }
 }
 
@@ -5191,6 +5256,7 @@ fn configure_wan_relay_sender(
     if cfg.mode == StreamMode::HybridAdaptive {
         cfg.hybrid.classifier.settle_delay_frames = WAN_RELAY_SETTLE_DELAY_FRAMES;
         cfg.hybrid.classifier.max_settle_tiles_per_frame = WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME;
+        cfg.hybrid.classifier.max_settle_bytes_per_frame = WAN_RELAY_MAX_SETTLE_BYTES_PER_FRAME;
     }
 }
 
@@ -5844,8 +5910,10 @@ fn run_external_encoded_sender_lifecycle(
         || (accept.selected_transport == TransportMode::QuicDatagramFallback
             && quic_fallback.is_none()
             && params.wan_relay_server.is_some());
-    let mut fallback_pacer: Option<Arc<MicrosecondPacer>> = None;
-    let effective_fallback = if let Some(prebound) = prebound_ubr3 {
+    let (effective_fallback, fallback_pacer): (
+        Option<Arc<dyn MediaDatagramTransport>>,
+        Option<Arc<MicrosecondPacer>>,
+    ) = if let Some(prebound) = prebound_ubr3 {
         let ubr3_pacer = sender_cfg.enable_pacer.then(|| {
             let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 125) / 100;
             Arc::new(MicrosecondPacer::new(initial_pace, WAN_RELAY_PACER_BURST_US))
@@ -5856,11 +5924,10 @@ fn run_external_encoded_sender_lifecycle(
         if let Ok(ubr3) =
             attach_ubr3_relay_transport(prebound, &creds, SessionRole::Initiator, pacer_hook)
         {
-            fallback_pacer = ubr3_pacer;
             if let Some(unused_quic) = quic_fallback {
                 shutdown_transport_in_background(unused_quic);
             }
-            Some(ubr3)
+            (Some(ubr3), ubr3_pacer)
         } else {
             if let Some(backup) = &quic_fallback
                 && let Err(err) = announce_quic_fallback(session_id, &*send_control)
@@ -5870,7 +5937,13 @@ fn run_external_encoded_sender_lifecycle(
                 reject(format!("quic_fallback_announcement_failed: {err}"));
                 return;
             }
-            quic_fallback
+            let quic_pacer = quic_fallback
+                .as_ref()
+                .and_then(|t| t.pacing_controller());
+            if let Some(ref p) = quic_pacer {
+                p.set_target_bps((sender_cfg.cc.initial_bitrate_bps * 125) / 100);
+            }
+            (quic_fallback, quic_pacer)
         }
     } else if need_relay_now {
         if let Some(unused_quic) = quic_fallback {
@@ -5892,10 +5965,7 @@ fn run_external_encoded_sender_lifecycle(
             relay_addr,
             Some(pacer_hook),
         ) {
-            Ok(relay) => {
-                fallback_pacer = Some(relay_pacer);
-                Some(relay)
-            }
+            Ok(relay) => (Some(relay), Some(relay_pacer)),
             Err(reason) => {
                 stream_handle.stop();
                 reject(reason);
@@ -5903,7 +5973,13 @@ fn run_external_encoded_sender_lifecycle(
             }
         }
     } else {
-        quic_fallback
+        let quic_pacer = quic_fallback
+            .as_ref()
+            .and_then(|t| t.pacing_controller());
+        if let Some(ref p) = quic_pacer {
+            p.set_target_bps((sender_cfg.cc.initial_bitrate_bps * 125) / 100);
+        }
+        (quic_fallback, quic_pacer)
     };
 
     let resolved_tx = match resolve_sender_transport(
@@ -9423,7 +9499,27 @@ mod tests {
             cfg.hybrid.classifier.max_settle_tiles_per_frame,
             PRODUCTION_MAX_SETTLE_TILES_PER_FRAME
         );
+        assert_eq!(
+            cfg.hybrid.classifier.max_settle_bytes_per_frame,
+            PRODUCTION_MAX_SETTLE_BYTES_PER_FRAME
+        );
         assert!(cfg.hybrid.classifier.defer_settle_during_motion);
+        assert_eq!(
+            cfg.hybrid.classifier.max_concurrent_settle_dirty_tiles,
+            PRODUCTION_MAX_CONCURRENT_SETTLE_DIRTY_TILES
+        );
+
+        let mut wan_cfg = SenderConfig::new(2560, 1654, 60, StreamMode::HybridAdaptive);
+        configure_production_sender(&mut wan_cfg);
+        configure_wan_relay_sender(&mut wan_cfg, 12_000, None);
+        assert_eq!(
+            wan_cfg.hybrid.classifier.max_settle_bytes_per_frame,
+            WAN_RELAY_MAX_SETTLE_BYTES_PER_FRAME
+        );
+        assert_eq!(
+            wan_cfg.hybrid.classifier.max_concurrent_settle_dirty_tiles,
+            PRODUCTION_MAX_CONCURRENT_SETTLE_DIRTY_TILES
+        );
 
         // Transient backpressure / codec hiccups must NOT immediately kill an active session.
         assert!(!is_fatal_stream_error(&StreamError::Transport(

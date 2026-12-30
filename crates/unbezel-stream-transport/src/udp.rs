@@ -751,7 +751,14 @@ struct PriorityTxState<T> {
 
 impl<T> PriorityTxQueue<T> {
     pub(crate) fn with_capacity(bulk_capacity: usize) -> Self {
-        let bulk_cap = bulk_capacity.max(16);
+        Self::with_caps(bulk_capacity.max(16))
+    }
+
+    pub(crate) fn with_exact_capacity(bulk_capacity: usize) -> Self {
+        Self::with_caps(bulk_capacity.max(1))
+    }
+
+    fn with_caps(bulk_cap: usize) -> Self {
         let urgent_cap = (bulk_cap / 2).clamp(64, 512);
         let interactive_cap = (bulk_cap / 2).clamp(64, 512);
         let inner = Mutex::new(PriorityTxState {
@@ -1076,6 +1083,116 @@ impl<T> PriorityTxQueue<T> {
                     }
                 }
                 Err(_) => return None,
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_pop_if<F>(&self, mut pred: F) -> Result<Option<(TxPriority, T)>, TxPriority>
+    where
+        F: FnMut(TxPriority, &T) -> bool,
+    {
+        if self.total_len_hint.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return Ok(None);
+        };
+        let (priority, front) = if let Some(item) = guard.urgent.front() {
+            (TxPriority::Urgent, item)
+        } else if let Some(item) = guard.interactive.front() {
+            (TxPriority::Interactive, item)
+        } else if let Some(item) = guard.bulk.front() {
+            (TxPriority::Bulk, item)
+        } else {
+            return Ok(None);
+        };
+        if !pred(priority, front) {
+            return Err(priority);
+        }
+        let item = match priority {
+            TxPriority::Urgent => guard.urgent.pop_front(),
+            TxPriority::Interactive => guard.interactive.pop_front(),
+            TxPriority::Bulk => guard.bulk.pop_front(),
+        };
+        self.sync_hints(&guard);
+        Ok(item.map(|pkt| (priority, pkt)))
+    }
+
+    pub(crate) fn wait_until_non_empty(&self, timeout: Duration, shutdown: &AtomicBool) {
+        if self.total_len_hint.load(Ordering::Acquire) > 0
+            || timeout.is_zero()
+            || shutdown.load(Ordering::Acquire)
+            || self.closed.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        if !guard.urgent.is_empty()
+            || !guard.interactive.is_empty()
+            || !guard.bulk.is_empty()
+            || shutdown.load(Ordering::Acquire)
+            || self.closed.load(Ordering::Acquire)
+        {
+            return;
+        }
+        guard.waiters += 1;
+        if let Ok((mut next_guard, _)) = self.not_empty.wait_timeout(guard, timeout) {
+            next_guard.waiters -= 1;
+        }
+    }
+
+    pub(crate) fn wait_for_higher_priority_or_deadline(
+        &self,
+        waiting_priority: TxPriority,
+        deadline: Instant,
+        shutdown: &AtomicBool,
+    ) {
+        loop {
+            if self.has_higher_priority(waiting_priority)
+                || shutdown.load(Ordering::Acquire)
+                || self.closed.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            if rem <= PACE_SPIN_THRESHOLD {
+                while Instant::now() < deadline
+                    && !shutdown.load(Ordering::Relaxed)
+                    && !self.closed.load(Ordering::Relaxed)
+                {
+                    if self.has_higher_priority(waiting_priority) {
+                        return;
+                    }
+                    std::hint::spin_loop();
+                }
+                return;
+            }
+            let wait_dur = rem.saturating_sub(PACE_SPIN_THRESHOLD);
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            let has_higher = match waiting_priority {
+                TxPriority::Urgent => false,
+                TxPriority::Interactive => !guard.urgent.is_empty(),
+                TxPriority::Bulk => !guard.urgent.is_empty() || !guard.interactive.is_empty(),
+            };
+            if has_higher || shutdown.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire)
+            {
+                return;
+            }
+            guard.waiters += 1;
+            match self.not_empty.wait_timeout(guard, wait_dur) {
+                Ok((mut next_guard, _)) => {
+                    next_guard.waiters -= 1;
+                }
+                Err(_) => return,
             }
         }
     }
