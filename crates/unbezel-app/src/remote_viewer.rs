@@ -992,6 +992,7 @@ pub(crate) struct RemoteViewerState {
     pub(crate) target: Option<UiTarget>,
     pub(crate) display_index: u32,
     pub(crate) control_enabled: bool,
+    pub(crate) control_suspended_by_stop: bool,
     pub(crate) relative_pointer_lock: bool,
     pub(crate) kb_passthrough_active: bool,
     pub(crate) kb_passthrough_target: Option<UiTarget>,
@@ -1090,6 +1091,7 @@ impl Default for RemoteViewerState {
             target: None,
             display_index: 0,
             control_enabled: true,
+            control_suspended_by_stop: false,
             relative_pointer_lock: false,
             kb_passthrough_active: false,
             kb_passthrough_target: None,
@@ -1173,7 +1175,10 @@ impl RemoteViewerState {
     }
 
     pub(crate) fn is_live_control_active(&self) -> bool {
-        self.control_enabled && self.is_remote_target()
+        self.control_enabled
+            && self.is_remote_target()
+            && self.last_error.is_none()
+            && !self.control_suspended_by_stop
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1504,6 +1509,7 @@ impl RemoteViewerState {
         self.pending_action_refresh_at = None;
         self.in_flight = false;
         self.last_error = None;
+        self.control_suspended_by_stop = false;
         self.stream_status = UspStreamStatus::Starting;
         // Release any prior ownership token & per-session presentation held by this viewer before
         // clearing `active_stream_session_id` and allocating a fresh token for this stream attempt.
@@ -1548,6 +1554,7 @@ impl RemoteViewerState {
         self.active_stream_session_id = None;
         self.stream_status = UspStreamStatus::Starting;
         self.last_error = None;
+        self.control_suspended_by_stop = false;
         self.auto_stream_pending = false;
         self.mac_gpu_layer_failed = false;
     }
@@ -1565,6 +1572,7 @@ impl RemoteViewerState {
         self.active_stream_session_id = None;
         self.stream_status = UspStreamStatus::Starting;
         self.last_error = None;
+        self.control_suspended_by_stop = false;
         self.auto_stream_pending = false;
         self.mac_gpu_layer_failed = false;
     }
@@ -1625,6 +1633,7 @@ impl RemoteViewerState {
             let stop_cmd = self.stop_stream();
             self.display_index = 0;
             self.control_enabled = matches!(target, UiTarget::Peer(_));
+            self.control_suspended_by_stop = false;
             self.auto_stream_pending = matches!(target, UiTarget::Peer(_));
             self.ime_open = false;
             self.ime_just_opened = false;
@@ -1694,6 +1703,7 @@ impl RemoteViewerState {
         self.in_flight = true;
         self.last_request_at = Some(Instant::now());
         self.last_error = None;
+        self.control_suspended_by_stop = false;
         Some(UiCommand::CaptureScreen {
             target,
             max_width: max_width.or_else(|| Some(self.refresh_rate.max_width())),
@@ -1731,6 +1741,7 @@ impl RemoteViewerState {
         self.stream_mode = mode;
         self.stream_status = UspStreamStatus::Streaming;
         self.last_error = None;
+        self.control_suspended_by_stop = false;
     }
 
     /// Hides the native macOS `CALayer` video presenter and releases its displayed `IOSurface`.
@@ -2042,9 +2053,55 @@ impl RemoteViewerState {
         self.remote_cursor = None;
         if orientation_changed {
             self.last_error = None;
-        } else if is_error && let Some(err) = reason {
-            self.last_error = Some(err);
+        } else {
+            // Hide any native GPU video overlay and drop frozen frames immediately so a host-side
+            // disconnect or stream tear-down never leaves stale remote visuals on screen or keeps
+            // forwarding hover/keyboard input.
+            self.hide_mac_video_layer();
+            self.last_frame = None;
+            self.last_cpu_bitmap = None;
+            self.hover_coords = None;
+            self.hover_local_pos = None;
+            self.last_click_feedback = None;
+            self.measured_fps = 0.0;
+            self.control_suspended_by_stop = true;
+            let release = self.release_all_control_now();
+            self.pending_control_release.extend(release);
+            if is_error && let Some(err) = reason {
+                self.last_error = Some(err);
+            }
         }
+    }
+
+    /// Tears down frozen visuals and active remote input when the controlled host explicitly
+    /// revokes control (e.g. clicking「断开控制」or pressing `Esc×3`), covering both active USP
+    /// streams and single-frame / idle viewer windows.
+    pub(crate) fn on_host_disconnected_control(
+        &mut self,
+        target: &UiTarget,
+        reason: String,
+    ) -> Option<UiCommand> {
+        if self.target.as_ref() != Some(target) {
+            return None;
+        }
+        let stop_cmd = self.stop_stream();
+        let release = self.release_all_control_now();
+        self.pending_control_release.extend(release);
+        self.hide_mac_video_layer();
+        self.clear_usp_viewer_presentation();
+        self.last_frame = None;
+        self.last_cpu_bitmap = None;
+        self.hover_coords = None;
+        self.hover_local_pos = None;
+        self.last_click_feedback = None;
+        self.remote_cursor = None;
+        self.measured_fps = 0.0;
+        self.in_flight = false;
+        self.auto_stream_pending = false;
+        self.control_suspended_by_stop = true;
+        self.transition_phase = RemoteTransitionPhase::None;
+        self.last_error = Some(reason);
+        stop_cmd
     }
 
     pub(crate) fn on_frame(&mut self, frame: ScreenshotFrame) {
@@ -2054,6 +2111,7 @@ impl RemoteViewerState {
         }
         self.in_flight = false;
         self.last_error = None;
+        self.control_suspended_by_stop = false;
         let now = Instant::now();
         if let Some(ref prev) = self.last_frame {
             let dt = now
@@ -2289,6 +2347,16 @@ pub(crate) fn handle_remote_file_drop(
     ui.input().file_hover && drop_recipient.is_some()
 }
 
+pub(crate) fn is_host_revoked_error(reason: &str) -> bool {
+    reason.contains("stopped_by_host")
+        || reason.contains("对方已主动断开远程控制")
+        || reason.contains("对方已断开远程控制")
+        || reason.contains("permission_revoked")
+        || reason.contains("对端已关闭远端查看权限")
+        || reason.contains("user_denied")
+        || reason.contains("对端未开启远端查看权限")
+}
+
 /// Shared segmented `控制 / 仅看` mode toggle capsule matching Unbezel's light design baseline.
 pub(crate) fn render_control_mode_segmented(
     ui: &mut Ui<'_>,
@@ -2296,8 +2364,8 @@ pub(crate) fn render_control_mode_segmented(
     commands: &mut Vec<UiCommand>,
 ) {
     let theme = ui.theme();
-    let live = viewer.is_live_control_active();
     let remote = viewer.is_remote_target();
+    let live = viewer.control_enabled && remote;
     let seg_theme = Theme {
         radius: 8.0,
         ..theme
@@ -3888,10 +3956,13 @@ pub(crate) fn render_remote_status_card(
                     }
                 });
             } else if let Some(ref err) = viewer.last_error {
+                let host_revoked = is_host_revoked_error(err);
                 ui.icon(IconName::Warning)
                     .size(30)
                     .text_color(Color::hex(0xFCA5A5));
-                ui.text(if is_phone {
+                ui.text(if host_revoked {
+                    "对方已断开远程控制"
+                } else if is_phone {
                     "无法连接手机小窗"
                 } else {
                     "无法显示远程画面"
@@ -3903,18 +3974,25 @@ pub(crate) fn render_remote_status_card(
                     .text_color(Color::hex(0xFECACA))
                     .aria_role(cpui::accesskit::Role::Alert)
                     .aria_label(err);
-                if is_phone {
+                if is_phone && !host_revoked {
                     ui.text("提示：手机小窗实时推流需在手机端 Unbezel 设置中启用「增强模式」。")
                         .text_sm()
                         .text_color(stage_muted);
                 }
                 if viewer.target.is_some() {
                     ui.row().pt(4).gap(8).children(|ui| {
-                        if ui.button("重试").primary().small().clicked() {
+                        if ui
+                            .button(if host_revoked { "重新连接" } else { "重试" })
+                            .primary()
+                            .small()
+                            .clicked()
+                        {
                             retry_stream = true;
                         }
                         if is_windows
-                            && viewer.is_live_control_active()
+                            && viewer.control_enabled
+                            && viewer.is_remote_target()
+                            && !host_revoked
                             && ui
                                 .button("Ctrl+Alt+Del")
                                 .outline()
@@ -3924,12 +4002,13 @@ pub(crate) fn render_remote_status_card(
                         {
                             send_cad = true;
                         }
-                        if ui
-                            .button("刷新单帧")
-                            .outline()
-                            .small()
-                            .disabled(viewer.in_flight)
-                            .clicked()
+                        if !host_revoked
+                            && ui
+                                .button("刷新单帧")
+                                .outline()
+                                .small()
+                                .disabled(viewer.in_flight)
+                                .clicked()
                         {
                             single_frame = true;
                         }
@@ -7661,5 +7740,149 @@ mod tests {
         );
         assert_eq!(dst_same.active_stream_session_id, Some(77));
         let _ = dst_same.stop_stream();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn host_disconnect_clears_frozen_frame_stops_pointer_and_keyboard_and_shows_reconnect_card() {
+        let snap = make_remote_peer_snapshot("WinHost", Platform::Windows, Vec::new());
+        let mut app = RemoteControlTestApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        let target = UiTarget::Peer("WinHost".into());
+        let _ = app.viewer.select_target(target.clone());
+        let UiCommand::StartUspStream { request_id, .. } = app.viewer.start_stream().unwrap()
+        else {
+            panic!("expected StartUspStream");
+        };
+        app.viewer
+            .on_usp_started(request_id, 55, &target, UspStreamMode::HybridAdaptive);
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id,
+            session_id: 55,
+            target: target.clone(),
+            width: 320,
+            height: 180,
+            logical_width: 1920,
+            logical_height: 1080,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::<[u8]>::from(vec![0x88; 320 * 180 * 4]),
+            gpu_surface: None,
+            telemetry: StreamTelemetrySnapshot {
+                session_id: 55,
+                fps: 60.0,
+                ..StreamTelemetrySnapshot::default()
+            },
+        });
+
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut surface = cpui::Offscreen::new(1120.0, 720.0, 1.0).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.viewer.last_frame.is_some());
+        assert!(app.viewer.is_live_control_active());
+        assert!(app.viewer.kb_passthrough_active);
+
+        // 1. Host clicks「断开控制」-> UspStreamStopped arrives with `对方已主动断开远程控制`.
+        app.commands.clear();
+        app.viewer.on_usp_stopped(
+            request_id,
+            Some(55),
+            &target,
+            Some("对方已主动断开远程控制".to_owned()),
+            true,
+        );
+        let release_cmds = app.viewer.take_pending_control_release();
+        assert!(
+            app.viewer.last_frame.is_none(),
+            "host disconnect must immediately clear frozen last_frame"
+        );
+        assert!(
+            app.viewer.last_cpu_bitmap.is_none(),
+            "host disconnect must clear last_cpu_bitmap"
+        );
+        assert!(
+            !app.viewer.is_live_control_active(),
+            "live control must be inactive after host disconnect"
+        );
+        assert!(!app.viewer.kb_passthrough_active);
+        assert!(
+            release_cmds.iter().any(|c| matches!(
+                c,
+                UiCommand::SetRemoteWindowControl {
+                    target: None,
+                    keyboard_capture: false,
+                }
+            )),
+            "host disconnect must emit SetRemoteWindowControl(None): {release_cmds:?}"
+        );
+
+        // 2. Hovering & clicking on the stage after disconnect MUST NOT emit pointer or keyboard commands.
+        ctx.input.pointer = Some((560.0, 360.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        ctx.input.released = true;
+        ctx.input.pointer = Some((600.0, 380.0));
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.released = false;
+        assert!(
+            !app.commands.iter().any(|c| matches!(
+                c,
+                UiCommand::RemotePointerMove { .. }
+                    | UiCommand::RemoteMouseButton { .. }
+                    | UiCommand::SetRemoteWindowControl { target: Some(_), .. }
+            )),
+            "must not forward pointer/click/keyboard after host disconnect: {:?}",
+            app.commands
+        );
+
+        let labels: Vec<String> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect();
+        assert!(
+            labels.iter().any(|l| l == "对方已主动断开远程控制"),
+            "status card must display host disconnect reason: {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "重新连接"),
+            "status card must offer 重新连接: {labels:?}"
+        );
+        assert!(
+            !labels.iter().any(|l| l == "Ctrl+Alt+Del"),
+            "host-disconnected status card must not offer Ctrl+Alt+Del: {labels:?}"
+        );
+
+        // 3. `on_host_disconnected_control` also tears down single-frame static screenshots.
+        app.viewer.last_error = None;
+        app.viewer.last_frame = Some(DecodedRemoteFrame::from_bitmap(
+            target.clone(),
+            Bitmap::from_rgba(4, 4, vec![0xAA; 4 * 4 * 4]).expect("valid rgba bitmap"),
+            4,
+            4,
+            1920,
+            1080,
+            0,
+            0.0,
+            0.0,
+            64,
+            Instant::now(),
+        ));
+        app.viewer.kb_passthrough_active = true;
+        app.viewer.kb_passthrough_target = Some(target.clone());
+        let _ = app
+            .viewer
+            .on_host_disconnected_control(&target, "对方已主动断开远程控制".to_owned());
+        assert!(app.viewer.last_frame.is_none());
+        assert!(!app.viewer.is_live_control_active());
+        assert!(!app.viewer.kb_passthrough_active);
     }
 }

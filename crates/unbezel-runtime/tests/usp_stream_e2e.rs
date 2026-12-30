@@ -705,8 +705,8 @@ async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() 
     let viewer_sess = viewer_sess.expect("viewer connect");
     let sender_sess = sender_sess.expect("sender accept").expect("some session");
 
-    let (_v_mock, v_bundle) = MockPlatform::create();
-    let (_s_mock, s_bundle) = MockPlatform::create();
+    let (v_mock, v_bundle) = MockPlatform::create();
+    let (s_mock, s_bundle) = MockPlatform::create();
     let (v_svcs, v_rx) = split_platform_bundle(v_bundle).unwrap();
     let (s_svcs, s_rx) = split_platform_bundle(s_bundle).unwrap();
 
@@ -863,11 +863,11 @@ async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() 
     // 5. Viewer engages real-time remote control -> host banner upgrades to `input_active: true`.
     viewer_hub
         .client()
-        .set_remote_window_control(Some(sender_peer_id.clone()), false)
+        .set_remote_window_control(Some(sender_peer_id.clone()), true)
         .unwrap();
     viewer_hub
         .client()
-        .remote_window_pointer_move(sender_peer_id, 180.0, 120.0)
+        .remote_window_pointer_move(sender_peer_id.clone(), 180.0, 120.0)
         .unwrap();
 
     let host_controlling = timeout(Duration::from_secs(3), async {
@@ -907,32 +907,124 @@ async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() 
         "host must emit HostControlStateChanged(None) after one-click disconnect"
     );
 
-    let viewer_stopped = timeout(Duration::from_secs(3), async {
+    let (viewer_stopped, saw_host_busy) = timeout(Duration::from_secs(3), async {
+        let mut stopped = None;
+        let mut saw_busy = false;
         while let Some(note) = viewer_hub.notifications.recv().await {
-            if let HubNotification::UspStreamStopped {
-                session_id,
-                reason,
-                is_error,
-                ..
-            } = note
-                && session_id == sid
-            {
-                return (reason, is_error);
+            match note {
+                HubNotification::UspStreamStopped {
+                    session_id,
+                    reason,
+                    is_error,
+                    ..
+                } if session_id == sid => {
+                    stopped = Some((reason, is_error));
+                }
+                HubNotification::ControlBusy { target, holder, .. }
+                    if target == sender_peer_id && holder == sender_peer_id =>
+                {
+                    saw_busy = true;
+                }
+                _ => {}
+            }
+            if saw_busy && let Some(s) = stopped {
+                return (s, true);
             }
         }
-        panic!("viewer notifications closed before host-initiated stop");
+        panic!("viewer notifications closed before host-initiated stop + ControlBusy");
     })
     .await
-    .expect("viewer must receive UspStreamStopped after host one-click disconnect");
+    .expect("viewer must receive UspStreamStopped + ControlBusy after host one-click disconnect");
     assert!(
         viewer_stopped.0.contains("stopped_by_host"),
         "expected stopped_by_host reason, got: {}",
         viewer_stopped.0
     );
     assert!(viewer_stopped.1);
+    assert!(saw_host_busy);
+    assert!(
+        !v_mock.is_keyboard_passthrough(),
+        "viewer OS keyboard passthrough must be released immediately after host disconnect"
+    );
+
+    // 7. In-flight or late remote pointer warps / clicks arriving right after host disconnect
+    //    MUST NOT move the host's cursor, click, or re-acquire the control lease.
+    let actions_after_disconnect = s_mock.injected_actions().len();
+    viewer_hub
+        .client()
+        .remote_window_pointer_move(sender_peer_id.clone(), 310.0, 220.0)
+        .unwrap();
+    viewer_hub
+        .client()
+        .remote_window_mouse_button(
+            sender_peer_id.clone(),
+            310.0,
+            220.0,
+            unbezel_proto::MouseButton::Left,
+            unbezel_proto::ButtonState::Down,
+        )
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        s_mock.injected_actions().len(),
+        actions_after_disconnect,
+        "host must drop remote pointer warps and clicks during disconnect cooldown: {:?}",
+        &s_mock.injected_actions()[actions_after_disconnect..]
+    );
+    while let Ok(note) = sender_hub.notifications.try_recv() {
+        assert!(
+            !matches!(note, HubNotification::HostControlStateChanged(Some(_))),
+            "stray post-disconnect input must not re-acquire host control state: {note:?}"
+        );
+    }
 
     wait_for_zero_workers(&viewer_hub, "viewer after host one-click disconnect").await;
     wait_for_zero_workers(&sender_hub, "sender after host one-click disconnect").await;
+
+    // 8. An explicit reconnect (new USP StreamOffer) lifts the cooldown immediately so deliberate
+    //    re-entry works without waiting for the 1.8 s grace window.
+    let sid2 = viewer_hub
+        .client()
+        .start_usp_stream(
+            Some(sender_peer_id.clone()),
+            UspStreamRequest {
+                request_id: 22,
+                mode: UspStreamMode::HybridAdaptive,
+                max_width: 320,
+                target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
+            },
+        )
+        .await
+        .expect("explicit reconnect after host disconnect must succeed immediately");
+    assert!(sid2 > 0);
+    viewer_hub
+        .client()
+        .remote_window_pointer_move(sender_peer_id, 240.0, 160.0)
+        .unwrap();
+    let host_reacquired = timeout(Duration::from_secs(3), async {
+        while let Some(note) = sender_hub.notifications.recv().await {
+            if let HubNotification::HostControlStateChanged(Some(status)) = note
+                && status.input_active
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        host_reacquired,
+        "explicit reconnect after host disconnect must restore remote control immediately"
+    );
+    viewer_hub
+        .client()
+        .stop_usp_stream(Some(sid2), None)
+        .unwrap();
+    wait_for_zero_workers(&viewer_hub, "viewer after reconnect cleanup").await;
+    wait_for_zero_workers(&sender_hub, "sender after reconnect cleanup").await;
 
     let _ = viewer_hub.shutdown().await;
     let _ = sender_hub.shutdown().await;

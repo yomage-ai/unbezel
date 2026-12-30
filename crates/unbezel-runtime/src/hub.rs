@@ -87,6 +87,11 @@ const PENDING_FILE_TTL: Duration = Duration::from_secs(120);
 const GLARE_WINDOW: Duration = Duration::from_secs(3);
 /// Minimum interval between `ControlBusy` notices sent to a blocked peer.
 const CONTROL_BUSY_THROTTLE: Duration = Duration::from_millis(500);
+/// Grace window after the local host explicitly disconnects a remote controller
+/// (`DisconnectRemoteController` or `Esc×3`) during which in-flight remote input
+/// frames (`PointerWarp` / `PointerDelta` / `Scroll` / `FocusEnter` / `Key` / `MouseButton`)
+/// from that peer are dropped so they cannot re-acquire control during RTT.
+const HOST_DISCONNECT_INPUT_COOLDOWN: Duration = Duration::from_millis(1_800);
 /// Periodic sweep interval for expiring Shared Coffee Table items.
 const TABLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 /// Periodic interval for logging concise Unbezel-only input performance summaries.
@@ -2325,6 +2330,7 @@ pub struct DeskHubRuntime {
     controlling_lease_acquired_ms: u64,
     controlling_last_input_at: Option<Instant>,
     last_busy_sent_at: HashMap<DeviceId, Instant>,
+    host_disconnect_cooldown: HashMap<DeviceId, Instant>,
     remembered_positions: HashMap<DeviceId, (f32, f32)>,
     next_conn_gen: u64,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
@@ -2570,6 +2576,7 @@ impl DeskHubRuntime {
             controlling_lease_acquired_ms: 0,
             controlling_last_input_at: None,
             last_busy_sent_at: HashMap::new(),
+            host_disconnect_cooldown: HashMap::new(),
             remembered_positions: HashMap::new(),
             next_conn_gen: 0,
             wire_tx,
@@ -3534,6 +3541,7 @@ impl DeskHubRuntime {
 
         // A bystander disconnect must not release another peer's held keys.
         self.last_busy_sent_at.remove(peer_id);
+        self.host_disconnect_cooldown.remove(peer_id);
         self.pending_clipboard_fetches
             .retain(|(id, _, _, _), _| id != peer_id);
         self.fail_pending_inline_acks_for_peer(peer_id);
@@ -5345,7 +5353,12 @@ impl DeskHubRuntime {
             }
             HubCommand::DisconnectRemoteController { peer_id } => {
                 let stopped = self.usp_streams.stop_outgoing_senders(peer_id.as_ref());
+                let mut affected_peers: HashSet<DeviceId> = HashSet::new();
+                if let Some(ref target) = peer_id {
+                    affected_peers.insert(target.clone());
+                }
                 for (viewer_id, sid) in stopped {
+                    affected_peers.insert(viewer_id.clone());
                     let _ = self.enqueue_control(
                         &viewer_id,
                         ControlMessage::StreamStop {
@@ -5355,12 +5368,35 @@ impl DeskHubRuntime {
                     );
                 }
                 let should_release_lease = match (&peer_id, &self.controlling_peer) {
-                    (None, Some(_)) => true,
-                    (Some(target), Some(holder)) => target == holder,
+                    (None, Some(holder)) => {
+                        affected_peers.insert(holder.clone());
+                        true
+                    }
+                    (Some(target), Some(holder)) if target == holder => {
+                        affected_peers.insert(holder.clone());
+                        true
+                    }
                     _ => false,
                 };
                 if should_release_lease {
                     self.release_control_lease_internal(false, false);
+                } else {
+                    let _ = self.injector.release_all();
+                }
+                let cooldown_until = Instant::now() + HOST_DISCONNECT_INPUT_COOLDOWN;
+                for id in &affected_peers {
+                    if let Some(peer) = self.peers.get_mut(id) {
+                        peer.entry_warp.force_revoke();
+                    }
+                    self.host_disconnect_cooldown
+                        .insert(id.clone(), cooldown_until);
+                    let _ = self.enqueue_control(
+                        id,
+                        ControlMessage::ControlBusy {
+                            holder: self.local_device.id.clone(),
+                            holder_label: self.local_device.name.clone(),
+                        },
+                    );
                 }
                 // Local host user explicitly disconnected remote controller: restore display
                 // profiles and tear down privacy curtain without locking the local user out.
@@ -6086,12 +6122,20 @@ impl DeskHubRuntime {
                     device: peer_id.clone(),
                     now_ms,
                 });
+                let host_revoked = reason.as_deref().is_some_and(|r| {
+                    r.starts_with("stopped_by_host")
+                        || r.starts_with("permission_revoked")
+                        || r.starts_with("user_denied")
+                });
                 if let Some(peer) = self.peers.get_mut(peer_id) {
                     peer.relay_offers.cancel(session_id);
                 }
                 self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
                 self.usp_streams
                     .handle_incoming_stop(peer_id, session_id, reason);
+                if host_revoked {
+                    self.revoke_local_control_of_peer(peer_id, now_ms);
+                }
                 let still_streaming_peer = self.is_peer_streaming_outgoing(peer_id);
                 if !still_streaming_peer {
                     // Always restore native display profile when live streaming ends (even if
@@ -6117,10 +6161,7 @@ impl DeskHubRuntime {
                 holder,
                 holder_label,
             } => {
-                if self.engine.focus().active_device == *peer_id {
-                    let target = self.local_device.id.clone();
-                    self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
-                }
+                self.revoke_local_control_of_peer(peer_id, now_ms);
                 let _ = self.notify_tx.send(HubNotification::ControlBusy {
                     target: peer_id.clone(),
                     holder,
@@ -7344,6 +7385,9 @@ impl DeskHubRuntime {
             );
             return;
         }
+        // An explicit new stream offer from a permitted peer means the controller intentionally
+        // reconnected after a prior host-side disconnect; lift any remaining input cooldown.
+        self.host_disconnect_cooldown.remove(peer_id);
         if peer.session.via_relay() {
             let conn_gen = peer.conn_gen;
             let viewer_fp = peer.session.remote_fingerprint();
@@ -8896,6 +8940,31 @@ impl DeskHubRuntime {
         self.sync_host_control_status();
     }
 
+    fn revoke_local_control_of_peer(&mut self, peer_id: &DeviceId, now_ms: u64) {
+        let slide_monitors: Vec<usize> = self
+            .engine
+            .active_slides()
+            .filter_map(|(monitor_index, target, _)| (target == peer_id).then_some(monitor_index))
+            .collect();
+        for monitor_index in slide_monitors {
+            self.dispatch_engine(EngineInput::ExitSlideMonitor {
+                monitor_index,
+                now_ms,
+            });
+        }
+        if self.engine.remote_window_target() == Some(peer_id) {
+            self.dispatch_engine(EngineInput::SetRemoteWindowControl {
+                target: None,
+                keyboard_capture: false,
+                now_ms,
+            });
+        }
+        if self.engine.focus().active_device == *peer_id {
+            let target = self.local_device.id.clone();
+            self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
+        }
+    }
+
     fn authorize_entry(&mut self, peer_id: &DeviceId) -> bool {
         if self.authorize_remote_input(peer_id, true) {
             return true;
@@ -8934,6 +9003,12 @@ impl DeskHubRuntime {
             return false;
         }
         let now = Instant::now();
+        if let Some(&until) = self.host_disconnect_cooldown.get(peer_id) {
+            if now < until {
+                return false;
+            }
+            self.host_disconnect_cooldown.remove(peer_id);
+        }
         if let Some(holder) = self.controlling_peer.clone() {
             if holder == *peer_id {
                 self.controlling_last_input_at = Some(now);

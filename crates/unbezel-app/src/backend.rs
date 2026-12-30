@@ -270,6 +270,10 @@ pub(crate) enum UiPushEvent {
         reason: Option<String>,
         is_error: bool,
     },
+    HostDisconnectedControl {
+        target: UiTarget,
+        reason: String,
+    },
     TraySync(TraySnapshot),
     AttentionPendingInbound,
     TableDrawer {
@@ -6410,10 +6414,21 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 holder,
                 holder_label,
             } => {
-                let msg =
-                    format!("「{holder_label}」（{holder}）正在操作「{target}」，请稍后重试。");
-                st.push_log("warn", &msg);
-                st.push_toast("warn", "公用电脑正在使用中", &msg, Some("desk"));
+                if holder == target {
+                    let reason = "对方已主动断开远程控制".to_owned();
+                    let msg = format!("「{holder_label}」已主动断开远程控制。");
+                    st.push_log("info", &msg);
+                    st.push_toast("info", "对方已断开远程控制", &msg, Some("desk"));
+                    let _ = st.proxy.send_event(UiPushEvent::HostDisconnectedControl {
+                        target: UiTarget::Peer(target.as_str().to_owned()),
+                        reason,
+                    });
+                } else {
+                    let msg =
+                        format!("「{holder_label}」（{holder}）正在操作「{target}」，请稍后重试。");
+                    st.push_log("warn", &msg);
+                    st.push_toast("warn", "公用电脑正在使用中", &msg, Some("desk"));
+                }
                 st.push_state();
             }
             HubNotification::TableDrawerApproach { edge, inside } => {

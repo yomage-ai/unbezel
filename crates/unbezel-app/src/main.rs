@@ -1313,7 +1313,14 @@ impl UnbezelApp {
                         reason.clone(),
                         is_error,
                     );
-                    for vp in self.slide_viewports.values_mut() {
+                    let mut pending_cmds = self.viewer.take_pending_control_release();
+                    let host_revoked = reason
+                        .as_deref()
+                        .is_some_and(remote_viewer::is_host_revoked_error);
+                    let now = Instant::now();
+                    for (&idx, vp) in &mut self.slide_viewports {
+                        let was_active = vp.viewer.target.as_ref() == Some(&target)
+                            && vp.viewer.stream_status != remote_viewer::UspStreamStatus::Idle;
                         vp.on_usp_stopped(
                             request_id,
                             session_id,
@@ -1321,6 +1328,59 @@ impl UnbezelApp {
                             reason.clone(),
                             is_error,
                         );
+                        pending_cmds.extend(vp.viewer.take_pending_control_release());
+                        if was_active
+                            && vp.viewer.stream_status == remote_viewer::UspStreamStatus::Idle
+                            && host_revoked
+                            && vp.is_visible()
+                            && vp.phase != SlidePhase::SlidingOut
+                        {
+                            pending_cmds.extend(vp.begin_slide_out(now));
+                            if self.active_slide_focus_monitor == Some(idx) {
+                                self.active_slide_focus_monitor = None;
+                            }
+                        }
+                    }
+                    for cmd in pending_cmds {
+                        self.send(cmd);
+                    }
+                }
+                UiPushEvent::HostDisconnectedControl { target, reason } => {
+                    if latest_viewer_usp_frame
+                        .as_ref()
+                        .is_some_and(|f| f.target == target)
+                    {
+                        latest_viewer_usp_frame = None;
+                    }
+                    latest_slide_usp_frames.retain(|_, f| f.target != target);
+                    let mut pending_cmds = Vec::new();
+                    if let Some(stop_cmd) = self
+                        .viewer
+                        .on_host_disconnected_control(&target, reason.clone())
+                    {
+                        pending_cmds.push(stop_cmd);
+                    }
+                    pending_cmds.extend(self.viewer.take_pending_control_release());
+                    let now = Instant::now();
+                    for (&idx, vp) in &mut self.slide_viewports {
+                        if vp.viewer.target.as_ref() == Some(&target) {
+                            if let Some(stop_cmd) = vp
+                                .viewer
+                                .on_host_disconnected_control(&target, reason.clone())
+                            {
+                                pending_cmds.push(stop_cmd);
+                            }
+                            pending_cmds.extend(vp.viewer.take_pending_control_release());
+                            if vp.is_visible() && vp.phase != SlidePhase::SlidingOut {
+                                pending_cmds.extend(vp.begin_slide_out(now));
+                                if self.active_slide_focus_monitor == Some(idx) {
+                                    self.active_slide_focus_monitor = None;
+                                }
+                            }
+                        }
+                    }
+                    for cmd in pending_cmds {
+                        self.send(cmd);
                     }
                 }
                 UiPushEvent::TraySync(snap) => {
@@ -11869,6 +11929,168 @@ mod tests {
                 UiCommand::StopUspStream { .. } | UiCommand::StopUspStreamForPeer { .. }
             )),
             "handoff_viewer_to_slide must preserve sid=42: {handoff_cmds:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn host_disconnect_slides_out_active_slide_viewport_clears_frame_and_releases_control() {
+        use std::sync::Arc;
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+        use unbezel_runtime::{
+            StreamTelemetrySnapshot, USP_PREWARM_REQUEST_ID, UspStreamMode,
+        };
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+        let target = UiTarget::Peer("win-host".into());
+        app.snap.connected_peers.push(crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("win-host"),
+                "Windows Host",
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 27.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "cc".repeat(32),
+            1000.0,
+            0.0,
+            true,
+        ));
+
+        // 1. Slide-in streaming session is active on Monitor 0 with a decoded frame and KB capture.
+        sink.send_event(UiPushEvent::SlideFocusEntered {
+            device_id: "win-host".into(),
+            edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            monitor_index: 0,
+            return_edge_occupied: false,
+            cursor_anchor_frac: None,
+            needs_connect: false,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::UspStreamStarted {
+            request_id: USP_PREWARM_REQUEST_ID,
+            session_id: 99,
+            target: target.clone(),
+            mode: UspStreamMode::HybridAdaptive,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::UspStreamFrame(Box::new(
+            crate::backend::UspUiFrame {
+                request_id: USP_PREWARM_REQUEST_ID,
+                session_id: 99,
+                target: target.clone(),
+                width: 4,
+                height: 4,
+                logical_width: 1920,
+                logical_height: 1080,
+                display_index: 0,
+                logical_origin_x: 0.0,
+                logical_origin_y: 0.0,
+                rgba: Arc::from(vec![0xCC; 4 * 4 * 4]),
+                gpu_surface: None,
+                telemetry: StreamTelemetrySnapshot {
+                    session_id: 99,
+                    fps: 60.0,
+                    ..StreamTelemetrySnapshot::default()
+                },
+            },
+        )))
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        {
+            let vp = app.slide_viewport_mut(0);
+            vp.phase = SlidePhase::Active;
+            vp.anim_t = 1.0;
+            vp.viewer.kb_passthrough_active = true;
+            vp.viewer.kb_passthrough_target = Some(target.clone());
+        }
+        app.active_slide_focus_monitor = Some(0);
+        while cmds.try_recv().is_ok() {}
+
+        // 2. Host disconnects via UspStreamStopped (`stopped_by_host` formatted reason):
+        //    slide viewport MUST immediately slide out, drop its frozen frame, clear focus, and
+        //    release remote window control.
+        sink.send_event(UiPushEvent::UspStreamStopped {
+            request_id: USP_PREWARM_REQUEST_ID,
+            session_id: Some(99),
+            target: target.clone(),
+            reason: Some("对方已主动断开远程控制".into()),
+            is_error: true,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        let stop_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        let vp0 = app.slide_viewport(0).expect("slide viewport 0 present");
+        assert_eq!(
+            vp0.phase,
+            SlidePhase::SlidingOut,
+            "host disconnect must immediately begin sliding out the active slide viewport"
+        );
+        assert!(
+            vp0.viewer.last_frame.is_none(),
+            "host disconnect must immediately drop frozen slide frame"
+        );
+        assert!(!vp0.viewer.kb_passthrough_active);
+        assert_eq!(app.active_slide_focus_monitor, None);
+        assert!(
+            stop_cmds.iter().any(|c| matches!(
+                c,
+                UiCommand::SetRemoteWindowControl {
+                    target: None,
+                    keyboard_capture: false,
+                }
+            )),
+            "host disconnect must emit SetRemoteWindowControl(None): {stop_cmds:?}"
+        );
+
+        // 3. `UiPushEvent::HostDisconnectedControl` also tears down standalone viewer frame & control
+        //    even without a preceding UspStreamStopped (e.g. single-frame mode or ControlBusy first).
+        let _ = app.viewer.select_target(target.clone());
+        app.viewer.last_frame = Some(remote_viewer::DecodedRemoteFrame::from_bitmap(
+            target.clone(),
+            cpui::Bitmap::from_rgba(4, 4, vec![0x99; 4 * 4 * 4]).expect("valid rgba bitmap"),
+            4,
+            4,
+            1920,
+            1080,
+            0,
+            0.0,
+            0.0,
+            64,
+            Instant::now(),
+        ));
+        app.viewer.kb_passthrough_active = true;
+        app.viewer.kb_passthrough_target = Some(target.clone());
+        while cmds.try_recv().is_ok() {}
+
+        sink.send_event(UiPushEvent::HostDisconnectedControl {
+            target,
+            reason: "对方已主动断开远程控制".into(),
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        let busy_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(app.viewer.last_frame.is_none());
+        assert!(!app.viewer.is_live_control_active());
+        assert_eq!(
+            app.viewer.last_error.as_deref(),
+            Some("对方已主动断开远程控制")
+        );
+        assert!(
+            busy_cmds.iter().any(|c| matches!(
+                c,
+                UiCommand::SetRemoteWindowControl {
+                    target: None,
+                    keyboard_capture: false,
+                }
+            )),
+            "HostDisconnectedControl must emit SetRemoteWindowControl(None): {busy_cmds:?}"
         );
     }
 }

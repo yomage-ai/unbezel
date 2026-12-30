@@ -1939,6 +1939,10 @@ impl DeskHubRuntime {
         {
             peer.entry_warp.force_revoke();
         }
+        self.host_disconnect_cooldown.insert(
+            peer_id.clone(),
+            Instant::now() + super::HOST_DISCONNECT_INPUT_COOLDOWN,
+        );
         self.restore_display_profiles_for_peer(Some(peer_id));
 
         let state = PrivacyCurtainState {
