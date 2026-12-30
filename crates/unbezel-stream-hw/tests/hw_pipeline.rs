@@ -1,8 +1,9 @@
 use std::time::Duration;
 
 use unbezel_stream_hw::{
-    CaptureConfig, CpuFrameSurface, DecodeConfig, EncodeConfig, FrameSurface, HardwareVideoDecoder,
-    HardwareVideoEncoder, SyntheticCaptureSource, SyntheticVideoDecoder, SyntheticVideoEncoder,
+    CaptureConfig, CpuFrameSurface, DecodeConfig, DirtyRect, EncodeConfig, FrameSurface,
+    HardwareVideoDecoder, HardwareVideoEncoder, HwError, HwResult, NativeSurfaceHandle,
+    PixelFormat, SyntheticCaptureSource, SyntheticVideoDecoder, SyntheticVideoEncoder,
     VideoCaptureSource, VideoCodec,
 };
 
@@ -1731,6 +1732,9 @@ mod macos_hw_tests {
         enc.reconfigure_resolution(256, 192)
             .expect("reconfigure_resolution shrink 256x192");
         assert_eq!((enc.config().width, enc.config().height), (256, 192));
+        let enc_dyn: &dyn HardwareVideoEncoder = &enc;
+        assert_eq!(enc_dyn.effective_chroma_format(), enc.config().chroma_format);
+        assert_eq!(enc_dyn.effective_bit_depth(), enc.config().bit_depth);
         let s2 = enc
             .encode_frame(&make_frame(256, 192, [0x20, 0x40, 0xE0, 0xFF], 3))
             .expect("encode 256x192");
@@ -1738,5 +1742,610 @@ mod macos_hw_tests {
         assert!(s2[0].is_keyframe, "first frame after shrink must be a keyframe");
         let d2 = dec.decode_slice(&s2[0]).expect("decode 256x192").expect("frame 2");
         assert_eq!((d2.width, d2.height), (256, 192));
+
+        // 4. Requesting 4:4:4 on H.264 is rejected cleanly, while HEVC 4:4:4 keeps
+        //    `HardwareVideoEncoder::effective_chroma_format()` synchronized with `config()` both
+        //    at creation and across `reconfigure_resolution` (never falsely advertising 4:4:4).
+        let mut h264_444_req = EncodeConfig::low_latency(320, 240, 60, VideoCodec::H264);
+        h264_444_req.chroma_format = ChromaFormat::Yuv444;
+        assert!(matches!(
+            MacVideoToolboxEncoder::new(h264_444_req),
+            Err(HwError::Unsupported(_))
+        ));
+
+        let mut hevc_444_req = EncodeConfig::low_latency(320, 240, 60, VideoCodec::Hevc);
+        hevc_444_req.chroma_format = ChromaFormat::Yuv444;
+        let mut hevc_444_enc =
+            MacVideoToolboxEncoder::new(hevc_444_req).expect("HEVC 4:4:4 or 4:2:0 fallback");
+        let initial_eff_chroma = {
+            let dyn_enc: &dyn HardwareVideoEncoder = &hevc_444_enc;
+            assert_eq!(
+                dyn_enc.effective_chroma_format(),
+                hevc_444_enc.config().chroma_format
+            );
+            assert_eq!(
+                dyn_enc.effective_bit_depth(),
+                hevc_444_enc.config().bit_depth
+            );
+            dyn_enc.effective_chroma_format()
+        };
+        if hevc_444_enc.reconfigure_resolution(640, 360).is_ok() {
+            let dyn_enc: &dyn HardwareVideoEncoder = &hevc_444_enc;
+            assert_eq!(dyn_enc.effective_chroma_format(), initial_eff_chroma);
+            assert_eq!(hevc_444_enc.config().chroma_format, initial_eff_chroma);
+        }
+        let _ = hevc_444_enc.data_rate_limits_applied();
+        let _ = enc.data_rate_limits_applied();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn macos_metal_zero_copy_iosurface_output_ring_and_display_link_vblank() {
+        const WIDTH: u32 = 640;
+        const HEIGHT: u32 = 360;
+        const TILE: u32 = 32;
+        let cols = WIDTH.div_ceil(TILE);
+        let rows = HEIGHT.div_ceil(TILE);
+
+        let presenter = MacMetalSurfacePresenter::new().expect("Metal presenter");
+        let mut video_bgra = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        for px in video_bgra.as_chunks_mut::<4>().0 {
+            *px = [0x30, 0x80, 0xD0, 0xFF];
+        }
+        let nv12 = MacSurface::from_bgra_as_nv12(WIDTH, HEIGHT, &video_bgra).expect("nv12 surface");
+
+        let mut sharp_rgba = vec![0u8; (WIDTH * HEIGHT * 4) as usize];
+        for px in sharp_rgba.as_chunks_mut::<4>().0 {
+            *px = [0xFA, 0x22, 0x44, 0xFF];
+        }
+        let mut mask = vec![1u8; (cols * rows) as usize];
+        // Mark top-left tile as bit-exact lossless sharp text tile (mask == 0).
+        mask[0] = 0;
+
+        let (out_surface, timing) = presenter
+            .compose_hybrid_cas_to_surface(
+                &nv12,
+                Some(&sharp_rgba),
+                Some((&mask, cols, rows, TILE)),
+                0.18,
+            )
+            .expect("zero-copy IOSurface output compose");
+        assert!(timing.zero_copy);
+        assert_eq!(timing.readback_us, 0, "GPU surface output must avoid CPU readback");
+        assert!(timing.cas_applied);
+        assert!(timing.hybrid_mask_applied);
+        assert_eq!((out_surface.width(), out_surface.height()), (WIDTH, HEIGHT));
+        assert_eq!(out_surface.pixel_format(), PixelFormat::Bgra8);
+        assert!(out_surface.is_zero_copy_gpu());
+        assert!(out_surface.iosurface_id().is_some());
+
+        // Spot-check bit-exact lossless tile preservation when explicitly read back.
+        let readback_rgba = out_surface.read_rgba().expect("readback out_surface");
+        assert_eq!(&readback_rgba[0..4], &[0xFA, 0x22, 0x44, 0xFF]);
+
+        // Lease-safety regression: retaining all 4 ring outputs simultaneously must cause the 5th
+        // compose to return Err without overwriting any retained frame's pixels; dropping 1 slot
+        // must immediately restore zero-copy composition.
+        let mut retained = vec![out_surface];
+        let mut expected_first_px = vec![[0xFAu8, 0x22, 0x44, 0xFF]];
+        for step in 1u8..4 {
+            let color = [0x20u8 + step * 30, 0x40 + step * 20, 0x90, 0xFF];
+            for px in sharp_rgba.as_chunks_mut::<4>().0 {
+                *px = color;
+            }
+            let (surf, t) = presenter
+                .compose_hybrid_cas_to_surface(
+                    &nv12,
+                    Some(&sharp_rgba),
+                    Some((&mask, cols, rows, TILE)),
+                    0.0,
+                )
+                .expect("acquire free ring slot");
+            assert_eq!(t.readback_us, 0);
+            retained.push(surf);
+            expected_first_px.push(color);
+        }
+        // All 4 slots are leased -> 5th compose must refuse to overwrite!
+        for px in sharp_rgba.as_chunks_mut::<4>().0 {
+            *px = [0x11, 0x22, 0x33, 0xFF];
+        }
+        assert!(
+            presenter
+                .compose_hybrid_cas_to_surface(
+                    &nv12,
+                    Some(&sharp_rgba),
+                    Some((&mask, cols, rows, TILE)),
+                    0.0,
+                )
+                .is_err(),
+            "presenter must refuse to overwrite leased Metal output ring surfaces"
+        );
+        // Regression for failed resolution switch (A -> B invalid mask -> A): a failed compose
+        // attempt at a different size must NEVER reset the active ring's lease generation.
+        let size_b_bgra = vec![0x55u8; 320 * 180 * 4];
+        let nv12_b = MacSurface::from_bgra_as_nv12(320, 180, &size_b_bgra).expect("size B nv12");
+        assert!(
+            presenter
+                .compose_hybrid_cas_to_surface(
+                    &nv12_b,
+                    Some(&size_b_bgra),
+                    Some((&[], 10, 6, TILE)), // invalid mask length -> fails before ring realloc
+                    0.0,
+                )
+                .is_err(),
+            "invalid mask on size B must fail"
+        );
+        assert!(
+            presenter
+                .compose_hybrid_cas_to_surface(
+                    &nv12,
+                    Some(&sharp_rgba),
+                    Some((&mask, cols, rows, TILE)),
+                    0.0,
+                )
+                .is_err(),
+            "returning to size A after failed size B must preserve all 4 size-A leases"
+        );
+        // Verify all 4 previously retained surfaces are completely intact.
+        for (surf, expected) in retained.iter().zip(expected_first_px.iter()) {
+            let px = surf.read_rgba().expect("read retained surface");
+            assert_eq!(&px[0..4], expected);
+        }
+        // Drop one leased surface -> next compose succeeds cleanly.
+        let _ = retained.pop();
+        let (reused, _) = presenter
+            .compose_hybrid_cas_to_surface(
+                &nv12,
+                Some(&sharp_rgba),
+                Some((&mask, cols, rows, TILE)),
+                0.0,
+            )
+            .expect("freed ring slot must be reusable");
+        assert_eq!(&reused.read_rgba().expect("reused px")[0..4], &[0x11, 0x22, 0x33, 0xFF]);
+
+        // Refresh rate & hardware 4:4:4 capability probes must complete cleanly.
+        let hz = unbezel_stream_hw::local_display_refresh_hz();
+        assert!((24..=240).contains(&hz), "unexpected refresh hz: {hz}");
+        let _ = unbezel_stream_hw::has_hardware_hevc_444_encoder();
+        let _ = unbezel_stream_hw::has_hardware_hevc_444_decoder();
+
+        // Hardware CVDisplayLink VBlank tracker should report sane display period when display is active.
+        if let Ok(dl) = unbezel_stream_hw::MacDisplayLinkVblank::new() {
+            let (_live, next_vb, period_us) = dl.predict_next_vblank_us();
+            assert!(next_vb > 0);
+            assert!(
+                (2_000..=100_000).contains(&period_us),
+                "unexpected CVDisplayLink period_us={period_us}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p0_p1_encode_and_capture_defaults_use_infinite_gop_and_low_queue_depth() {
+    let enc = EncodeConfig::low_latency(1920, 1080, 60, VideoCodec::Hevc);
+    assert_eq!(
+        enc.max_keyframe_interval, 0,
+        "low-latency streaming must use Infinite GOP (IDR on demand) to eliminate periodic blur"
+    );
+    let cap = CaptureConfig::default();
+    assert_eq!(
+        cap.queue_depth, 2,
+        "capture queue_depth should stay at 2 to avoid stale frame buffering"
+    );
+    let hz = unbezel_stream_hw::local_display_refresh_hz();
+    assert!((24..=240).contains(&hz));
+}
+
+fn make_unique_bgra_pattern(width: u32, height: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let off = ((y * width + x) as usize) * 4;
+            out[off] = ((x * 7 + y * 3) & 0xFF) as u8;
+            out[off + 1] = ((x * 5 + y * 11 + 17) & 0xFF) as u8;
+            out[off + 2] = ((x * 13 + y * 2 + 53) & 0xFF) as u8;
+            out[off + 3] = 0xFF;
+        }
+    }
+    out
+}
+
+fn pixel_inside_any(x: u32, y: u32, width: u32, height: u32, rects: &[DirtyRect]) -> bool {
+    rects.iter().any(|r| {
+        r.clamp_to(width, height).is_some_and(|c| {
+            x >= c.x && x < c.x + c.width && y >= c.y && y < c.y + c.height
+        })
+    })
+}
+
+#[derive(Debug)]
+struct MinimalDefaultSurface {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+}
+
+impl FrameSurface for MinimalDefaultSurface {
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn pixel_format(&self) -> PixelFormat {
+        PixelFormat::Bgra8
+    }
+
+    fn native_handle(&self) -> NativeSurfaceHandle {
+        NativeSurfaceHandle::CpuBuffer
+    }
+
+    fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()> {
+        if dst.len() < self.bgra.len() {
+            return Err(HwError::InvalidInput("dst too small".to_owned()));
+        }
+        dst[..self.bgra.len()].copy_from_slice(&self.bgra);
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[test]
+fn cpu_surface_read_bgra_rects_updates_only_clamped_regions() {
+    const W: u32 = 64;
+    const H: u32 = 48;
+    const SENTINEL: [u8; 4] = [0xA5, 0x5A, 0x3C, 0xC3];
+
+    let src_bgra = make_unique_bgra_pattern(W, H);
+    let surface = CpuFrameSurface::from_bgra(W, H, src_bgra.clone()).expect("cpu surface");
+
+    // Undersized destination must always fail, even with empty rects.
+    let mut tiny = vec![0u8; (W * H * 4) as usize - 1];
+    assert!(matches!(
+        surface.read_bgra_rects_into(&mut tiny, &[]),
+        Err(HwError::InvalidInput(_))
+    ));
+
+    // Empty rects and purely empty/OOB rects must leave destination untouched.
+    let mut dst = vec![0u8; (W * H * 4) as usize];
+    for px in dst.as_chunks_mut::<4>().0 {
+        *px = SENTINEL;
+    }
+    surface.read_bgra_rects_into(&mut dst, &[]).expect("empty rects");
+    assert!(dst.as_chunks::<4>().0.iter().all(|px| *px == SENTINEL));
+
+    let noop_rects = [
+        DirtyRect::new(0, 0, 0, 10),
+        DirtyRect::new(5, 5, 10, 0),
+        DirtyRect::new(W, 0, 8, 8),
+        DirtyRect::new(0, H, 8, 8),
+        DirtyRect::new(u32::MAX, u32::MAX, 16, 16),
+    ];
+    surface
+        .read_bgra_rects_into(&mut dst, &noop_rects)
+        .expect("noop rects");
+    assert!(dst.as_chunks::<4>().0.iter().all(|px| *px == SENTINEL));
+
+    // Mixed valid, overlapping, empty, OOB, and boundary-clamped rects.
+    let rects = [
+        DirtyRect::new(4, 6, 12, 8),
+        DirtyRect::new(10, 10, 10, 6),       // overlaps first rect
+        DirtyRect::new(W - 5, H - 4, 20, 9), // clamped to (59..64, 44..48)
+        DirtyRect::new(20, 20, 0, 5),        // empty
+        DirtyRect::new(W + 4, 2, 10, 10),    // completely OOB
+    ];
+    surface
+        .read_bgra_rects_into(&mut dst, &rects)
+        .expect("partial dirty-rect read");
+
+    for y in 0..H {
+        for x in 0..W {
+            let off = ((y * W + x) as usize) * 4;
+            if pixel_inside_any(x, y, W, H, &rects) {
+                assert_eq!(
+                    &dst[off..off + 4],
+                    &src_bgra[off..off + 4],
+                    "dirty pixel ({x},{y}) mismatch"
+                );
+            } else {
+                assert_eq!(
+                    &dst[off..off + 4],
+                    &SENTINEL,
+                    "clean pixel ({x},{y}) was unexpectedly modified"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn frame_surface_default_rects_and_scaled_readback_contract() {
+    const W: u32 = 32;
+    const H: u32 = 24;
+    let src_bgra = make_unique_bgra_pattern(W, H);
+    let surface = MinimalDefaultSurface {
+        width: W,
+        height: H,
+        bgra: src_bgra.clone(),
+    };
+
+    // Default `read_bgra_rects_into` falls back to full `read_bgra_into`.
+    let mut dst = vec![0xEEu8; (W * H * 4) as usize];
+    surface
+        .read_bgra_rects_into(&mut dst, &[DirtyRect::new(2, 2, 4, 4)])
+        .expect("default read_bgra_rects_into");
+    assert_eq!(dst, src_bgra);
+
+    // Default `read_rgba_scaled_into` validates arguments and returns `Ok(false)`.
+    let mut scaled_buf = vec![0x77u8; 16 * 12 * 4];
+    let handled = surface
+        .read_rgba_scaled_into(16, 12, &mut scaled_buf)
+        .expect("default read_rgba_scaled_into");
+    assert!(!handled, "default impl must signal fallback with Ok(false)");
+    assert!(
+        scaled_buf.iter().all(|&b| b == 0x77),
+        "default fallback must not overwrite caller buffer"
+    );
+
+    assert!(matches!(
+        surface.read_rgba_scaled_into(0, 12, &mut scaled_buf),
+        Err(HwError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        surface.read_rgba_scaled_into(16, 0, &mut scaled_buf),
+        Err(HwError::InvalidInput(_))
+    ));
+    let mut short_buf = vec![0u8; 16 * 12 * 4 - 1];
+    assert!(matches!(
+        surface.read_rgba_scaled_into(16, 12, &mut short_buf),
+        Err(HwError::InvalidInput(_))
+    ));
+
+    // `CpuFrameSurface` inherits the `Ok(false)` fallback contract for hardware scaling.
+    let cpu = CpuFrameSurface::from_bgra(W, H, src_bgra).expect("cpu surface");
+    assert!(
+        !cpu.read_rgba_scaled_into(16, 12, &mut scaled_buf)
+            .expect("cpu scaled fallback")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_surface_read_bgra_rects_partial_strided_and_fallbacks() {
+    use unbezel_stream_hw::mac::MacSurface;
+
+    // Odd non-16-aligned width forces CoreVideo `bytesPerRow > width * 4`, verifying strided copy.
+    const W: u32 = 67;
+    const H: u32 = 43;
+    const SENTINEL: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+
+    let src_bgra = make_unique_bgra_pattern(W, H);
+    let mac_bgra = MacSurface::from_bgra(W, H, &src_bgra).expect("MacSurface BGRA");
+
+    // Undersized buffer rejected even when rects is empty.
+    let mut short = vec![0u8; (W * H * 4) as usize - 4];
+    assert!(matches!(
+        mac_bgra.read_bgra_rects_into(&mut short, &[]),
+        Err(HwError::InvalidInput(_))
+    ));
+
+    // Empty and completely OOB rects leave dst untouched.
+    let mut dst = vec![0u8; (W * H * 4) as usize];
+    for px in dst.as_chunks_mut::<4>().0 {
+        *px = SENTINEL;
+    }
+    mac_bgra
+        .read_bgra_rects_into(&mut dst, &[])
+        .expect("empty rects");
+    assert!(dst.as_chunks::<4>().0.iter().all(|px| *px == SENTINEL));
+
+    // Small + boundary-clamped dirty rects (< 75% area) copy ONLY dirty regions.
+    let partial_rects = [
+        DirtyRect::new(3, 5, 11, 7),
+        DirtyRect::new(W - 6, H - 5, 30, 20), // clamped to right/bottom border
+        DirtyRect::new(10, 10, 0, 8),         // empty
+        DirtyRect::new(W, 0, 12, 12),         // OOB
+    ];
+    mac_bgra
+        .read_bgra_rects_into(&mut dst, &partial_rects)
+        .expect("mac partial dirty-rect read");
+
+    for y in 0..H {
+        for x in 0..W {
+            let off = ((y * W + x) as usize) * 4;
+            if pixel_inside_any(x, y, W, H, &partial_rects) {
+                assert_eq!(
+                    &dst[off..off + 4],
+                    &src_bgra[off..off + 4],
+                    "mac dirty pixel ({x},{y}) mismatch"
+                );
+            } else {
+                assert_eq!(
+                    &dst[off..off + 4],
+                    &SENTINEL,
+                    "mac clean pixel ({x},{y}) was modified"
+                );
+            }
+        }
+    }
+
+    // Large coverage (>= 75% area) falls back cleanly to full readback.
+    let mut full_dst = vec![0u8; (W * H * 4) as usize];
+    mac_bgra
+        .read_bgra_rects_into(&mut full_dst, &[DirtyRect::new(0, 0, W, H)])
+        .expect("mac full-coverage fallback");
+    assert_eq!(full_dst, src_bgra);
+
+    // Non-BGRA (NV12) surface falls back cleanly to full NV12->BGRA readback.
+    let nv12_src = make_unique_bgra_pattern(64, 48);
+    let mac_nv12 = MacSurface::from_bgra_as_nv12(64, 48, &nv12_src).expect("MacSurface NV12");
+    let expected_nv12_bgra = mac_nv12.read_bgra().expect("nv12 full read_bgra");
+    let mut nv12_rects_dst = vec![0x99u8; 64 * 48 * 4];
+    mac_nv12
+        .read_bgra_rects_into(&mut nv12_rects_dst, &[DirtyRect::new(0, 0, 8, 8)])
+        .expect("nv12 fallback read_bgra_rects_into");
+    assert_eq!(nv12_rects_dst, expected_nv12_bgra);
+
+    // `MacSurface::read_rgba_scaled_into` follows the `Ok(false)` fallback contract.
+    let mut scaled = vec![0u8; 32 * 24 * 4];
+    assert!(
+        !mac_bgra
+            .read_rgba_scaled_into(32, 24, &mut scaled)
+            .expect("mac scaled fallback")
+    );
+    assert!(matches!(
+        mac_bgra.read_rgba_scaled_into(0, 24, &mut scaled),
+        Err(HwError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn encoder_max_ltr_slots_enforces_physical_caps_without_modulo_aliasing() {
+    let mut capture =
+        SyntheticCaptureSource::with_resolution(160, 120, 60).expect("synthetic capture");
+    capture.start().expect("start capture");
+
+    let enc_cfg = EncodeConfig::low_latency(160, 120, 60, VideoCodec::Hevc);
+
+    // Default `SyntheticVideoEncoder::new` keeps native LTR disabled (`0` slots).
+    let default_enc = SyntheticVideoEncoder::new(enc_cfg.clone()).expect("default synth enc");
+    assert!(!default_enc.supports_native_ltr());
+    assert_eq!(default_enc.max_ltr_slots(), 0);
+
+    // 1-slot physical cap: slot 0 works; slot 1 MUST NOT alias slot 0.
+    let mut enc1 =
+        SyntheticVideoEncoder::with_native_ltr_slots(enc_cfg.clone(), 1).expect("1-slot enc");
+    let mut dec1 =
+        SyntheticVideoDecoder::new(DecodeConfig::low_latency(160, 120, VideoCodec::Hevc))
+            .expect("dec1");
+    assert!(enc1.supports_native_ltr());
+    assert_eq!(enc1.max_ltr_slots(), 1);
+
+    let f0 = capture.next_frame(Duration::from_millis(50)).expect("f0");
+    let s0 = enc1
+        .encode_frame_with_ltr(&f0, Some(0), None)
+        .expect("encode f0 slot 0");
+    assert!(s0[0].is_keyframe && s0[0].is_ltr);
+    let _ = dec1.decode_slice(&s0[0]).expect("decode f0");
+
+    // Attempt to mark out-of-range slot 1 on a dropped P-frame: must NOT mark or overwrite slot 0!
+    let f1 = capture.next_frame(Duration::from_millis(50)).expect("f1");
+    let s1 = enc1
+        .encode_frame_with_ltr(&f1, Some(1), None)
+        .expect("encode f1 oob slot 1");
+    assert!(!s1[0].is_keyframe);
+    assert!(
+        !s1[0].is_ltr,
+        "out-of-range mark_ltr_slot=1 on 1-slot encoder must not claim LTR"
+    );
+
+    // Recovering from confirmed slot 0 must still decode bit-exact against f0 (proving f1 did NOT
+    // alias/overwrite slot 0!).
+    let f2 = capture.next_frame(Duration::from_millis(50)).expect("f2");
+    let s2 = enc1
+        .encode_frame_with_ltr(&f2, None, Some(0))
+        .expect("recover slot 0");
+    assert!(
+        !s2[0].is_keyframe,
+        "confirmed slot 0 must survive rejected out-of-range mark on slot 1"
+    );
+    let d2 = dec1
+        .decode_slice(&s2[0])
+        .expect("decode f2")
+        .expect("decoded f2");
+    assert_eq!(
+        d2.surface.read_bgra().expect("d2 bgra"),
+        f2.surface.read_bgra().expect("f2 bgra")
+    );
+
+    // Recovering from out-of-range slot 1 MUST fall back to IDR instead of aliasing slot 0.
+    let f3 = capture.next_frame(Duration::from_millis(50)).expect("f3");
+    let s3 = enc1
+        .encode_frame_with_ltr(&f3, None, Some(1))
+        .expect("recover oob slot 1");
+    assert!(
+        s3[0].is_keyframe,
+        "out-of-range recover_ltr_slot=1 on 1-slot encoder must force IDR"
+    );
+
+    // 2-slot physical cap: slots 0 & 1 work independently; slot 2 is rejected without aliasing slot 0.
+    let mut enc2 =
+        SyntheticVideoEncoder::with_native_ltr_slots(enc_cfg, 2).expect("2-slot enc");
+    let mut dec2 =
+        SyntheticVideoDecoder::new(DecodeConfig::low_latency(160, 120, VideoCodec::Hevc))
+            .expect("dec2");
+    assert!(enc2.supports_native_ltr());
+    assert_eq!(enc2.max_ltr_slots(), 2);
+
+    let g0 = capture.next_frame(Duration::from_millis(50)).expect("g0");
+    let gs0 = enc2
+        .encode_frame_with_ltr(&g0, Some(0), None)
+        .expect("g0 slot 0");
+    assert!(gs0[0].is_keyframe && gs0[0].is_ltr);
+    let _ = dec2.decode_slice(&gs0[0]).expect("decode g0");
+
+    let g1 = capture.next_frame(Duration::from_millis(50)).expect("g1");
+    let gs1 = enc2
+        .encode_frame_with_ltr(&g1, Some(1), None)
+        .expect("g1 slot 1");
+    assert!(!gs1[0].is_keyframe && gs1[0].is_ltr);
+    let _ = dec2.decode_slice(&gs1[0]).expect("decode g1");
+
+    // Out-of-range mark slot 2 (dropped) must NOT overwrite slot 0.
+    let g2 = capture.next_frame(Duration::from_millis(50)).expect("g2");
+    let gs2 = enc2
+        .encode_frame_with_ltr(&g2, Some(2), None)
+        .expect("g2 oob slot 2");
+    assert!(!gs2[0].is_ltr);
+
+    // Recover from slot 0 (non-IDR, bit-exact) and then verify out-of-range slot 2 forces IDR.
+    let g3 = capture.next_frame(Duration::from_millis(50)).expect("g3");
+    let gs3 = enc2
+        .encode_frame_with_ltr(&g3, None, Some(0))
+        .expect("recover g3 from slot 0");
+    assert!(!gs3[0].is_keyframe);
+    let gd3 = dec2
+        .decode_slice(&gs3[0])
+        .expect("decode g3")
+        .expect("decoded g3");
+    assert_eq!(
+        gd3.surface.read_bgra().expect("gd3 bgra"),
+        g3.surface.read_bgra().expect("g3 bgra")
+    );
+
+    let g4 = capture.next_frame(Duration::from_millis(50)).expect("g4");
+    let gs4 = enc2
+        .encode_frame_with_ltr(&g4, None, Some(2))
+        .expect("recover oob slot 2");
+    assert!(gs4[0].is_keyframe);
+
+    capture.stop().expect("stop capture");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_encoder_max_ltr_slots_matches_ltr_capability() {
+    use unbezel_stream_hw::mac::MacVideoToolboxEncoder;
+
+    let cfg = EncodeConfig::low_latency(320, 180, 60, VideoCodec::Hevc);
+    let non_ltr = MacVideoToolboxEncoder::new(cfg.clone()).expect("non-ltr vt encoder");
+    if non_ltr.supports_native_ltr() {
+        assert!(non_ltr.max_ltr_slots() > 0);
+    } else {
+        assert_eq!(non_ltr.max_ltr_slots(), 0);
+    }
+
+    let ltr =
+        MacVideoToolboxEncoder::new_with_hardware_ltr(cfg).expect("hardware-ltr vt encoder");
+    if ltr.supports_native_ltr() {
+        assert_eq!(ltr.max_ltr_slots(), 16);
+    } else {
+        assert_eq!(ltr.max_ltr_slots(), 0);
     }
 }

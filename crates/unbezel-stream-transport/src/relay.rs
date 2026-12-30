@@ -34,8 +34,9 @@ use crate::{
     mtu::SAFE_MIN_MTU,
     pool::{PacketBuf, PacketPool},
     udp::{
-        BoundedRing, PriorityTxQueue, RX_BURST_MAX, ReceivedPacket, TelemetrySnapshot,
-        TransportTelemetry, bind_tuned_udp_socket, classify_usp_packet_priority,
+        BoundedRing, NoopPacer, PacerHook, PriorityTxQueue, RX_BURST_MAX, ReceivedPacket,
+        TelemetrySnapshot, TransportTelemetry, bind_tuned_udp_socket, classify_usp_packet_priority,
+        usp_packet_bypasses_pacer,
     },
 };
 
@@ -335,7 +336,7 @@ fn run_relay_server_loop(
 }
 
 /// Configuration for [`RelayMediaTransport`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub struct RelayTransportConfig {
     /// Local UDP bind address (typically `0.0.0.0:0`).
     pub local_bind: SocketAddr,
@@ -351,15 +352,26 @@ pub struct RelayTransportConfig {
     pub tx_queue_capacity: usize,
     /// Inbound RX ring capacity.
     pub rx_queue_capacity: usize,
+    /// Optional transmit pacer smoothing bursts across high-RTT WAN relay links.
+    pub pacer: Arc<dyn PacerHook>,
+}
+
+impl fmt::Debug for RelayTransportConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayTransportConfig")
+            .field("local_bind", &self.local_bind)
+            .field("relay_addr", &self.relay_addr)
+            .field("role", &self.role)
+            .field("pool_capacity", &self.pool_capacity)
+            .field("tx_queue_capacity", &self.tx_queue_capacity)
+            .field("rx_queue_capacity", &self.rx_queue_capacity)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RelayTransportConfig {
     /// Creates a WAN-safe default configuration (`1200 B` MTU, zero IP fragmentation).
-    pub fn new(
-        relay_addr: SocketAddr,
-        relay_session_id: [u8; 16],
-        role: SessionRole,
-    ) -> Self {
+    pub fn new(relay_addr: SocketAddr, relay_session_id: [u8; 16], role: SessionRole) -> Self {
         Self {
             local_bind: SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             relay_addr,
@@ -368,7 +380,15 @@ impl RelayTransportConfig {
             pool_capacity: 512,
             tx_queue_capacity: 256,
             rx_queue_capacity: 256,
+            pacer: Arc::new(NoopPacer),
         }
+    }
+
+    /// Attaches a lock-free transmit pacer (e.g. [`crate::udp::MicrosecondPacer`]).
+    #[must_use]
+    pub fn with_pacer(mut self, pacer: Arc<dyn PacerHook>) -> Self {
+        self.pacer = pacer;
+        self
     }
 }
 
@@ -445,6 +465,7 @@ impl RelayMediaTransport {
             config.relay_addr,
             config.relay_session_id,
             role_slot,
+            config.pacer,
         )?;
 
         let rx_thread = spawn_relay_rx_thread(
@@ -483,15 +504,61 @@ impl RelayMediaTransport {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn send_relay_packet_now(
+    tx_socket: &UdpSocket,
+    relay_addr: SocketAddr,
+    role_slot: u8,
+    session_id: [u8; 16],
+    tx_cipher: &mut crate::crypto::MediaTxCipher,
+    mut pkt: PacketBuf,
+    wire: &mut [u8],
+    tel: &TransportTelemetry,
+) {
+    let plain_len = pkt.len();
+    if plain_len < USP_HEADER_LEN || plain_len + USP_AEAD_TAG_LEN + RELAY_HEADER_LEN > wire.len() {
+        tel.tx_errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let payload_len = plain_len - USP_HEADER_LEN;
+    match tx_cipher.seal_in_place(pkt.as_full_mut(), payload_len) {
+        Ok(sealed_len) => {
+            write_relay_header(
+                &mut wire[..RELAY_HEADER_LEN],
+                RELAY_OP_DATA,
+                role_slot,
+                session_id,
+            );
+            let total = RELAY_HEADER_LEN + sealed_len;
+            wire[RELAY_HEADER_LEN..total].copy_from_slice(&pkt.as_full_slice()[..sealed_len]);
+            match tx_socket.send_to(&wire[..total], relay_addr) {
+                Ok(_) => {
+                    tel.tx_packets.fetch_add(1, Ordering::Relaxed);
+                    tel.tx_bytes.fetch_add(total as u64, Ordering::Relaxed);
+                    tel.tx_plaintext_bytes
+                        .fetch_add(payload_len as u64, Ordering::Relaxed);
+                }
+                Err(_) => {
+                    tel.tx_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        Err(_) => {
+            tel.tx_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_relay_tx_thread(
     tx_socket: UdpSocket,
     tx_q: Arc<PriorityTxQueue<PacketBuf>>,
     tel: Arc<TransportTelemetry>,
     stop: Arc<AtomicBool>,
-    tx_cipher: crate::crypto::MediaTxCipher,
+    mut tx_cipher: crate::crypto::MediaTxCipher,
     relay_addr: SocketAddr,
     session_id: [u8; 16],
     role_slot: u8,
+    pacer: Arc<dyn PacerHook>,
 ) -> Result<thread::JoinHandle<()>, std::io::Error> {
     thread::Builder::new()
         .name("usp-relay-tx".to_owned())
@@ -509,7 +576,7 @@ fn spawn_relay_tx_thread(
                     let _ = tx_socket.send_to(&wire[..RELAY_HEADER_LEN], relay_addr);
                     last_reg = Instant::now();
                 }
-                let Some(mut pkt) = tx_q.pop_timeout(Duration::from_millis(10)) else {
+                let Some(pkt) = tx_q.pop_timeout(Duration::from_millis(10)) else {
                     continue;
                 };
                 let plain_len = pkt.len();
@@ -519,34 +586,54 @@ fn spawn_relay_tx_thread(
                     tel.tx_errors.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                let payload_len = plain_len - USP_HEADER_LEN;
-                match tx_cipher.seal_in_place(pkt.as_full_mut(), payload_len) {
-                    Ok(sealed_len) => {
-                        write_relay_header(
-                            &mut wire[..RELAY_HEADER_LEN],
-                            RELAY_OP_DATA,
+                let bypass_pacer = usp_packet_bypasses_pacer(pkt.as_slice());
+                let projected_wire_len = plain_len + USP_AEAD_TAG_LEN + RELAY_HEADER_LEN;
+                // Only preempt with later urgent packets when the popped packet is bulk traffic;
+                // already-popped urgent packets must preserve strict FIFO order (e.g. multi-rect
+                // ROI updates starting with `reset_regions`).
+                if !bypass_pacer {
+                    while let Some(urgent) = tx_q.try_pop_urgent() {
+                        send_relay_packet_now(
+                            &tx_socket,
+                            relay_addr,
                             role_slot,
                             session_id,
+                            &mut tx_cipher,
+                            urgent,
+                            &mut wire,
+                            &tel,
                         );
-                        let total = RELAY_HEADER_LEN + sealed_len;
-                        wire[RELAY_HEADER_LEN..total]
-                            .copy_from_slice(&pkt.as_full_slice()[..sealed_len]);
-                        match tx_socket.send_to(&wire[..total], relay_addr) {
-                            Ok(_) => {
-                                tel.tx_packets.fetch_add(1, Ordering::Relaxed);
-                                tel.tx_bytes.fetch_add(total as u64, Ordering::Relaxed);
-                                tel.tx_plaintext_bytes
-                                    .fetch_add(payload_len as u64, Ordering::Relaxed);
-                            }
-                            Err(_) => {
-                                tel.tx_errors.fetch_add(1, Ordering::Relaxed);
-                            }
+                    }
+                    let delay = pacer.pace_delay(projected_wire_len, Instant::now());
+                    if !delay.is_zero() {
+                        let deadline = Instant::now() + delay;
+                        while let Some(urgent) = tx_q.wait_urgent_or_deadline(deadline, &stop) {
+                            send_relay_packet_now(
+                                &tx_socket,
+                                relay_addr,
+                                role_slot,
+                                session_id,
+                                &mut tx_cipher,
+                                urgent,
+                                &mut wire,
+                                &tel,
+                            );
+                        }
+                        if stop.load(Ordering::Acquire) {
+                            break;
                         }
                     }
-                    Err(_) => {
-                        tel.tx_errors.fetch_add(1, Ordering::Relaxed);
-                    }
                 }
+                send_relay_packet_now(
+                    &tx_socket,
+                    relay_addr,
+                    role_slot,
+                    session_id,
+                    &mut tx_cipher,
+                    pkt,
+                    &mut wire,
+                    &tel,
+                );
             }
         })
 }
@@ -815,6 +902,174 @@ mod tests {
 
         client.shutdown();
         host.shutdown();
+        server.shutdown();
+    }
+
+    #[test]
+    fn relay_transport_invokes_pacer_hook_on_bulk_and_bypasses_urgent() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct TimedPacer {
+            calls: AtomicUsize,
+            total_bytes: AtomicU64,
+            per_packet_delay: Duration,
+        }
+
+        impl PacerHook for TimedPacer {
+            fn pace_delay(&self, wire_bytes: usize, _now: Instant) -> Duration {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.total_bytes
+                    .fetch_add(wire_bytes as u64, Ordering::Relaxed);
+                self.per_packet_delay
+            }
+        }
+
+        let mut server = UdpRelayServer::bind(RelayServerConfig {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ..RelayServerConfig::default()
+        })
+        .unwrap();
+        let exporter = [0x42u8; 32];
+        let session_label = b"relay-pacer-unit-test";
+        let relay_id = derive_relay_session_id(&exporter, session_label);
+        let cipher = MediaCipher::from_exporter_secret(
+            &exporter,
+            session_label,
+            SessionRole::Initiator,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap();
+        let pacer = Arc::new(TimedPacer {
+            calls: AtomicUsize::new(0),
+            total_bytes: AtomicU64::new(0),
+            per_packet_delay: Duration::from_millis(6),
+        });
+        let mut cfg =
+            RelayTransportConfig::new(server.local_addr(), relay_id, SessionRole::Initiator)
+                .with_pacer(Arc::clone(&pacer) as Arc<dyn PacerHook>);
+        cfg.local_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+
+        let tx = RelayMediaTransport::connect(cfg, cipher).unwrap();
+        let start = Instant::now();
+        for seq in 0u16..4 {
+            let mut pkt = tx.pool().try_acquire().unwrap();
+            WireHeader {
+                packet_type: 0, // VideoSlice (bulk -> paced)
+                packet_seq: seq,
+                frame_id: u32::from(seq),
+                ..WireHeader::default()
+            }
+            .encode_into(pkt.as_full_mut())
+            .unwrap();
+            pkt.as_full_mut()[USP_HEADER_LEN..USP_HEADER_LEN + 32].fill(0xAB);
+            pkt.set_len(USP_HEADER_LEN + 32);
+            tx.send_packet(pkt).unwrap();
+        }
+        // Urgent ControlSync packet (packet_type 6 -> must bypass pacer)
+        let mut urgent = tx.pool().try_acquire().unwrap();
+        WireHeader {
+            packet_type: 6,
+            packet_seq: 99,
+            frame_id: 99,
+            ..WireHeader::default()
+        }
+        .encode_into(urgent.as_full_mut())
+        .unwrap();
+        urgent.as_full_mut()[USP_HEADER_LEN..USP_HEADER_LEN + 16].fill(0x11);
+        urgent.set_len(USP_HEADER_LEN + 16);
+        tx.send_packet(urgent).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while tx.telemetry().tx_packets < 5 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(tx.telemetry().tx_packets, 5);
+        assert_eq!(pacer.calls.load(Ordering::Relaxed), 4);
+        assert!(
+            elapsed >= Duration::from_millis(18),
+            "expected actual paced departure timing >= 18 ms for 4 bulk packets, got {elapsed:?}"
+        );
+        assert!(
+            pacer.total_bytes.load(Ordering::Relaxed)
+                >= 4 * (RELAY_HEADER_LEN + USP_HEADER_LEN + USP_AEAD_TAG_LEN + 32) as u64
+        );
+        tx.shutdown();
+        server.shutdown();
+    }
+
+    #[test]
+    fn relay_transport_preserves_urgent_fifo_order() {
+        let mut server = UdpRelayServer::bind(RelayServerConfig {
+            bind_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ..RelayServerConfig::default()
+        })
+        .unwrap();
+        let exporter = [0x99u8; 32];
+        let session_label = b"relay-urgent-fifo-test";
+        let relay_id = derive_relay_session_id(&exporter, session_label);
+        let init_cipher = MediaCipher::from_exporter_secret(
+            &exporter,
+            session_label,
+            SessionRole::Initiator,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap();
+        let resp_cipher = MediaCipher::from_exporter_secret(
+            &exporter,
+            session_label,
+            SessionRole::Responder,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap();
+
+        let mut tx_cfg =
+            RelayTransportConfig::new(server.local_addr(), relay_id, SessionRole::Initiator);
+        tx_cfg.local_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let mut rx_cfg =
+            RelayTransportConfig::new(server.local_addr(), relay_id, SessionRole::Responder);
+        rx_cfg.local_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+
+        let tx = RelayMediaTransport::connect(tx_cfg, init_cipher).unwrap();
+        let rx = RelayMediaTransport::connect(rx_cfg, resp_cipher).unwrap();
+
+        // Wait briefly for relay registration of both peers.
+        thread::sleep(Duration::from_millis(25));
+
+        // Enqueue 6 consecutive urgent ControlSync packets back-to-back.
+        for seq in 0u16..6 {
+            let mut pkt = tx.pool().try_acquire().unwrap();
+            WireHeader {
+                packet_type: 6, // ControlSync -> urgent
+                packet_seq: seq,
+                frame_id: u32::from(seq),
+                ..WireHeader::default()
+            }
+            .encode_into(pkt.as_full_mut())
+            .unwrap();
+            pkt.as_full_mut()[USP_HEADER_LEN..USP_HEADER_LEN + 8].fill(seq as u8);
+            pkt.set_len(USP_HEADER_LEN + 8);
+            tx.send_packet(pkt).unwrap();
+        }
+
+        let mut received_seqs = Vec::with_capacity(6);
+        for _ in 0..6 {
+            let pkt = rx
+                .recv_packet_timeout(Duration::from_secs(2))
+                .unwrap()
+                .expect("urgent packet delivered");
+            let hdr = WireHeader::decode(&pkt.buf.as_slice()[..USP_HEADER_LEN]).unwrap();
+            received_seqs.push(hdr.packet_seq);
+        }
+        assert_eq!(
+            received_seqs,
+            vec![0, 1, 2, 3, 4, 5],
+            "urgent relay packets must be transmitted strictly in FIFO order"
+        );
+
+        tx.shutdown();
+        rx.shutdown();
         server.shutdown();
     }
 }

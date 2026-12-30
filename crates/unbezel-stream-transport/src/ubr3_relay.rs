@@ -867,8 +867,8 @@ mod tests {
                         continue;
                     };
                     if ControlPacket::is_control(data) {
-                        if let Some(frame) = ControlPacket::parse(data)
-                            .and_then(|p| p.verify(ticket, side))
+                        if let Some(frame) =
+                            ControlPacket::parse(data).and_then(|p| p.verify(ticket, side))
                             && frame.op == ControlOp::Keepalive
                         {
                             ka_bg.fetch_add(1, Ordering::Relaxed);
@@ -1174,17 +1174,18 @@ mod tests {
 
     #[test]
     fn ubr3_transport_invokes_pacer_hook_on_send() {
-        #[derive(Debug, Default)]
-        struct CountingPacer {
+        #[derive(Debug)]
+        struct TimedPacer {
             calls: AtomicU64,
             total_bytes: AtomicU64,
+            per_packet_delay: Duration,
         }
-        impl PacerHook for CountingPacer {
+        impl PacerHook for TimedPacer {
             fn pace_delay(&self, wire_bytes: usize, _now: Instant) -> Duration {
                 self.calls.fetch_add(1, Ordering::Relaxed);
                 self.total_bytes
                     .fetch_add(wire_bytes as u64, Ordering::Relaxed);
-                Duration::ZERO
+                self.per_packet_delay
             }
         }
 
@@ -1203,7 +1204,11 @@ mod tests {
             secret_b,
             sock_b.local_addr().unwrap(),
         );
-        let pacer = Arc::new(CountingPacer::default());
+        let pacer = Arc::new(TimedPacer {
+            calls: AtomicU64::new(0),
+            total_bytes: AtomicU64::new(0),
+            per_packet_delay: Duration::from_millis(4),
+        });
 
         let cfg_a = Ubr3TransportConfig::new(relay.addr, 0)
             .with_pacer(Arc::clone(&pacer) as Arc<dyn PacerHook>);
@@ -1238,6 +1243,7 @@ mod tests {
         )
         .unwrap();
 
+        let start = Instant::now();
         for seq in 1u16..=6 {
             sender
                 .send_packet(make_usp_packet(sender.pool(), seq, b"paced-payload"))
@@ -1250,7 +1256,12 @@ mod tests {
                 .expect("paced packet delivered");
             assert_eq!(pkt.payload(), b"paced-payload");
         }
+        let elapsed = start.elapsed();
         assert_eq!(pacer.calls.load(Ordering::Relaxed), 6);
+        assert!(
+            elapsed >= Duration::from_millis(16),
+            "expected actual UBR3 paced departure timing >= 16 ms for 6 packets, got {elapsed:?}"
+        );
         assert!(pacer.total_bytes.load(Ordering::Relaxed) >= 6 * (UBR3_OVERHEAD as u64 + 13));
 
         sender.shutdown();

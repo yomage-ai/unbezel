@@ -458,6 +458,8 @@ pub struct TileGrid {
     dirty_flags: Vec<bool>,
     dirty_tiles: Vec<TileCoord>,
     lane_accum: Vec<[u64; 4]>,
+    scan_flags: Vec<bool>,
+    scanned_cols: Vec<u32>,
     has_prev: bool,
 }
 
@@ -485,6 +487,8 @@ impl TileGrid {
             dirty_flags: vec![false; total],
             dirty_tiles: Vec::with_capacity(total),
             lane_accum: vec![[0u64; 4]; cols as usize],
+            scan_flags: vec![false; total],
+            scanned_cols: Vec::with_capacity(cols as usize),
             has_prev: false,
         })
     }
@@ -655,6 +659,126 @@ impl TileGrid {
 
         // O(1) swap so `prev_hashes` holds the current frame's hashes for the next call.
         std::mem::swap(&mut self.prev_hashes, &mut self.curr_hashes);
+        Ok(self.dirty_tiles.len())
+    }
+
+    /// Hashes and diffs ONLY the tiles intersecting at least one clamped rectangle in `dirty_rects`,
+    /// preserving identical tile hashes and row-major dirty ordering to [`Self::diff_frame`] with
+    /// zero heap allocations.
+    ///
+    /// Falls back safely to full-frame [`Self::diff_frame`] whenever `!self.has_prev`,
+    /// `dirty_rects` is empty (or produces zero clamped tiles), or the intersecting tile set
+    /// covers `>= 75%` of the tile grid.
+    pub fn diff_frame_dirty_rects(
+        &mut self,
+        frame: FrameView<'_>,
+        dirty_rects: &[Rect],
+    ) -> Result<usize, TileError> {
+        if frame.width != self.width || frame.height != self.height {
+            return Err(TileError::DimensionMismatch {
+                expected_w: self.width,
+                expected_h: self.height,
+                actual_w: frame.width,
+                actual_h: frame.height,
+            });
+        }
+        if !self.has_prev || dirty_rects.is_empty() {
+            return self.diff_frame(frame);
+        }
+
+        let cols = self.cols as usize;
+        let total = self.tile_count();
+        let tile_size = self.tile_size;
+        self.scan_flags.fill(false);
+
+        let mut scanned_tiles = 0usize;
+        let mut min_ty = self.rows;
+        let mut max_ty = 0u32;
+
+        for &rect in dirty_rects {
+            if rect.is_empty() || rect.x >= self.width || rect.y >= self.height {
+                continue;
+            }
+            let x0 = rect.x;
+            let y0 = rect.y;
+            let x1 = rect.right().min(self.width);
+            let y1 = rect.bottom().min(self.height);
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            let tx0 = x0 / tile_size;
+            let ty0 = y0 / tile_size;
+            let tx1 = x1.div_ceil(tile_size).min(self.cols);
+            let ty1 = y1.div_ceil(tile_size).min(self.rows);
+            min_ty = min_ty.min(ty0);
+            max_ty = max_ty.max(ty1.saturating_sub(1));
+            for ty in ty0..ty1 {
+                let base = (ty as usize) * cols;
+                for tx in tx0..tx1 {
+                    let idx = base + tx as usize;
+                    if !self.scan_flags[idx] {
+                        self.scan_flags[idx] = true;
+                        scanned_tiles += 1;
+                    }
+                }
+            }
+        }
+
+        // Fall back to sequential full-frame streaming scan when rects are empty/out-of-bounds
+        // or cover >= 75% of the tile grid.
+        if scanned_tiles == 0 || scanned_tiles.saturating_mul(4) >= total.saturating_mul(3) {
+            return self.diff_frame(frame);
+        }
+
+        self.dirty_flags.fill(false);
+        self.dirty_tiles.clear();
+
+        let tile_bytes = (tile_size as usize) * BYTES_PER_PIXEL;
+        let row_bytes_len = (self.width as usize) * BYTES_PER_PIXEL;
+
+        for ty in min_ty..=max_ty {
+            let base = (ty as usize) * cols;
+            self.scanned_cols.clear();
+            for tx in 0..self.cols {
+                if self.scan_flags[base + tx as usize] {
+                    self.scanned_cols.push(tx);
+                    self.lane_accum[tx as usize] = [SEED0, SEED1, SEED2, SEED3];
+                }
+            }
+            if self.scanned_cols.is_empty() {
+                continue;
+            }
+
+            let y0 = ty * tile_size;
+            let tile_h = (self.height - y0).min(tile_size);
+            for y_rel in 0..tile_h {
+                let row = frame.row_bytes(y0 + y_rel);
+                let row_tag = u64::from(y_rel) + 1;
+                for &tx in &self.scanned_cols {
+                    let byte_start = (tx as usize) * tile_bytes;
+                    let byte_end = (byte_start + tile_bytes).min(row_bytes_len);
+                    mix_row_segment(
+                        &mut self.lane_accum[tx as usize],
+                        &row[byte_start..byte_end],
+                        row_tag,
+                    );
+                }
+            }
+
+            for &tx in &self.scanned_cols {
+                let x0 = tx * tile_size;
+                let tile_w = (self.width - x0).min(tile_size);
+                let meta = (u64::from(tile_w) << 32) | u64::from(tile_h);
+                let new_hash = finalize_lanes(self.lane_accum[tx as usize], meta);
+                let idx = base + tx as usize;
+                if new_hash != self.prev_hashes[idx] {
+                    self.prev_hashes[idx] = new_hash;
+                    self.dirty_flags[idx] = true;
+                    self.dirty_tiles.push(TileCoord::new(tx, ty));
+                }
+            }
+        }
+
         Ok(self.dirty_tiles.len())
     }
 
@@ -917,5 +1041,59 @@ mod tests {
 
         // Subsequent diff against the synced frame must report 0 dirty tiles.
         assert_eq!(grid.diff_frame(view_b).unwrap(), 0);
+    }
+
+    #[test]
+    fn diff_frame_dirty_rects_matches_full_diff_and_clamps_bounds() {
+        let w = 260u32; // non-multiple of 64 (5x4 = 20 tiles)
+        let h = 200u32;
+        let mut buf = vec![0x33u8; (w * h * 4) as usize];
+        let mut full = TileGrid::new(w, h, 64).unwrap();
+        let mut partial = TileGrid::new(w, h, 64).unwrap();
+
+        // Initial frame without previous hashes falls back safely to full scan.
+        let v0 = FrameView::new(&buf, w, h, PixelFormat::Bgra8).unwrap();
+        assert_eq!(
+            partial
+                .diff_frame_dirty_rects(v0, &[Rect::new(0, 0, 16, 16)])
+                .unwrap(),
+            20
+        );
+        assert_eq!(full.diff_frame(v0).unwrap(), 20);
+        assert_eq!(partial.hashes(), full.hashes());
+
+        // Modify two small disjoint regions, including a right/bottom edge tile and OOB clamp.
+        for &(px, py) in &[(70u32, 66u32), (255u32, 196u32)] {
+            let off = ((py * w + px) * 4) as usize;
+            buf[off] ^= 0x5A;
+            buf[off + 1] ^= 0xA5;
+        }
+        let dirty = [
+            Rect::new(64, 64, 16, 16),
+            Rect::new(250, 190, 500, 500), // extends past frame bounds
+            Rect::new(999, 999, 32, 32),   // completely OOB -> ignored
+            Rect::new(0, 0, 0, 32),        // empty -> ignored
+            Rect::new(0, 0, 32, 32),       // unchanged tile -> must not be marked dirty
+        ];
+        let v1 = FrameView::new(&buf, w, h, PixelFormat::Bgra8).unwrap();
+        assert_eq!(partial.diff_frame_dirty_rects(v1, &dirty).unwrap(), 2);
+        assert_eq!(full.diff_frame(v1).unwrap(), 2);
+        assert_eq!(partial.dirty_tiles(), full.dirty_tiles());
+        assert_eq!(partial.dirty_flags(), full.dirty_flags());
+        assert_eq!(partial.hashes(), full.hashes());
+
+        // Subsequent full diff on the same buffer reports 0 dirty tiles (hashes stay 100% synced).
+        assert_eq!(partial.diff_frame(v1).unwrap(), 0);
+
+        // >= 75% tile coverage falls back cleanly to full-frame diff even if change is outside rect.
+        let off = ((195 * w + 5) * 4) as usize;
+        buf[off] ^= 0xFF;
+        let v2 = FrameView::new(&buf, w, h, PixelFormat::Bgra8).unwrap();
+        // Covers 16 of 20 tiles (80% >= 75%), omitting bottom-left tile (0, 3) where the edit is.
+        let big_rects = [Rect::new(0, 0, w, 192), Rect::new(64, 192, w - 64, 8)];
+        assert_eq!(partial.diff_frame_dirty_rects(v2, &big_rects).unwrap(), 1);
+        assert_eq!(full.diff_frame(v2).unwrap(), 1);
+        assert_eq!(partial.dirty_tiles(), full.dirty_tiles());
+        assert_eq!(partial.hashes(), full.hashes());
     }
 }

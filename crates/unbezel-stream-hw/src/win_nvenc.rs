@@ -34,6 +34,7 @@ pub(super) struct NvencEncodedUnit {
     pub(super) encode_latency_us: u64,
     pub(super) is_idr: bool,
     pub(super) is_ltr_marked: bool,
+    pub(super) recovery_verified: bool,
 }
 
 /// Safe wrapper over a live Direct NVENC D3D11 zero-copy encoding session.
@@ -94,6 +95,14 @@ impl DirectNvencBackend {
 
     pub(super) const fn supports_ltr(&self) -> bool {
         self.inner.ltr_enabled()
+    }
+
+    pub(super) const fn max_ltr_slots(&self) -> usize {
+        self.inner.max_ltr_slots()
+    }
+
+    pub(super) const fn requires_verified_idr(&self) -> bool {
+        self.inner.requires_verified_idr()
     }
 
     pub(super) fn request_intra_refresh(&mut self, refresh_frames: u32) -> bool {
@@ -174,7 +183,7 @@ pub(super) fn package_annex_b_slices(
         was_forced_keyframe,
     );
     let encode_done_ts_us = monotonic_now_us();
-    let is_ltr = is_keyframe || is_ltr_marked;
+    let is_ltr = is_ltr_marked;
 
     if requested_slices <= 1 || codec == VideoCodec::Av1 {
         return (
@@ -298,6 +307,7 @@ mod ffi {
     use windows_core::{GUID, Interface};
 
     use crate::error::{HwError, HwResult};
+    use crate::mf_ltr::{MAX_NVENC_LTR_SLOTS, NvencLtrTracker};
     use crate::types::{EncodeConfig, PixelFormat, VideoCodec};
 
     use super::{NvencColorProfile, NvencEncodedUnit};
@@ -319,6 +329,7 @@ mod ffi {
     type NvencStatus = u32;
 
     const NV_ENC_SUCCESS: NvencStatus = 0;
+    const NV_ENC_ERR_UNSUPPORTED_PARAM: NvencStatus = 12;
     const NV_ENC_ERR_INVALID_VERSION: NvencStatus = 15;
     const NV_ENC_ERR_NEED_MORE_INPUT: NvencStatus = 17;
 
@@ -347,11 +358,13 @@ mod ffi {
     const NV_ENC_BUFFER_FORMAT_ABGR10: u32 = 0x2000_0000;
 
     // Tuning info (`NV_ENC_TUNING_INFO`)
+    const NV_ENC_TUNING_INFO_LOW_LATENCY: u32 = 2;
     const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
 
     // Rate control & multi-pass
-    const NV_ENC_PARAMS_RC_CBR: u32 = 0x2;
+    const NV_ENC_PARAMS_RC_VBR: u32 = 0x1;
     const NV_ENC_MULTI_PASS_DISABLED: u32 = 0x0;
+    const NV_ENC_TWO_PASS_QUARTER_RESOLUTION: u32 = 0x1;
     const NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME: u32 = 0x1;
 
     // Picture flags, structs, and types
@@ -383,12 +396,18 @@ mod ffi {
         [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03],
     );
 
-    // Performance Preset P1 GUID (lowest latency / fastest hardware encode)
+    // Performance Preset P1 (fastest fallback) & P3 (high-quality low-latency streaming default)
     const NV_ENC_PRESET_P1_GUID: GUID = GUID::from_values(
         0xfc0a_8d3e,
         0x45f8,
         0x4cf8,
         [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf],
+    );
+    const NV_ENC_PRESET_P3_GUID: GUID = GUID::from_values(
+        0x3685_0110,
+        0x3a07,
+        0x441f,
+        [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6],
     );
 
     // Profile GUIDs
@@ -1326,7 +1345,6 @@ mod ffi {
 
     /// Fixed-capacity ring of recently encoded timestamps for Reference Frame Invalidation (RFI).
     const RECENT_TS_CAPACITY: usize = 32;
-    const MAX_LTR_SLOTS: usize = 8;
 
     pub(super) struct NvencSessionInner {
         // Explicit drop order:
@@ -1359,12 +1377,10 @@ mod ffi {
         encode_config: Box<NvEncConfig>,
 
         // LTR / Reference Frame Invalidation & Intra-Refresh state.
-        ltr_enabled: bool,
-        ltr_num_frames: u32,
+        ltr: NvencLtrTracker,
         rfi_supported: bool,
         intra_refresh_enabled: bool,
         pending_intra_refresh_frames: u32,
-        ltr_slot_timestamps: [Option<u64>; MAX_LTR_SLOTS],
         recent_timestamps: [u64; RECENT_TS_CAPACITY],
         recent_ts_len: usize,
         recent_ts_head: usize,
@@ -1421,7 +1437,15 @@ mod ffi {
         }
 
         pub(super) const fn ltr_enabled(&self) -> bool {
-            self.ltr_enabled
+            self.ltr.supports_ltr()
+        }
+
+        pub(super) const fn max_ltr_slots(&self) -> usize {
+            self.ltr.max_ltr_slots()
+        }
+
+        pub(super) const fn requires_verified_idr(&self) -> bool {
+            self.ltr.requires_verified_idr()
         }
 
         pub(super) fn request_intra_refresh(&mut self, refresh_frames: u32) -> bool {
@@ -1457,30 +1481,32 @@ mod ffi {
             if status == NV_ENC_SUCCESS { val } else { 0 }
         }
 
-        fn fetch_preset_config(
+        fn fetch_preset_config_for(
             fns: &NvEncodeApiFunctionList,
             encoder: *mut c_void,
             codec_guid: GUID,
             api_ver: u32,
+            preset_guid: GUID,
+            tuning_info: u32,
         ) -> HwResult<(NvEncConfig, u32)> {
             let get_preset_ex = fns.nv_enc_get_encode_preset_config_ex.ok_or_else(|| {
                 HwError::Unsupported("NVENC driver lacks nvEncGetEncodePresetConfigEx".to_owned())
             })?;
 
-            // Try canonical v12.0/12.1 (preset=4, config=8), v11/12.0 alt (4, 7), and v12.2+ (5, 9).
             let mut last_status = NV_ENC_ERR_INVALID_VERSION;
+            // Try canonical v12.0/12.1 (preset=4, config=8), v11/12.0 alt (4, 7), and v12.2+ (5, 9).
             for (preset_v, cfg_v) in [(4u32, 8u32), (4u32, 7u32), (5u32, 9u32), (5u32, 8u32)] {
                 // SAFETY: Plain C POD struct initialized to all zeroes.
                 let mut preset_cfg: NvEncPresetConfig = unsafe { zeroed() };
                 preset_cfg.version = nvenc_struct_version_ext(api_ver, preset_v);
                 preset_cfg.preset_cfg.version = nvenc_struct_version_ext(api_ver, cfg_v);
-                // SAFETY: Calls `nvEncGetEncodePresetConfigEx` for P1 + ULTRA_LOW_LATENCY.
+                // SAFETY: Calls `nvEncGetEncodePresetConfigEx` for candidate preset + tuning info.
                 let status = unsafe {
                     get_preset_ex(
                         encoder,
                         codec_guid,
-                        NV_ENC_PRESET_P1_GUID,
-                        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                        preset_guid,
+                        tuning_info,
                         &raw mut preset_cfg,
                     )
                 };
@@ -1520,9 +1546,11 @@ mod ffi {
             config: &EncodeConfig,
             color_profile: NvencColorProfile,
             ltr_num_frames: u32,
+            enhanced_quality: bool,
         ) {
-            // Zero B-frames (`frameIntervalP = 1`), progressive frame mode, low-latency CBR with
-            // single-frame VBV buffer and zero look-ahead.
+            // Zero B-frames (`frameIntervalP = 1`), progressive frame mode, zero look-ahead,
+            // low-latency VBR (`max_bit_rate = 1.5x`) with 3-frame VBV, and optional quarter-res
+            // two-pass + Spatial AQ (`enhanced_quality = true`).
             encode_config.gop_length = if config.max_keyframe_interval == 0 {
                 NVENC_INFINITE_GOPLENGTH
             } else {
@@ -1532,17 +1560,26 @@ mod ffi {
             encode_config.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
             let rc = &mut encode_config.rc_params;
-            rc.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
+            rc.rate_control_mode = NV_ENC_PARAMS_RC_VBR;
             rc.average_bit_rate = config.bitrate_bps;
-            rc.max_bit_rate = config.bitrate_bps;
+            rc.max_bit_rate = config.bitrate_bps.saturating_mul(3) / 2;
             let frame_vbv = (config.bitrate_bps / config.fps.max(1)).max(16_384);
-            rc.vbv_buffer_size = frame_vbv;
-            rc.vbv_initial_delay = frame_vbv;
+            rc.vbv_buffer_size = frame_vbv.saturating_mul(3);
+            rc.vbv_initial_delay = frame_vbv.saturating_mul(2);
             rc.lookahead_depth = 0;
-            rc.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
             // Clear `enableLookahead` (bit 5), set `zeroReorderDelay` (bit 9).
             rc.bitfields &= !(1u32 << 5);
             rc.bitfields |= 1u32 << 9;
+            if enhanced_quality {
+                rc.multi_pass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+                // Enable Spatial AQ (`enableAQ` bit 3, `aqStrength` bits 12..15 = 8).
+                rc.bitfields &= !(0xFu32 << 12);
+                rc.bitfields |= (1u32 << 3) | (8u32 << 12);
+            } else {
+                rc.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
+                rc.bitfields &= !(1u32 << 3);
+                rc.bitfields &= !(0xFu32 << 12);
+            }
 
             let slice_count = u32::from(config.slice_count.max(1));
             let enable_ltr = ltr_num_frames > 0;
@@ -1562,8 +1599,11 @@ mod ffi {
                     h264.bitfields &= !(1u32 << 7);
                     h264.bitfields |= 1u32 << 12;
                     if config.intra_refresh {
+                        // On-demand intra-refresh only (`intra_refresh_period = INFINITE`): never
+                        // run periodic 1-second intra-refresh sweeps on clean frames, while still
+                        // allowing `request_intra_refresh()` to clear packet-loss corruption.
                         h264.bitfields |= 1u32 << 10;
-                        h264.intra_refresh_period = config.fps.max(30);
+                        h264.intra_refresh_period = NVENC_INFINITE_GOPLENGTH;
                         h264.intra_refresh_cnt = 5;
                     }
                     if enable_ltr {
@@ -1607,7 +1647,7 @@ mod ffi {
                         (hevc.bitfields & !(0x7 << 11)) | ((bit_depth_minus8 & 0x7) << 11);
                     if config.intra_refresh {
                         hevc.bitfields |= 1u32 << 8;
-                        hevc.intra_refresh_period = config.fps.max(30);
+                        hevc.intra_refresh_period = NVENC_INFINITE_GOPLENGTH;
                         hevc.intra_refresh_cnt = 5;
                     }
                     if enable_ltr {
@@ -1726,12 +1766,10 @@ mod ffi {
                 // SAFETY: Zeroed POD structs populated before `nvEncInitializeEncoder`.
                 init_params: unsafe { zeroed() },
                 encode_config: Box::new(unsafe { zeroed() }),
-                ltr_enabled: false,
-                ltr_num_frames: 0,
+                ltr: NvencLtrTracker::new(0),
                 rfi_supported: false,
                 intra_refresh_enabled: config.intra_refresh,
                 pending_intra_refresh_frames: 0,
-                ltr_slot_timestamps: [None; MAX_LTR_SLOTS],
                 recent_timestamps: [0; RECENT_TS_CAPACITY],
                 recent_ts_len: 0,
                 recent_ts_head: 0,
@@ -1786,12 +1824,11 @@ mod ffi {
                 NV_ENC_CAPS_NUM_MAX_LTR_FRAMES,
             );
             let ltr_num_frames = if max_ltr > 0 {
-                (max_ltr as u32).min(4)
+                (max_ltr as u32).min(MAX_NVENC_LTR_SLOTS as u32)
             } else {
                 0
             };
-            session.ltr_num_frames = ltr_num_frames;
-            session.ltr_enabled = ltr_num_frames > 0;
+            session.ltr = NvencLtrTracker::new(ltr_num_frames);
             session.rfi_supported = Self::query_cap(
                 &session.fns,
                 session.encoder,
@@ -1846,47 +1883,87 @@ mod ffi {
             session.input_mode = input_mode;
             session.vp = vp;
 
-            // Fetch NVIDIA's P1 + ULTRA_LOW_LATENCY baseline config and layer our overrides.
-            let (mut preset_cfg, accepted_cfg_ver) =
-                Self::fetch_preset_config(&session.fns, session.encoder, codec_guid, versions.api)?;
-            versions.config = accepted_cfg_ver;
-            preset_cfg.version = accepted_cfg_ver;
-            Self::apply_encoder_config(&mut preset_cfg, config, color_profile, ltr_num_frames);
-            *session.encode_config = preset_cfg;
+            // Progressively initialize NVENC: prefer P3 + LOW_LATENCY + quarter-res 2-pass + AQ,
+            // degrading cleanly to P3 without 2-pass/AQ and finally P1 + ULTRA_LOW_LATENCY if the
+            // GPU/driver rejects advanced RC features during `nvEncInitializeEncoder`.
+            let init_profiles = [
+                (NV_ENC_PRESET_P3_GUID, NV_ENC_TUNING_INFO_LOW_LATENCY, true),
+                (NV_ENC_PRESET_P3_GUID, NV_ENC_TUNING_INFO_LOW_LATENCY, false),
+                (
+                    NV_ENC_PRESET_P1_GUID,
+                    NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                    false,
+                ),
+            ];
+            let mut initialized = false;
+            let mut last_init_err: Option<HwError> = None;
+            for (preset_guid, tuning_info, enhanced_quality) in init_profiles {
+                let (mut preset_cfg, accepted_cfg_ver) = match Self::fetch_preset_config_for(
+                    &session.fns,
+                    session.encoder,
+                    codec_guid,
+                    versions.api,
+                    preset_guid,
+                    tuning_info,
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        last_init_err = Some(e);
+                        continue;
+                    }
+                };
+                versions.config = accepted_cfg_ver;
+                preset_cfg.version = accepted_cfg_ver;
+                Self::apply_encoder_config(
+                    &mut preset_cfg,
+                    config,
+                    color_profile,
+                    ltr_num_frames,
+                    enhanced_quality,
+                );
+                *session.encode_config = preset_cfg;
 
-            // Populate `NV_ENC_INITIALIZE_PARAMS` and initialize the hardware encoder.
-            session.init_params.encode_guid = codec_guid;
-            session.init_params.preset_guid = NV_ENC_PRESET_P1_GUID;
-            session.init_params.encode_width = config.width;
-            session.init_params.encode_height = config.height;
-            session.init_params.dar_width = config.width;
-            session.init_params.dar_height = config.height;
-            session.init_params.frame_rate_num = config.fps.max(1);
-            session.init_params.frame_rate_den = 1;
-            session.init_params.enable_encode_async = 0;
-            session.init_params.enable_ptd = 1;
-            session.init_params.max_encode_width = config.width;
-            session.init_params.max_encode_height = config.height;
-            session.init_params.tuning_info = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-            session.init_params.buffer_format = input_mode.nvenc_buffer_format();
-            session.init_params.encode_config = ptr::from_mut(session.encode_config.as_mut());
+                session.init_params.encode_guid = codec_guid;
+                session.init_params.preset_guid = preset_guid;
+                session.init_params.encode_width = config.width;
+                session.init_params.encode_height = config.height;
+                session.init_params.dar_width = config.width;
+                session.init_params.dar_height = config.height;
+                session.init_params.frame_rate_num = config.fps.max(1);
+                session.init_params.frame_rate_den = 1;
+                session.init_params.enable_encode_async = 0;
+                session.init_params.enable_ptd = 1;
+                session.init_params.max_encode_width = config.width;
+                session.init_params.max_encode_height = config.height;
+                session.init_params.tuning_info = tuning_info;
+                session.init_params.buffer_format = input_mode.nvenc_buffer_format();
+                session.init_params.encode_config = ptr::from_mut(session.encode_config.as_mut());
 
-            let mut init_status = NV_ENC_ERR_INVALID_VERSION;
-            for init_v in [5u32, 6u32, 7u32] {
-                let ver = nvenc_struct_version_ext(versions.api, init_v);
-                session.init_params.version = ver;
-                // SAFETY: Valid encoder handle and fully populated `NV_ENC_INITIALIZE_PARAMS`.
-                init_status = unsafe { init_enc(session.encoder, &raw mut session.init_params) };
-                if init_status == NV_ENC_SUCCESS {
-                    versions.init_params = ver;
+                let mut init_status = NV_ENC_ERR_INVALID_VERSION;
+                for init_v in [5u32, 6u32, 7u32] {
+                    let ver = nvenc_struct_version_ext(versions.api, init_v);
+                    session.init_params.version = ver;
+                    // SAFETY: Valid encoder handle and fully populated `NV_ENC_INITIALIZE_PARAMS`.
+                    init_status =
+                        unsafe { init_enc(session.encoder, &raw mut session.init_params) };
+                    if init_status == NV_ENC_SUCCESS {
+                        versions.init_params = ver;
+                        initialized = true;
+                        break;
+                    }
+                    if init_status != NV_ENC_ERR_INVALID_VERSION {
+                        break;
+                    }
+                }
+                if initialized {
                     break;
                 }
-                if init_status != NV_ENC_ERR_INVALID_VERSION {
-                    break;
-                }
+                last_init_err = Some(map_nvenc_err("nvEncInitializeEncoder", init_status));
             }
-            if init_status != NV_ENC_SUCCESS {
-                return Err(map_nvenc_err("nvEncInitializeEncoder", init_status));
+            if !initialized {
+                return Err(last_init_err.unwrap_or_else(|| {
+                    map_nvenc_err("nvEncInitializeEncoder", NV_ENC_ERR_UNSUPPORTED_PARAM)
+                }));
             }
 
             // Allocate output bitstream buffer.
@@ -2004,9 +2081,9 @@ mod ffi {
 
             let frame_vbv = (bitrate_bps / self.fps.max(1)).max(16_384);
             self.encode_config.rc_params.average_bit_rate = bitrate_bps;
-            self.encode_config.rc_params.max_bit_rate = bitrate_bps;
-            self.encode_config.rc_params.vbv_buffer_size = frame_vbv;
-            self.encode_config.rc_params.vbv_initial_delay = frame_vbv;
+            self.encode_config.rc_params.max_bit_rate = bitrate_bps.saturating_mul(3) / 2;
+            self.encode_config.rc_params.vbv_buffer_size = frame_vbv.saturating_mul(3);
+            self.encode_config.rc_params.vbv_initial_delay = frame_vbv.saturating_mul(2);
             self.init_params.encode_config = ptr::from_mut(self.encode_config.as_mut());
 
             // SAFETY: Zeroed POD struct populated from stored valid `init_params`.
@@ -2042,7 +2119,7 @@ mod ffi {
         }
 
         pub(super) fn reset_ltr_state(&mut self) {
-            self.ltr_slot_timestamps = [None; MAX_LTR_SLOTS];
+            self.ltr.on_flush();
             self.recent_ts_len = 0;
             self.recent_ts_head = 0;
         }
@@ -2282,28 +2359,19 @@ mod ffi {
                 mapped: map_params.mapped_resource,
             };
 
-            // Resolve LTR recovery / Reference Frame Invalidation vs IDR fallback.
-            let mut effective_force_idr = force_idr;
+            // Resolve LTR recovery / Reference Frame Invalidation vs IDR fallback with strict
+            // physical slot bounds (zero modulo aliasing).
+            let plan = self
+                .ltr
+                .plan_frame(force_idr, mark_ltr_slot, recover_ltr_slot);
+            let effective_force_idr = plan.force_idr;
             let mut use_ltr_bitmap = 0u32;
-            if let Some(req_slot) = recover_ltr_slot {
-                let bounded_slot = usize::from(req_slot) % MAX_LTR_SLOTS;
-                if self.ltr_enabled
-                    && let Some(trusted_ts) = self.ltr_slot_timestamps[bounded_slot]
-                {
-                    let ltr_idx = u32::from(req_slot) % self.ltr_num_frames.max(1);
-                    let _ = self.invalidate_frames_after(trusted_ts);
-                    use_ltr_bitmap = 1u32 << ltr_idx;
-                } else {
-                    // Requested LTR slot has never been marked or LTR unsupported: force clean IDR.
-                    effective_force_idr = true;
-                }
-            }
-
-            let mark_ltr_idx = if self.ltr_enabled {
-                mark_ltr_slot.map(|s| (s, u32::from(s) % self.ltr_num_frames.max(1)))
-            } else {
-                None
-            };
+            let use_ltr_idx = plan.use_ltr.map(|(idx, trusted_ts)| {
+                let _ = self.invalidate_frames_after(trusted_ts);
+                use_ltr_bitmap = 1u32 << idx;
+                idx
+            });
+            let mark_ltr_idx = plan.mark_ltr_idx;
 
             // Guarantee strictly monotonic NVENC input timestamps so `nvEncInvalidateRefFrames`
             // uniquely identifies every frame even when synthetic callers pass duplicate timestamps.
@@ -2354,7 +2422,7 @@ mod ffi {
                         h264.bitfields |= 1u32 << 0;
                         h264.force_intra_refresh_with_frame_cnt = intra_refresh_cnt;
                     }
-                    if let Some((_, ltr_idx)) = mark_ltr_idx {
+                    if let Some(ltr_idx) = mark_ltr_idx {
                         h264.bitfields |= 1u32 << 2; // ltrMarkFrame (bit 2)
                         h264.ltr_mark_frame_idx = ltr_idx;
                     }
@@ -2375,7 +2443,7 @@ mod ffi {
                         hevc.bitfields |= 1u32 << 0;
                         hevc.force_intra_refresh_with_frame_cnt = intra_refresh_cnt;
                     }
-                    if let Some((_, ltr_idx)) = mark_ltr_idx {
+                    if let Some(ltr_idx) = mark_ltr_idx {
                         hevc.bitfields |= 1u32 << 2; // ltrMarkFrame (bit 2)
                         hevc.ltr_mark_frame_idx = ltr_idx;
                     }
@@ -2473,25 +2541,32 @@ mod ffi {
                     Vec::new()
                 };
 
-            let is_idr = lock.picture_type == NV_ENC_PIC_TYPE_IDR || effective_force_idr;
-            let is_ltr_marked = (lock.bitfields & (1u32 << 1)) != 0 || mark_ltr_idx.is_some();
+            let actual_is_idr = lock.picture_type == NV_ENC_PIC_TYPE_IDR
+                && (self.codec == VideoCodec::Av1
+                    || crate::nalu::annex_b_has_strict_idr(self.codec, &payload));
+            let lock_ltr_frame = (lock.bitfields & (1u32 << 1)) != 0;
 
             self.frame_idx = self.frame_idx.wrapping_add(1);
             self.last_submitted_ts = enc_ts;
             self.record_encoded_timestamp(enc_ts);
-            if let Some((orig_slot, _)) = mark_ltr_idx {
-                self.ltr_slot_timestamps[usize::from(orig_slot) % MAX_LTR_SLOTS] = Some(enc_ts);
-            } else if is_idr && self.ltr_enabled {
-                // Anchor LTR slot 0 on every IDR so subsequent recovery has a valid baseline.
-                self.ltr_slot_timestamps[0] = Some(enc_ts);
-            }
+            let outcome = self.ltr.commit_output(
+                effective_force_idr,
+                use_ltr_idx,
+                mark_ltr_idx,
+                actual_is_idr,
+                lock_ltr_frame,
+                lock.ltr_frame_idx,
+                lock.ltr_frame_bitmap,
+                enc_ts,
+            );
 
             let encode_latency_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
             Ok(Some(NvencEncodedUnit {
                 payload,
                 encode_latency_us,
-                is_idr,
-                is_ltr_marked,
+                is_idr: actual_is_idr,
+                is_ltr_marked: outcome.is_ltr_marked,
+                recovery_verified: outcome.recovery_verified,
             }))
         }
     }

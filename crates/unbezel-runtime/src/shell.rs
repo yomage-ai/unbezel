@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -13,6 +13,7 @@ use tokio::{
     process::Command,
     sync::watch,
 };
+use unbezel_core::OrderedMutex;
 use unbezel_platform::{CustomCommandSupport, InputInjector};
 use unbezel_proto::{
     CapabilityKind, CapabilityStatus, CommandOutcome, ControlMessage, DenialReason,
@@ -652,7 +653,7 @@ pub fn spawn_serve_remote_command<S: std::hash::BuildHasher + Send + 'static>(
     local_device: DeviceInfo,
     policy: &PermissionPolicy,
     req: RemoteCommandRequest,
-    active_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>, S>>>,
+    active_cancels: Arc<OrderedMutex<HashMap<u64, watch::Sender<bool>, S>>>,
     custom_executor: Option<Arc<dyn InputInjector>>,
 ) {
     let request_id = req.request_id;

@@ -10,10 +10,36 @@ pub struct ParsedAccessUnit {
     pub parameter_sets: Option<ParameterSets>,
     /// 4-byte big-endian length-prefixed VCL/SEI NAL units ready for `CMSampleBuffer` / MF input.
     pub avcc_payload: Vec<u8>,
-    /// `true` if any NAL unit in this access unit is an IDR / CRA random-access picture.
+    /// `true` if any NAL unit in this access unit is an IDR / CRA / BLA random-access picture.
     pub is_keyframe: bool,
+    /// `true` only if at least one NAL unit is a strict Instantaneous Decoding Refresh (IDR)
+    /// picture (H.264 NAL type `5`; HEVC `IDR_W_RADL = 19` or `IDR_N_LP = 20`), excluding non-IDR
+    /// IRAP pictures such as HEVC BLA (`16..=18`) and CRA (`21`).
+    pub is_idr: bool,
     /// Number of non-parameter-set NAL units written into `avcc_payload`.
     pub vcl_nal_count: usize,
+}
+
+/// Returns `true` when `nal` (without Annex-B start code) is a strict IDR NAL unit
+/// (H.264 NAL type `5`; HEVC `IDR_W_RADL = 19` or `IDR_N_LP = 20`), excluding HEVC BLA (`16..=18`)
+/// and CRA (`21`) IRAP pictures.
+pub fn is_strict_idr_nal(codec: VideoCodec, nal: &[u8]) -> bool {
+    if nal.is_empty() {
+        return false;
+    }
+    match codec {
+        VideoCodec::H264 => (nal[0] & 0x1F) == 5,
+        VideoCodec::Hevc => nal.len() >= 2 && matches!((nal[0] >> 1) & 0x3F, 19 | 20),
+        VideoCodec::Av1 => false,
+    }
+}
+
+/// Returns `true` when an Annex-B access unit contains at least one strict IDR NAL unit
+/// (H.264 type `5`; HEVC types `19` or `20`), excluding HEVC BLA (`16..=18`) and CRA (`21`).
+pub fn annex_b_has_strict_idr(codec: VideoCodec, annex_b: &[u8]) -> bool {
+    split_annex_b(annex_b)
+        .into_iter()
+        .any(|nal| is_strict_idr_nal(codec, nal))
 }
 
 /// Splits an Annex-B byte stream into individual raw NAL unit slices (without start codes).
@@ -183,6 +209,7 @@ pub fn parse_annex_b_to_avcc(codec: VideoCodec, annex_b: &[u8]) -> HwResult<Pars
     let mut pps: Option<Vec<u8>> = None;
     let mut avcc_payload = Vec::with_capacity(annex_b.len());
     let mut is_keyframe = false;
+    let mut is_idr = false;
     let mut vcl_nal_count = 0usize;
 
     for nal in nalus {
@@ -210,8 +237,13 @@ pub fn parse_annex_b_to_avcc(codec: VideoCodec, annex_b: &[u8]) -> HwResult<Pars
                     }
                     // Access Unit Delimiter (AUD) is omitted in HVCC sample buffers.
                     35 => continue,
-                    // BLA / IDR / CRA IRAP pictures.
-                    16..=21 => {
+                    // Strict IDR pictures (`IDR_W_RADL = 19`, `IDR_N_LP = 20`).
+                    19 | 20 => {
+                        is_keyframe = true;
+                        is_idr = true;
+                    }
+                    // Non-IDR IRAP random-access pictures (`BLA = 16..=18`, `CRA = 21`).
+                    16..=18 | 21 => {
                         is_keyframe = true;
                     }
                     _ => {}
@@ -232,6 +264,7 @@ pub fn parse_annex_b_to_avcc(codec: VideoCodec, annex_b: &[u8]) -> HwResult<Pars
                     9 => continue,
                     5 => {
                         is_keyframe = true;
+                        is_idr = true;
                     }
                     _ => {}
                 }
@@ -246,7 +279,24 @@ pub fn parse_annex_b_to_avcc(codec: VideoCodec, annex_b: &[u8]) -> HwResult<Pars
         vcl_nal_count += 1;
     }
 
-    let parameter_sets = match codec {
+    let parameter_sets = assemble_parameter_sets(codec, vps, sps, pps);
+
+    Ok(ParsedAccessUnit {
+        parameter_sets,
+        avcc_payload,
+        is_keyframe,
+        is_idr,
+        vcl_nal_count,
+    })
+}
+
+fn assemble_parameter_sets(
+    codec: VideoCodec,
+    vps: Option<Vec<u8>>,
+    sps: Option<Vec<u8>>,
+    pps: Option<Vec<u8>>,
+) -> Option<ParameterSets> {
+    match codec {
         VideoCodec::Hevc => match (vps, sps, pps) {
             (Some(v), Some(s), Some(p)) => Some(ParameterSets {
                 vps: Some(v),
@@ -263,15 +313,8 @@ pub fn parse_annex_b_to_avcc(codec: VideoCodec, annex_b: &[u8]) -> HwResult<Pars
             }),
             _ => None,
         },
-        VideoCodec::Av1 => unreachable!(),
-    };
-
-    Ok(ParsedAccessUnit {
-        parameter_sets,
-        avcc_payload,
-        is_keyframe,
-        vcl_nal_count,
-    })
+        VideoCodec::Av1 => None,
+    }
 }
 
 /// Inspects an encoded Annex-B access unit, updates `cached_ps` whenever parameter sets
@@ -306,6 +349,85 @@ pub fn ensure_annex_b_keyframe_parameter_sets(
     }
 
     (is_keyframe, None)
+}
+
+/// Parses `chroma_format_idc` from a raw HEVC SPS NAL unit (NAL type 33, without Annex-B start
+/// code). Returns `Some(3)` for YUV 4:4:4, `Some(1)` for YUV 4:2:0, or `None` if malformed.
+pub fn hevc_sps_chroma_format_idc(sps_nalu: &[u8]) -> Option<u32> {
+    if sps_nalu.len() < 4 || ((sps_nalu[0] >> 1) & 0x3F) != 33 {
+        return None;
+    }
+    let body = &sps_nalu[2..];
+    let mut rbsp = Vec::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < body.len() {
+        if i + 2 < body.len() && body[i] == 0 && body[i + 1] == 0 && body[i + 2] == 3 {
+            rbsp.push(0);
+            rbsp.push(0);
+            i += 3;
+        } else {
+            rbsp.push(body[i]);
+            i += 1;
+        }
+    }
+    let mut bit_pos = 0usize;
+    let read_bits = |pos: &mut usize, n: usize| -> Option<u32> {
+        if n > 32 || (*pos).checked_add(n)? > rbsp.len() * 8 {
+            return None;
+        }
+        let mut out = 0u32;
+        for _ in 0..n {
+            let b = (rbsp[*pos / 8] >> (7 - (*pos % 8))) & 1;
+            out = (out << 1) | u32::from(b);
+            *pos += 1;
+        }
+        Some(out)
+    };
+    let read_ue = |pos: &mut usize| -> Option<u32> {
+        let mut zeros = 0usize;
+        while read_bits(pos, 1)? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let tail = read_bits(pos, zeros)?;
+        ((1u32 << zeros) - 1).checked_add(tail)
+    };
+    let _vps_id = read_bits(&mut bit_pos, 4)?;
+    let max_sub_layers_minus1 = read_bits(&mut bit_pos, 3)? as usize;
+    let _nesting = read_bits(&mut bit_pos, 1)?;
+    // profile_tier_level(1, max_sub_layers_minus1)
+    let _ = read_bits(&mut bit_pos, 8)?;
+    for _ in 0..11 {
+        let _ = read_bits(&mut bit_pos, 8)?;
+    }
+    let mut sub_prof = [false; 8];
+    let mut sub_lvl = [false; 8];
+    for idx in 0..max_sub_layers_minus1.min(8) {
+        sub_prof[idx] = read_bits(&mut bit_pos, 1)? != 0;
+        sub_lvl[idx] = read_bits(&mut bit_pos, 1)? != 0;
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            let _ = read_bits(&mut bit_pos, 2)?;
+        }
+    }
+    for idx in 0..max_sub_layers_minus1.min(8) {
+        if sub_prof[idx] {
+            for _ in 0..11 {
+                let _ = read_bits(&mut bit_pos, 8)?;
+            }
+        }
+        if sub_lvl[idx] {
+            let _ = read_bits(&mut bit_pos, 8)?;
+        }
+    }
+    let _sps_id = read_ue(&mut bit_pos)?;
+    read_ue(&mut bit_pos)
 }
 
 #[cfg(test)]
@@ -388,7 +510,39 @@ mod tests {
         assert_eq!(ps2, ps0);
         let reparsed = parse_annex_b_to_avcc(VideoCodec::Hevc, &f2).expect("reparsed hevc idr");
         assert!(reparsed.is_keyframe);
+        assert!(reparsed.is_idr);
         assert_eq!(reparsed.parameter_sets, ps0);
         assert_eq!(reparsed.vcl_nal_count, 1);
+    }
+
+    #[test]
+    fn strict_idr_distinguishes_h264_and_hevc_idr_from_bla_and_cra() {
+        // H.264 IDR (type 5) vs non-IDR P-slice (type 1).
+        let h264_idr = [0u8, 0, 0, 1, 0x65, 0x88];
+        let h264_p = [0u8, 0, 0, 1, 0x41, 0x9A];
+        assert!(annex_b_has_strict_idr(VideoCodec::H264, &h264_idr));
+        assert!(!annex_b_has_strict_idr(VideoCodec::H264, &h264_p));
+        let p_h264 = parse_annex_b_to_avcc(VideoCodec::H264, &h264_idr).expect("h264 idr");
+        assert!(p_h264.is_keyframe && p_h264.is_idr);
+
+        // HEVC strict IDR: IDR_W_RADL (19) and IDR_N_LP (20).
+        for idr_type in [19u8, 20] {
+            let au = [0u8, 0, 0, 1, idr_type << 1, 0x01, 0x55];
+            assert!(annex_b_has_strict_idr(VideoCodec::Hevc, &au));
+            let parsed = parse_annex_b_to_avcc(VideoCodec::Hevc, &au).expect("hevc idr");
+            assert!(parsed.is_keyframe && parsed.is_idr);
+        }
+
+        // HEVC BLA (16..=18) and CRA (21) are random-access IRAPs, NOT strict IDRs.
+        for irap_type in [16u8, 17, 18, 21] {
+            let au = [0u8, 0, 0, 1, irap_type << 1, 0x01, 0x66];
+            assert!(
+                !annex_b_has_strict_idr(VideoCodec::Hevc, &au),
+                "HEVC NAL type {irap_type} must not satisfy strict IDR"
+            );
+            let parsed = parse_annex_b_to_avcc(VideoCodec::Hevc, &au).expect("hevc irap");
+            assert!(parsed.is_keyframe);
+            assert!(!parsed.is_idr);
+        }
     }
 }

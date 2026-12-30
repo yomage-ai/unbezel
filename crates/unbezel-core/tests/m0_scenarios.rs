@@ -473,7 +473,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert_eq!(engine.focus().active_device, DeviceId::new("win"));
     assert!(eff1.iter().any(|e| matches!(
         e,
-        EngineEffect::EdgeApproach { target, edge: Edge::Right, progress, start_ratio, end_ratio }
+        EngineEffect::EdgeApproach { target, edge: Edge::Right, progress, start_ratio, end_ratio, monitor_index: 0 }
             if target == &DeviceId::new("mac")
                 && *progress > 0.0
                 && *progress < 1.0
@@ -495,6 +495,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         progress: 0.0,
         start_ratio: 0.0,
         end_ratio: 1.0,
+        monitor_index: 0,
     }));
 
     // 3. Sustained push reaches >= 0.25 approach and crosses at >= 200ms dwell -> SlideFocusEntered.
@@ -543,6 +544,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         progress: 0.0,
         start_ratio: 0.0,
         end_ratio: 1.0,
+        monitor_index: 0,
     }));
     assert!(eff_enter.contains(&EngineEffect::SlideFocusEntered {
         target: DeviceId::new("mac"),
@@ -550,6 +552,8 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         travel_edge: Edge::Right,
         entry_display_index: 0,
         has_chained_parent: false,
+        monitor_index: 0,
+        return_edge_occupied: false,
         needs_connect: false,
     }));
     // Entry cursor warps cleanly onto the entry side (Left = Right.opposite()) of the monitor.
@@ -606,6 +610,8 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
         travel_edge: Edge::Right,
         entry_display_index: 0,
         has_chained_parent: false,
+        monitor_index: 0,
+        return_edge_occupied: false,
         needs_connect: false,
     }));
     assert!(
@@ -629,6 +635,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert!(eff_esc.contains(&EngineEffect::SlideFocusExited {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
+        monitor_index: 0,
         warp_px: None,
     }));
 
@@ -658,6 +665,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert!(eff_timeout.contains(&EngineEffect::SlideFocusExited {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
+        monitor_index: 0,
         warp_px: None,
     }));
 
@@ -689,6 +697,7 @@ fn slide_screen_edge_approach_retreat_enter_and_all_exit_paths() {
     assert!(eff_disc.contains(&EngineEffect::SlideFocusExited {
         target: DeviceId::new("mac"),
         edge: Edge::Right,
+        monitor_index: 0,
         warp_px: None,
     }));
 

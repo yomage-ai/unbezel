@@ -71,6 +71,8 @@ fn main() {
         "ScreenCaptureKit",
         "AudioToolbox",
         "AppKit",
+        "QuartzCore",
+        "Metal",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

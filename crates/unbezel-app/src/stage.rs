@@ -397,7 +397,6 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
         app.selected_peer_id.as_deref()
     };
     let dragging = app.stage_drag.active.as_ref().filter(|d| d.moved);
-    let active_remote = app.active_remote_screen_id();
     let mut boxes = Vec::with_capacity(1 + snap.connected_peers.len());
     let local = snap.local_device.as_ref();
     let local_platform = local.map_or(Platform::MacOs, |d| d.platform);
@@ -479,7 +478,7 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
             is_selected: selected == Some(id) || receiving,
             is_receiving: receiving,
             is_slide_screen: is_slide,
-            is_viewing: active_remote == Some(id),
+            is_viewing: app.is_viewing_remote_peer(id),
             is_dormant: !peer.connected && peer.reachable,
             portal_slot: active_portal,
             seam_edge: peer.seam_edge,

@@ -14,6 +14,7 @@
 
 pub mod error;
 pub(crate) mod mf_geometry;
+pub(crate) mod mf_ltr;
 pub mod nalu;
 pub mod synthetic;
 pub mod traits;
@@ -30,7 +31,7 @@ pub mod win_av;
 
 pub use error::{HwError, HwResult};
 #[cfg(target_os = "macos")]
-pub use mac::MacMetalSurfacePresenter;
+pub use mac::{MacDisplayLinkVblank, MacMetalSurfacePresenter, MacVideoLayerHost};
 pub use synthetic::{
     NullAudioRenderSink, SyntheticAudioCaptureSource, SyntheticCaptureSource,
     SyntheticCursorSource, SyntheticVideoDecoder, SyntheticVideoEncoder,
@@ -86,23 +87,92 @@ pub fn has_hardware_video_encoder(codec: VideoCodec) -> bool {
     }
 }
 
+/// Probes whether a native hardware HEVC 4:4:4 encoder is actually available on this host.
+///
+/// Cached after the first probe so capability negotiation stays zero-cost.
+pub fn has_hardware_hevc_444_encoder() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::has_hardware_hevc_444_encoder()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win::has_hardware_hevc_444_encoder()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Probes whether a native hardware HEVC 4:4:4 decoder is actually available on this host.
+///
+/// Cached after the first probe so capability negotiation only advertises `Yuv444` when hardware
+/// decoding is genuinely supported without falling back to software or failing mid-stream.
+pub fn has_hardware_hevc_444_decoder() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::has_hardware_hevc_444_decoder()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Returns the host's primary display nominal refresh rate in Hz (default `60`, clamped `24..=240`).
+pub fn local_display_refresh_hz() -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        mac::main_display_refresh_hz()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win::main_display_refresh_hz()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        60
+    }
+}
+
 /// Creates the preferred native hardware video encoder for the current host OS.
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "windows")),
     allow(clippy::needless_pass_by_value)
 )]
 pub fn create_hardware_encoder(config: EncodeConfig) -> HwResult<Box<dyn HardwareVideoEncoder>> {
+    create_hardware_encoder_with_ltr(config, false)
+}
+
+/// Creates the preferred native hardware video encoder for the current host OS, optionally
+/// enabling hardware Long-Term Reference (`LTR`) up front so session creation does not have to
+/// tear down and rebuild on frame 0.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(clippy::needless_pass_by_value)
+)]
+pub fn create_hardware_encoder_with_ltr(
+    config: EncodeConfig,
+    enable_ltr: bool,
+) -> HwResult<Box<dyn HardwareVideoEncoder>> {
     #[cfg(target_os = "macos")]
     {
-        Ok(Box::new(mac::MacVideoToolboxEncoder::new(config)?))
+        let enc = if enable_ltr {
+            mac::MacVideoToolboxEncoder::new_with_hardware_ltr(config)?
+        } else {
+            mac::MacVideoToolboxEncoder::new(config)?
+        };
+        Ok(Box::new(enc))
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = enable_ltr;
         Ok(Box::new(win::WinMfVideoEncoder::new(config)?))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = config;
+        let _ = (config, enable_ltr);
         Err(HwError::Unsupported(
             "no native hardware video encoder backend on this OS; use SyntheticVideoEncoder"
                 .to_owned(),

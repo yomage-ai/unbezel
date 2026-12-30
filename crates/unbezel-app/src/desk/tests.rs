@@ -256,7 +256,11 @@ fn dark_screen_keeps_its_place_and_double_click_triggers_remote_wake() {
         }
         assert!(saw_wake, "double-clicking asleep screen must emit WakeRemoteDisplay");
         assert_eq!(
-            desk.app.slide_viewport.viewer.transition_phase,
+            desk.app
+                .slide_viewport(0)
+                .expect("monitor 0 slide viewport")
+                .viewer
+                .transition_phase,
             crate::remote_viewer::RemoteTransitionPhase::WakingDisplay
         );
 

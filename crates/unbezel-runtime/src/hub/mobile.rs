@@ -1,8 +1,9 @@
 //! Phones have one authenticated connection. Recheck both ends of every relay against
 //! the same active circle. No caller-provided path is ever read from the desktop.
 use super::{
-    ControlMessage, DeskHubRuntime, DeviceId, Duration, HashMap, HubNotification, Instant, Mutex,
-    PathBuf, PayloadId, SharedTableItem, SharedTableKind, StagedTableEntry, now_epoch_ms,
+    ControlMessage, DeskHubRuntime, DeviceId, Duration, HashMap, HubNotification, Instant,
+    LockRank, OrderedMutex, PathBuf, PayloadId, SharedTableItem, SharedTableKind, StagedTableEntry,
+    now_epoch_ms,
 };
 use crate::table_drop::StagedTableFiles;
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -26,7 +27,7 @@ struct Job {
     transfer: PayloadId,
     item: SharedTableItem,
     preview: Option<TableContent>,
-    incoming: Mutex<Receiver<Result<StagedTableFiles, String>>>,
+    incoming: OrderedMutex<Receiver<Result<StagedTableFiles, String>>>,
 }
 
 impl DeskHubRuntime {
@@ -308,7 +309,7 @@ impl DeskHubRuntime {
             transfer,
             item,
             preview,
-            incoming: Mutex::new(rx),
+            incoming: OrderedMutex::new(rx, LockRank::LEAF, "hub::mobile::Job::incoming"),
         });
         Ok(())
     }

@@ -11,6 +11,7 @@
 //! 5. Existing single-frame `CaptureScreen` PNG RPC remains 100% intact.
 
 use std::{
+    collections::HashSet,
     net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
@@ -785,7 +786,7 @@ async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() 
 
     // 3. Viewer receives video frames, decoupled cursor shape + LRU-cached move updates, AND active audio telemetry.
     let mut saw_frames = 0usize;
-    let mut cached_cursor_shape_id: Option<u64> = None;
+    let mut cached_cursor_shape_ids: HashSet<u64> = HashSet::new();
     let mut saw_visible_lru_moves = 0usize;
     let mut saw_audio_telemetry = false;
     let phase2_rx = timeout(Duration::from_secs(6), async {
@@ -805,19 +806,21 @@ async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() 
                             shape.rgba.len(),
                             usize::from(shape.width) * usize::from(shape.height) * 4
                         );
-                        cached_cursor_shape_id = Some(cur.shape_id);
+                        cached_cursor_shape_ids.insert(cur.shape_id);
                     } else {
                         assert!(
                             cur.visible,
                             "synthetic move update must report cursor visible"
                         );
-                        if let Some(expected_id) = cached_cursor_shape_id {
-                            assert_eq!(
-                                cur.shape_id, expected_id,
-                                "16-byte CursorMove must reference the exact wire shape_id cached from CursorShape"
+                        if !cached_cursor_shape_ids.is_empty() {
+                            assert!(
+                                cached_cursor_shape_ids.contains(&cur.shape_id),
+                                "16-byte CursorMove shape_id {} must reference a wire shape_id cached from CursorShape ({:?})",
+                                cur.shape_id,
+                                cached_cursor_shape_ids
                             );
+                            saw_visible_lru_moves += 1;
                         }
-                        saw_visible_lru_moves += 1;
                     }
                 }
                 HubNotification::UspStreamTelemetry { telemetry, .. }
@@ -830,7 +833,7 @@ async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() 
                 _ => {}
             }
             if saw_frames >= 2
-                && cached_cursor_shape_id.is_some()
+                && !cached_cursor_shape_ids.is_empty()
                 && saw_visible_lru_moves >= 2
                 && saw_audio_telemetry
             {
@@ -842,7 +845,7 @@ async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() 
     .await;
     assert!(
         phase2_rx.is_ok(),
-        "expected frames={saw_frames}, cursor_shape={cached_cursor_shape_id:?}, lru_moves={saw_visible_lru_moves}, audio={saw_audio_telemetry}"
+        "expected frames={saw_frames}, cursor_shapes={cached_cursor_shape_ids:?}, lru_moves={saw_visible_lru_moves}, audio={saw_audio_telemetry}"
     );
 
     // 4. Instant 0 ms viewer-side audio mute & unmute MUST NOT restart or interrupt the stream.
@@ -933,5 +936,280 @@ async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() 
 
     let _ = viewer_hub.shutdown().await;
     let _ = sender_hub.shutdown().await;
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn concurrent_multi_peer_usp_viewer_streams_isolate_mute_keep_warm_stop_and_disconnect() {
+    let base = std::env::temp_dir().join(format!(
+        "unbezel-usp-multi-viewer-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let viewer_inbox = base.join("viewer");
+    let sender_c_inbox = base.join("sender-c");
+    let sender_d_inbox = base.join("sender-d");
+    std::fs::create_dir_all(&viewer_inbox).unwrap();
+    std::fs::create_dir_all(&sender_c_inbox).unwrap();
+    std::fs::create_dir_all(&sender_d_inbox).unwrap();
+
+    let viewer_dev = make_dev("win-dual-viewer", Platform::Windows);
+    let sender_c_dev = make_dev("mac-peer-c", Platform::MacOs);
+    let sender_d_dev = make_dev("linux-peer-d", Platform::Linux);
+    let viewer_id = NodeIdentity::generate("win-dual-viewer").unwrap();
+    let sender_c_id = NodeIdentity::generate("mac-peer-c").unwrap();
+    let sender_d_id = NodeIdentity::generate("linux-peer-d").unwrap();
+
+    let viewer_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        viewer_dev.clone(),
+        viewer_id.clone(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let sender_c_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sender_c_dev.clone(),
+        sender_c_id.clone(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+    let sender_d_node = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        sender_d_dev.clone(),
+        sender_d_id.clone(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::default(),
+    )
+    .unwrap();
+
+    let ((vc_sess, cv_sess), (vd_sess, dv_sess)) = tokio::join!(
+        async {
+            let (a, b) = tokio::join!(
+                viewer_node.connect(sender_c_node.local_addr().unwrap()),
+                sender_c_node.accept()
+            );
+            (a.unwrap(), b.unwrap().unwrap())
+        },
+        async {
+            let (a, b) = tokio::join!(
+                viewer_node.connect(sender_d_node.local_addr().unwrap()),
+                sender_d_node.accept()
+            );
+            (a.unwrap(), b.unwrap().unwrap())
+        }
+    );
+
+    let (_vm, vb) = MockPlatform::create();
+    let (_cm, cb) = MockPlatform::create();
+    let (_dm, db) = MockPlatform::create();
+    let (v_svcs, v_rx) = split_platform_bundle(vb).unwrap();
+    let (c_svcs, c_rx) = split_platform_bundle(cb).unwrap();
+    let (d_svcs, d_rx) = split_platform_bundle(db).unwrap();
+
+    let mut viewer_cfg = HubConfig::new(Edge::Right, viewer_inbox);
+    viewer_cfg.poll_local_clipboard = false;
+    viewer_cfg.local_fingerprint = viewer_id.fingerprint().short_code();
+    viewer_cfg.usp_capture_mode = UspCaptureMode::Synthetic;
+    let mut viewer_hub = DeskHubRuntime::spawn(viewer_dev, v_svcs, v_rx, viewer_cfg).unwrap();
+
+    let make_sender_cfg = |edge, inbox, fp| {
+        let mut cfg = HubConfig::new(edge, inbox);
+        cfg.poll_local_clipboard = false;
+        cfg.allow_agent = true;
+        cfg.permission_policy.screenshot = true;
+        cfg.local_fingerprint = fp;
+        cfg.usp_capture_mode = UspCaptureMode::Synthetic;
+        cfg
+    };
+    let sender_c_hub = DeskHubRuntime::spawn(
+        sender_c_dev,
+        c_svcs,
+        c_rx,
+        make_sender_cfg(Edge::Left, sender_c_inbox, sender_c_id.fingerprint().short_code()),
+    )
+    .unwrap();
+    let sender_d_hub = DeskHubRuntime::spawn(
+        sender_d_dev,
+        d_svcs,
+        d_rx,
+        make_sender_cfg(Edge::Right, sender_d_inbox, sender_d_id.fingerprint().short_code()),
+    )
+    .unwrap();
+
+    viewer_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: vc_sess,
+            preferred_edge: Some(Edge::Right),
+            origin_mm: None,
+        })
+        .unwrap();
+    viewer_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: vd_sess,
+            preferred_edge: Some(Edge::Left),
+            origin_mm: None,
+        })
+        .unwrap();
+    sender_c_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: cv_sess,
+            preferred_edge: Some(Edge::Left),
+            origin_mm: None,
+        })
+        .unwrap();
+    sender_d_hub
+        .client()
+        .send(HubCommand::AddPeer {
+            session: dv_sess,
+            preferred_edge: Some(Edge::Right),
+            origin_mm: None,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let peer_c = DeviceId::new("mac-peer-c");
+    let peer_d = DeviceId::new("linux-peer-d");
+
+    // 1. Start concurrent USP viewer streams to BOTH Peer C and Peer D.
+    let viewer_client = viewer_hub.client();
+    let (sid_c, sid_d) = tokio::join!(
+        viewer_client.start_usp_stream(
+            Some(peer_c.clone()),
+            UspStreamRequest {
+                request_id: 101,
+                mode: UspStreamMode::SharpDesktop,
+                max_width: 320,
+                target_fps: 30,
+                display_index: 0,
+                enable_audio: true,
+            },
+        ),
+        viewer_client.start_usp_stream(
+            Some(peer_d.clone()),
+            UspStreamRequest {
+                request_id: 102,
+                mode: UspStreamMode::SharpDesktop,
+                max_width: 320,
+                target_fps: 30,
+                display_index: 0,
+                enable_audio: true,
+            },
+        )
+    );
+    let sid_c = sid_c.expect("Peer C stream must start");
+    let sid_d = sid_d.expect("Peer D stream must start concurrently");
+    assert_ne!(sid_c, sid_d);
+
+    // Wait until BOTH sessions deliver multiple live decoded frames concurrently.
+    let mut frames_c = 0usize;
+    let mut frames_d = 0usize;
+    let both_live = timeout(Duration::from_secs(6), async {
+        while let Some(note) = viewer_hub.notifications.recv().await {
+            if let HubNotification::UspStreamFrame(frame) = note {
+                if frame.session_id == sid_c {
+                    assert_eq!(frame.source.as_ref(), Some(&peer_c));
+                    frames_c += 1;
+                } else if frame.session_id == sid_d {
+                    assert_eq!(frame.source.as_ref(), Some(&peer_d));
+                    frames_d += 1;
+                }
+                if frames_c >= 3 && frames_d >= 3 {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(
+        both_live.is_ok(),
+        "both concurrent streams must deliver frames (c={frames_c}, d={frames_d})"
+    );
+    assert_eq!(viewer_hub.client().usp_active_workers().await.unwrap(), 2);
+
+    // 2. Muting ONLY Peer C's session does not disturb Peer D.
+    viewer_hub
+        .client()
+        .set_usp_audio_muted(Some(sid_c), true)
+        .unwrap();
+    let _ = wait_for_frames(&mut viewer_hub, sid_d, 2).await;
+
+    // 3. Park Peer C with a short keep-warm timeout: ONLY Peer C expires while Peer D stays live!
+    viewer_hub
+        .client()
+        .park_usp_stream_keep_warm(sid_c, 80)
+        .unwrap();
+    let expired_c = timeout(Duration::from_secs(3), async {
+        while let Some(note) = viewer_hub.notifications.recv().await {
+            if let HubNotification::UspStreamStopped {
+                session_id,
+                target,
+                reason,
+                ..
+            } = note
+            {
+                assert_ne!(
+                    session_id, sid_d,
+                    "expiring Peer C keep-warm must NEVER stop Peer D"
+                );
+                if session_id == sid_c {
+                    assert_eq!(target.as_ref(), Some(&peer_c));
+                    assert!(reason.contains("keep-warm"), "unexpected reason: {reason}");
+                    return true;
+                }
+            }
+        }
+        false
+    })
+    .await
+    .unwrap_or(false);
+    assert!(expired_c, "expected Peer C keep-warm expiration notification");
+    wait_for_zero_workers(&sender_c_hub, "sender C after keep-warm expiry").await;
+    let _ = wait_for_frames(&mut viewer_hub, sid_d, 2).await;
+
+    // 4. Re-start Peer C, then disconnect Peer C -> Peer D continues delivering frames!
+    let sid_c2 = viewer_hub
+        .client()
+        .start_usp_stream(
+            Some(peer_c.clone()),
+            UspStreamRequest {
+                request_id: 103,
+                mode: UspStreamMode::SharpDesktop,
+                max_width: 320,
+                target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
+            },
+        )
+        .await
+        .expect("re-start Peer C while Peer D is streaming");
+    let _ = wait_for_frames(&mut viewer_hub, sid_c2, 2).await;
+
+    viewer_hub
+        .client()
+        .send(HubCommand::RemovePeer { device_id: peer_c })
+        .unwrap();
+    wait_for_zero_workers(&sender_c_hub, "sender C after disconnect").await;
+    let _ = wait_for_frames(&mut viewer_hub, sid_d, 3).await;
+    assert_eq!(viewer_hub.client().usp_active_workers().await.unwrap(), 1);
+
+    // 5. Stop Peer D and verify zero leaked workers everywhere.
+    viewer_hub
+        .client()
+        .stop_usp_stream(Some(sid_d), Some("done".to_owned()))
+        .unwrap();
+    wait_for_zero_workers(&viewer_hub, "viewer after stopping Peer D").await;
+    wait_for_zero_workers(&sender_d_hub, "sender D after stop").await;
+
+    let _ = viewer_hub.shutdown().await;
+    let _ = sender_c_hub.shutdown().await;
+    let _ = sender_d_hub.shutdown().await;
     let _ = std::fs::remove_dir_all(&base);
 }

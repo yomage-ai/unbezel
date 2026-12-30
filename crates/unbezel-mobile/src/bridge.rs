@@ -6,12 +6,14 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
 };
+
+use unbezel_core::{LockRank, OrderedMutex};
 
 use unbezel_platform::{
     ClipboardBackend, CustomCommandSupport, EdgeCatcher, EncodedVideoStreamConfig,
@@ -141,18 +143,18 @@ pub trait MobileHostSink: Send + Sync + std::fmt::Debug {
 pub struct MobilePlatformBridge {
     sink: Arc<dyn MobileHostSink>,
     config: MobileBridgeConfig,
-    display: Mutex<DisplaySpec>,
+    display: OrderedMutex<DisplaySpec>,
     locked: AtomicBool,
     enhanced_mode_ready: AtomicBool,
-    cursor: Mutex<(f32, f32)>,
-    held_keys: Mutex<Vec<KeyCode>>,
-    held_buttons: Mutex<Vec<MouseButton>>,
-    clipboard: Mutex<(u64, String)>,
-    pending_shots: Mutex<PendingShots>,
-    pending_ui_trees: Mutex<PendingMap<Result<UiTreeResponse, String>>>,
-    pending_ui_actions: Mutex<PendingMap<Result<(), String>>>,
-    pending_commands: Mutex<PendingMap<Result<RemoteCommandResult, String>>>,
-    clipboard_hook: Mutex<Option<ClipboardWriteHook>>,
+    cursor: OrderedMutex<(f32, f32)>,
+    held_keys: OrderedMutex<Vec<KeyCode>>,
+    held_buttons: OrderedMutex<Vec<MouseButton>>,
+    clipboard: OrderedMutex<(u64, String)>,
+    pending_shots: OrderedMutex<PendingShots>,
+    pending_ui_trees: OrderedMutex<PendingMap<Result<UiTreeResponse, String>>>,
+    pending_ui_actions: OrderedMutex<PendingMap<Result<(), String>>>,
+    pending_commands: OrderedMutex<PendingMap<Result<RemoteCommandResult, String>>>,
+    clipboard_hook: OrderedMutex<Option<ClipboardWriteHook>>,
 }
 
 impl std::fmt::Debug for MobilePlatformBridge {
@@ -176,18 +178,58 @@ impl MobilePlatformBridge {
         let bridge = Arc::new(Self {
             sink,
             config,
-            display: Mutex::new(display),
+            display: OrderedMutex::new(
+                display,
+                LockRank::MOBILE_BRIDGE_DISPLAY,
+                "MobilePlatformBridge::display",
+            ),
             locked: AtomicBool::new(false),
             enhanced_mode_ready: AtomicBool::new(false),
-            cursor: Mutex::new((cx, cy)),
-            held_keys: Mutex::new(Vec::with_capacity(8)),
-            held_buttons: Mutex::new(Vec::with_capacity(4)),
-            clipboard: Mutex::new((0, String::new())),
-            pending_shots: Mutex::new(PendingShots::default()),
-            pending_ui_trees: Mutex::new(PendingMap::default()),
-            pending_ui_actions: Mutex::new(PendingMap::default()),
-            pending_commands: Mutex::new(PendingMap::default()),
-            clipboard_hook: Mutex::new(None),
+            cursor: OrderedMutex::new(
+                (cx, cy),
+                LockRank::MOBILE_BRIDGE,
+                "MobilePlatformBridge::cursor",
+            ),
+            held_keys: OrderedMutex::new(
+                Vec::with_capacity(8),
+                LockRank::MOBILE_BRIDGE,
+                "MobilePlatformBridge::held_keys",
+            ),
+            held_buttons: OrderedMutex::new(
+                Vec::with_capacity(4),
+                LockRank::MOBILE_BRIDGE,
+                "MobilePlatformBridge::held_buttons",
+            ),
+            clipboard: OrderedMutex::new(
+                (0, String::new()),
+                LockRank::MOBILE_BRIDGE,
+                "MobilePlatformBridge::clipboard",
+            ),
+            pending_shots: OrderedMutex::new(
+                PendingShots::default(),
+                LockRank::MOBILE_BRIDGE,
+                "MobilePlatformBridge::pending_shots",
+            ),
+            pending_ui_trees: OrderedMutex::new(
+                PendingMap::default(),
+                LockRank::MOBILE_BRIDGE,
+                "MobilePlatformBridge::pending_ui_trees",
+            ),
+            pending_ui_actions: OrderedMutex::new(
+                PendingMap::default(),
+                LockRank::MOBILE_BRIDGE,
+                "MobilePlatformBridge::pending_ui_actions",
+            ),
+            pending_commands: OrderedMutex::new(
+                PendingMap::default(),
+                LockRank::MOBILE_BRIDGE,
+                "MobilePlatformBridge::pending_commands",
+            ),
+            clipboard_hook: OrderedMutex::new(
+                None,
+                LockRank::MOBILE_BRIDGE,
+                "MobilePlatformBridge::clipboard_hook",
+            ),
         });
         let bundle = PlatformBundle {
             capture: bridge.clone(),
@@ -831,7 +873,7 @@ fn serialize_ui_action_for_host(action: &AgentUiAction) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Mutex, atomic::AtomicUsize};
 
     use unbezel_proto::ImageFormat;
 

@@ -639,7 +639,7 @@ impl UnbezelApp {
         } else {
             self.selected_peer_id.as_deref() == Some(id)
         };
-        let viewing = remote && self.active_remote_screen_id() == Some(id);
+        let viewing = remote && self.is_viewing_remote_peer(id);
         let row = DeskRow {
             device,
             detail,

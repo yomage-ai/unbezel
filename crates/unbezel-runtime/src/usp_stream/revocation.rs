@@ -96,7 +96,11 @@ fn sender(capture_mode: UspCaptureMode, mode: StreamMode) -> Arc<Probe> {
             screen_capture: probe.clone(),
             wan_relay_server: None,
             prebound_ubr3: None,
-            pending_resize: Arc::new(Mutex::new(None)),
+            pending_resize: Arc::new(OrderedMutex::new(
+                None,
+                LockRank::LEAF,
+                "usp_stream::revocation::pending_resize",
+            )),
             diag: Arc::new(UspDiagnosticsRegistry::new()),
             log_store: None,
         },

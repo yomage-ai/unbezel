@@ -5,7 +5,9 @@ use unbezel_stream::{
     HybridFrameView, HybridPixelFormat, ReceivedFrame, ReceiverConfig, SenderConfig, StreamMode,
     UspReceiver, UspSender,
 };
-use unbezel_stream_proto::{FeedbackFlags, HEADER_LEN, decode_feedback_ack, decode_header};
+use unbezel_stream_proto::{
+    FeedbackFlags, HEADER_LEN, PacketType, decode_feedback_ack, decode_header,
+};
 use unbezel_stream_transport::{
     InMemoryQuicDatagramPair as Mem, QuicDatagramBackend, QuicDatagramConfig,
     QuicDatagramFallback as Wire,
@@ -47,10 +49,14 @@ fn poll(rx: &mut UspReceiver) -> Option<u32> {
 fn requested(wire: &Mem, forward: Option<&Mem>) -> bool {
     let mut found = false;
     while let Some(p) = wire.try_recv_datagram().unwrap() {
-        if decode_feedback_ack(&p[HEADER_LEN..])
-            .unwrap()
-            .flags
-            .contains(FeedbackFlags::REQUEST_KEYFRAME)
+        let Ok(hdr) = decode_header(&p) else {
+            continue;
+        };
+        if hdr.packet_type == PacketType::FeedbackAck
+            && decode_feedback_ack(&p[HEADER_LEN..])
+                .unwrap()
+                .flags
+                .contains(FeedbackFlags::REQUEST_KEYFRAME)
         {
             found = true;
             if let Some(out) = forward {

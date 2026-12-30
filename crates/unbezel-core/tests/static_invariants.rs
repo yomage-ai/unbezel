@@ -2124,6 +2124,95 @@ fn core_and_protocol_crates_preserve_layer_isolation() {
 }
 
 // ============================================================================
+// 6. Ordered Lock Coverage (`unbezel-runtime` & `unbezel-mobile`)
+// ============================================================================
+
+fn scan_raw_std_locks(rel_path: &str, src: &str) -> (usize, Vec<String>) {
+    let prod = mask_cfg_test_items(&sanitize_rust(src, true));
+    // Files using `tokio::sync::{Mutex, RwLock}` intentionally manage async locks (enforced
+    // separately by `clippy::await_holding_lock = "deny"`).
+    if prod.contains("tokio::sync::")
+        && (prod.contains("tokio::sync::RwLock")
+            || prod.contains("tokio::sync::Mutex")
+            || prod.contains("RwLock") && prod.contains(".read().await"))
+    {
+        return (0, Vec::new());
+    }
+
+    let ordered_count =
+        prod.matches("OrderedMutex::new").count() + prod.matches("OrderedRwLock::new").count();
+
+    let mut violations = Vec::new();
+    for needle in [
+        "Mutex::new(",
+        "Mutex::default(",
+        "RwLock::new(",
+        "RwLock::default(",
+    ] {
+        let mut pos = 0usize;
+        while let Some(rel) = prod[pos..].find(needle) {
+            let abs = pos + rel;
+            pos = abs + needle.len();
+            // Skip `OrderedMutex::new(` and `OrderedRwLock::new(` as well as `loom::sync::Mutex::new(`.
+            let prefix = &prod[..abs];
+            if prefix.ends_with("Ordered") || prefix.ends_with("loom::sync::") {
+                continue;
+            }
+            let line = line_number_at(src, abs);
+            violations.push(format!(
+                "{rel_path}:{line}: raw `{needle}` in production runtime/mobile code; use `unbezel_core::OrderedMutex` / `OrderedRwLock` with an explicit `LockRank`"
+            ));
+        }
+    }
+    (ordered_count, violations)
+}
+
+#[test]
+fn runtime_and_mobile_sync_locks_use_ordered_wrappers() {
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    collect_files_with_ext(
+        &root.join("crates/unbezel-runtime/src"),
+        &["rs"],
+        &mut rs_files,
+    );
+    collect_files_with_ext(
+        &root.join("crates/unbezel-mobile/src"),
+        &["rs"],
+        &mut rs_files,
+    );
+
+    let mut total_ordered = 0usize;
+    let mut violations = Vec::new();
+    for path in rs_files {
+        let rel = rel_path_unix(&root, &path);
+        // Skip test-only helper submodules mounted under `#[cfg(test)]`.
+        if rel.contains("/tests/")
+            || rel.ends_with("/tests.rs")
+            || rel.ends_with("/revocation.rs")
+            || rel.ends_with("/sender_commit.rs")
+            || rel.ends_with("/contracts.rs")
+        {
+            continue;
+        }
+        let src = read_utf8(&path);
+        let (cnt, errs) = scan_raw_std_locks(&rel, &src);
+        total_ordered += cnt;
+        violations.extend(errs);
+    }
+
+    assert!(
+        total_ordered >= 35,
+        "sanity check: expected >= 35 OrderedMutex/OrderedRwLock locks across runtime+mobile, found {total_ordered}"
+    );
+    assert!(
+        violations.is_empty(),
+        "Unranked std::sync::Mutex/RwLock detected in runtime/mobile:\n  - {}",
+        violations.join("\n  - ")
+    );
+}
+
+// ============================================================================
 // Self-tests proving detectors catch synthetic regressions with zero false positives
 // ============================================================================
 
@@ -2259,5 +2348,25 @@ fn invariant_detectors_catch_synthetic_violations_and_ignore_comments() {
         layer_errs.len(),
         1,
         "expected only prod dependency violation (ignoring dev-dependencies), got {layer_errs:?}"
+    );
+
+    // 7. Ordered lock coverage detector
+    let bad_lock = r#"
+        fn make() {
+            let _a = OrderedMutex::new(1, LockRank::LEAF, "ok");
+            let _b = Mutex::new(2);
+            let _c = RwLock::default();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn ok_in_tests() { let _t = Mutex::new(3); }
+        }
+    "#;
+    let (ord_cnt, lock_errs) = scan_raw_std_locks("bad_lock.rs", bad_lock);
+    assert_eq!(ord_cnt, 1);
+    assert_eq!(
+        lock_errs.len(),
+        2,
+        "expected 2 raw lock errors, got {lock_errs:?}"
     );
 }

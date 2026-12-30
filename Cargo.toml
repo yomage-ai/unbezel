@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-exclude = ["fuzz"]
+exclude = ["fuzz", "loom"]
 members = [
     "crates/unbezel-proto",
     "crates/unbezel-core",
@@ -101,10 +101,13 @@ unbezel-stream = { path = "crates/unbezel-stream" }
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
 assert_is_empty = "allow"
 cast_lossless = "allow"
 cast_possible_truncation = "allow"

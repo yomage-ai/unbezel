@@ -17,7 +17,7 @@ mod table_drag;
 mod table_drawer;
 mod updater;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
@@ -47,14 +47,18 @@ use crate::otp_hud::{
 };
 use crate::remote_viewer::{
     LiveRefreshRate, RemoteTransitionPhase, RemoteViewerState, build_target_options,
-    is_phone_platform, is_phone_target, phone_target_aspect, render_viewer_window, viewer_window,
-    viewer_window_options,
+    is_phone_platform, is_phone_target, phone_target_aspect, render_viewer_window_with_focus,
+    viewer_window, viewer_window_options,
 };
 use crate::slide_viewport::{
-    EdgeGlowState, SlidePhase, SlidePresentation, SlideViewportState, edge_glow_portal_window_options,
-    edge_glow_window, render_edge_glow_window, render_slide_viewport_window,
-    slide_viewport_window, slide_viewport_window_options,
+    EdgeGlowState, SlidePhase, SlidePresentation, SlideViewportState,
+    current_pointer_monitor_index, edge_glow_portal_window_options, edge_glow_window,
+    is_local_return_edge_occupied, render_edge_glow_window,
+    render_slide_viewport_window_with_focus, slide_viewport_window_for,
+    slide_viewport_window_options,
 };
+#[cfg(test)]
+use crate::remote_viewer::render_viewer_window;
 #[cfg(test)]
 use crate::slide_viewport::edge_glow_window_options;
 use crate::stage::StageDragState;
@@ -65,7 +69,7 @@ use crate::state::{
     platform_label,
 };
 use crate::switcher::{
-    SpaceSwitcherState, SwitcherAction, render_space_switcher_window, switcher_window,
+    SpaceSwitcherState, SwitcherAction, render_space_switcher_window_for_active, switcher_window,
     switcher_window_options,
 };
 use crate::table_drawer::{
@@ -210,20 +214,23 @@ struct UnbezelApp {
     stage_drag: StageDragState,
     visibility_choice: String,
 
-    // Dedicated independent Remote Screen Viewer window & borderless Edge Slide-In Viewport state
+    // Dedicated independent Remote Screen Viewer window & per-monitor borderless Edge Slide-In Viewports
     viewer: RemoteViewerState,
     viewer_window_open: bool,
     close_viewer_requested: bool,
-    slide_viewport: SlideViewportState,
-    slide_viewport_open_presentation: Option<SlidePresentation>,
-    slide_focus_requested: bool,
+    slide_viewports: BTreeMap<usize, SlideViewportState>,
+    slide_viewport_open_presentations: BTreeMap<usize, SlidePresentation>,
+    slide_focus_requested_monitor: Option<usize>,
+    active_slide_focus_monitor: Option<usize>,
     edge_glow: EdgeGlowState,
     edge_glow_open_key: Option<(Edge, usize, Rect, bool)>,
     local_os_monitors: Vec<Rect>,
     local_snapshot_req_id: u64,
+    local_snapshot_reqs: HashMap<u64, usize>,
 
     // Global Space Switcher overlay (`Option/Alt + Space`, tray, or header button)
     switcher: SpaceSwitcherState,
+    thumbnail_worker: remote_viewer::SwitcherThumbnailWorker,
     switcher_window_open: bool,
     open_switcher_requested: bool,
     close_switcher_requested: bool,
@@ -255,9 +262,9 @@ struct UnbezelApp {
     diag_exporting: bool,
     last_diag_export: Option<DiagnosticBundleReport>,
     trace_status: TraceStatus,
-    edge_approach_started: Option<(String, Instant)>,
-    recent_edge_approach_ended: Option<(String, Instant, Instant)>,
-    pending_slide_startup: Option<(String, Instant, u64)>,
+    edge_approach_started: Option<(usize, String, Instant)>,
+    recent_edge_approach_ended: Option<(usize, String, Instant, Instant)>,
+    pending_slide_startups: BTreeMap<usize, (String, Instant, u64)>,
 
     // Granular Permission Policy form (live-synced when backend policy changes)
     policy_draft: PermissionPolicy,
@@ -311,6 +318,9 @@ struct UnbezelApp {
 
     // Controlled-side floating top-center remote control banner window state
     control_banner: ControlBannerState,
+
+    // Quiet background UI main-thread stall watchdog (enabled only during live desktop runs)
+    watchdog: Option<unbezel_runtime::MainThreadWatchdog>,
 }
 
 impl UnbezelApp {
@@ -352,14 +362,17 @@ impl UnbezelApp {
             viewer: RemoteViewerState::default(),
             viewer_window_open: false,
             close_viewer_requested: false,
-            slide_viewport: SlideViewportState::default(),
-            slide_viewport_open_presentation: None,
-            slide_focus_requested: false,
+            slide_viewports: BTreeMap::new(),
+            slide_viewport_open_presentations: BTreeMap::new(),
+            slide_focus_requested_monitor: None,
+            active_slide_focus_monitor: None,
             edge_glow: EdgeGlowState::default(),
             edge_glow_open_key: None,
             local_os_monitors: Vec::new(),
             local_snapshot_req_id: 0,
+            local_snapshot_reqs: HashMap::new(),
             switcher: SpaceSwitcherState::default(),
+            thumbnail_worker: remote_viewer::SwitcherThumbnailWorker::new(),
             switcher_window_open: false,
             open_switcher_requested: false,
             close_switcher_requested: false,
@@ -391,7 +404,7 @@ impl UnbezelApp {
             trace_status: TraceStatus::default(),
             edge_approach_started: None,
             recent_edge_approach_ended: None,
-            pending_slide_startup: None,
+            pending_slide_startups: BTreeMap::new(),
             policy_draft: PermissionPolicy::default(),
             policy_roots_input: String::new(),
             policy_synced_snapshot: None,
@@ -431,6 +444,13 @@ impl UnbezelApp {
             otp_hud: OtpHudState::default(),
             open_otp_hud_requested: false,
             control_banner: ControlBannerState::default(),
+            watchdog: None,
+        }
+    }
+
+    fn enable_watchdog(&mut self) {
+        if self.watchdog.is_none() {
+            self.watchdog = Some(unbezel_runtime::MainThreadWatchdog::spawn_ui_default());
         }
     }
 
@@ -438,8 +458,114 @@ impl UnbezelApp {
         let _ = self.backend_tx.send(cmd);
     }
 
+    #[cfg(test)]
+    pub(crate) fn slide_viewport(&self, monitor_index: usize) -> Option<&SlideViewportState> {
+        self.slide_viewports.get(&monitor_index)
+    }
+
+    pub(crate) fn slide_viewport_mut(&mut self, monitor_index: usize) -> &mut SlideViewportState {
+        self.slide_viewports
+            .entry(monitor_index)
+            .or_insert_with(|| SlideViewportState {
+                monitor_index,
+                ..SlideViewportState::default()
+            })
+    }
+
+    fn is_slide_viewport_visible_on(&self, monitor_index: usize) -> bool {
+        self.slide_viewports
+            .get(&monitor_index)
+            .is_some_and(SlideViewportState::is_visible)
+    }
+
+    fn has_any_visible_slide_viewport(&self) -> bool {
+        self.slide_viewports.values().any(SlideViewportState::is_visible)
+    }
+
+    fn slide_monitor_for_peer(&self, peer_id: &str) -> Option<usize> {
+        if let Some((&idx, _)) = self
+            .slide_viewports
+            .iter()
+            .find(|(_, vp)| vp.is_visible() && vp.active_peer_id() == Some(peer_id))
+        {
+            return Some(idx);
+        }
+        self.slide_viewports
+            .iter()
+            .find(|(_, vp)| vp.parked_peer_id() == Some(peer_id))
+            .map(|(&idx, _)| idx)
+    }
+
+    fn target_slide_monitor_for_shortcut(&self) -> Option<usize> {
+        if let Some(idx) = self.active_slide_focus_monitor
+            && self
+                .slide_viewports
+                .get(&idx)
+                .is_some_and(|vp| vp.is_visible() && vp.phase != SlidePhase::SlidingOut)
+        {
+            return Some(idx);
+        }
+        if let Some(ptr_mon) = current_pointer_monitor_index(&self.local_os_monitors)
+            && self
+                .slide_viewports
+                .get(&ptr_mon)
+                .is_some_and(|vp| vp.is_visible() && vp.phase != SlidePhase::SlidingOut)
+        {
+            return Some(ptr_mon);
+        }
+        self.slide_viewports
+            .iter()
+            .find(|(_, vp)| vp.is_visible() && vp.phase != SlidePhase::SlidingOut)
+            .map(|(&idx, _)| idx)
+    }
+
+    fn target_monitor_for_manual_entry(&self) -> usize {
+        if let Some(idx) = current_pointer_monitor_index(&self.local_os_monitors) {
+            return idx;
+        }
+        0
+    }
+
+    pub(crate) fn is_viewing_remote_peer(&self, id: &str) -> bool {
+        if self
+            .slide_viewports
+            .values()
+            .any(|vp| vp.active_peer_id() == Some(id))
+        {
+            return true;
+        }
+        self.viewer_window_open && self.viewer.target == Some(UiTarget::Peer(id.to_owned()))
+    }
+
+    fn active_remote_screen_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .slide_viewports
+            .values()
+            .filter_map(|vp| vp.active_peer_id().map(str::to_owned))
+            .collect();
+        if self.viewer_window_open
+            && let Some(UiTarget::Peer(ref id)) = self.viewer.target
+            && !ids.iter().any(|existing| existing == id)
+        {
+            ids.push(id.clone());
+        }
+        ids
+    }
+
     fn active_remote_screen_id(&self) -> Option<&str> {
-        if let Some(id) = self.slide_viewport.active_peer_id() {
+        if let Some(idx) = self.active_slide_focus_monitor
+            && let Some(id) = self
+                .slide_viewports
+                .get(&idx)
+                .and_then(SlideViewportState::active_peer_id)
+        {
+            return Some(id);
+        }
+        if let Some(id) = self
+            .slide_viewports
+            .values()
+            .find_map(SlideViewportState::active_peer_id)
+        {
             return Some(id);
         }
         if self.viewer_window_open
@@ -448,6 +574,134 @@ impl UnbezelApp {
             return Some(id.as_str());
         }
         None
+    }
+
+    /// Releases keyboard passthrough, relative pointer lock, and active mouse drags on every
+    /// remote window OTHER than the one about to claim focus, preserving `InputFocus.tla`'s
+    /// single-owner invariant across concurrent multi-monitor viewports.
+    fn release_other_remote_kb_focus(
+        &mut self,
+        keep_slide_monitor: Option<usize>,
+        keep_standalone_viewer: bool,
+    ) {
+        let mut release_cmds = Vec::new();
+        for (&idx, vp) in &mut self.slide_viewports {
+            if Some(idx) == keep_slide_monitor {
+                continue;
+            }
+            if vp.viewer.kb_passthrough_active
+                || vp.viewer.relative_pointer_lock
+                || vp.viewer.drag_left_down
+                || vp.viewer.drag_middle_down
+            {
+                release_cmds.extend(vp.viewer.release_all_control_now());
+            } else {
+                vp.viewer.kb_passthrough_target = None;
+            }
+        }
+        if !keep_standalone_viewer {
+            if self.viewer.kb_passthrough_active
+                || self.viewer.relative_pointer_lock
+                || self.viewer.drag_left_down
+                || self.viewer.drag_middle_down
+            {
+                release_cmds.extend(self.viewer.release_all_control_now());
+            } else {
+                self.viewer.kb_passthrough_target = None;
+            }
+        }
+        for cmd in release_cmds {
+            self.send(cmd);
+        }
+    }
+
+    /// Enforces single-source `slide_audio_follow` across concurrent `FullDisplay` slide viewports:
+    /// mutes every non-focused `FullDisplay` slide viewport and unmutes only `focused_monitor`
+    /// (respecting `user_muted_override` and leaving `PhoneDrawer` manual mute untouched).
+    fn sync_multi_viewport_audio_follow(&mut self, focused_monitor: usize) {
+        if !self.snap.slide_audio_follow {
+            return;
+        }
+        let mut audio_cmds = Vec::new();
+        for (&idx, vp) in &mut self.slide_viewports {
+            if idx == focused_monitor {
+                continue;
+            }
+            if vp.presentation == SlidePresentation::FullDisplay && vp.viewer.is_remote_target() {
+                vp.audio_follow_active = false;
+                if !vp.viewer.audio_muted {
+                    vp.viewer.audio_muted = true;
+                    if let Some(session_id) = vp.viewer.active_stream_session_id {
+                        audio_cmds.push(UiCommand::SetUspAudioMuted {
+                            session_id: Some(session_id),
+                            muted: true,
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(vp) = self.slide_viewports.get_mut(&focused_monitor)
+            && let Some(cmd) = vp.apply_slide_audio_follow(&self.snap, true)
+        {
+            audio_cmds.push(cmd);
+        }
+        for cmd in audio_cmds {
+            self.send(cmd);
+        }
+    }
+
+    /// Coordinates OS window focus changes for `slide_viewports[monitor_index]`, returning whether
+    /// that viewport may emit `SetRemoteWindowControl` in this frame.
+    fn prepare_slide_viewport_focus(&mut self, monitor_index: usize, window_focused: bool) -> bool {
+        if window_focused {
+            let switched = self.active_slide_focus_monitor != Some(monitor_index);
+            if switched || self.viewer.kb_passthrough_active {
+                self.release_other_remote_kb_focus(Some(monitor_index), false);
+            }
+            self.active_slide_focus_monitor = Some(monitor_index);
+            if switched
+                && self
+                    .slide_viewports
+                    .get(&monitor_index)
+                    .is_some_and(|vp| vp.presentation == SlidePresentation::FullDisplay)
+            {
+                self.sync_multi_viewport_audio_follow(monitor_index);
+            }
+            true
+        } else if self.active_slide_focus_monitor == Some(monitor_index) {
+            // This viewport just lost OS focus (e.g. user clicked another native desktop monitor):
+            // pause keyboard passthrough cleanly without closing the viewport.
+            self.active_slide_focus_monitor = None;
+            true
+        } else if self.active_slide_focus_monitor.is_some() || self.viewer.kb_passthrough_active {
+            // Another remote window holds active input focus; never overwrite its control target.
+            false
+        } else {
+            self.slide_viewports
+                .get(&monitor_index)
+                .is_some_and(|vp| vp.viewer.kb_passthrough_active)
+        }
+    }
+
+    /// Coordinates OS window focus changes for the standalone `viewer_window()`, preventing it
+    /// from clobbering an active focused slide viewport's keyboard capture.
+    fn prepare_standalone_viewer_focus(&mut self, window_focused: bool) -> bool {
+        if window_focused {
+            if self.active_slide_focus_monitor.is_some()
+                || self
+                    .slide_viewports
+                    .values()
+                    .any(|vp| vp.viewer.kb_passthrough_active)
+            {
+                self.release_other_remote_kb_focus(None, true);
+                self.active_slide_focus_monitor = None;
+            }
+            true
+        } else if self.active_slide_focus_monitor.is_some() {
+            false
+        } else {
+            self.viewer.kb_passthrough_active
+        }
     }
 
     fn local_monitor_bounds(&self, monitor_index: usize) -> Rect {
@@ -513,16 +767,30 @@ impl UnbezelApp {
         Edge::Right
     }
 
-    fn handoff_slide_to_viewer(&mut self) {
-        self.send(UiCommand::CancelSlideStreamKeepWarm);
-        for cmd in self.slide_viewport.handoff_to_viewer(&mut self.viewer) {
-            self.send(cmd);
+    fn handoff_slide_to_viewer(&mut self, monitor_index: usize) {
+        let session_id = self
+            .slide_viewports
+            .get(&monitor_index)
+            .and_then(|vp| vp.viewer.active_stream_session_id);
+        self.send(UiCommand::CancelSlideStreamKeepWarm { session_id });
+        if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
+            let cmds = vp.handoff_to_viewer(&mut self.viewer);
+            for cmd in cmds {
+                self.send(cmd);
+            }
         }
-        let local_id = self.snap.local_id().to_owned();
-        if !local_id.is_empty() {
-            self.send(UiCommand::FocusDevice {
-                device_id: local_id,
-            });
+        if self.active_slide_focus_monitor == Some(monitor_index) {
+            self.active_slide_focus_monitor = None;
+        }
+        if self.has_any_visible_slide_viewport() {
+            self.send(UiCommand::ExitSlideMonitor { monitor_index });
+        } else {
+            let local_id = self.snap.local_id().to_owned();
+            if !local_id.is_empty() {
+                self.send(UiCommand::FocusDevice {
+                    device_id: local_id,
+                });
+            }
         }
         self.open_viewer_requested = true;
         self.close_viewer_requested = false;
@@ -536,61 +804,110 @@ impl UnbezelApp {
         let UiTarget::Peer(ref id) = target else {
             return;
         };
+        let monitor_index = self.target_monitor_for_manual_entry();
         let dock_edge = self.peer_dock_edge(id);
-        let bounds = self.local_monitor_bounds(0);
+        let bounds = self.local_monitor_bounds(monitor_index);
+        let return_edge_occupied =
+            is_local_return_edge_occupied(&self.snap, monitor_index, dock_edge.opposite());
         let is_phone = is_phone_target(&self.snap, Some(&target));
         let presentation = if is_phone {
             SlidePresentation::PhoneDrawer
         } else {
             SlidePresentation::FullDisplay
         };
-        let phone_aspect = phone_target_aspect(&self.snap, Some(&target), self.viewer.last_frame.as_ref());
+        let phone_aspect =
+            phone_target_aspect(&self.snap, Some(&target), self.viewer.last_frame.as_ref());
         let anchor_frac = self.phone_anchor_fraction_for_peer(id, dock_edge);
         let now = Instant::now();
-        self.send(UiCommand::CancelSlideStreamKeepWarm);
-        for cmd in self.slide_viewport.handoff_from_viewer(
+        let session_id = self.viewer.active_stream_session_id;
+        self.send(UiCommand::CancelSlideStreamKeepWarm { session_id });
+        // Evict any other monitor slot that previously hosted `target` WITHOUT stopping the live
+        // stream being handed off from standalone `self.viewer`.
+        let other_same_peer_monitors: Vec<usize> = self
+            .slide_viewports
+            .iter()
+            .filter_map(|(&idx, vp)| {
+                (idx != monitor_index && vp.target.as_ref() == Some(&target)).then_some(idx)
+            })
+            .collect();
+        for other_idx in other_same_peer_monitors {
+            if let Some(old_vp) = self.slide_viewports.get_mut(&other_idx) {
+                old_vp.viewer.active_stream_session_id = None;
+                old_vp.viewer.stream_status = crate::remote_viewer::UspStreamStatus::Idle;
+                old_vp.viewer.target = None;
+                let reset_cmds = old_vp.reset();
+                for cmd in reset_cmds {
+                    self.send(cmd);
+                }
+            }
+            if self.active_slide_focus_monitor == Some(other_idx) {
+                self.active_slide_focus_monitor = None;
+            }
+        }
+        let vp = self
+            .slide_viewports
+            .entry(monitor_index)
+            .or_insert_with(|| SlideViewportState {
+                monitor_index,
+                ..SlideViewportState::default()
+            });
+        let cmds = vp.handoff_from_viewer(
             &mut self.viewer,
             dock_edge,
             bounds,
-            0,
+            monitor_index,
             presentation,
             phone_aspect,
             anchor_frac,
             now,
-        ) {
+        );
+        vp.return_edge_occupied = return_edge_occupied;
+        for cmd in cmds {
             self.send(cmd);
         }
         self.send(UiCommand::SyncSlideViewportTarget {
             device_id: id.clone(),
+            monitor_index,
             edge: Some(dock_edge),
         });
-        if let Some(cmd) = self.slide_viewport.apply_slide_audio_follow(&self.snap, true) {
-            self.send(cmd);
+        if !is_phone {
+            self.release_other_remote_kb_focus(Some(monitor_index), false);
+            self.active_slide_focus_monitor = Some(monitor_index);
+            self.sync_multi_viewport_audio_follow(monitor_index);
         }
         self.viewer_window_open = false;
         self.close_viewer_requested = true;
         self.open_viewer_requested = false;
-        self.slide_focus_requested = !is_phone;
+        self.slide_focus_requested_monitor = (!is_phone).then_some(monitor_index);
         self.sync_tray_menu();
     }
 
     pub(crate) fn begin_wake_remote_peer(&mut self, id: &str, slide_in: bool) {
         let target = UiTarget::Peer(id.to_owned());
         if slide_in {
+            let monitor_index = self.target_monitor_for_manual_entry();
             let dock_edge = self.peer_dock_edge(id);
-            let bounds = self.local_monitor_bounds(0);
+            let bounds = self.local_monitor_bounds(monitor_index);
+            let return_edge_occupied =
+                is_local_return_edge_occupied(&self.snap, monitor_index, dock_edge.opposite());
             let now = Instant::now();
-            for cmd in self.slide_viewport.begin_connecting_or_waking(
-                target,
-                RemoteTransitionPhase::WakingDisplay,
-                dock_edge,
-                bounds,
-                0,
-                now,
-            ) {
+            let cmds = {
+                let vp = self.slide_viewport_mut(monitor_index);
+                let cmds = vp.begin_connecting_or_waking(
+                    target,
+                    RemoteTransitionPhase::WakingDisplay,
+                    dock_edge,
+                    bounds,
+                    monitor_index,
+                    now,
+                );
+                vp.return_edge_occupied = return_edge_occupied;
+                cmds
+            };
+            for cmd in cmds {
                 self.send(cmd);
             }
-            self.slide_focus_requested = true;
+            self.slide_focus_requested_monitor = Some(monitor_index);
         } else {
             if self.viewer.target.as_ref() != Some(&target) {
                 if let Some(stop_cmd) = self.viewer.select_target(target) {
@@ -633,10 +950,12 @@ impl UnbezelApp {
                 if as_window {
                     self.open_remote_viewer(id);
                 } else {
-                    if self.slide_viewport.is_visible()
-                        && self.slide_viewport.active_peer_id() == Some(id)
+                    if let Some((&idx, _)) = self
+                        .slide_viewports
+                        .iter()
+                        .find(|(_, vp)| vp.is_visible() && vp.active_peer_id() == Some(id))
                     {
-                        self.slide_focus_requested = true;
+                        self.slide_focus_requested_monitor = Some(idx);
                         return;
                     }
                     if self.viewer_window_open
@@ -673,19 +992,28 @@ impl UnbezelApp {
             self.open_viewer_requested = true;
             self.close_viewer_requested = false;
         } else {
+            let monitor_index = self.target_monitor_for_manual_entry();
             let dock_edge = self.peer_dock_edge(id);
-            let bounds = self.local_monitor_bounds(0);
-            for cmd in self.slide_viewport.begin_connecting_or_waking(
-                target,
-                RemoteTransitionPhase::ConnectingWorkspace,
-                dock_edge,
-                bounds,
-                0,
-                Instant::now(),
-            ) {
+            let bounds = self.local_monitor_bounds(monitor_index);
+            let return_edge_occupied =
+                is_local_return_edge_occupied(&self.snap, monitor_index, dock_edge.opposite());
+            let cmds = {
+                let vp = self.slide_viewport_mut(monitor_index);
+                let cmds = vp.begin_connecting_or_waking(
+                    target,
+                    RemoteTransitionPhase::ConnectingWorkspace,
+                    dock_edge,
+                    bounds,
+                    monitor_index,
+                    Instant::now(),
+                );
+                vp.return_edge_occupied = return_edge_occupied;
+                cmds
+            };
+            for cmd in cmds {
                 self.send(cmd);
             }
-            self.slide_focus_requested = true;
+            self.slide_focus_requested_monitor = Some(monitor_index);
         }
         self.send(UiCommand::EnterRemoteWorkspace {
             device_id: id.to_owned(),
@@ -720,7 +1048,9 @@ impl UnbezelApp {
                     });
                 }
             }
-            for viewer in [&mut self.viewer, &mut self.slide_viewport.viewer] {
+            for viewer in std::iter::once(&mut self.viewer)
+                .chain(self.slide_viewports.values_mut().map(|vp| &mut vp.viewer))
+            {
                 if viewer.relative_pointer_lock {
                     viewer.relative_pointer_lock = false;
                     let _ = self.backend_tx.send(UiCommand::SetRemoteWindowRelativeLock {
@@ -736,6 +1066,7 @@ impl UnbezelApp {
                     });
                 }
             }
+            self.active_slide_focus_monitor = None;
             self.switcher.open_fresh();
             self.open_switcher_requested = true;
             self.close_switcher_requested = false;
@@ -743,14 +1074,37 @@ impl UnbezelApp {
     }
 
     fn trigger_pull_or_push_screen(&mut self) {
-        if self.slide_viewport.is_visible() {
-            if let Some(pid) = self.slide_viewport.active_peer_id().map(str::to_owned)
+        if let Some(monitor_index) = self.target_slide_monitor_for_shortcut() {
+            let peer_id = self
+                .slide_viewports
+                .get(&monitor_index)
+                .and_then(|vp| vp.active_peer_id().map(str::to_owned));
+            if let Some(pid) = peer_id
                 && self.snap.can_demote_to_physical(&pid)
             {
-                for cmd in self.slide_viewport.begin_slide_out_for_demote(Instant::now()) {
-                    self.send(cmd);
+                if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
+                    let cmds = vp.begin_slide_out_for_demote(Instant::now());
+                    for cmd in cmds {
+                        self.send(cmd);
+                    }
+                }
+                if self.active_slide_focus_monitor == Some(monitor_index) {
+                    self.active_slide_focus_monitor = None;
                 }
                 self.send(UiCommand::DemoteTargetToPhysical { device_id: pid });
+            } else {
+                // When physical demotion is unavailable (Portable mode, WAN peer, or SlideScreen-only),
+                // smoothly slide out & restore that monitor instead of silently doing nothing.
+                if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
+                    let cmds = vp.begin_slide_out(Instant::now());
+                    for cmd in cmds {
+                        self.send(cmd);
+                    }
+                }
+                if self.active_slide_focus_monitor == Some(monitor_index) {
+                    self.active_slide_focus_monitor = None;
+                }
+                self.send(UiCommand::ExitSlideMonitor { monitor_index });
             }
             return;
         }
@@ -786,11 +1140,17 @@ impl UnbezelApp {
                         device_id: local_id,
                     });
                 }
-                if self.slide_viewport.is_visible() {
-                    for cmd in self.slide_viewport.begin_slide_out(Instant::now()) {
-                        self.send(cmd);
+                let now = Instant::now();
+                let mut exit_cmds = Vec::new();
+                for vp in self.slide_viewports.values_mut() {
+                    if vp.is_visible() {
+                        exit_cmds.extend(vp.begin_slide_out(now));
                     }
                 }
+                for cmd in exit_cmds {
+                    self.send(cmd);
+                }
+                self.active_slide_focus_monitor = None;
                 self.close_switcher_requested = true;
             }
             SwitcherAction::SlideEnter {
@@ -852,7 +1212,11 @@ impl UnbezelApp {
     fn drain_backend_events_inner(&mut self) -> bool {
         let mut focus_main = false;
         let mut latest_viewer_usp_frame = None;
-        let mut latest_slide_usp_frame = None;
+        let mut latest_slide_usp_frames: BTreeMap<usize, crate::backend::UspUiFrame> =
+            BTreeMap::new();
+        for (pid, bmp) in self.thumbnail_worker.drain_completed() {
+            self.switcher.record_thumbnail(&pid, bmp);
+        }
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
                 UiPushEvent::Json(raw) => self.handle_json_event(&raw),
@@ -867,21 +1231,51 @@ impl UnbezelApp {
                 } => {
                     self.viewer
                         .on_usp_started(request_id, session_id, &target, mode);
-                    self.slide_viewport
-                        .on_usp_started(request_id, session_id, &target, mode);
+                    let mut mute_sync_cmds = Vec::new();
+                    for vp in self.slide_viewports.values_mut() {
+                        vp.on_usp_started(request_id, session_id, &target, mode);
+                        // If this viewport adopted `session_id` and is locally muted (e.g. non-focused
+                        // sibling monitor under `slide_audio_follow` or manual mute override), push the
+                        // mute state to the runtime immediately so background monitors never play audio.
+                        if vp.viewer.active_stream_session_id == Some(session_id)
+                            && vp.viewer.audio_muted
+                        {
+                            mute_sync_cmds.push(UiCommand::SetUspAudioMuted {
+                                session_id: Some(session_id),
+                                muted: true,
+                            });
+                        }
+                    }
+                    for cmd in mute_sync_cmds {
+                        self.send(cmd);
+                    }
                 }
                 UiPushEvent::UspStreamFrame(frame) => {
-                    // Coalesce burst frames within a single UI tick so we only convert the newest
-                    // RGBA frame and stay locked to the display's refresh cadence.
-                    if self.slide_viewport.matches_active_usp_frame(&frame) {
-                        latest_slide_usp_frame = Some(*frame);
-                    } else if self.viewer.matches_active_usp_frame(&frame) {
-                        latest_viewer_usp_frame = Some(*frame);
+                    // Coalesce burst frames per-viewport within a single UI tick so concurrent
+                    // multi-monitor streams never clobber one another's newest RGBA frame.
+                    let mut matched_monitors = Vec::new();
+                    for (&idx, vp) in &self.slide_viewports {
+                        if vp.matches_active_usp_frame(&frame) {
+                            matched_monitors.push(idx);
+                        }
+                    }
+                    let matched_viewer = self.viewer.matches_active_usp_frame(&frame);
+                    if matched_monitors.len() == 1 && !matched_viewer {
+                        latest_slide_usp_frames.insert(matched_monitors[0], *frame);
+                    } else {
+                        for idx in matched_monitors {
+                            latest_slide_usp_frames.insert(idx, (*frame).clone());
+                        }
+                        if matched_viewer {
+                            latest_viewer_usp_frame = Some(*frame);
+                        }
                     }
                 }
                 UiPushEvent::UspStreamCursor(cursor) => {
                     let cur = *cursor;
-                    self.slide_viewport.on_usp_cursor(cur.clone());
+                    for vp in self.slide_viewports.values_mut() {
+                        vp.on_usp_cursor(cur.clone());
+                    }
                     self.viewer.on_usp_cursor(cur);
                 }
                 UiPushEvent::UspStreamTelemetry {
@@ -892,8 +1286,9 @@ impl UnbezelApp {
                     let tel = *telemetry;
                     self.viewer
                         .on_usp_telemetry(request_id, &target, tel.clone());
-                    self.slide_viewport
-                        .on_usp_telemetry(request_id, &target, tel);
+                    for vp in self.slide_viewports.values_mut() {
+                        vp.on_usp_telemetry(request_id, &target, tel.clone());
+                    }
                 }
                 UiPushEvent::UspStreamStopped {
                     request_id,
@@ -910,9 +1305,7 @@ impl UnbezelApp {
                     if latest_viewer_usp_frame.as_ref().is_some_and(matches_stop) {
                         latest_viewer_usp_frame = None;
                     }
-                    if latest_slide_usp_frame.as_ref().is_some_and(matches_stop) {
-                        latest_slide_usp_frame = None;
-                    }
+                    latest_slide_usp_frames.retain(|_, f| !matches_stop(f));
                     self.viewer.on_usp_stopped(
                         request_id,
                         session_id,
@@ -920,8 +1313,15 @@ impl UnbezelApp {
                         reason.clone(),
                         is_error,
                     );
-                    self.slide_viewport
-                        .on_usp_stopped(request_id, session_id, &target, reason, is_error);
+                    for vp in self.slide_viewports.values_mut() {
+                        vp.on_usp_stopped(
+                            request_id,
+                            session_id,
+                            &target,
+                            reason.clone(),
+                            is_error,
+                        );
+                    }
                 }
                 UiPushEvent::TraySync(snap) => {
                     self.tray_snapshot = snap;
@@ -944,23 +1344,30 @@ impl UnbezelApp {
                     file_drag,
                 } => {
                     let bounds = self.local_monitor_bounds(monitor_index);
-                    if progress > 0.0 && !self.slide_viewport.is_visible() {
+                    let mon_visible = self.is_slide_viewport_visible_on(monitor_index);
+                    if progress > 0.0 && !mon_visible {
                         self.recent_edge_approach_ended = None;
                         let same_peer = self
                             .edge_approach_started
                             .as_ref()
-                            .is_some_and(|(id, _)| id == &device_id);
+                            .is_some_and(|(m, id, _)| *m == monitor_index && id == &device_id);
                         if !same_peer {
                             self.edge_approach_started =
-                                Some((device_id.clone(), Instant::now()));
+                                Some((monitor_index, device_id.clone(), Instant::now()));
                         }
                     } else if progress <= 0.0
-                        && let Some((id, started)) = self.edge_approach_started.take()
+                        && self
+                            .edge_approach_started
+                            .as_ref()
+                            .is_some_and(|(m, _, _)| *m == monitor_index)
+                        && let Some((m, id, started)) = self.edge_approach_started.take()
                     {
-                        self.recent_edge_approach_ended = Some((id, started, Instant::now()));
+                        self.recent_edge_approach_ended = Some((m, id, started, Instant::now()));
                     }
-                    if self.slide_viewport.is_visible() {
-                        self.edge_glow.progress = 0.0;
+                    if mon_visible {
+                        if self.edge_glow.monitor_index == monitor_index {
+                            self.edge_glow.progress = 0.0;
+                        }
                     } else {
                         let resolved_name = if device_name.trim().is_empty() {
                             device_id.clone()
@@ -974,7 +1381,8 @@ impl UnbezelApp {
                         let same_drag_target = file_drag
                             && self.edge_glow.file_drag
                             && self.edge_glow.device_id == device_id
-                            && self.edge_glow.edge == edge;
+                            && self.edge_glow.edge == edge
+                            && self.edge_glow.monitor_index == monitor_index;
                         let drag_dwell_since = if same_drag_target {
                             self.edge_glow.drag_dwell_since
                         } else {
@@ -1007,12 +1415,13 @@ impl UnbezelApp {
                                 == Some(&target)
                                 && self.viewer.is_usp_active();
                             if !viewer_already_streaming {
-                                for cmd in self.slide_viewport.attach_hub_prewarm(
+                                let cmds = self.slide_viewport_mut(monitor_index).attach_hub_prewarm(
                                     target,
                                     edge,
                                     bounds,
                                     monitor_index,
-                                ) {
+                                );
+                                for cmd in cmds {
                                     self.send(cmd);
                                 }
                             }
@@ -1026,136 +1435,257 @@ impl UnbezelApp {
                     entry_display_index,
                     has_chained_parent,
                     monitor_index,
+                    return_edge_occupied,
                     cursor_anchor_frac,
                     needs_connect,
                 } => {
-                    self.edge_glow.progress = 0.0;
+                    if self.edge_glow.monitor_index == monitor_index {
+                        self.edge_glow.progress = 0.0;
+                    }
                     let bounds = self.local_monitor_bounds(monitor_index);
                     let target = UiTarget::Peer(device_id.clone());
                     let is_phone = is_phone_target(&self.snap, Some(&target));
-                    let chaining_from_peer = self.slide_viewport.is_visible()
-                        && self.slide_viewport.target.as_ref() != Some(&target)
-                        && self.slide_viewport.viewer.last_frame.is_some();
+                    let effective_return_occupied = return_edge_occupied
+                        || is_local_return_edge_occupied(&self.snap, monitor_index, edge.opposite());
+
+                    // Enforce same-peer mutual exclusion across local monitors:
+                    // if another monitor hosted `target` (parked, active, OR already `SlidingOut`
+                    // from a preceding `SlideFocusExited`), adopt its live stream into `monitor_index`
+                    // FIRST and evict `other_idx` cleanly so `other_idx.reset()` never kills the
+                    // migrated session!
+                    let other_same_peer_monitors: Vec<usize> = self
+                        .slide_viewports
+                        .iter()
+                        .filter_map(|(&idx, vp)| {
+                            (idx != monitor_index && vp.target.as_ref() == Some(&target))
+                                .then_some(idx)
+                        })
+                        .collect();
+                    let now = Instant::now();
+                    for other_idx in other_same_peer_monitors {
+                        let Some(mut old_vp) = self.slide_viewports.remove(&other_idx) else {
+                            continue;
+                        };
+                        let dst_already_live = self
+                            .slide_viewports
+                            .get(&monitor_index)
+                            .is_some_and(|vp| {
+                                vp.target.as_ref() == Some(&target) && vp.viewer.is_usp_active()
+                            });
+                        if old_vp.viewer.is_usp_active() && !dst_already_live {
+                            let dst_vp = self.slide_viewport_mut(monitor_index);
+                            let handoff_cmds = old_vp.viewer.handoff_stream_to(&mut dst_vp.viewer);
+                            dst_vp.target = Some(target.clone());
+                            for cmd in handoff_cmds {
+                                self.send(cmd);
+                            }
+                        } else {
+                            // Clear session/status before resetting so evicting the old slot
+                            // cannot stop the stream owned by `monitor_index`.
+                            old_vp.viewer.active_stream_session_id = None;
+                            old_vp.viewer.stream_status =
+                                crate::remote_viewer::UspStreamStatus::Idle;
+                            old_vp.viewer.target = None;
+                        }
+                        let evict_cmds = old_vp.reset();
+                        for cmd in evict_cmds {
+                            self.send(cmd);
+                        }
+                        if self.active_slide_focus_monitor == Some(other_idx) {
+                            self.active_slide_focus_monitor = None;
+                        }
+                    }
+
+                    let chaining_from_peer = self.slide_viewports.get(&monitor_index).is_some_and(
+                        |vp| {
+                            vp.is_visible()
+                                && vp.target.as_ref() != Some(&target)
+                                && vp.viewer.last_frame.is_some()
+                        },
+                    );
                     if !is_phone && !chaining_from_peer {
                         self.local_snapshot_req_id = self.local_snapshot_req_id.saturating_add(1);
+                        let req_id = self.local_snapshot_req_id;
+                        self.local_snapshot_reqs.insert(req_id, monitor_index);
+                        if self.local_snapshot_reqs.len() > 16 {
+                            let cutoff = req_id.saturating_sub(16);
+                            self.local_snapshot_reqs.retain(|&id, _| id >= cutoff);
+                        }
                         self.send(UiCommand::GrabLocalMonitorSnapshot {
                             monitor_index,
-                            request_id: self.local_snapshot_req_id,
+                            request_id: req_id,
                         });
                     }
                     if self.viewer.target.as_ref() == Some(&target) && self.viewer.is_usp_active() {
-                        for cmd in self
-                            .viewer
-                            .handoff_stream_to(&mut self.slide_viewport.viewer)
-                        {
+                        let dst_vp = self
+                            .slide_viewports
+                            .entry(monitor_index)
+                            .or_insert_with(|| SlideViewportState {
+                                monitor_index,
+                                ..SlideViewportState::default()
+                            });
+                        let handoff_cmds = self.viewer.handoff_stream_to(&mut dst_vp.viewer);
+                        dst_vp.target = Some(target.clone());
+                        for cmd in handoff_cmds {
                             self.send(cmd);
                         }
-                        self.slide_viewport.target = Some(target.clone());
                         if self.viewer_window_open {
                             self.close_viewer_requested = true;
                         }
                     }
-                    let now = Instant::now();
-                    self.send(UiCommand::CancelSlideStreamKeepWarm);
+                    let keep_warm_sid = self
+                        .slide_viewports
+                        .get(&monitor_index)
+                        .and_then(|vp| vp.viewer.active_stream_session_id);
+                    if let Some(sid) = keep_warm_sid {
+                        self.send(UiCommand::CancelSlideStreamKeepWarm {
+                            session_id: Some(sid),
+                        });
+                    }
                     let approach_t0 = self
                         .edge_approach_started
                         .take()
-                        .filter(|(id, _)| id == &device_id)
-                        .map(|(_, t0)| t0)
+                        .filter(|(m, id, _)| *m == monitor_index && id == &device_id)
+                        .map(|(_, _, t0)| t0)
                         .or_else(|| {
                             self.recent_edge_approach_ended
                                 .take()
-                                .filter(|(id, _, ended)| {
-                                    id == &device_id
+                                .filter(|(m, id, _, ended)| {
+                                    *m == monitor_index
+                                        && id == &device_id
                                         && now.saturating_duration_since(*ended)
                                             <= Duration::from_millis(250)
                                 })
-                                .map(|(_, t0, _)| t0)
+                                .map(|(_, _, t0, _)| t0)
                         });
                     let edge_to_enter_ms = approach_t0.map_or(0, |t0| {
                         u64::try_from(now.saturating_duration_since(t0).as_millis())
                             .unwrap_or(u64::MAX)
                     });
-                    for cmd in self.slide_viewport.begin_slide_in_with_hub_stream_ex(
-                        target.clone(),
-                        edge,
-                        travel_edge,
-                        entry_display_index,
-                        has_chained_parent,
-                        bounds,
-                        monitor_index,
-                        now,
-                    ) {
-                        self.send(cmd);
-                    }
-                    if needs_connect && self.slide_viewport.viewer.last_frame.is_none() {
-                        self.slide_viewport.viewer.transition_phase =
-                            RemoteTransitionPhase::ConnectingWorkspace;
-                    }
-                    self.slide_focus_requested = !is_phone;
-                    let had_prewarm_frame = self.slide_viewport.viewer.last_frame.is_some();
-                    if had_prewarm_frame {
-                        self.slide_viewport.viewer.last_slide_startup_ms =
-                            Some((edge_to_enter_ms, 0, true));
-                        self.pending_slide_startup = None;
-                        self.send(UiCommand::RecordDiagnosticLog {
-                            level: "info".to_owned(),
-                            subsystem: "slide".to_owned(),
-                            message: format!(
-                                "slide enter peer={device_id} phone={is_phone} edge_to_enter={edge_to_enter_ms}ms first_frame=0ms (prewarm_hit)"
-                            ),
-                        });
-                    } else {
-                        self.slide_viewport.viewer.last_slide_startup_ms = None;
-                        self.pending_slide_startup =
-                            Some((device_id.clone(), now, edge_to_enter_ms));
-                    }
                     let presentation = if is_phone {
                         SlidePresentation::PhoneDrawer
                     } else {
                         SlidePresentation::FullDisplay
                     };
-                    let phone_aspect = phone_target_aspect(
-                        &self.snap,
-                        Some(&target),
-                        self.slide_viewport.viewer.last_frame.as_ref(),
-                    );
                     let anchor_frac = cursor_anchor_frac
                         .filter(|f| f.is_finite())
                         .map_or_else(
                             || self.phone_anchor_fraction_for_peer(&device_id, edge),
                             |f| f.clamp(0.0, 1.0),
                         );
-                    self.slide_viewport.configure_presentation(
-                        presentation,
-                        phone_aspect,
-                        anchor_frac,
-                        now,
-                    );
-                    if let Some(cmd) =
-                        self.slide_viewport.apply_slide_audio_follow(&self.snap, true)
-                    {
+                    let (begin_cmds, had_prewarm_frame) = {
+                        let snap_ref = &self.snap;
+                        let vp = self
+                            .slide_viewports
+                            .entry(monitor_index)
+                            .or_insert_with(|| SlideViewportState {
+                                monitor_index,
+                                ..SlideViewportState::default()
+                            });
+                        let cmds = vp.begin_slide_in_with_hub_stream_ex(
+                            target.clone(),
+                            edge,
+                            travel_edge,
+                            entry_display_index,
+                            has_chained_parent,
+                            effective_return_occupied,
+                            needs_connect,
+                            bounds,
+                            monitor_index,
+                            now,
+                        );
+                        if needs_connect && vp.viewer.last_frame.is_none() {
+                            vp.viewer.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
+                        }
+                        let had_prewarm = vp.viewer.last_frame.is_some();
+                        if had_prewarm {
+                            vp.viewer.last_slide_startup_ms = Some((edge_to_enter_ms, 0, true));
+                        } else {
+                            vp.viewer.last_slide_startup_ms = None;
+                        }
+                        let phone_aspect = phone_target_aspect(
+                            snap_ref,
+                            Some(&target),
+                            vp.viewer.last_frame.as_ref(),
+                        );
+                        vp.configure_presentation(presentation, phone_aspect, anchor_frac, now);
+                        (cmds, had_prewarm)
+                    };
+                    for cmd in begin_cmds {
                         self.send(cmd);
+                    }
+                    self.slide_focus_requested_monitor = (!is_phone).then_some(monitor_index);
+                    if had_prewarm_frame {
+                        self.pending_slide_startups.remove(&monitor_index);
+                        self.send(UiCommand::RecordDiagnosticLog {
+                            level: "info".to_owned(),
+                            subsystem: "slide".to_owned(),
+                            message: format!(
+                                "slide enter mon={monitor_index} peer={device_id} phone={is_phone} edge_to_enter={edge_to_enter_ms}ms first_frame=0ms (prewarm_hit)"
+                            ),
+                        });
+                    } else {
+                        self.pending_slide_startups
+                            .insert(monitor_index, (device_id.clone(), now, edge_to_enter_ms));
+                    }
+                    if !is_phone {
+                        self.release_other_remote_kb_focus(Some(monitor_index), false);
+                        self.active_slide_focus_monitor = Some(monitor_index);
+                        self.sync_multi_viewport_audio_follow(monitor_index);
                     }
                     self.sync_tray_menu();
                 }
-                UiPushEvent::SlideFocusExited { device_id, edge } => {
-                    if self.slide_viewport.is_visible()
-                        && self.slide_viewport.active_peer_id() == Some(device_id.as_str())
-                    {
-                        self.slide_viewport.edge = edge;
-                        for cmd in self.slide_viewport.begin_slide_out(Instant::now()) {
+                UiPushEvent::SlideFocusExited {
+                    device_id,
+                    edge,
+                    monitor_index,
+                } => {
+                    let target_mon = if self
+                        .slide_viewports
+                        .get(&monitor_index)
+                        .is_some_and(|vp| {
+                            vp.is_visible() && vp.active_peer_id() == Some(device_id.as_str())
+                        }) {
+                        Some(monitor_index)
+                    } else {
+                        self.slide_viewports
+                            .iter()
+                            .find(|(_, vp)| {
+                                vp.is_visible() && vp.active_peer_id() == Some(device_id.as_str())
+                            })
+                            .map(|(&idx, _)| idx)
+                    };
+                    if let Some(idx) = target_mon {
+                        let cmds = if let Some(vp) = self.slide_viewports.get_mut(&idx) {
+                            vp.edge = edge;
+                            vp.begin_slide_out(Instant::now())
+                        } else {
+                            Vec::new()
+                        };
+                        for cmd in cmds {
                             self.send(cmd);
+                        }
+                        if self.active_slide_focus_monitor == Some(idx) {
+                            self.active_slide_focus_monitor = None;
                         }
                     }
                 }
                 UiPushEvent::ViewModeHandoff { device_id, to } => {
-                    if to == CrossingMode::Physical
-                        && self.slide_viewport.is_visible()
-                        && self.slide_viewport.phase != SlidePhase::SlidingOut
-                        && self.slide_viewport.active_peer_id() == Some(device_id.as_str())
-                    {
-                        for cmd in self.slide_viewport.begin_slide_out_for_demote(Instant::now()) {
+                    if to == CrossingMode::Physical {
+                        let mut demote_cmds = Vec::new();
+                        let now = Instant::now();
+                        for (&idx, vp) in &mut self.slide_viewports {
+                            if vp.is_visible()
+                                && vp.phase != SlidePhase::SlidingOut
+                                && vp.active_peer_id() == Some(device_id.as_str())
+                            {
+                                demote_cmds.extend(vp.begin_slide_out_for_demote(now));
+                                if self.active_slide_focus_monitor == Some(idx) {
+                                    self.active_slide_focus_monitor = None;
+                                }
+                            }
+                        }
+                        for cmd in demote_cmds {
                             self.send(cmd);
                         }
                     }
@@ -1166,25 +1696,38 @@ impl UnbezelApp {
                 } => {
                     let target = UiTarget::Peer(device_id.clone());
                     if slide_in {
-                        if !self.slide_viewport.is_visible()
-                            || self.slide_viewport.target.as_ref() != Some(&target)
+                        if let Some((&_idx, vp)) = self
+                            .slide_viewports
+                            .iter_mut()
+                            .find(|(_, vp)| vp.is_visible() && vp.target.as_ref() == Some(&target))
                         {
+                            vp.viewer.transition_phase = RemoteTransitionPhase::WakingDisplay;
+                        } else {
+                            let monitor_index = self.target_monitor_for_manual_entry();
                             let dock_edge = self.peer_dock_edge(&device_id);
-                            let bounds = self.local_monitor_bounds(0);
-                            for cmd in self.slide_viewport.begin_connecting_or_waking(
-                                target,
-                                RemoteTransitionPhase::WakingDisplay,
-                                dock_edge,
-                                bounds,
-                                0,
-                                Instant::now(),
-                            ) {
+                            let bounds = self.local_monitor_bounds(monitor_index);
+                            let return_edge_occupied = is_local_return_edge_occupied(
+                                &self.snap,
+                                monitor_index,
+                                dock_edge.opposite(),
+                            );
+                            let cmds = {
+                                let vp = self.slide_viewport_mut(monitor_index);
+                                let cmds = vp.begin_connecting_or_waking(
+                                    target,
+                                    RemoteTransitionPhase::WakingDisplay,
+                                    dock_edge,
+                                    bounds,
+                                    monitor_index,
+                                    Instant::now(),
+                                );
+                                vp.return_edge_occupied = return_edge_occupied;
+                                cmds
+                            };
+                            for cmd in cmds {
                                 self.send(cmd);
                             }
-                            self.slide_focus_requested = true;
-                        } else {
-                            self.slide_viewport.viewer.transition_phase =
-                                RemoteTransitionPhase::WakingDisplay;
+                            self.slide_focus_requested_monitor = Some(monitor_index);
                         }
                     } else if self.viewer.target.as_ref() == Some(&target) {
                         self.viewer.transition_phase = RemoteTransitionPhase::WakingDisplay;
@@ -1193,17 +1736,22 @@ impl UnbezelApp {
                 UiPushEvent::WakeDisplayResult { device_id, result } => {
                     let target = UiTarget::Peer(device_id);
                     if result.awake {
-                        if self.slide_viewport.target.as_ref() == Some(&target)
-                            && self.slide_viewport.viewer.transition_phase
-                                == RemoteTransitionPhase::WakingDisplay
-                        {
-                            self.slide_viewport.viewer.transition_phase =
-                                RemoteTransitionPhase::None;
-                            if !self.slide_viewport.viewer.is_usp_active()
-                                && let Some(cmd) = self.slide_viewport.viewer.start_stream()
+                        let mut start_cmds = Vec::new();
+                        for vp in self.slide_viewports.values_mut() {
+                            if vp.target.as_ref() == Some(&target)
+                                && vp.viewer.transition_phase
+                                    == RemoteTransitionPhase::WakingDisplay
                             {
-                                self.send(cmd);
+                                vp.viewer.transition_phase = RemoteTransitionPhase::None;
+                                if !vp.viewer.is_usp_active()
+                                    && let Some(cmd) = vp.viewer.start_stream()
+                                {
+                                    start_cmds.push(cmd);
+                                }
                             }
+                        }
+                        for cmd in start_cmds {
+                            self.send(cmd);
                         }
                         if self.viewer.target.as_ref() == Some(&target)
                             && self.viewer.transition_phase == RemoteTransitionPhase::WakingDisplay
@@ -1220,8 +1768,10 @@ impl UnbezelApp {
                             title: "未能唤醒屏幕".to_owned(),
                             detail: "未能唤醒屏幕，请在设备端亮屏后重试".to_owned(),
                         };
-                        if self.slide_viewport.target.as_ref() == Some(&target) {
-                            self.slide_viewport.viewer.transition_phase = fail.clone();
+                        for vp in self.slide_viewports.values_mut() {
+                            if vp.target.as_ref() == Some(&target) {
+                                vp.viewer.transition_phase = fail.clone();
+                            }
                         }
                         if self.viewer.target.as_ref() == Some(&target) {
                             self.viewer.transition_phase = fail;
@@ -1257,9 +1807,11 @@ impl UnbezelApp {
                             self.viewer.remote_privacy_curtain_active = active;
                             self.viewer.remote_lock_on_disconnect = lock_armed;
                         }
-                        if self.slide_viewport.target.as_ref() == Some(&target) {
-                            self.slide_viewport.viewer.remote_privacy_curtain_active = active;
-                            self.slide_viewport.viewer.remote_lock_on_disconnect = lock_armed;
+                        for vp in self.slide_viewports.values_mut() {
+                            if vp.target.as_ref() == Some(&target) {
+                                vp.viewer.remote_privacy_curtain_active = active;
+                                vp.viewer.remote_lock_on_disconnect = lock_armed;
+                            }
                         }
                     }
                 }
@@ -1285,10 +1837,12 @@ impl UnbezelApp {
                                 .personal_fingerprint(tid)
                                 .is_some_and(|fp| fp.eq_ignore_ascii_case(&fingerprint))
                     };
-                    if matches_target(self.slide_viewport.target.as_ref())
-                        && self.slide_viewport.viewer.transition_phase.is_in_progress()
-                    {
-                        self.slide_viewport.viewer.transition_phase = fail.clone();
+                    for vp in self.slide_viewports.values_mut() {
+                        if matches_target(vp.target.as_ref())
+                            && vp.viewer.transition_phase.is_in_progress()
+                        {
+                            vp.viewer.transition_phase = fail.clone();
+                        }
                     }
                     if matches_target(self.viewer.target.as_ref())
                         && self.viewer.transition_phase.is_in_progress()
@@ -1316,13 +1870,15 @@ impl UnbezelApp {
                         process_elevated,
                         uipi_blocked_count,
                     );
-                    self.slide_viewport.viewer.on_peer_elevated_input_status(
-                        &device_id,
-                        supported,
-                        helper_connected,
-                        process_elevated,
-                        uipi_blocked_count,
-                    );
+                    for vp in self.slide_viewports.values_mut() {
+                        vp.viewer.on_peer_elevated_input_status(
+                            &device_id,
+                            supported,
+                            helper_connected,
+                            process_elevated,
+                            uipi_blocked_count,
+                        );
+                    }
                 }
                 UiPushEvent::LocalMonitorSnapshot {
                     request_id,
@@ -1331,11 +1887,15 @@ impl UnbezelApp {
                     height,
                     rgba,
                 } => {
-                    if request_id == self.local_snapshot_req_id
-                        && monitor_index == self.slide_viewport.monitor_index
-                        && self.slide_viewport.is_visible()
+                    let expected_mon = self
+                        .local_snapshot_reqs
+                        .remove(&request_id)
+                        .or_else(|| (request_id == self.local_snapshot_req_id).then_some(monitor_index));
+                    if expected_mon == Some(monitor_index)
+                        && let Some(vp) = self.slide_viewports.get_mut(&monitor_index)
+                        && vp.is_visible()
                     {
-                        let _ = self.slide_viewport.set_local_snapshot(width, height, rgba);
+                        let _ = vp.set_local_snapshot(width, height, rgba);
                     }
                 }
                 UiPushEvent::TableDrawerApproach { edge, inside } => {
@@ -1432,23 +1992,39 @@ impl UnbezelApp {
             };
             self.viewer.on_usp_frame(frame);
             if let (Some(pid), Some(decoded)) = (thumb_peer, self.viewer.last_frame.as_ref()) {
-                self.switcher.record_thumbnail(&pid, decoded.bitmap.clone());
+                if let Some(bmp) = decoded.bitmap_if_ready().cloned() {
+                    self.switcher.record_thumbnail(&pid, bmp);
+                } else if let Some(surf) = decoded.gpu_surface.as_ref()
+                    && self.switcher.thumbnail_needs_refresh(
+                        &pid,
+                        remote_viewer::SWITCHER_THUMBNAIL_REFRESH_INTERVAL,
+                    )
+                {
+                    self.thumbnail_worker.submit_if_due(
+                        &pid,
+                        std::sync::Arc::clone(surf),
+                        decoded.width,
+                        decoded.height,
+                        remote_viewer::SWITCHER_THUMBNAIL_REFRESH_INTERVAL,
+                    );
+                }
             }
         }
-        if let Some(frame) = latest_slide_usp_frame {
-            if let Some((ref peer_id, enter_at, edge_ms)) = self.pending_slide_startup
+        for (monitor_index, frame) in latest_slide_usp_frames {
+            if let Some((peer_id, enter_at, edge_ms)) = self.pending_slide_startups.get(&monitor_index).cloned()
                 && frame.target == UiTarget::Peer(peer_id.clone())
             {
                 let enter_to_first_ms =
                     u64::try_from(enter_at.elapsed().as_millis()).unwrap_or(u64::MAX);
                 let tel = &frame.telemetry;
-                self.slide_viewport.viewer.last_slide_startup_ms =
-                    Some((edge_ms, enter_to_first_ms, false));
+                if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
+                    vp.viewer.last_slide_startup_ms = Some((edge_ms, enter_to_first_ms, false));
+                }
                 self.send(UiCommand::RecordDiagnosticLog {
                     level: "info".to_owned(),
                     subsystem: "slide".to_owned(),
                     message: format!(
-                        "slide first frame peer={peer_id} edge_to_enter={edge_ms}ms enter_to_first={enter_to_first_ms}ms usp_startup={}ms(offer_accept={}ms) transport={} codec={} decode={}us prep={}us",
+                        "slide first frame mon={monitor_index} peer={peer_id} edge_to_enter={edge_ms}ms enter_to_first={enter_to_first_ms}ms usp_startup={}ms(offer_accept={}ms) transport={} codec={} decode={}us prep={}us",
                         tel.startup_first_frame_ms,
                         tel.startup_offer_to_accept_ms,
                         tel.transport_label(),
@@ -1457,17 +2033,32 @@ impl UnbezelApp {
                         tel.frame_prep_us
                     ),
                 });
-                self.pending_slide_startup = None;
+                self.pending_slide_startups.remove(&monitor_index);
             }
             let thumb_peer = match &frame.target {
                 UiTarget::Peer(id) => Some(id.clone()),
                 UiTarget::Local => None,
             };
-            self.slide_viewport.on_usp_frame(frame);
-            if let (Some(pid), Some(decoded)) =
-                (thumb_peer, self.slide_viewport.viewer.last_frame.as_ref())
-            {
-                self.switcher.record_thumbnail(&pid, decoded.bitmap.clone());
+            if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
+                vp.on_usp_frame(frame);
+                if let (Some(pid), Some(decoded)) = (thumb_peer, vp.viewer.last_frame.as_ref()) {
+                    if let Some(bmp) = decoded.bitmap_if_ready().cloned() {
+                        self.switcher.record_thumbnail(&pid, bmp);
+                    } else if let Some(surf) = decoded.gpu_surface.as_ref()
+                        && self.switcher.thumbnail_needs_refresh(
+                            &pid,
+                            remote_viewer::SWITCHER_THUMBNAIL_REFRESH_INTERVAL,
+                        )
+                    {
+                        self.thumbnail_worker.submit_if_due(
+                            &pid,
+                            std::sync::Arc::clone(surf),
+                            decoded.width,
+                            decoded.height,
+                            remote_viewer::SWITCHER_THUMBNAIL_REFRESH_INTERVAL,
+                        );
+                    }
+                }
             }
         }
         focus_main
@@ -1541,7 +2132,9 @@ impl UnbezelApp {
             "trace_status" => {
                 if let Ok(status) = serde_json::from_value::<TraceStatus>(data) {
                     self.viewer.trace_status = status.clone();
-                    self.slide_viewport.viewer.trace_status = status.clone();
+                    for vp in self.slide_viewports.values_mut() {
+                        vp.viewer.trace_status = status.clone();
+                    }
                     self.trace_status = status;
                 }
             }
@@ -1702,20 +2295,23 @@ impl UnbezelApp {
         for cmd in self.viewer.take_pending_control_release() {
             self.send(cmd);
         }
-        if let Some(cmd) = self.slide_viewport.viewer.sync_target_from_snapshot(&next) {
-            self.send(cmd);
-        }
-        for cmd in self.slide_viewport.viewer.take_pending_control_release() {
-            self.send(cmd);
-        }
-        self.slide_viewport.target = self.slide_viewport.viewer.target.clone();
-        if self.slide_viewport.is_visible()
-            && self.slide_viewport.target.is_none()
-            && self.slide_viewport.phase != SlidePhase::SlidingOut
-        {
-            for cmd in self.slide_viewport.begin_slide_out(Instant::now()) {
-                self.send(cmd);
+        let mut slide_cmds = Vec::new();
+        let now = Instant::now();
+        for (&idx, vp) in &mut self.slide_viewports {
+            if let Some(cmd) = vp.viewer.sync_target_from_snapshot(&next) {
+                slide_cmds.push(cmd);
             }
+            slide_cmds.extend(vp.viewer.take_pending_control_release());
+            vp.target = vp.viewer.target.clone();
+            if vp.is_visible() && vp.target.is_none() && vp.phase != SlidePhase::SlidingOut {
+                slide_cmds.extend(vp.begin_slide_out(now));
+                if self.active_slide_focus_monitor == Some(idx) {
+                    self.active_slide_focus_monitor = None;
+                }
+            }
+        }
+        for cmd in slide_cmds {
+            self.send(cmd);
         }
         self.drawer.sync_from_snapshot(&next);
         // Payload counters can be reused after a publisher restarts.
@@ -1785,7 +2381,7 @@ impl UnbezelApp {
             .separator()
             .item(TrayItem::new(MENU_ID_SWITCHER, "切换工作区…"))
             .item(TrayItem::new(MENU_ID_WORKSPACE_MODE, &mode_label));
-        if self.remote_focus_active() && !self.slide_viewport.is_visible() {
+        if self.remote_focus_active() && !self.has_any_visible_slide_viewport() {
             menu = menu.item(TrayItem::new(MENU_ID_PULL_SCREEN, "拉入当前画面"));
         }
         if !snap.reachable_peers.is_empty() {
@@ -1906,10 +2502,8 @@ impl UnbezelApp {
     }
 
     fn open_remote_viewer(&mut self, id: &str) {
-        if (self.slide_viewport.is_visible() && self.slide_viewport.active_peer_id() == Some(id))
-            || self.slide_viewport.parked_peer_id() == Some(id)
-        {
-            self.handoff_slide_to_viewer();
+        if let Some(mon_idx) = self.slide_monitor_for_peer(id) {
+            self.handoff_slide_to_viewer(mon_idx);
             return;
         }
         let target = UiTarget::Peer(id.to_owned());
@@ -1924,21 +2518,6 @@ impl UnbezelApp {
                 self.send(cmd);
             }
             return;
-        }
-        if self.slide_viewport.is_visible() {
-            let local_id = self.snap.local_id().to_owned();
-            if !local_id.is_empty() {
-                self.send(UiCommand::FocusDevice {
-                    device_id: local_id,
-                });
-            }
-            for cmd in self.slide_viewport.reset() {
-                self.send(cmd);
-            }
-        } else if self.slide_viewport.parked_peer_id().is_some() {
-            for cmd in self.slide_viewport.reset() {
-                self.send(cmd);
-            }
         }
         if let Some(stop_cmd) = self.viewer.select_target(target) {
             self.send(stop_cmd);
@@ -2149,7 +2728,7 @@ impl UnbezelApp {
         if !self.remote_focus_active() {
             return;
         }
-        if !self.slide_viewport.is_visible()
+        if !self.has_any_visible_slide_viewport()
             && ui
                 .button("拉入画面")
                 .icon(IconName::Monitor)
@@ -7247,7 +7826,8 @@ impl UnbezelApp {
     fn sync_edge_glow_window(&mut self, app: &mut AppControl<'_>) {
         let glow_win = edge_glow_window();
         let glow_open = app.windows().contains(&glow_win);
-        if !self.slide_viewport.is_visible() && self.edge_glow.progress > 0.005 {
+        let mon_visible = self.is_slide_viewport_visible_on(self.edge_glow.monitor_index);
+        if !mon_visible && self.edge_glow.progress > 0.005 {
             let has_label = self.edge_glow.has_target_label();
             let desired = (
                 self.edge_glow.edge,
@@ -7297,44 +7877,78 @@ impl UnbezelApp {
         self.switcher_window_open = app.windows().contains(&win);
     }
 
-    fn sync_slide_viewport_window(&mut self, app: &mut AppControl<'_>) {
-        let slide_win = slide_viewport_window();
-        let slide_open = app.windows().contains(&slide_win);
-        if self.slide_viewport.is_visible() {
-            let presentation = self.slide_viewport.presentation;
-            if !slide_open || self.slide_viewport_open_presentation != Some(presentation) {
+    fn sync_slide_viewport_windows(&mut self, app: &mut AppControl<'_>) {
+        let mut monitor_indices: Vec<usize> = self
+            .slide_viewports
+            .keys()
+            .chain(self.slide_viewport_open_presentations.keys())
+            .copied()
+            .collect();
+        monitor_indices.sort_unstable();
+        monitor_indices.dedup();
+
+        for monitor_index in monitor_indices {
+            let slide_win = slide_viewport_window_for(monitor_index);
+            let slide_open = app.windows().contains(&slide_win);
+            let visible_presentation = self
+                .slide_viewports
+                .get(&monitor_index)
+                .filter(|vp| vp.is_visible())
+                .map(|vp| (vp.presentation, vp.window_bounds()));
+
+            if let Some((presentation, bounds)) = visible_presentation {
+                let open_pres = self.slide_viewport_open_presentations.get(&monitor_index).copied();
+                if !slide_open || open_pres != Some(presentation) {
+                    if slide_open {
+                        app.close_window(slide_win);
+                    }
+                    if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
+                        vp.placed = false;
+                    }
+                    app.open_window(
+                        slide_win,
+                        slide_viewport_window_options(monitor_index, bounds, presentation),
+                    );
+                    if presentation == SlidePresentation::FullDisplay {
+                        app.focus_window(slide_win);
+                    }
+                    self.slide_viewport_open_presentations
+                        .insert(monitor_index, presentation);
+                    if self.slide_focus_requested_monitor == Some(monitor_index) {
+                        self.slide_focus_requested_monitor = None;
+                    }
+                } else if self.slide_focus_requested_monitor == Some(monitor_index) {
+                    self.slide_focus_requested_monitor = None;
+                    app.focus_window(slide_win);
+                }
+            } else {
                 if slide_open {
                     app.close_window(slide_win);
                 }
-                self.slide_viewport.placed = false;
-                app.open_window(
-                    slide_win,
-                    slide_viewport_window_options(
-                        self.slide_viewport.window_bounds(),
-                        presentation,
-                    ),
-                );
-                if presentation == SlidePresentation::FullDisplay {
-                    app.focus_window(slide_win);
+                self.slide_viewport_open_presentations.remove(&monitor_index);
+                if self.slide_focus_requested_monitor == Some(monitor_index) {
+                    self.slide_focus_requested_monitor = None;
                 }
-                self.slide_viewport_open_presentation = Some(presentation);
-                self.slide_focus_requested = false;
-            } else if std::mem::take(&mut self.slide_focus_requested) {
-                app.focus_window(slide_win);
+                if self.active_slide_focus_monitor == Some(monitor_index) {
+                    self.active_slide_focus_monitor = None;
+                }
             }
-        } else {
-            if slide_open {
-                app.close_window(slide_win);
-            }
-            self.slide_viewport_open_presentation = None;
-            self.slide_focus_requested = false;
         }
+
+        // Prune completely idle non-parked, non-prewarming monitor slots.
+        self.slide_viewports.retain(|_, vp| {
+            vp.is_visible()
+                || vp.parked_peer_id().is_some()
+                || vp.viewer.is_usp_active()
+                || vp.viewer.awaiting_hub_prewarm_min_request_id.is_some()
+        });
     }
 
     fn sync_viewer_window(&mut self, app: &mut AppControl<'_>) {
         let prev_viewer_open = self.viewer_window_open;
         let win = viewer_window();
         if std::mem::take(&mut self.close_viewer_requested) && app.windows().contains(&win) {
+            self.viewer.hide_mac_video_layer();
             app.close_window(win);
         }
         if std::mem::take(&mut self.open_viewer_requested) {
@@ -7358,59 +7972,84 @@ impl UnbezelApp {
         }
     }
 
-    fn render_slide_viewport_ui(&mut self, ui: &mut Ui<'_>) {
+    fn render_slide_viewport_ui(&mut self, ui: &mut Ui<'_>, monitor_index: usize) {
+        let allow_kb_sync = self.prepare_slide_viewport_focus(monitor_index, ui.window_focused());
         let mut cmds = Vec::new();
-        let actions =
-            render_slide_viewport_window(ui, &self.snap, &mut self.slide_viewport, &mut cmds);
+        let Some(actions) = self.slide_viewports.get_mut(&monitor_index).map(|vp| {
+            render_slide_viewport_window_with_focus(ui, &self.snap, vp, allow_kb_sync, &mut cmds)
+        }) else {
+            ui.close_window();
+            return;
+        };
         for cmd in cmds {
             self.send(cmd);
         }
         if actions.handoff_to_window {
-            self.handoff_slide_to_viewer();
+            self.handoff_slide_to_viewer(monitor_index);
             ui.close_window();
         } else if actions.demote_to_physical {
+            if self.active_slide_focus_monitor == Some(monitor_index) {
+                self.active_slide_focus_monitor = None;
+            }
             // Lossless slide-out and `UiCommand::DemoteTargetToPhysical` were already emitted by
             // the HUD; keep remote physical focus lease intact (do NOT send FocusDevice(local)).
         } else if actions.retry_connect {
-            if let Some(UiTarget::Peer(id)) = self.slide_viewport.target.clone() {
+            let retry_id = self
+                .slide_viewports
+                .get(&monitor_index)
+                .and_then(|vp| match vp.target.as_ref() {
+                    Some(UiTarget::Peer(id)) => Some(id.clone()),
+                    _ => None,
+                });
+            if let Some(id) = retry_id {
                 self.retry_remote_entry(&id, false);
             }
         } else if actions.close_viewport {
-            let keep_warm_phone = self.slide_viewport.presentation
-                == SlidePresentation::PhoneDrawer
-                && self.slide_viewport.viewer.is_usp_active()
-                && matches!(
-                    self.slide_viewport.target.as_ref(),
-                    Some(UiTarget::Peer(id))
-                        if self
-                            .snap
-                            .connected_peers
-                            .iter()
-                            .any(|p| p.device.id.as_str() == id && p.connected)
-                );
-            let cmds = if keep_warm_phone {
-                self.slide_viewport.park_hidden_keep_warm()
+            let keep_warm_phone = self.slide_viewports.get(&monitor_index).is_some_and(|vp| {
+                vp.presentation == SlidePresentation::PhoneDrawer
+                    && vp.viewer.is_usp_active()
+                    && matches!(
+                        vp.target.as_ref(),
+                        Some(UiTarget::Peer(id))
+                            if self
+                                .snap
+                                .connected_peers
+                                .iter()
+                                .any(|p| p.device.id.as_str() == id && p.connected)
+                    )
+            });
+            let close_cmds = if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
+                if keep_warm_phone {
+                    vp.park_hidden_keep_warm()
+                } else {
+                    vp.reset()
+                }
             } else {
-                self.slide_viewport.reset()
+                Vec::new()
             };
-            for cmd in cmds {
+            for cmd in close_cmds {
                 self.send(cmd);
             }
+            if self.active_slide_focus_monitor == Some(monitor_index) {
+                self.active_slide_focus_monitor = None;
+            }
+            self.slide_viewport_open_presentations.remove(&monitor_index);
             self.sync_tray_menu();
             ui.close_window();
         } else if actions.return_to_local {
-            let local_id = self.snap.local_id().to_owned();
-            if !local_id.is_empty() {
-                self.send(UiCommand::FocusDevice {
-                    device_id: local_id,
-                });
+            if self.active_slide_focus_monitor == Some(monitor_index) {
+                self.active_slide_focus_monitor = None;
             }
-            if self.slide_viewport.is_visible()
-                && self.slide_viewport.phase != SlidePhase::SlidingOut
+            let out_cmds = if let Some(vp) = self.slide_viewports.get_mut(&monitor_index)
+                && vp.is_visible()
+                && vp.phase != SlidePhase::SlidingOut
             {
-                for cmd in self.slide_viewport.begin_slide_out(Instant::now()) {
-                    self.send(cmd);
-                }
+                vp.begin_slide_out(Instant::now())
+            } else {
+                Vec::new()
+            };
+            for cmd in out_cmds {
+                self.send(cmd);
             }
         }
     }
@@ -7419,6 +8058,10 @@ impl UnbezelApp {
 impl App for UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        let _watchdog_frame = self
+            .watchdog
+            .as_ref()
+            .map(unbezel_runtime::MainThreadWatchdog::enter_frame);
         if ui.window() == edge_glow_window() {
             let mut close_glow = false;
             let mut cmds = Vec::new();
@@ -7436,11 +8079,11 @@ impl App for UnbezelApp {
         }
         if ui.window() == switcher_window() {
             let mut cmds = Vec::new();
-            let active_remote = self.active_remote_screen_id().map(str::to_owned);
-            let action = render_space_switcher_window(
+            let active_remotes = self.active_remote_screen_ids();
+            let action = render_space_switcher_window_for_active(
                 ui,
                 &self.snap,
-                active_remote.as_deref(),
+                &active_remotes,
                 &mut self.switcher,
                 &mut cmds,
             );
@@ -7457,8 +8100,13 @@ impl App for UnbezelApp {
             }
             return;
         }
-        if ui.window() == slide_viewport_window() {
-            self.render_slide_viewport_ui(ui);
+        if let Some(&monitor_index) = self
+            .slide_viewports
+            .keys()
+            .chain(self.slide_viewport_open_presentations.keys())
+            .find(|&&idx| ui.window() == slide_viewport_window_for(idx))
+        {
+            self.render_slide_viewport_ui(ui, monitor_index);
             return;
         }
         if ui.window() == otp_hud_window() {
@@ -7494,8 +8142,15 @@ impl App for UnbezelApp {
             return;
         }
         if ui.window() == viewer_window() {
+            let allow_kb_sync = self.prepare_standalone_viewer_focus(ui.window_focused());
             let mut cmds = Vec::new();
-            render_viewer_window(ui, &self.snap, &mut self.viewer, &mut cmds);
+            render_viewer_window_with_focus(
+                ui,
+                &self.snap,
+                &mut self.viewer,
+                allow_kb_sync,
+                &mut cmds,
+            );
             for cmd in cmds {
                 self.send(cmd);
             }
@@ -7581,18 +8236,29 @@ impl App for UnbezelApp {
             self.close_switcher_requested = false;
             return true;
         }
-        if window == slide_viewport_window() {
-            if self.slide_viewport.is_visible() && !self.slide_viewport.demoting_to_physical {
-                let local_id = self.snap.local_id().to_owned();
-                if !local_id.is_empty() {
-                    self.send(UiCommand::FocusDevice {
-                        device_id: local_id,
-                    });
+        if let Some(&monitor_index) = self
+            .slide_viewports
+            .keys()
+            .chain(self.slide_viewport_open_presentations.keys())
+            .find(|&&idx| window == slide_viewport_window_for(idx))
+        {
+            let should_exit = self
+                .slide_viewports
+                .get(&monitor_index)
+                .is_some_and(|vp| vp.is_visible() && !vp.demoting_to_physical);
+            if should_exit {
+                self.send(UiCommand::ExitSlideMonitor { monitor_index });
+            }
+            if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
+                let cmds = vp.reset();
+                for cmd in cmds {
+                    self.send(cmd);
                 }
             }
-            for cmd in self.slide_viewport.reset() {
-                self.send(cmd);
+            if self.active_slide_focus_monitor == Some(monitor_index) {
+                self.active_slide_focus_monitor = None;
             }
+            self.slide_viewport_open_presentations.remove(&monitor_index);
             self.sync_tray_menu();
             return true;
         }
@@ -7606,6 +8272,7 @@ impl App for UnbezelApp {
         }
         if window == viewer_window() {
             self.viewer_window_open = false;
+            self.viewer.hide_mac_video_layer();
             self.viewer.refresh_rate = LiveRefreshRate::Manual;
             self.viewer.fullscreen = false;
             self.viewer.always_on_top = false;
@@ -7714,7 +8381,7 @@ impl App for UnbezelApp {
         self.sync_control_banner_window(app);
         self.sync_edge_glow_window(app);
         self.sync_switcher_window(app);
-        self.sync_slide_viewport_window(app);
+        self.sync_slide_viewport_windows(app);
         self.sync_viewer_window(app);
 
         if self.quit_requested {
@@ -8360,6 +9027,7 @@ fn acquire_single_instance_lock_at(
 }
 
 fn main() {
+    unbezel_runtime::install_panic_hook("unbezel-app");
     if let Some(code) = updater::maybe_run_cli_mode() {
         std::process::exit(code);
     }
@@ -8385,9 +9053,12 @@ fn main() {
             }
         };
     let launch_opts = parse_launch_options();
+    #[cfg(target_os = "macos")]
+    unbezel_runtime::set_usp_prefer_gpu_surface(true);
     let (event_sink, event_rx) = UiEventSink::new();
     let backend_tx = spawn_backend(event_sink.clone(), launch_opts);
-    let app = UnbezelApp::new(backend_tx, event_rx, event_sink);
+    let mut app = UnbezelApp::new(backend_tx, event_rx, event_sink);
+    app.enable_watchdog();
     if let Err(err) = cpui::run(main_window_options(), app) {
         eprintln!("Unbezel CPUI startup failed: {err}");
     }
@@ -8411,8 +9082,9 @@ mod tests {
             viewer_window_options(None, "Mac", false),
             viewer_window_options(None, "Mac", true),
             drawer_window_options(Edge::Top, None, &mut drawer, config::DrawerMode::Smart),
-            slide_viewport_window_options(slide_bounds, SlidePresentation::FullDisplay),
-            slide_viewport_window_options(slide_bounds, SlidePresentation::PhoneDrawer),
+            slide_viewport_window_options(0, slide_bounds, SlidePresentation::FullDisplay),
+            slide_viewport_window_options(0, slide_bounds, SlidePresentation::PhoneDrawer),
+            slide_viewport_window_options(1, slide_bounds, SlidePresentation::FullDisplay),
             edge_glow_window_options(Edge::Right, slide_bounds),
             edge_glow_portal_window_options(Edge::Right, slide_bounds, true),
             switcher_window_options(&AppSnapshot::default()),
@@ -9568,7 +10240,7 @@ mod tests {
 
         // Visible slide viewport takes precedence over closed/other standalone viewer.
         app.viewer.target = Some(UiTarget::Peer("win-pc".into()));
-        app.slide_viewport.begin_slide_in_with_hub_stream(
+        app.slide_viewport_mut(0).begin_slide_in_with_hub_stream(
             UiTarget::Peer("ipad".into()),
             Edge::Right,
             Rect::new(0.0, 0.0, 1440.0, 900.0),
@@ -9576,6 +10248,8 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(app.active_remote_screen_id(), Some("ipad"));
+        assert!(app.is_viewing_remote_peer("ipad"));
+        assert!(app.is_viewing_remote_peer("win-pc"));
     }
 
     #[test]
@@ -9669,6 +10343,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: Arc::from(vec![0xFF; 4 * 4 * 4]),
+            gpu_surface: None,
             telemetry: StreamTelemetrySnapshot {
                 session_id: 77,
                 fps: 60.0,
@@ -9699,8 +10374,14 @@ mod tests {
             app.edge_glow.monitor_bounds,
             Rect::new(0.0, 0.0, 1920.0, 1080.0)
         );
-        assert_eq!(app.slide_viewport.viewer.active_stream_session_id, Some(77));
-        assert!(app.slide_viewport.viewer.last_frame.is_some());
+        assert_eq!(
+            app.slide_viewport(1)
+                .unwrap()
+                .viewer
+                .active_stream_session_id,
+            Some(77)
+        );
+        assert!(app.slide_viewport(1).unwrap().viewer.last_frame.is_some());
         while let Ok(cmd) = cmds.try_recv() {
             assert!(
                 !matches!(cmd, UiCommand::StartUspStream { .. }),
@@ -9717,19 +10398,27 @@ mod tests {
             entry_display_index: 0,
             has_chained_parent: false,
             monitor_index: 1,
+            return_edge_occupied: true,
             cursor_anchor_frac: None,
             needs_connect: false,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
         assert_eq!(app.edge_glow.progress, 0.0);
-        assert_eq!(app.slide_viewport.phase, SlidePhase::SlidingIn);
+        assert_eq!(app.slide_viewport(1).unwrap().phase, SlidePhase::SlidingIn);
+        assert!(app.slide_viewport(1).unwrap().return_edge_occupied);
         assert_eq!(
-            app.slide_viewport.monitor_bounds,
+            app.slide_viewport(1).unwrap().monitor_bounds,
             Rect::new(0.0, 0.0, 1920.0, 1080.0)
         );
         assert_eq!(app.active_remote_screen_id(), Some("win-peer"));
-        assert_eq!(app.slide_viewport.viewer.active_stream_session_id, Some(77));
+        assert_eq!(
+            app.slide_viewport(1)
+                .unwrap()
+                .viewer
+                .active_stream_session_id,
+            Some(77)
+        );
         let mut saw_snapshot_grab = false;
         while let Ok(cmd) = cmds.try_recv() {
             assert!(
@@ -9748,7 +10437,7 @@ mod tests {
         }
         assert!(saw_snapshot_grab, "SlideFocusEntered must request GrabLocalMonitorSnapshot");
 
-        // LocalMonitorSnapshot attaches cleanly to slide_viewport.
+        // LocalMonitorSnapshot attaches cleanly to monitor 1's slide viewport.
         sink.send_event(UiPushEvent::LocalMonitorSnapshot {
             request_id: app.local_snapshot_req_id,
             monitor_index: 1,
@@ -9758,12 +10447,12 @@ mod tests {
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
-        assert!(app.slide_viewport.local_snapshot.is_some());
+        assert!(app.slide_viewport(1).unwrap().local_snapshot.is_some());
 
         // 3. Seamless handoff to standalone remote_viewer: preserves session 77 & frame,
         //    emits FocusDevice(local) and zero StopUspStream.
-        app.handoff_slide_to_viewer();
-        assert!(!app.slide_viewport.is_visible());
+        app.handoff_slide_to_viewer(1);
+        assert!(!app.is_slide_viewport_visible_on(1));
         assert!(app.open_viewer_requested);
         assert_eq!(app.viewer.target, Some(UiTarget::Peer("win-peer".into())));
         assert_eq!(app.viewer.active_stream_session_id, Some(77));
@@ -9785,6 +10474,7 @@ mod tests {
         sink.send_event(UiPushEvent::SlideFocusExited {
             device_id: "win-peer".into(),
             edge: Edge::Right,
+            monitor_index: 1,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
@@ -9804,7 +10494,7 @@ mod tests {
         }
 
         // 6. Normal SlideFocusExited while slide_viewport is visible begins slide-out.
-        app.slide_viewport.begin_slide_in_with_hub_stream(
+        app.slide_viewport_mut(0).begin_slide_in_with_hub_stream(
             UiTarget::Peer("win-peer".into()),
             Edge::Right,
             Rect::new(0.0, 0.0, 1440.0, 900.0),
@@ -9814,10 +10504,11 @@ mod tests {
         sink.send_event(UiPushEvent::SlideFocusExited {
             device_id: "win-peer".into(),
             edge: Edge::Right,
+            monitor_index: 0,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
-        assert_eq!(app.slide_viewport.phase, SlidePhase::SlidingOut);
+        assert_eq!(app.slide_viewport(0).unwrap().phase, SlidePhase::SlidingOut);
     }
 
     #[test]
@@ -9944,20 +10635,22 @@ mod tests {
             entry_display_index: 0,
             has_chained_parent: false,
             monitor_index: 0,
+            return_edge_occupied: false,
             cursor_anchor_frac: None,
             needs_connect: false,
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
 
-        assert_eq!(app.slide_viewport.phase, SlidePhase::SlidingIn);
-        assert_eq!(app.slide_viewport.presentation, SlidePresentation::PhoneDrawer);
+        let vp0 = app.slide_viewport(0).expect("monitor 0 PhoneDrawer");
+        assert_eq!(vp0.phase, SlidePhase::SlidingIn);
+        assert_eq!(vp0.presentation, SlidePresentation::PhoneDrawer);
         assert!(
-            app.slide_viewport.drawer_anchor_frac > 0.55,
+            vp0.drawer_anchor_frac > 0.55,
             "bottom-right docked phone should anchor in lower half: {}",
-            app.slide_viewport.drawer_anchor_frac
+            vp0.drawer_anchor_frac
         );
-        let drawer_rect = app.slide_viewport.window_bounds();
+        let drawer_rect = vp0.window_bounds();
         assert!(
             drawer_rect.w < 460.0,
             "PhoneDrawer must stay compact instead of full 1440px monitor: {drawer_rect:?}"
@@ -9972,7 +10665,7 @@ mod tests {
         }
 
         // 3. Handoff from PhoneDrawer to standalone Phone Window preserves always_on_top.
-        app.handoff_slide_to_viewer();
+        app.handoff_slide_to_viewer(0);
         assert!(app.viewer.always_on_top);
         assert!(app.open_viewer_requested);
         assert_eq!(app.viewer.target, Some(UiTarget::Peer("pixel-9".into())));
@@ -9998,6 +10691,7 @@ mod tests {
 
         // Simulate `EdgeApproach(0.4)` -> brief push -> `clear_edge_approach(0.0)` -> `SlideFocusEntered`.
         app.edge_approach_started = Some((
+            0,
             "pixel-9".to_owned(),
             Instant::now()
                 .checked_sub(Duration::from_millis(85))
@@ -10023,6 +10717,7 @@ mod tests {
             entry_display_index: 0,
             has_chained_parent: false,
             monitor_index: 0,
+            return_edge_occupied: false,
             cursor_anchor_frac: None,
             needs_connect: false,
         })
@@ -10030,9 +10725,9 @@ mod tests {
         let _ = app.drain_backend_events_inner();
 
         let (peer, _, edge_to_enter_ms) = app
-            .pending_slide_startup
-            .as_ref()
-            .expect("cold slide enter should record pending_slide_startup");
+            .pending_slide_startups
+            .get(&0)
+            .expect("cold slide enter should record pending_slide_startups");
         assert_eq!(peer, "pixel-9");
         assert!(
             *edge_to_enter_ms >= 80,
@@ -10367,7 +11062,7 @@ mod tests {
         // 3. OnDemandDialFailed & WakeDisplayResult(awake=false) populate exact error transition copy.
         app.enter_remote_workspace("Office-Mac", Some("bb".repeat(32)), false);
         assert_eq!(
-            app.slide_viewport.viewer.transition_phase,
+            app.slide_viewport(0).unwrap().viewer.transition_phase,
             RemoteTransitionPhase::ConnectingWorkspace
         );
         sink.send_event(UiPushEvent::OnDemandDialFailed {
@@ -10378,7 +11073,7 @@ mod tests {
         .unwrap();
         let _ = app.drain_backend_events_inner();
         assert!(matches!(
-            app.slide_viewport.viewer.transition_phase,
+            app.slide_viewport(0).unwrap().viewer.transition_phase,
             RemoteTransitionPhase::Failed { ref detail, .. } if detail == "中继握手超时"
         ));
 
@@ -10395,7 +11090,7 @@ mod tests {
         .unwrap();
         let _ = app.drain_backend_events_inner();
         assert!(matches!(
-            app.slide_viewport.viewer.transition_phase,
+            app.slide_viewport(0).unwrap().viewer.transition_phase,
             RemoteTransitionPhase::Failed { ref detail, .. }
                 if detail == "未能唤醒屏幕，请在设备端亮屏后重试"
         ));
@@ -10489,6 +11184,7 @@ mod tests {
             c,
             UiCommand::SyncSlideViewportTarget {
                 device_id,
+                monitor_index: 0,
                 edge: Some(Edge::Right),
             } if device_id == "Studio-Win"
         )));
@@ -10512,8 +11208,18 @@ mod tests {
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
-        assert!(app.slide_viewport.viewer.remote_privacy_curtain_active);
-        assert!(app.slide_viewport.viewer.remote_lock_on_disconnect);
+        assert!(
+            app.slide_viewport(0)
+                .unwrap()
+                .viewer
+                .remote_privacy_curtain_active
+        );
+        assert!(
+            app.slide_viewport(0)
+                .unwrap()
+                .viewer
+                .remote_lock_on_disconnect
+        );
 
         sink.send_event(UiPushEvent::PrivacyCurtainChanged {
             device_id: "Studio-Win".into(),
@@ -10528,16 +11234,27 @@ mod tests {
         })
         .unwrap();
         let _ = app.drain_backend_events_inner();
-        assert!(app.slide_viewport.viewer.remote_privacy_curtain_active);
-        assert!(!app.slide_viewport.viewer.remote_lock_on_disconnect);
+        assert!(
+            app.slide_viewport(0)
+                .unwrap()
+                .viewer
+                .remote_privacy_curtain_active
+        );
+        assert!(
+            !app.slide_viewport(0)
+                .unwrap()
+                .viewer
+                .remote_lock_on_disconnect
+        );
 
         // 3. Space Switcher pauses remote keyboard passthrough when opened from slide viewport.
-        app.slide_viewport.viewer.kb_passthrough_active = true;
-        app.slide_viewport.viewer.kb_passthrough_target = Some(UiTarget::Peer("Studio-Win".into()));
+        app.slide_viewport_mut(0).viewer.kb_passthrough_active = true;
+        app.slide_viewport_mut(0).viewer.kb_passthrough_target =
+            Some(UiTarget::Peer("Studio-Win".into()));
         app.toggle_space_switcher();
         let switcher_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
         assert!(app.switcher.open);
-        assert!(!app.slide_viewport.viewer.kb_passthrough_active);
+        assert!(!app.slide_viewport(0).unwrap().viewer.kb_passthrough_active);
         assert!(switcher_cmds.iter().any(|c| matches!(
             c,
             UiCommand::SetRemoteWindowControl {
@@ -10549,7 +11266,7 @@ mod tests {
 
         // 4. `trigger_pull_or_push_screen` from Standalone Viewer emits DemoteTargetToPhysical
         //    without emitting SetRemoteWindowControl(None) / FocusLeave.
-        app.handoff_slide_to_viewer();
+        app.handoff_slide_to_viewer(0);
         while cmds.try_recv().is_ok() {}
         app.viewer_window_open = true;
         app.viewer.kb_passthrough_active = true;
@@ -10571,6 +11288,587 @@ mod tests {
                 UiCommand::SetRemoteWindowControl { target: None, .. }
             )),
             "standalone viewer demote must not send FocusLeave: {demote_cmds:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn gpu_surface_switcher_thumbnail_refresh_runs_off_ui_thread() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread::ThreadId;
+        use unbezel_runtime::{
+            FrameSurface, HwResult, NativeSurfaceHandle, PixelFormat, StreamTelemetrySnapshot,
+            UspStreamMode,
+        };
+
+        #[derive(Debug)]
+        struct GuardedThumbSurface {
+            ui_thread: ThreadId,
+            ui_hits: AtomicUsize,
+            bg_hits: AtomicUsize,
+        }
+        impl FrameSurface for GuardedThumbSurface {
+            fn width(&self) -> u32 {
+                3840
+            }
+            fn height(&self) -> u32 {
+                2160
+            }
+            fn pixel_format(&self) -> PixelFormat {
+                PixelFormat::Bgra8
+            }
+            fn native_handle(&self) -> NativeSurfaceHandle {
+                NativeSurfaceHandle::CpuBuffer
+            }
+            fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()> {
+                if std::thread::current().id() == self.ui_thread {
+                    self.ui_hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.bg_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                dst.fill(0x7F);
+                Ok(())
+            }
+            fn read_rgba_scaled_into(
+                &self,
+                dst_w: u32,
+                dst_h: u32,
+                dst: &mut [u8],
+            ) -> HwResult<bool> {
+                if std::thread::current().id() == self.ui_thread {
+                    self.ui_hits.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.bg_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                let len = (dst_w as usize) * (dst_h as usize) * 4;
+                for px in dst[..len].as_chunks_mut::<4>().0 {
+                    *px = [0x10, 0x80, 0xC0, 0x00];
+                }
+                Ok(true)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let (sink, ev_rx) = UiEventSink::new();
+        let (cmd_tx, _cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(cmd_tx, ev_rx, sink.clone());
+        let peer = UiTarget::Peer("Mac-Thumb-Test".into());
+        let _ = app.viewer.select_target(peer.clone());
+        let UiCommand::StartUspStream { request_id, .. } = app.viewer.start_stream().unwrap()
+        else {
+            panic!("expected StartUspStream");
+        };
+        app.viewer
+            .on_usp_started(request_id, 901, &peer, UspStreamMode::HybridAdaptive);
+
+        let surf = Arc::new(GuardedThumbSurface {
+            ui_thread: std::thread::current().id(),
+            ui_hits: AtomicUsize::new(0),
+            bg_hits: AtomicUsize::new(0),
+        });
+        sink.send_event(UiPushEvent::UspStreamFrame(Box::new(
+            crate::backend::UspUiFrame {
+                request_id,
+                session_id: 901,
+                target: peer,
+                width: 3840,
+                height: 2160,
+                logical_width: 1920,
+                logical_height: 1080,
+                display_index: 0,
+                logical_origin_x: 0.0,
+                logical_origin_y: 0.0,
+                rgba: Arc::from([]),
+                gpu_surface: Some(surf.clone()),
+                telemetry: StreamTelemetrySnapshot {
+                    session_id: 901,
+                    fps: 60.0,
+                    gpu_zero_copy: true,
+                    ..StreamTelemetrySnapshot::default()
+                },
+            },
+        )))
+        .unwrap();
+
+        // First drain ingests GPU frame and enqueues background thumbnail with ZERO UI readback.
+        let _ = app.drain_backend_events_inner();
+        assert_eq!(
+            surf.ui_hits.load(Ordering::Relaxed),
+            0,
+            "UI thread must never read GPU surface synchronously for switcher thumbnails"
+        );
+
+        // Subsequent UI ticks collect the finished thumbnail non-blockingly into `app.switcher`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !app.switcher.thumbnails.contains_key("Mac-Thumb-Test") {
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = app.drain_backend_events_inner();
+        }
+        let thumb = app
+            .switcher
+            .thumbnails
+            .get("Mac-Thumb-Test")
+            .expect("background thumbnail must land in Space Switcher");
+        assert_eq!(thumb.size(), (384, 216));
+        assert_eq!(surf.ui_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(surf.bg_hits.load(Ordering::Relaxed), 1);
+        let _ = app.viewer.stop_stream();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multi_monitor_concurrent_slide_viewports_routing_focus_audio_and_per_monitor_restore() {
+        use std::sync::Arc;
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect,
+        };
+        use unbezel_runtime::{
+            StreamTelemetrySnapshot, USP_PREWARM_REQUEST_ID, UspStreamMode,
+        };
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+        while cmds.try_recv().is_ok() {}
+
+        let make_dev = |id: &str, name: &str, platform: Platform| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                name,
+                platform,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let make_usp_frame = |target: UiTarget, req: u64, sid: u64| crate::backend::UspUiFrame {
+            request_id: req,
+            session_id: sid,
+            target,
+            width: 4,
+            height: 4,
+            logical_width: 4,
+            logical_height: 4,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from(vec![0xAA; 4 * 4 * 4]),
+            gpu_surface: None,
+            telemetry: StreamTelemetrySnapshot {
+                session_id: sid,
+                fps: 60.0,
+                ..StreamTelemetrySnapshot::default()
+            },
+        };
+
+        let mut peer_c = crate::state::test_hub_peer(
+            make_dev("mac-c", "MacBook C", Platform::MacOs),
+            "aa".repeat(32),
+            1000.0,
+            0.0,
+            true,
+        );
+        peer_c.physical_capable = false;
+        peer_c.can_demote_to_physical = false;
+        let mut peer_d = crate::state::test_hub_peer(
+            make_dev("linux-d", "Linux D", Platform::Linux),
+            "bb".repeat(32),
+            -500.0,
+            0.0,
+            true,
+        );
+        peer_d.physical_capable = false;
+        peer_d.can_demote_to_physical = false;
+
+        let mut snap = AppSnapshot {
+            local_device: Some(make_dev("win-dual", "Windows Dual", Platform::Windows)),
+            local_monitors: vec![
+                MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                MonitorRect {
+                    x: 1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            ],
+            slide_audio_follow: true,
+            connected_peers: vec![peer_c, peer_d],
+            ..AppSnapshot::default()
+        };
+        app.local_os_monitors = vec![
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+        ];
+        app.apply_snapshot(snap.clone());
+        while cmds.try_recv().is_ok() {}
+
+        // 1. Enter MacBook C on Monitor 1 (`return_edge_occupied = true`).
+        sink.send_event(UiPushEvent::SlideFocusEntered {
+            device_id: "mac-c".into(),
+            edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            monitor_index: 1,
+            return_edge_occupied: true,
+            cursor_anchor_frac: None,
+            needs_connect: false,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::UspStreamStarted {
+            request_id: USP_PREWARM_REQUEST_ID,
+            session_id: 101,
+            target: UiTarget::Peer("mac-c".into()),
+            mode: UspStreamMode::HybridAdaptive,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        app.slide_viewport_mut(1).phase = SlidePhase::Active;
+        app.slide_viewport_mut(1).anim_t = 1.0;
+        assert!(app.slide_viewport(1).unwrap().return_edge_occupied);
+        assert!(app.is_viewing_remote_peer("mac-c"));
+        while cmds.try_recv().is_ok() {}
+
+        // 2. While Monitor 1 displays MacBook C, pushing Monitor 0's Left outer edge toward
+        //    Linux D MUST show edge glow & prewarm Monitor 0 without affecting Monitor 1!
+        sink.send_event(UiPushEvent::EdgeApproach {
+            device_id: "linux-d".into(),
+            device_name: "Linux D".into(),
+            edge: Edge::Left,
+            progress: 0.6,
+            start_ratio: 0.0,
+            end_ratio: 1.0,
+            monitor_index: 0,
+            needs_connect: false,
+            target_asleep: false,
+            file_drag: false,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!((app.edge_glow.progress - 0.6).abs() < 0.001);
+        assert_eq!(app.edge_glow.monitor_index, 0);
+        assert_eq!(
+            app.slide_viewport(1)
+                .unwrap()
+                .viewer
+                .active_stream_session_id,
+            Some(101)
+        );
+
+        // 3. Enter Linux D on Monitor 0 concurrently -> both viewports run & receive frames in same tick,
+        //    and entering Monitor 0 mutes Monitor 1 under `slide_audio_follow`!
+        sink.send_event(UiPushEvent::SlideFocusEntered {
+            device_id: "linux-d".into(),
+            edge: Edge::Left,
+            travel_edge: Edge::Left,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            monitor_index: 0,
+            return_edge_occupied: true,
+            cursor_anchor_frac: None,
+            needs_connect: false,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::UspStreamStarted {
+            request_id: USP_PREWARM_REQUEST_ID,
+            session_id: 202,
+            target: UiTarget::Peer("linux-d".into()),
+            mode: UspStreamMode::HybridAdaptive,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::UspStreamFrame(Box::new(make_usp_frame(
+            UiTarget::Peer("mac-c".into()),
+            USP_PREWARM_REQUEST_ID,
+            101,
+        ))))
+        .unwrap();
+        sink.send_event(UiPushEvent::UspStreamFrame(Box::new(make_usp_frame(
+            UiTarget::Peer("linux-d".into()),
+            USP_PREWARM_REQUEST_ID,
+            202,
+        ))))
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        app.slide_viewport_mut(0).phase = SlidePhase::Active;
+        app.slide_viewport_mut(0).anim_t = 1.0;
+
+        let enter0_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(app.is_viewing_remote_peer("mac-c"));
+        assert!(app.is_viewing_remote_peer("linux-d"));
+        assert_eq!(app.active_remote_screen_ids().len(), 2);
+        assert!(app.slide_viewport(0).unwrap().viewer.last_frame.is_some());
+        assert!(app.slide_viewport(1).unwrap().viewer.last_frame.is_some());
+        assert!(
+            app.slide_viewport(1).unwrap().viewer.audio_muted,
+            "entering Monitor 0 must mute Monitor 1 to avoid dual-machine audio mixing"
+        );
+        assert!(enter0_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::SetUspAudioMuted {
+                session_id: Some(101),
+                muted: true
+            }
+        )));
+
+        // 4. Focusing Monitor 1 releases Monitor 0's keyboard passthrough first, mutes Monitor 0,
+        //    and unmutes Monitor 1; unfocused Monitor 0 does NOT steal focus back.
+        app.slide_viewport_mut(0).viewer.kb_passthrough_active = true;
+        app.slide_viewport_mut(0).viewer.kb_passthrough_target =
+            Some(UiTarget::Peer("linux-d".into()));
+        assert!(app.prepare_slide_viewport_focus(1, true));
+        assert_eq!(app.active_slide_focus_monitor, Some(1));
+        assert!(!app.slide_viewport(0).unwrap().viewer.kb_passthrough_active);
+        assert!(app.slide_viewport(0).unwrap().viewer.audio_muted);
+        assert!(!app.slide_viewport(1).unwrap().viewer.audio_muted);
+        let focus1_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(focus1_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::SetUspAudioMuted {
+                session_id: Some(202),
+                muted: true
+            }
+        )));
+        assert!(focus1_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::SetUspAudioMuted {
+                session_id: Some(101),
+                muted: false
+            }
+        )));
+        // Unfocused Monitor 0 must not emit SetRemoteWindowControl while Monitor 1 holds focus.
+        assert!(!app.prepare_slide_viewport_focus(0, false));
+
+        // Manual mute override on Monitor 0 is preserved when focus returns to Monitor 0.
+        app.slide_viewport_mut(0).viewer.user_muted_override = true;
+        assert!(app.prepare_slide_viewport_focus(0, true));
+        assert!(app.slide_viewport(0).unwrap().viewer.audio_muted);
+        assert!(app.slide_viewport(1).unwrap().viewer.audio_muted);
+        while cmds.try_recv().is_ok() {}
+
+        // Clicking native desktop causes focused Monitor 0 to pause KB passthrough without closing.
+        assert!(app.prepare_slide_viewport_focus(0, false));
+        assert_eq!(app.active_slide_focus_monitor, None);
+        assert_eq!(app.slide_viewport(0).unwrap().phase, SlidePhase::Active);
+        assert_eq!(app.slide_viewport(1).unwrap().phase, SlidePhase::Active);
+
+        // 5. Ctrl/Cmd+Shift+S (`trigger_pull_or_push_screen`) on focused Monitor 1 when
+        //    `can_demote_to_physical == false` restores ONLY Monitor 1 via ExitSlideMonitor.
+        app.active_slide_focus_monitor = Some(1);
+        app.trigger_pull_or_push_screen();
+        let shortcut_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(shortcut_cmds.iter().any(|c| matches!(
+            c,
+            UiCommand::ExitSlideMonitor { monitor_index: 1 }
+        )));
+        assert_eq!(app.slide_viewport(1).unwrap().phase, SlidePhase::SlidingOut);
+        assert_eq!(app.slide_viewport(0).unwrap().phase, SlidePhase::Active);
+
+        // 6. Disconnecting Monitor 1's peer slides out ONLY Monitor 1, leaving Monitor 0 untouched.
+        app.slide_viewport_mut(1).phase = SlidePhase::Active;
+        snap.connected_peers.retain(|p| p.device.id.as_str() != "mac-c");
+        app.apply_snapshot(snap);
+        assert_eq!(app.slide_viewport(1).unwrap().phase, SlidePhase::SlidingOut);
+        assert_eq!(app.slide_viewport(0).unwrap().phase, SlidePhase::Active);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn same_peer_migration_across_monitors_and_handoff_viewer_to_slide_preserve_live_stream() {
+        use std::sync::Arc;
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect,
+        };
+        use unbezel_runtime::{
+            StreamTelemetrySnapshot, USP_PREWARM_REQUEST_ID, UspStreamMode,
+        };
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+        while cmds.try_recv().is_ok() {}
+
+        let make_dev = |id: &str, name: &str, platform: Platform| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                name,
+                platform,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let peer_c = crate::state::test_hub_peer(
+            make_dev("mac-c", "MacBook C", Platform::MacOs),
+            "aa".repeat(32),
+            1000.0,
+            0.0,
+            true,
+        );
+        let peer_d = crate::state::test_hub_peer(
+            make_dev("linux-d", "Linux D", Platform::Linux),
+            "bb".repeat(32),
+            -500.0,
+            0.0,
+            true,
+        );
+        let snap = AppSnapshot {
+            local_device: Some(make_dev("win-dual", "Windows Dual", Platform::Windows)),
+            local_monitors: vec![
+                MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                MonitorRect {
+                    x: 1920,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            ],
+            slide_audio_follow: true,
+            connected_peers: vec![peer_c, peer_d],
+            ..AppSnapshot::default()
+        };
+        app.local_os_monitors = vec![
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+        ];
+        app.apply_snapshot(snap);
+
+        // 1. Mount Peer C on Monitor 1 with live stream session 42 + frame.
+        sink.send_event(UiPushEvent::SlideFocusEntered {
+            device_id: "mac-c".into(),
+            edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            monitor_index: 1,
+            return_edge_occupied: true,
+            cursor_anchor_frac: None,
+            needs_connect: false,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::UspStreamStarted {
+            request_id: USP_PREWARM_REQUEST_ID,
+            session_id: 42,
+            target: UiTarget::Peer("mac-c".into()),
+            mode: UspStreamMode::HybridAdaptive,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::UspStreamFrame(Box::new(
+            crate::backend::UspUiFrame {
+                request_id: USP_PREWARM_REQUEST_ID,
+                session_id: 42,
+                target: UiTarget::Peer("mac-c".into()),
+                width: 4,
+                height: 4,
+                logical_width: 4,
+                logical_height: 4,
+                display_index: 0,
+                logical_origin_x: 0.0,
+                logical_origin_y: 0.0,
+                rgba: Arc::from(vec![0xCC; 4 * 4 * 4]),
+                gpu_surface: None,
+                telemetry: StreamTelemetrySnapshot {
+                    session_id: 42,
+                    fps: 60.0,
+                    ..StreamTelemetrySnapshot::default()
+                },
+            },
+        )))
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        app.slide_viewport_mut(1).phase = SlidePhase::Active;
+        app.slide_viewport_mut(1).anim_t = 1.0;
+        while cmds.try_recv().is_ok() {}
+
+        // 2. Same-peer migration Monitor 1 -> Monitor 0:
+        //    `SlideFocusExited(C, 1)` puts Monitor 1 into `SlidingOut` (still holding sid=42),
+        //    immediately followed by `SlideFocusEntered(C, 0)`. Monitor 0 MUST adopt sid=42 and
+        //    evict Monitor 1 cleanly WITHOUT ever emitting `StopUspStream(Some(42))`!
+        sink.send_event(UiPushEvent::SlideFocusExited {
+            device_id: "mac-c".into(),
+            edge: Edge::Right,
+            monitor_index: 1,
+        })
+        .unwrap();
+        sink.send_event(UiPushEvent::SlideFocusEntered {
+            device_id: "mac-c".into(),
+            edge: Edge::Left,
+            travel_edge: Edge::Left,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            monitor_index: 0,
+            return_edge_occupied: true,
+            cursor_anchor_frac: None,
+            needs_connect: false,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        let migrate_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(
+            !migrate_cmds.iter().any(|c| matches!(
+                c,
+                UiCommand::StopUspStream { .. } | UiCommand::StopUspStreamForPeer { .. }
+            )),
+            "same-peer migration must adopt sid=42 without stopping it: {migrate_cmds:?}"
+        );
+        assert!(!app.is_slide_viewport_visible_on(1));
+        assert!(app.slide_viewport(1).is_none());
+        let vp0 = app.slide_viewport(0).expect("monitor 0 must host mac-c");
+        assert!(vp0.is_visible());
+        assert_eq!(vp0.viewer.active_stream_session_id, Some(42));
+        assert!(vp0.viewer.last_frame.is_some());
+
+        // 3. `handoff_viewer_to_slide` onto Monitor 0 while Monitor 1 holds Linux D with active
+        //    keyboard passthrough releases Monitor 1's KB focus FIRST and preserves C's stream.
+        app.handoff_slide_to_viewer(0);
+        while cmds.try_recv().is_ok() {}
+        sink.send_event(UiPushEvent::SlideFocusEntered {
+            device_id: "linux-d".into(),
+            edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            monitor_index: 1,
+            return_edge_occupied: true,
+            cursor_anchor_frac: None,
+            needs_connect: false,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        app.slide_viewport_mut(1).viewer.kb_passthrough_active = true;
+        app.slide_viewport_mut(1).viewer.kb_passthrough_target =
+            Some(UiTarget::Peer("linux-d".into()));
+        while cmds.try_recv().is_ok() {}
+
+        app.handoff_viewer_to_slide();
+        let handoff_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(!app.slide_viewport(1).unwrap().viewer.kb_passthrough_active);
+        assert_eq!(app.active_slide_focus_monitor, Some(0));
+        assert_eq!(
+            app.slide_viewport(0)
+                .unwrap()
+                .viewer
+                .active_stream_session_id,
+            Some(42)
+        );
+        assert!(
+            !handoff_cmds.iter().any(|c| matches!(
+                c,
+                UiCommand::StopUspStream { .. } | UiCommand::StopUspStreamForPeer { .. }
+            )),
+            "handoff_viewer_to_slide must preserve sid=42: {handoff_cmds:?}"
         );
     }
 }

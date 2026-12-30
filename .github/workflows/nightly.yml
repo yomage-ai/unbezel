@@ -15,7 +15,7 @@ on:
         type: string
         default: "60"
       macos_runner:
-        description: "Runner for hardware perf-baseline comparison"
+        description: "Runner for hardware perf-baseline and macOS FFI sanitizer runs"
         type: choice
         default: unbezel-macmini
         options:
@@ -28,7 +28,7 @@ permissions:
 jobs:
   sanitizers-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,8 +38,8 @@ jobs:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-sanitizers
-      - name: Run AddressSanitizer (ASan) on parser, codec, and relay suites
+          key: nightly-sanitizers-v2
+      - name: Run AddressSanitizer (ASan) across parsers, codecs, transport, mobile, relay, and runtime
         env:
           RUSTFLAGS: "-Zsanitizer=address"
           RUSTDOCFLAGS: "-Zsanitizer=address"
@@ -51,19 +51,54 @@ jobs:
             -p unbezel-stream-proto \
             -p unbezel-stream-core \
             -p unbezel-stream-hybrid \
-            -p unbezel-relay --test router --test fuzz_regression
-      - name: Run ThreadSanitizer (TSan) on concurrent state & relay suites
+            -p unbezel-stream-hw --test fuzz_regression \
+            -p unbezel-transport --test fuzz_regression \
+            -p unbezel-stream-transport --lib \
+            -p unbezel-stream --test desktop_commit --test fec_contract --test ltr_contract \
+            -p unbezel-relay --test router --test fuzz_regression \
+            -p unbezel-mobile --lib \
+            -p unbezel-runtime --test storage_golden --test usp_stream_e2e --test p0_p1_e2e
+      - name: Run ThreadSanitizer (TSan) on concurrent state, transport, mobile, runtime, and relay suites
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
           RUSTDOCFLAGS: "-Zsanitizer=thread"
         run: |
           cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu \
             -p unbezel-core --lib lock_order \
-            -p unbezel-relay --test router
+            -p unbezel-relay --test router \
+            -p unbezel-stream-transport --lib \
+            -p unbezel-stream --test desktop_commit \
+            -p unbezel-mobile --lib \
+            -p unbezel-runtime --test usp_stream_e2e --test wan_relay_usp_e2e
+
+  sanitizers-macos:
+    runs-on: ${{ inputs.macos_runner || 'unbezel-macmini' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - uses: Swatinem/rust-cache@v2
+        if: runner.environment != 'self-hosted'
+        with:
+          key: nightly-sanitizers-macos
+      - name: Run AddressSanitizer (ASan) on macOS ObjC/Metal/VideoToolbox FFI crates
+        env:
+          RUSTFLAGS: "-Zsanitizer=address"
+          RUSTDOCFLAGS: "-Zsanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1"
+        run: |
+          cargo +nightly test -Zbuild-std --target aarch64-apple-darwin \
+            -p unbezel-stream-hw --lib --test hw_pipeline --test fuzz_regression \
+            -p unbezel-platform --lib \
+            -p unbezel-ios --lib
 
   miri-core:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,18 +108,41 @@ jobs:
           components: miri,rust-src
       - uses: Swatinem/rust-cache@v2
         with:
-          key: nightly-miri
-      - name: Run Miri UB & stacked-borrows checks on pure core/protocol crates
+          key: nightly-miri-v2
+      - name: Run Miri UB & stacked-borrows checks on pure core, protocol, FEC, hybrid, and projection crates
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation"
         run: |
           cargo +nightly miri test -p unbezel-proto --lib
+          cargo +nightly miri test -p unbezel-relay-proto --lib --test wire_golden
           cargo +nightly miri test -p unbezel-stream-proto --lib --test wire_golden
           cargo +nightly miri test -p unbezel-core --lib
+          cargo +nightly miri test -p unbezel-stream-core --lib
+          cargo +nightly miri test -p unbezel-stream-hybrid --lib -- tile:: history:: scroll::
+          cargo +nightly miri test -p unbezel-mobile --lib -- projection::
+
+  loom-and-mesh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            loom -> loom/target
+          key: nightly-loom-mesh
+      - name: Run Loom exhaustive weak-memory-order concurrency checks
+        run: cargo test --manifest-path loom/Cargo.toml --locked --release -- --nocapture
+      - name: Run 30-node 435-pair personal-space idle mesh regression
+        run: cargo test --locked -p unbezel-runtime --lib idle_mesh_loopback -- --ignored --nocapture
 
   fuzz-nightly:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -93,24 +151,50 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "fuzz -> fuzz/target"
-          key: nightly-fuzz
+          key: nightly-fuzz-v2
+      - name: Restore persistent fuzz corpus across nightly runs
+        uses: actions/cache/restore@v4
+        with:
+          path: fuzz/corpus
+          key: nightly-fuzz-corpus-${{ github.run_id }}
+          restore-keys: |
+            nightly-fuzz-corpus-
       - name: Install cargo-fuzz
         run: cargo install --locked cargo-fuzz
-      - name: Run coverage-guided libFuzzer targets
+      - name: Run coverage-guided libFuzzer targets with corpus persistence & compaction
         env:
           FUZZ_SECS: ${{ inputs.fuzz_seconds || '60' }}
         run: |
           for target in \
             fuzz_proto_decode \
             fuzz_relay_udp \
+            fuzz_relay_http \
             fuzz_stream_proto \
             fuzz_stream_hybrid \
-            fuzz_transport_paths_and_p2p; do
+            fuzz_stream_nalu \
+            fuzz_transport_paths_and_p2p \
+            fuzz_p2p_dns \
+            fuzz_mobile_and_space; do
+            mkdir -p "fuzz/corpus/${target}" "fuzz/corpus-min/${target}"
             echo "=== Fuzzing ${target} for ${FUZZ_SECS}s ==="
-            cargo +nightly fuzz run "${target}" -- \
+            cargo +nightly fuzz run "${target}" "fuzz/corpus/${target}" -- \
               -max_total_time="${FUZZ_SECS}" \
               -rss_limit_mb=2048
+            # Compact accumulated corpus into a minimal high-coverage seed set.
+            cargo +nightly fuzz run "${target}" "fuzz/corpus-min/${target}" "fuzz/corpus/${target}" -- \
+              -merge=1 -max_total_time=15 -rss_limit_mb=2048 || true
+            if [[ -n "$(ls -A "fuzz/corpus-min/${target}" 2>/dev/null || true)" ]]; then
+              rm -rf "fuzz/corpus/${target}"
+              mv "fuzz/corpus-min/${target}" "fuzz/corpus/${target}"
+            fi
           done
+          rm -rf fuzz/corpus-min
+      - name: Persist minimized fuzz corpus for next nightly run
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: fuzz/corpus
+          key: nightly-fuzz-corpus-${{ github.run_id }}
       - name: Upload fuzz crash artifacts (on failure)
         if: failure()
         uses: actions/upload-artifact@v4
@@ -128,48 +212,85 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
         if: runner.environment != 'self-hosted'
-      - name: Restore previous perf baseline JSON
-        id: perf-cache
+      - name: Resolve workspace version for release perf anchor
+        id: ver
+        run: |
+          VERSION="$(awk '/^\[workspace\.package\]/{flag=1;next}/^\[/{flag=0}flag && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
+          echo "version=${VERSION:-0.0.0}" >> "$GITHUB_OUTPUT"
+      - name: Restore previous rolling perf baseline JSON
         uses: actions/cache/restore@v4
         with:
-          path: target/perf-baseline
+          path: target/perf-baseline/baseline.json
           key: perf-baseline-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           restore-keys: |
             perf-baseline-${{ runner.os }}-${{ runner.arch }}-
+      - name: Restore fixed release anchor baseline JSON (prevents gradual drift)
+        id: anchor-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/perf-baseline/anchor.json
+          key: perf-anchor-${{ runner.os }}-${{ runner.arch }}-v${{ steps.ver.outputs.version }}
       - name: Run release performance gate and export JSON
         run: |
           mkdir -p target/perf-baseline
           cargo run --release --locked -p unbezel-perf -- json > target/perf-baseline/current.json
-      - name: Compare against previous main baseline (max 20% regression)
+      - name: Dual-anchor regression check (rolling <= 20%, fixed release anchor <= 30%)
         run: |
+          if [[ ! -f target/perf-baseline/anchor.json ]]; then
+            echo "Seeding fixed release anchor for v${{ steps.ver.outputs.version }}." | tee -a "$GITHUB_STEP_SUMMARY"
+            cp target/perf-baseline/current.json target/perf-baseline/anchor.json
+          fi
           if [[ -f target/perf-baseline/baseline.json ]]; then
             cargo run --release --locked -p unbezel-perf -- compare \
               target/perf-baseline/baseline.json \
               target/perf-baseline/current.json \
               --max-regression-pct 20 \
+              --anchor target/perf-baseline/anchor.json \
+              --max-anchor-regression-pct 30 \
               --markdown target/perf-baseline/compare.md
             cat target/perf-baseline/compare.md >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "No prior baseline found; seeding baseline.json from this run." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "No prior rolling baseline found; seeding baseline.json from this run." | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           cp target/perf-baseline/current.json target/perf-baseline/baseline.json
-      - name: Save updated perf baseline JSON
+      - name: Save updated rolling perf baseline JSON
         if: success()
         uses: actions/cache/save@v4
         with:
           path: target/perf-baseline/baseline.json
           key: perf-baseline-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-      - name: Run steady-state soak & resource-leak gate
+      - name: Save fixed release anchor JSON (first run per version only)
+        if: success() && steps.anchor-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/perf-baseline/anchor.json
+          key: perf-anchor-${{ runner.os }}-${{ runner.arch }}-v${{ steps.ver.outputs.version }}
+      - name: Run steady-state micro + runtime IO soak & resource-leak gate
         env:
           SOAK_SECS: ${{ inputs.soak_seconds || '60' }}
         run: |
           cargo run --release --locked -p unbezel-perf -- soak \
+            --mode all \
             --duration-secs "${SOAK_SECS}" \
             --max-rss-growth-kib 32768 \
             --max-fd-growth 8 \
+            --max-thread-growth 8 \
             --json | tee target/perf-baseline/soak.json
+      - name: Enforce macOS desktop app & iOS staticlib release size budgets
+        run: |
+          cargo build --release --locked -p unbezel-app
+          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release --locked -p unbezel-ios --target aarch64-apple-ios
+          APP_BYTES="$(stat -f%z target/release/unbezel-app)"
+          IOS_BYTES="$(stat -f%z target/aarch64-apple-ios/release/libunbezel_ios.a)"
+          echo "### macOS / iOS Release Binary Sizes" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`unbezel-app\`: ${APP_BYTES} bytes (ceiling <= 45000000)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`libunbezel_ios.a\`: ${IOS_BYTES} bytes (ceiling <= 65000000)" >> "$GITHUB_STEP_SUMMARY"
+          test "${APP_BYTES}" -le 45000000
+          test "${IOS_BYTES}" -le 65000000
       - name: Archive nightly perf and soak reports
         if: always()
         uses: actions/upload-artifact@v4

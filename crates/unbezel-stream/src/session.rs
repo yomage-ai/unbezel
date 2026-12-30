@@ -223,13 +223,19 @@ pub fn negotiate_stream_accept(
     } else {
         None
     };
-    let selected_chroma = offer
-        .capabilities
-        .supported_chroma_formats
-        .iter()
-        .copied()
-        .find(|c| local_caps.supported_chroma_formats.contains(c))
-        .unwrap_or(ChromaFormat::Yuv420);
+    let selected_chroma = if selected_video_codec == CodecMode::H264 {
+        // Hardware H.264 pipelines (VideoToolbox / Media Foundation / mobile) only guarantee
+        // 8-bit 4:2:0; reserve YUV 4:4:4 negotiation strictly for HEVC / AV1.
+        ChromaFormat::Yuv420
+    } else {
+        offer
+            .capabilities
+            .supported_chroma_formats
+            .iter()
+            .copied()
+            .find(|c| local_caps.supported_chroma_formats.contains(c))
+            .unwrap_or(ChromaFormat::Yuv420)
+    };
     let selected_bit_depth = offer
         .capabilities
         .supported_bit_depths

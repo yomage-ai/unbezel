@@ -854,3 +854,116 @@ fn usp_cc_decode_queue_depth_backpressure_throttles_and_recovers() {
     assert_eq!(cc.recommended_fps_divisor(), 1);
     assert!(!cc.decode_backpressure_active());
 }
+
+#[test]
+fn usp_cc_sparse_desktop_idle_does_not_collapse_bitrate_on_transient_burst() {
+    let mut cc = UspCc::new(UspCcConfig {
+        profile: LinkProfile::Lan,
+        initial_bitrate_bps: 20_000_000,
+        min_bitrate_bps: 2_000_000,
+        max_bitrate_bps: 100_000_000,
+        ..UspCcConfig::default()
+    });
+
+    // Establish 20 Mbps healthy baseline, then let the screen sit mostly idle (~500 kbps sparse
+    // updates for 2 s), followed by a single transient 1.2 ms burst when a window starts scrolling.
+    for step in 1u64..=10 {
+        cc.on_rate_feedback(step * 50_000, 120.0, 0.0, 20_000_000);
+    }
+    for step in 11u64..=30 {
+        cc.on_rate_feedback(step * 50_000, 150.0, 0.0, 500_000);
+    }
+    let before_burst = cc.target_bitrate_bps();
+    cc.on_rate_feedback(1_600_000, 1_200.0, 0.0, 500_000);
+    let after_burst = cc.snapshot();
+    assert!(
+        after_burst.target_bitrate_bps >= (before_burst * 70) / 100,
+        "transient LAN burst after sparse desktop idle must not collapse bitrate to floor: before={before_burst} after={}",
+        after_burst.target_bitrate_bps
+    );
+    assert!(
+        after_burst.suggested_qp_delta <= 8,
+        "LAN QP delta must stay bounded <= 8 to avoid abrupt blurriness, got {}",
+        after_burst.suggested_qp_delta
+    );
+
+    // Also verify the 36 Mbps -> 4.1 Mbps sparse boundary (just above 2*min_bitrate_bps) and
+    // WAN single-spike protection when delivery_rate >= min_bitrate_bps.
+    let mut cc_4k = UspCc::new(UspCcConfig {
+        profile: LinkProfile::Lan,
+        initial_bitrate_bps: 36_000_000,
+        min_bitrate_bps: 2_000_000,
+        max_bitrate_bps: 100_000_000,
+        ..UspCcConfig::default()
+    });
+    cc_4k.on_rate_feedback(50_000, 120.0, 0.0, 4_100_000);
+    cc_4k.on_rate_feedback(100_000, 1_200.0, 0.0, 4_100_000);
+    assert!(
+        cc_4k.target_bitrate_bps() >= 28_000_000,
+        "single 1.2ms burst at 4.1 Mbps sparse delivery on 36 Mbps LAN must not anchor to 3.6 Mbps, got {}",
+        cc_4k.target_bitrate_bps()
+    );
+
+    // Packet-driven sparse EWMA check: 10 idle 50ms windows with 2 tiny packets each must decay
+    // gently rather than crashing delivery_rate_bps to ~300 kbps.
+    let mut cc_pkt = UspCc::new(UspCcConfig {
+        profile: LinkProfile::Lan,
+        initial_bitrate_bps: 20_000_000,
+        min_bitrate_bps: 2_000_000,
+        max_bitrate_bps: 100_000_000,
+        ..UspCcConfig::default()
+    });
+    for w in 0u64..10 {
+        let base_ts = 100_000 + w * 60_000;
+        for j in 0u16..2 {
+            let meta = PacketMeta {
+                packet_seq: (w as u16) * 2 + j,
+                frame_id: w as u32,
+                capture_ts_us: (base_ts + u64::from(j) * 1_000) as u32,
+                flags: if j == 1 { FLAG_END_OF_FRAME } else { 0 },
+                ..PacketMeta::default()
+            };
+            cc_pkt.on_packet_received(meta, base_ts + u64::from(j) * 1_000 + 200, 1_000);
+        }
+    }
+    assert!(
+        cc_pkt.snapshot().delivery_rate_bps >= 10_000_000,
+        "packet-driven sparse desktop windows must decay delivery_rate_bps gently, got {}",
+        cc_pkt.snapshot().delivery_rate_bps
+    );
+
+    // WAN Relay single deep spike with delivery_rate >= min_bitrate_bps must require streak >= 2
+    // before anchoring aggressively down to delivery_rate * 0.88.
+    let mut cc_wan = UspCc::new(UspCcConfig {
+        profile: LinkProfile::WanRelay,
+        initial_bitrate_bps: 12_000_000,
+        min_bitrate_bps: 1_500_000,
+        max_bitrate_bps: 24_000_000,
+        control_interval_us: 250_000,
+        overuse_beta: 0.88,
+        probe_gain_per_sec: 0.35,
+        ..UspCcConfig::default()
+    });
+    cc_wan.on_rate_feedback(500_000, 80_000.0, 0.12, 2_000_000);
+    // Rapid 5 ms duplicate ACKs within the same WAN control window must NOT advance overuse_streak
+    // to >= 2 or trigger aggressive anchoring.
+    for dup in 1u64..=10 {
+        cc_wan.on_rate_feedback(500_000 + dup * 5_000, 80_000.0, 0.12, 2_000_000);
+    }
+    assert!(
+        cc_wan.target_bitrate_bps() >= 9_000_000,
+        "single WAN spike + rapid duplicate ACKs must not collapse to 1.76 Mbps, got {}",
+        cc_wan.target_bitrate_bps()
+    );
+
+    // Frequent 5 ms clean WAN ACKs must integrate real elapsed time (5 ms), NOT 250 ms per ACK.
+    let before_probe = cc_wan.target_bitrate_bps();
+    for step in 1u64..=20 {
+        cc_wan.on_rate_feedback(1_000_000 + step * 5_000, 1_000.0, 0.0, 20_000_000);
+    }
+    let after_100ms_probe = cc_wan.target_bitrate_bps();
+    assert!(
+        after_100ms_probe > before_probe && after_100ms_probe <= before_probe + 2_500_000,
+        "100ms of 5ms WAN ACKs must not amplify recovery gain by control_interval_us: before={before_probe} after={after_100ms_probe}"
+    );
+}

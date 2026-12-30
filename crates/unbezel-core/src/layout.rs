@@ -14,6 +14,79 @@ pub const SEAM_EPSILON_MM: f32 = 2.0;
 /// Maximum pixel gap tolerated between two adjacent monitors inside a single multi-monitor OS desktop.
 const MONITOR_SEAM_EPSILON_PX: f32 = 4.0;
 
+/// Classification of a local physical monitor's edge inside an OS multi-monitor layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MonitorEdgeKind {
+    /// Edge touches an adjacent OS monitor (`neighbor_monitor`); OS-native cursor crossing
+    /// always takes priority over Unbezel edge routing.
+    OsInternal { neighbor_monitor: usize },
+    /// Outer boundary of the OS desktop along this edge (or along this perpendicular position
+    /// in an L-shaped / staggered multi-monitor layout).
+    OsOuter,
+}
+
+/// Classifies `edge` of `monitors[monitor_index]` at normalized perpendicular coordinate
+/// `cursor_frac` (`0.0..=1.0`) as [`MonitorEdgeKind::OsInternal`] or [`MonitorEdgeKind::OsOuter`].
+pub fn classify_monitor_edge(
+    monitors: &[unbezel_proto::MonitorRect],
+    monitor_index: usize,
+    edge: Edge,
+    cursor_frac: f32,
+) -> MonitorEdgeKind {
+    find_adjacent_monitor(monitors, monitor_index, edge, cursor_frac).map_or(
+        MonitorEdgeKind::OsOuter,
+        |(neighbor_monitor, _)| MonitorEdgeKind::OsInternal { neighbor_monitor },
+    )
+}
+
+/// Returns `true` when any other monitor in `monitors` shares a non-trivial OS internal seam
+/// along `edge` of `monitors[monitor_index]`.
+pub fn monitor_edge_has_adjacent(
+    monitors: &[unbezel_proto::MonitorRect],
+    monitor_index: usize,
+    edge: Edge,
+) -> bool {
+    let Some(cur) = monitors.get(monitor_index) else {
+        return false;
+    };
+    if cur.width == 0 || cur.height == 0 || monitors.len() < 2 {
+        return false;
+    }
+    let cx0 = cur.x as f32;
+    let cy0 = cur.y as f32;
+    let cx1 = cur.x.saturating_add(cur.width) as f32;
+    let cy1 = cur.y.saturating_add(cur.height) as f32;
+    let (cp0, cp1) = if edge.is_horizontal_crossing() {
+        (cy0, cy1)
+    } else {
+        (cx0, cx1)
+    };
+    monitors.iter().enumerate().any(|(idx, cand)| {
+        if idx == monitor_index || cand.width == 0 || cand.height == 0 {
+            return false;
+        }
+        let mx0 = cand.x as f32;
+        let my0 = cand.y as f32;
+        let mx1 = cand.x.saturating_add(cand.width) as f32;
+        let my1 = cand.y.saturating_add(cand.height) as f32;
+        let seam_gap = match edge {
+            Edge::Right => (mx0 - cx1).abs(),
+            Edge::Left => (cx0 - mx1).abs(),
+            Edge::Bottom => (my0 - cy1).abs(),
+            Edge::Top => (cy0 - my1).abs(),
+        };
+        if seam_gap > MONITOR_SEAM_EPSILON_PX {
+            return false;
+        }
+        let (p0, p1) = if edge.is_horizontal_crossing() {
+            (my0, my1)
+        } else {
+            (mx0, mx1)
+        };
+        cp1.min(p1) - cp0.max(p0) > MONITOR_SEAM_EPSILON_PX
+    })
+}
+
 /// Selects the best zero-based monitor index on a multi-monitor remote peer when sliding into it
 /// moving along `travel_edge` (e.g. moving `Edge::Left` enters the peer's `Edge::Right` boundary)
 /// at normalized perpendicular position `cursor_frac` (`0.0..=1.0`).
@@ -291,6 +364,51 @@ impl PlacedDevice {
 
     pub fn monitors(&self) -> &[unbezel_proto::MonitorRect] {
         &self.monitors
+    }
+
+    /// Returns the zero-based monitor index containing `(x_px, y_px)`, falling back to the
+    /// nearest monitor when `(x_px, y_px)` lies in a multi-monitor cutout or outside bounds,
+    /// or `0` when `monitors` is empty (single-display desktop).
+    pub fn monitor_index_at(&self, x_px: f32, y_px: f32) -> usize {
+        if self.monitors.is_empty() {
+            return 0;
+        }
+        if let Some(idx) = self.monitors.iter().position(|m| m.contains(x_px, y_px)) {
+            return idx;
+        }
+        self.monitors
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let dist = |m: &unbezel_proto::MonitorRect| {
+                    let max_x = m.x.saturating_add(m.width.saturating_sub(1)) as f32;
+                    let max_y = m.y.saturating_add(m.height.saturating_sub(1)) as f32;
+                    let cx = x_px.clamp(m.x as f32, max_x);
+                    let cy = y_px.clamp(m.y as f32, max_y);
+                    (x_px - cx).hypot(y_px - cy)
+                };
+                dist(a).total_cmp(&dist(b))
+            })
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    /// Returns `(x, y, width, height)` in pixels for `monitor_index`, falling back to monitor `0`
+    /// or the full `DisplaySpec` rectangle when `monitors` is empty.
+    pub fn monitor_rect_f32(&self, monitor_index: usize) -> (f32, f32, f32, f32) {
+        if let Some(m) = self
+            .monitors
+            .get(monitor_index)
+            .or_else(|| self.monitors.first())
+        {
+            (m.x as f32, m.y as f32, m.width as f32, m.height as f32)
+        } else {
+            (
+                0.0,
+                0.0,
+                self.info.display.pixel_width as f32,
+                self.info.display.pixel_height as f32,
+            )
+        }
     }
 
     pub(crate) fn primary_center(&self) -> (f32, f32) {
@@ -1514,6 +1632,37 @@ mod tests {
         // Outer boundaries return None.
         assert_eq!(find_adjacent_monitor(&monitors, 0, Edge::Left, 0.5), None);
         assert_eq!(find_adjacent_monitor(&monitors, 1, Edge::Right, 0.5), None);
+
+        // MonitorEdgeKind & monitor_edge_has_adjacent agree with OS multi-monitor topology.
+        assert_eq!(
+            classify_monitor_edge(&monitors, 1, Edge::Left, 0.5),
+            MonitorEdgeKind::OsInternal { neighbor_monitor: 0 }
+        );
+        assert_eq!(
+            classify_monitor_edge(&monitors, 0, Edge::Right, 0.75),
+            MonitorEdgeKind::OsInternal { neighbor_monitor: 1 }
+        );
+        assert_eq!(
+            classify_monitor_edge(&monitors, 0, Edge::Right, 0.05),
+            MonitorEdgeKind::OsOuter
+        );
+        assert_eq!(
+            classify_monitor_edge(&monitors, 1, Edge::Right, 0.5),
+            MonitorEdgeKind::OsOuter
+        );
+        assert!(monitor_edge_has_adjacent(&monitors, 1, Edge::Left));
+        assert!(monitor_edge_has_adjacent(&monitors, 0, Edge::Right));
+        assert!(!monitor_edge_has_adjacent(&monitors, 0, Edge::Left));
+        assert!(!monitor_edge_has_adjacent(&monitors, 1, Edge::Right));
+        assert!(!monitor_edge_has_adjacent(&monitors, 1, Edge::Top));
+
+        // Diagonally corner-kissing monitors must NOT mark edges as occupied.
+        let diag = vec![
+            unbezel_proto::MonitorRect { x: 0, y: 0, width: 1920, height: 1080 },
+            unbezel_proto::MonitorRect { x: 1920, y: 1080, width: 1920, height: 1080 },
+        ];
+        assert!(!monitor_edge_has_adjacent(&diag, 0, Edge::Right));
+        assert!(!monitor_edge_has_adjacent(&diag, 1, Edge::Left));
     }
 
     #[test]

@@ -10,8 +10,13 @@
 //!   slide viewport and standalone floating window.
 //! - Preserves legacy manual/polling PNG `CaptureScreen` fallback inside the quality popover.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "macos")]
+use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use cpui::{
     Align, Bitmap, Color, CursorIcon, IconName, Key, Options, Rect, Side, Sizing, Style, Theme,
     Ui, Window,
@@ -20,7 +25,11 @@ use unbezel_proto::{
     AgentUiAction, ButtonState, DeviceGlobalAction, KeyCode, MonitorRect, MouseButton, Platform,
     PrivacyCurtainConfig,
 };
-use unbezel_runtime::{StreamTelemetrySnapshot, TraceStatus, UspStreamMode};
+#[cfg(target_os = "macos")]
+use unbezel_runtime::MacVideoLayerHost;
+use unbezel_runtime::{
+    FrameSurface, StreamTelemetrySnapshot, TraceStatus, UspStreamMode, UspViewerPresentation,
+};
 
 use crate::a_card_shadow;
 use crate::backend::{ScreenshotFrame, UiCommand, UiTarget, UspUiCursor, UspUiFrame};
@@ -132,10 +141,13 @@ pub(crate) fn viewer_window_options(
             .always_on_top(true)
             .centered()
     } else {
-        crate::desktop_window(title)
+        let opts = crate::desktop_window(title)
             .size(1120, 720)
             .min_size(640, 420)
-            .centered()
+            .centered();
+        #[cfg(target_os = "macos")]
+        let opts = opts.transparent(true);
+        opts
     }
 }
 
@@ -223,10 +235,15 @@ impl RemoteTransitionPhase {
 }
 
 /// Decoded remote frame held by the viewer or slide viewport.
+///
+/// Supports either a zero-copy GPU `FrameSurface` (presented directly via native `CALayer` on
+/// macOS with lazy cached CPU readback only when a `Bitmap` is explicitly needed for snapshots,
+/// switcher thumbnails, or portrait cards) or a pre-decoded opaque RGBA8 `cpui::Bitmap`.
 #[derive(Debug, Clone)]
 pub(crate) struct DecodedRemoteFrame {
     pub(crate) target: UiTarget,
-    pub(crate) bitmap: Bitmap,
+    bitmap_cache: Arc<OnceLock<Option<Bitmap>>>,
+    pub(crate) gpu_surface: Option<Arc<dyn FrameSurface>>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) logical_width: u32,
@@ -236,6 +253,356 @@ pub(crate) struct DecodedRemoteFrame {
     pub(crate) logical_origin_y: f32,
     pub(crate) bytes_len: usize,
     pub(crate) received_at: Instant,
+}
+
+impl DecodedRemoteFrame {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_bitmap(
+        target: UiTarget,
+        bitmap: Bitmap,
+        width: u32,
+        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        display_index: u32,
+        logical_origin_x: f32,
+        logical_origin_y: f32,
+        bytes_len: usize,
+        received_at: Instant,
+    ) -> Self {
+        let cache = OnceLock::new();
+        let _ = cache.set(Some(bitmap));
+        Self {
+            target,
+            bitmap_cache: Arc::new(cache),
+            gpu_surface: None,
+            width,
+            height,
+            logical_width,
+            logical_height,
+            display_index,
+            logical_origin_x,
+            logical_origin_y,
+            bytes_len,
+            received_at,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_gpu_surface(
+        target: UiTarget,
+        gpu_surface: Arc<dyn FrameSurface>,
+        width: u32,
+        height: u32,
+        logical_width: u32,
+        logical_height: u32,
+        display_index: u32,
+        logical_origin_x: f32,
+        logical_origin_y: f32,
+        bytes_len: usize,
+        received_at: Instant,
+    ) -> Self {
+        Self {
+            target,
+            bitmap_cache: Arc::new(OnceLock::new()),
+            gpu_surface: Some(gpu_surface),
+            width,
+            height,
+            logical_width,
+            logical_height,
+            display_index,
+            logical_origin_x,
+            logical_origin_y,
+            bytes_len,
+            received_at,
+        }
+    }
+
+    /// Returns the CPU `Bitmap` immediately if already materialized (zero readback).
+    pub(crate) fn bitmap_if_ready(&self) -> Option<&Bitmap> {
+        self.bitmap_cache.get().and_then(Option::as_ref)
+    }
+
+    /// Returns a CPU `Bitmap`, lazily reading back from `gpu_surface` once (pre-scaled to
+    /// `target_px` via GPU scaling or fast fixed-point CPU scaling when provided) and caching it.
+    ///
+    /// Restricted to unit tests: production UI rendering and thumbnail refresh paths must never
+    /// read back a `gpu_surface` synchronously on the UI thread.
+    #[cfg(test)]
+    pub(crate) fn resolve_bitmap_for_target(
+        &self,
+        target_px: Option<(u32, u32)>,
+    ) -> Option<Bitmap> {
+        self.bitmap_cache
+            .get_or_init(|| {
+                let surf = self.gpu_surface.as_ref()?;
+                if let Some((dst_w, dst_h)) =
+                    unbezel_runtime::resolve_viewer_scale_target(self.width, self.height, target_px)
+                {
+                    let dst_len = (dst_w as usize)
+                        .checked_mul(dst_h as usize)?
+                        .checked_mul(4)?;
+                    let mut dst = vec![0u8; dst_len];
+                    if matches!(surf.read_rgba_scaled_into(dst_w, dst_h, &mut dst), Ok(true)) {
+                        for px in dst.as_chunks_mut::<4>().0 {
+                            px[3] = 0xFF;
+                        }
+                        return Bitmap::from_rgba(dst_w, dst_h, Arc::<[u8]>::from(dst));
+                    }
+                    let src = surf.read_rgba().ok()?;
+                    let src_expected = (self.width as usize)
+                        .checked_mul(self.height as usize)?
+                        .checked_mul(4)?;
+                    if src.len() == src_expected {
+                        unbezel_runtime::scale_rgba_opaque_into(
+                            &src,
+                            self.width,
+                            self.height,
+                            &mut dst,
+                            dst_w,
+                            dst_h,
+                        );
+                        return Bitmap::from_rgba(dst_w, dst_h, Arc::<[u8]>::from(dst));
+                    }
+                }
+                let rgba = surf.read_rgba().ok()?;
+                let expected = (self.width as usize)
+                    .checked_mul(self.height as usize)?
+                    .checked_mul(4)?;
+                if rgba.len() != expected {
+                    return None;
+                }
+                Bitmap::from_rgba(self.width, self.height, Arc::<[u8]>::from(rgba))
+            })
+            .clone()
+    }
+}
+
+/// Maximum long-edge physical pixel dimension for background-generated Space Switcher thumbnails.
+pub(crate) const SWITCHER_THUMBNAIL_MAX_EDGE: u32 = 384;
+/// Minimum interval between GPU-surface Space Switcher thumbnail refreshes.
+pub(crate) const SWITCHER_THUMBNAIL_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Computes aspect-preserving thumbnail dimensions capped at [`SWITCHER_THUMBNAIL_MAX_EDGE`].
+pub(crate) fn compute_switcher_thumbnail_size(src_w: u32, src_h: u32) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let long = src_w.max(src_h);
+    if long <= SWITCHER_THUMBNAIL_MAX_EDGE {
+        return Some((src_w, src_h));
+    }
+    let scale = f64::from(SWITCHER_THUMBNAIL_MAX_EDGE) / f64::from(long);
+    let tw = ((f64::from(src_w) * scale).round() as u32).max(1);
+    let th = ((f64::from(src_h) * scale).round() as u32).max(1);
+    Some((tw, th))
+}
+
+struct ThumbnailJob {
+    peer_id: String,
+    surface: Arc<dyn FrameSurface>,
+    src_w: u32,
+    src_h: u32,
+}
+
+struct ThumbnailWorkerState {
+    shutdown: bool,
+    pending: Option<ThumbnailJob>,
+    completed: Vec<(String, u32, u32, Arc<[u8]>)>,
+}
+
+struct ThumbnailWorkerShared {
+    state: Mutex<ThumbnailWorkerState>,
+    cv: Condvar,
+}
+
+/// Single-slot background worker converting/downscaling `gpu_surface` frames into compact Space
+/// Switcher thumbnails so the UI thread never blocks on synchronous 4K GPU readback.
+pub(crate) struct SwitcherThumbnailWorker {
+    shared: Arc<ThumbnailWorkerShared>,
+    worker: Option<JoinHandle<()>>,
+    last_submitted: HashMap<String, Instant>,
+}
+
+impl Default for SwitcherThumbnailWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SwitcherThumbnailWorker {
+    pub(crate) fn new() -> Self {
+        Self {
+            shared: Arc::new(ThumbnailWorkerShared {
+                state: Mutex::new(ThumbnailWorkerState {
+                    shutdown: false,
+                    pending: None,
+                    completed: Vec::new(),
+                }),
+                cv: Condvar::new(),
+            }),
+            worker: None,
+            last_submitted: HashMap::new(),
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("unbezel-thumb-bg".to_owned())
+            .spawn(move || Self::worker_loop(&shared))
+        {
+            self.worker = Some(handle);
+        }
+    }
+
+    fn worker_loop(shared: &ThumbnailWorkerShared) {
+        loop {
+            let job = {
+                let Ok(mut state) = shared.state.lock() else {
+                    return;
+                };
+                while !state.shutdown && state.pending.is_none() {
+                    match shared.cv.wait(state) {
+                        Ok(next) => state = next,
+                        Err(_) => return,
+                    }
+                }
+                if state.shutdown {
+                    return;
+                }
+                let Some(job) = state.pending.take() else {
+                    continue;
+                };
+                job
+            };
+
+            let Some((tw, th)) = compute_switcher_thumbnail_size(job.src_w, job.src_h) else {
+                continue;
+            };
+            let Some(dst_len) = (tw as usize)
+                .checked_mul(th as usize)
+                .and_then(|p| p.checked_mul(4))
+            else {
+                continue;
+            };
+            let mut dst = vec![0u8; dst_len];
+            let produced = if matches!(
+                job.surface.read_rgba_scaled_into(tw, th, &mut dst),
+                Ok(true)
+            ) {
+                for px in dst.as_chunks_mut::<4>().0 {
+                    px[3] = 0xFF;
+                }
+                true
+            } else if let Ok(src) = job.surface.read_rgba() {
+                let expected = (job.src_w as usize)
+                    .saturating_mul(job.src_h as usize)
+                    .saturating_mul(4);
+                if src.len() == expected && expected > 0 {
+                    unbezel_runtime::scale_rgba_opaque_into(
+                        &src, job.src_w, job.src_h, &mut dst, tw, th,
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if produced {
+                let Ok(mut state) = shared.state.lock() else {
+                    return;
+                };
+                state.completed.retain(|(id, _, _, _)| id != &job.peer_id);
+                if state.completed.len() >= 16 {
+                    state.completed.remove(0);
+                }
+                state
+                    .completed
+                    .push((job.peer_id, tw, th, Arc::<[u8]>::from(dst)));
+            }
+        }
+    }
+
+    /// Enqueues a latest-wins background thumbnail readback+downscale job if `min_interval` has
+    /// elapsed since the previous submission for `peer_id`. Never blocks on GPU I/O.
+    pub(crate) fn submit_if_due(
+        &mut self,
+        peer_id: &str,
+        surface: Arc<dyn FrameSurface>,
+        src_w: u32,
+        src_h: u32,
+        min_interval: Duration,
+    ) -> bool {
+        if peer_id.trim().is_empty() || src_w == 0 || src_h == 0 {
+            return false;
+        }
+        if self
+            .last_submitted
+            .get(peer_id)
+            .is_some_and(|at| at.elapsed() < min_interval)
+        {
+            return false;
+        }
+        self.ensure_started();
+        if self.worker.is_none() {
+            return false;
+        }
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.pending = Some(ThumbnailJob {
+                peer_id: peer_id.to_owned(),
+                surface,
+                src_w,
+                src_h,
+            });
+            drop(state);
+            self.shared.cv.notify_one();
+            if self.last_submitted.len() >= 32 && !self.last_submitted.contains_key(peer_id) {
+                self.last_submitted.clear();
+            }
+            self.last_submitted
+                .insert(peer_id.to_owned(), Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Non-blockingly drains completed background thumbnails ready for zero-copy `Bitmap` wrapping.
+    pub(crate) fn drain_completed(&self) -> Vec<(String, Bitmap)> {
+        let Ok(mut state) = self.shared.state.try_lock() else {
+            return Vec::new();
+        };
+        if state.completed.is_empty() {
+            return Vec::new();
+        }
+        state
+            .completed
+            .drain(..)
+            .filter_map(|(peer_id, w, h, rgba)| {
+                Bitmap::from_rgba(w, h, rgba).map(|bmp| (peer_id, bmp))
+            })
+            .collect()
+    }
+}
+
+impl Drop for SwitcherThumbnailWorker {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.shutdown = true;
+            state.pending = None;
+            drop(state);
+            self.shared.cv.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 /// Cached alpha-blended RGBA8 remote hardware cursor bitmap keyed by 64-bit `shape_id`.
@@ -386,6 +753,88 @@ pub(crate) fn compute_fitted_surface_size(
     };
     let snap = |v: f32| ((v * scale).floor() / scale).max(1.0);
     (snap(draw_w).min(bound_w), snap(draw_h).min(bound_h))
+}
+
+/// Rounds a coordinate in physical pixels half-up, matching `cpui::paint::round_half_up` and
+/// `cpui::context::images::drawn_size` so pre-scaled bitmaps hit CPUI's 1:1 blit path without
+/// triggering `cpui_render::scale_rgba`.
+fn cpui_round_half_up(v: f32) -> f32 {
+    let floor = v.floor();
+    if v - floor >= 0.5 { floor + 1.0 } else { floor }
+}
+
+/// Computes the exact physical pixel dimensions `(width, height)` that `cpui` will blit for a
+/// remote frame of logical size `(draw_w, draw_h)` at `scale_factor`, preferring the actual
+/// laid-out `Rect` when available so fractional `HiDPI` edge rounding matches `cpui` 1:1.
+pub(crate) fn compute_viewer_target_physical_size(
+    draw_w: f32,
+    draw_h: f32,
+    laid_out_rect: Option<Rect>,
+    scale_factor: f32,
+) -> Option<(u32, u32)> {
+    if !draw_w.is_finite() || !draw_h.is_finite() || draw_w < 1.0 || draw_h < 1.0 {
+        return None;
+    }
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let (px_w, px_h) = if let Some(r) = laid_out_rect
+        && r.w > 1.0
+        && r.h > 1.0
+        && (r.w - draw_w).abs() < 1.0
+        && (r.h - draw_h).abs() < 1.0
+    {
+        let span = |from: f32, to: f32| {
+            (cpui_round_half_up(to * scale) - cpui_round_half_up(from * scale)).max(0.0) as u32
+        };
+        (span(r.x, r.x + r.w), span(r.y, r.y + r.h))
+    } else {
+        (
+            (draw_w * scale).round().max(1.0) as u32,
+            (draw_h * scale).round().max(1.0) as u32,
+        )
+    };
+    if px_w == 0 || px_h == 0 {
+        None
+    } else {
+        Some((px_w.clamp(16, 7680), px_h.clamp(16, 7680)))
+    }
+}
+
+/// Estimates the remote target display's native pixel resolution before frame 0 arrives so the
+/// USP receiver worker can pre-scale even the first frame on non-native-GPU-layer platforms.
+fn estimate_target_display_pixels(
+    snap: &AppSnapshot,
+    target: Option<&UiTarget>,
+    display_index: u32,
+) -> Option<(u32, u32)> {
+    let monitors = target_monitors_for(snap, target);
+    if let Some(m) = monitors
+        .get(display_index as usize)
+        .or_else(|| monitors.first())
+        && m.width > 0
+        && m.height > 0
+    {
+        return Some((m.width, m.height));
+    }
+    match target {
+        Some(UiTarget::Peer(id)) => snap
+            .connected_peers
+            .iter()
+            .find(|p| p.device.id.as_str() == id)
+            .and_then(|p| {
+                let d = p.device.display;
+                (d.pixel_width > 0 && d.pixel_height > 0).then_some((d.pixel_width, d.pixel_height))
+            }),
+        Some(UiTarget::Local) => snap.local_device.as_ref().and_then(|d| {
+            let disp = d.display;
+            (disp.pixel_width > 0 && disp.pixel_height > 0)
+                .then_some((disp.pixel_width, disp.pixel_height))
+        }),
+        None => None,
+    }
 }
 
 /// Returns `true` when a portrait/mobile remote display (`h > w`, aspect `< 0.85`) is shown inside a
@@ -599,6 +1048,16 @@ pub(crate) struct RemoteViewerState {
     pub(crate) last_request_at: Option<Instant>,
     pub(crate) pending_action_refresh_at: Option<Instant>,
     pub(crate) last_frame: Option<DecodedRemoteFrame>,
+    /// Last materialized CPU `Bitmap` retained across 1-frame transitions out of native GPU layer
+    /// presentation (e.g. slide animation, portrait card, or native layer loss) so the UI thread
+    /// never stalls on synchronous GPU readback while the background receiver delivers CPU RGBA.
+    pub(crate) last_cpu_bitmap: Option<Bitmap>,
+    /// Minimum monotonic hub pre-warm request ID accepted while awaiting a deferred hub-initiated
+    /// stream (e.g. dormant WAN slide-in or tests injecting the legacy sentinel), preventing
+    /// delayed stops from older pre-warm attempts from clearing this `Starting` attempt.
+    pub(crate) awaiting_hub_prewarm_min_request_id: Option<u64>,
+    /// Highest hub-initiated pre-warm request ID already finished/stopped on this viewer.
+    pub(crate) last_finished_hub_prewarm_request_id: u64,
     pub(crate) last_error: Option<String>,
     pub(crate) hover_coords: Option<(f32, f32)>,
     pub(crate) hover_local_pos: Option<(f32, f32)>,
@@ -610,6 +1069,19 @@ pub(crate) struct RemoteViewerState {
     /// `(peer_id, dismissed_at_count)` so dismissing the banner stays quiet unless new UIPI blocks occur.
     pub(crate) peer_uipi_dismissed: Option<(String, u64)>,
     pub(crate) peer_uipi_last_probe: Option<(String, Instant)>,
+    /// Globally unique ownership token scoping runtime presentation-mode writes/clears to this
+    /// active stream attempt so stale stops from an earlier session never clear a newer viewer.
+    pub(crate) viewer_presentation_owner: Option<u64>,
+    /// Last explicit viewer presentation mode published to the USP receiver worker.
+    pub(crate) reported_viewer_presentation: Option<UspViewerPresentation>,
+    /// Last physical draw pixel size reported to the USP receiver worker for off-UI-thread scaling.
+    pub(crate) reported_viewer_target_px: Option<(u32, u32)>,
+    /// Set when native macOS `MacVideoLayerHost` creation or `sync_surface` fails so subsequent
+    /// frames immediately switch to off-UI-thread CPU RGBA presentation.
+    pub(crate) mac_gpu_layer_failed: bool,
+    /// Native macOS `CALayer` sublayer host for zero-copy `IOSurface` video presentation behind `cpui`.
+    #[cfg(target_os = "macos")]
+    mac_video_layer: Option<MacVideoLayerHost>,
 }
 
 impl Default for RemoteViewerState {
@@ -670,6 +1142,9 @@ impl Default for RemoteViewerState {
             last_request_at: None,
             pending_action_refresh_at: None,
             last_frame: None,
+            last_cpu_bitmap: None,
+            awaiting_hub_prewarm_min_request_id: None,
+            last_finished_hub_prewarm_request_id: 0,
             last_error: None,
             hover_coords: None,
             hover_local_pos: None,
@@ -678,6 +1153,12 @@ impl Default for RemoteViewerState {
             peer_uipi_warning: None,
             peer_uipi_dismissed: None,
             peer_uipi_last_probe: None,
+            viewer_presentation_owner: None,
+            reported_viewer_presentation: None,
+            reported_viewer_target_px: None,
+            mac_gpu_layer_failed: false,
+            #[cfg(target_os = "macos")]
+            mac_video_layer: None,
         }
     }
 }
@@ -722,16 +1203,20 @@ impl RemoteViewerState {
     pub(crate) fn handoff_stream_to(&mut self, dst: &mut Self) -> Vec<UiCommand> {
         let mut cmds = self.release_all_control_now();
         cmds.extend(dst.release_all_control_now());
-        // Stop any stale unrelated *established* session on `dst` before adopting `self`'s live
-        // stream. Never emit wildcard `StopUspStream { session_id: None }` during a handoff, as
-        // that would tear down `self`'s live session inside the hub!
+        // Stop any stale unrelated session (established or starting) on `dst` before adopting
+        // `self`'s live stream. Never emit wildcard `StopUspStream { session_id: None }` or cancel
+        // the same target `self` is handing off!
         let same_session = dst.active_stream_session_id.is_some()
             && dst.active_stream_session_id == self.active_stream_session_id;
+        let same_target = dst.target.is_some() && dst.target == self.target;
         if !same_session
             && let Some(stop_cmd) = dst.stop_stream()
-            && matches!(stop_cmd, UiCommand::StopUspStream { session_id: Some(_) })
         {
-            cmds.push(stop_cmd);
+            match stop_cmd {
+                UiCommand::StopUspStream { session_id: Some(_) } => cmds.push(stop_cmd),
+                UiCommand::StopUspStreamForPeer { .. } if !same_target => cmds.push(stop_cmd),
+                _ => {}
+            }
         }
 
         dst.target = self.target.take();
@@ -761,6 +1246,11 @@ impl RemoteViewerState {
         dst.remote_cursor = self.remote_cursor.take();
         dst.cursor_cache = std::mem::take(&mut self.cursor_cache);
         dst.last_frame = self.last_frame.take();
+        dst.last_cpu_bitmap = self.last_cpu_bitmap.take();
+        dst.awaiting_hub_prewarm_min_request_id = self.awaiting_hub_prewarm_min_request_id.take();
+        dst.last_finished_hub_prewarm_request_id = dst
+            .last_finished_hub_prewarm_request_id
+            .max(self.last_finished_hub_prewarm_request_id);
         dst.last_error = self.last_error.take();
         dst.measured_fps = self.measured_fps;
         dst.peer_uipi_warning = self.peer_uipi_warning.take();
@@ -784,6 +1274,8 @@ impl RemoteViewerState {
         self.popover_open = false;
         self.hotkeys_open = false;
         self.clear_frame_state();
+        dst.clear_usp_viewer_presentation();
+        dst.mac_gpu_layer_failed = false;
         cmds
     }
 
@@ -859,11 +1351,64 @@ impl RemoteViewerState {
         self.last_pointer_warp_pos = None;
     }
 
+    /// Publishes an explicit receiver presentation mode (`NativeGpuLayer` or `CpuScaled`) under
+    /// this viewer's unique owner token, or clears ONLY this viewer's ownership when `None`.
+    pub(crate) fn sync_usp_viewer_presentation(
+        &mut self,
+        presentation: Option<UspViewerPresentation>,
+    ) {
+        let Some(pres) = presentation else {
+            self.clear_usp_viewer_presentation();
+            return;
+        };
+        #[cfg(test)]
+        let _test_guard = acquire_viewer_presentation_test_sync();
+        let target_px = match pres {
+            UspViewerPresentation::NativeGpuLayer => None,
+            UspViewerPresentation::CpuScaled { width, height } => Some((width, height)),
+        };
+        let owner = *self
+            .viewer_presentation_owner
+            .get_or_insert_with(unbezel_runtime::allocate_usp_viewer_presentation_owner);
+        if let Some(session_id) = self.active_stream_session_id
+            && unbezel_runtime::usp_viewer_presentation_for_session(session_id) != Some(pres)
+        {
+            unbezel_runtime::set_usp_viewer_presentation_for_session(session_id, pres);
+        }
+        if self.reported_viewer_presentation != Some(pres)
+            || unbezel_runtime::usp_viewer_presentation() != Some(pres)
+        {
+            self.reported_viewer_presentation = Some(pres);
+            self.reported_viewer_target_px = target_px;
+            unbezel_runtime::set_usp_viewer_presentation_for_owner(owner, pres);
+        }
+    }
+
+    /// Clears runtime viewer presentation state only if this viewer still holds the active owner token.
+    pub(crate) fn clear_usp_viewer_presentation(&mut self) {
+        #[cfg(test)]
+        let _test_guard = acquire_viewer_presentation_test_sync();
+        if let Some(session_id) = self.active_stream_session_id {
+            unbezel_runtime::clear_usp_viewer_presentation_for_session(session_id);
+        }
+        if let Some(owner) = self.viewer_presentation_owner.take() {
+            unbezel_runtime::clear_usp_viewer_presentation_for_owner(owner);
+        }
+        self.reported_viewer_presentation = None;
+        self.reported_viewer_target_px = None;
+    }
+
     pub(crate) fn clear_frame_state(&mut self) {
+        self.hide_mac_video_layer();
+        self.clear_usp_viewer_presentation();
+        self.mac_gpu_layer_failed = false;
         self.in_flight = false;
         self.active_request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
         self.last_frame = None;
+        self.last_cpu_bitmap = None;
+        self.record_finished_hub_prewarm_request_id();
+        self.awaiting_hub_prewarm_min_request_id = None;
         self.last_error = None;
         self.hover_coords = None;
         self.hover_local_pos = None;
@@ -952,15 +1497,23 @@ impl RemoteViewerState {
         let req_id = self.next_stream_request_id;
         self.next_stream_request_id = self.next_stream_request_id.saturating_add(1);
         self.active_stream_request_id = req_id;
+        self.record_finished_hub_prewarm_request_id();
+        self.awaiting_hub_prewarm_min_request_id = None;
         self.auto_stream_pending = false;
         self.refresh_rate = LiveRefreshRate::Manual;
         self.pending_action_refresh_at = None;
         self.in_flight = false;
         self.last_error = None;
         self.stream_status = UspStreamStatus::Starting;
+        // Release any prior ownership token & per-session presentation held by this viewer before
+        // clearing `active_stream_session_id` and allocating a fresh token for this stream attempt.
+        self.clear_usp_viewer_presentation();
         self.active_stream_session_id = None;
         self.stream_telemetry = None;
         self.remote_cursor = None;
+        self.viewer_presentation_owner =
+            Some(unbezel_runtime::allocate_usp_viewer_presentation_owner());
+        self.mac_gpu_layer_failed = false;
         let enable_audio = self.audio_enabled && matches!(target, UiTarget::Peer(_));
         Some(UiCommand::StartUspStream {
             request_id: req_id,
@@ -972,8 +1525,73 @@ impl RemoteViewerState {
         })
     }
 
-    /// Stops any active or starting USP live stream and returns the backend command if needed.
+    fn record_finished_hub_prewarm_request_id(&mut self) {
+        if unbezel_runtime::hub::is_usp_prewarm_request_id(self.active_stream_request_id)
+            && self.active_stream_request_id != unbezel_runtime::USP_PREWARM_REQUEST_ID
+        {
+            self.last_finished_hub_prewarm_request_id = self
+                .last_finished_hub_prewarm_request_id
+                .max(self.active_stream_request_id);
+        }
+    }
+
+    /// Attaches this viewer to a known hub-allocated monotonic pre-warm/slide `request_id`,
+    /// rotating its presentation ownership token so delayed stops from older attempts cannot clear
+    /// this `Starting` attempt or its presentation state.
+    pub(crate) fn begin_hub_prewarm_attempt(&mut self, request_id: u64) {
+        self.record_finished_hub_prewarm_request_id();
+        self.clear_usp_viewer_presentation();
+        self.viewer_presentation_owner =
+            Some(unbezel_runtime::allocate_usp_viewer_presentation_owner());
+        self.active_stream_request_id = request_id;
+        self.awaiting_hub_prewarm_min_request_id = None;
+        self.active_stream_session_id = None;
+        self.stream_status = UspStreamStatus::Starting;
+        self.last_error = None;
+        self.auto_stream_pending = false;
+        self.mac_gpu_layer_failed = false;
+    }
+
+    /// Enters `Starting` for a hub-initiated pre-warm/slide stream whose monotonic `request_id`
+    /// will be allocated `>= min_request_id` (e.g. dormant WAN peer connect), rejecting any
+    /// delayed notifications with older pre-warm IDs `< min_request_id`.
+    pub(crate) fn begin_pending_hub_prewarm_attempt(&mut self, min_request_id: u64) {
+        self.record_finished_hub_prewarm_request_id();
+        self.clear_usp_viewer_presentation();
+        self.viewer_presentation_owner =
+            Some(unbezel_runtime::allocate_usp_viewer_presentation_owner());
+        self.active_stream_request_id = 0;
+        self.awaiting_hub_prewarm_min_request_id = Some(min_request_id);
+        self.active_stream_session_id = None;
+        self.stream_status = UspStreamStatus::Starting;
+        self.last_error = None;
+        self.auto_stream_pending = false;
+        self.mac_gpu_layer_failed = false;
+    }
+
+    pub(crate) fn matches_stream_request_id(&self, request_id: u64) -> bool {
+        if let Some(min_id) = self.awaiting_hub_prewarm_min_request_id {
+            unbezel_runtime::hub::is_usp_prewarm_request_id(request_id) && request_id >= min_id
+        } else {
+            request_id == self.active_stream_request_id
+        }
+    }
+
+    /// Stops any active or starting USP live stream and returns a scoped backend command
+    /// (`StopUspStream { session_id: Some(sid) }` when established, or `StopUspStreamForPeer`
+    /// when still `Starting` so sibling monitors' concurrent streams are never torn down).
     pub(crate) fn stop_stream(&mut self) -> Option<UiCommand> {
+        let target = self.target.clone();
+        self.stop_stream_for_target(target.as_ref())
+    }
+
+    /// Variant of [`Self::stop_stream`] specifying the outgoing `target` explicitly (used when
+    /// a UI dropdown has already mutated `self.target` to the new selection).
+    pub(crate) fn stop_stream_for_target(&mut self, target: Option<&UiTarget>) -> Option<UiCommand> {
+        self.hide_mac_video_layer();
+        self.clear_usp_viewer_presentation();
+        self.record_finished_hub_prewarm_request_id();
+        self.awaiting_hub_prewarm_min_request_id = None;
         let was_active =
             self.stream_status != UspStreamStatus::Idle || self.active_stream_session_id.is_some();
         let sid = self.active_stream_session_id.take();
@@ -986,7 +1604,18 @@ impl RemoteViewerState {
         self.stream_telemetry = None;
         self.remote_cursor = None;
         self.applied_adaptive_profile_key = None;
-        was_active.then_some(UiCommand::StopUspStream { session_id: sid })
+        if !was_active {
+            return None;
+        }
+        if let Some(session_id) = sid {
+            Some(UiCommand::StopUspStream {
+                session_id: Some(session_id),
+            })
+        } else {
+            target
+                .cloned()
+                .map(|target| UiCommand::StopUspStreamForPeer { target })
+        }
     }
 
     pub(crate) fn select_target(&mut self, target: UiTarget) -> Option<UiCommand> {
@@ -1027,8 +1656,8 @@ impl RemoteViewerState {
         if !valid && self.target.is_some() {
             let release = self.release_all_control_now();
             self.pending_control_release.extend(release);
-            self.target = None;
             let stop_cmd = self.stop_stream();
+            self.target = None;
             self.display_index = 0;
             self.ime_open = false;
             self.ime_just_opened = false;
@@ -1075,7 +1704,7 @@ impl RemoteViewerState {
     pub(crate) fn matches_active_usp_frame(&self, frame: &UspUiFrame) -> bool {
         self.target.as_ref() == Some(&frame.target)
             && self.stream_status != UspStreamStatus::Idle
-            && frame.request_id == self.active_stream_request_id
+            && self.matches_stream_request_id(frame.request_id)
             && self
                 .active_stream_session_id
                 .is_none_or(|sid| sid == frame.session_id)
@@ -1089,10 +1718,14 @@ impl RemoteViewerState {
         mode: UspStreamMode,
     ) {
         if self.target.as_ref() != Some(target)
-            || request_id != self.active_stream_request_id
+            || !self.matches_stream_request_id(request_id)
             || self.stream_status == UspStreamStatus::Idle
         {
             return;
+        }
+        if self.awaiting_hub_prewarm_min_request_id.is_some() {
+            self.active_stream_request_id = request_id;
+            self.awaiting_hub_prewarm_min_request_id = None;
         }
         self.active_stream_session_id = Some(session_id);
         self.stream_mode = mode;
@@ -1100,24 +1733,191 @@ impl RemoteViewerState {
         self.last_error = None;
     }
 
+    /// Hides the native macOS `CALayer` video presenter and releases its displayed `IOSurface`.
+    pub(crate) fn hide_mac_video_layer(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut layer) = self.mac_video_layer {
+            layer.hide();
+        }
+    }
+
+    /// Returns `true` when the active stage is eligible for zero-copy macOS `CALayer` presentation
+    /// (independent of whether the currently held `last_frame` already carried a `gpu_surface`, so
+    /// the receiver worker can switch cleanly back from CPU animation frames to zero-copy GPU).
+    pub(crate) fn wants_mac_gpu_layer(
+        &self,
+        ui: &Ui<'_>,
+        allow_native_gpu_layer: bool,
+        frame_w: u32,
+        frame_h: u32,
+        stage_w: f32,
+        stage_h: f32,
+    ) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            if !allow_native_gpu_layer
+                || self.mac_gpu_layer_failed
+                || is_portrait_frame_on_landscape_host(frame_w, frame_h, stage_w, stage_h)
+            {
+                return false;
+            }
+            matches!(
+                ui.window_handle().ok().map(|h| h.as_raw()),
+                Some(RawWindowHandle::AppKit(_))
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                ui,
+                allow_native_gpu_layer,
+                frame_w,
+                frame_h,
+                stage_w,
+                stage_h,
+            );
+            false
+        }
+    }
+
+    /// Returns `true` when the active frame can be presented via the zero-copy macOS `CALayer`
+    /// sublayer behind `cpui`'s transparent overlay.
+    pub(crate) fn can_use_mac_gpu_layer(
+        &self,
+        ui: &Ui<'_>,
+        allow_native_gpu_layer: bool,
+        stage_w: f32,
+        stage_h: f32,
+    ) -> bool {
+        let Some(ref frame) = self.last_frame else {
+            return false;
+        };
+        frame.gpu_surface.is_some()
+            && self.wants_mac_gpu_layer(
+                ui,
+                allow_native_gpu_layer,
+                frame.width,
+                frame.height,
+                stage_w,
+                stage_h,
+            )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_mac_video_layer(
+        &mut self,
+        ui: &Ui<'_>,
+        stage_rect: Rect,
+        video_rect: Rect,
+        surface: &dyn FrameSurface,
+    ) -> bool {
+        let Ok(window_handle) = ui.window_handle() else {
+            self.hide_mac_video_layer();
+            return false;
+        };
+        if !matches!(window_handle.as_raw(), RawWindowHandle::AppKit(_)) {
+            self.hide_mac_video_layer();
+            return false;
+        }
+        if self.mac_video_layer.is_none() {
+            match MacVideoLayerHost::new() {
+                Ok(host) => self.mac_video_layer = Some(host),
+                Err(_) => return false,
+            }
+        }
+        let Some(ref mut host) = self.mac_video_layer else {
+            return false;
+        };
+        let ok = host
+            .sync_surface(
+                window_handle,
+                (
+                    f64::from(stage_rect.x),
+                    f64::from(stage_rect.y),
+                    f64::from(stage_rect.w.max(1.0)),
+                    f64::from(stage_rect.h.max(1.0)),
+                ),
+                (
+                    f64::from(video_rect.x),
+                    f64::from(video_rect.y),
+                    f64::from(video_rect.w.max(1.0)),
+                    f64::from(video_rect.h.max(1.0)),
+                ),
+                f64::from(ui.scale_factor()),
+                surface,
+                STAGE_BACKDROP_HEX,
+            )
+            .is_ok();
+        if !ok {
+            host.hide();
+        }
+        ok
+    }
+
     pub(crate) fn on_usp_frame(&mut self, frame: UspUiFrame) {
         if !self.matches_active_usp_frame(&frame) {
             return;
         }
-        let expected_len = (frame.width as usize)
-            .saturating_mul(frame.height as usize)
-            .saturating_mul(4);
-        if frame.width == 0 || frame.height == 0 || frame.rgba.len() != expected_len {
+        if frame.width == 0 || frame.height == 0 {
             return;
         }
-        let bytes_len = frame.rgba.len();
-        // Zero-copy handoff: `frame.rgba` is already opaque RGBA8 in `Arc<[u8]>`, accepted
-        // directly by `cpui::Bitmap::from_rgba` with zero UI-thread allocation or pixel copy.
-        let Some(bitmap) = Bitmap::from_rgba(frame.width, frame.height, frame.rgba) else {
-            self.last_error = Some("构建 USP 实时画面位图失败".to_owned());
-            return;
-        };
+        let expected_src_len = (frame.width as usize)
+            .saturating_mul(frame.height as usize)
+            .saturating_mul(4);
+        let (bmp_w, bmp_h) = frame.bitmap_dimensions();
         let now = Instant::now();
+        let decoded = if let Some(gpu_surface) = frame.gpu_surface {
+            DecodedRemoteFrame::from_gpu_surface(
+                frame.target,
+                gpu_surface,
+                frame.width,
+                frame.height,
+                frame.logical_width.max(1),
+                frame.logical_height.max(1),
+                frame.display_index,
+                frame.logical_origin_x,
+                frame.logical_origin_y,
+                expected_src_len,
+                now,
+            )
+        } else {
+            if bmp_w == 0 || bmp_h == 0 {
+                return;
+            }
+            let expected_bmp_len = (bmp_w as usize)
+                .saturating_mul(bmp_h as usize)
+                .saturating_mul(4);
+            if frame.rgba.len() != expected_bmp_len {
+                return;
+            }
+            let bytes_len = frame.rgba.len();
+            // Zero-copy handoff: `frame.rgba` is already opaque RGBA8 in `Arc<[u8]>` sized to
+            // `(bmp_w, bmp_h)` (matching the viewer's physical draw size 1:1 when pre-scaled off
+            // the UI thread), while `DecodedRemoteFrame::{width,height}` preserves the true remote
+            // source resolution for aspect fitting, telemetry HUD, and hardware cursor mapping.
+            let Some(bitmap) = Bitmap::from_rgba(bmp_w, bmp_h, frame.rgba) else {
+                self.last_error = Some("构建 USP 实时画面位图失败".to_owned());
+                return;
+            };
+            self.last_cpu_bitmap = Some(bitmap.clone());
+            DecodedRemoteFrame::from_bitmap(
+                frame.target,
+                bitmap,
+                frame.width,
+                frame.height,
+                frame.logical_width.max(1),
+                frame.logical_height.max(1),
+                frame.display_index,
+                frame.logical_origin_x,
+                frame.logical_origin_y,
+                bytes_len,
+                now,
+            )
+        };
+        if self.awaiting_hub_prewarm_min_request_id.is_some() {
+            self.active_stream_request_id = frame.request_id;
+            self.awaiting_hub_prewarm_min_request_id = None;
+        }
         self.active_stream_session_id = Some(frame.session_id);
         self.stream_status = UspStreamStatus::Streaming;
         self.transition_phase = RemoteTransitionPhase::None;
@@ -1125,25 +1925,13 @@ impl RemoteViewerState {
         self.last_error = None;
         self.measured_fps = frame.telemetry.fps;
         self.stream_telemetry = Some(frame.telemetry);
-        self.last_frame = Some(DecodedRemoteFrame {
-            target: frame.target,
-            bitmap,
-            width: frame.width,
-            height: frame.height,
-            logical_width: frame.logical_width.max(1),
-            logical_height: frame.logical_height.max(1),
-            display_index: frame.display_index,
-            logical_origin_x: frame.logical_origin_x,
-            logical_origin_y: frame.logical_origin_y,
-            bytes_len,
-            received_at: now,
-        });
+        self.last_frame = Some(decoded);
     }
 
     pub(crate) fn on_usp_cursor(&mut self, cur: UspUiCursor) {
         if self.target.as_ref() != Some(&cur.target)
             || self.stream_status == UspStreamStatus::Idle
-            || cur.request_id != self.active_stream_request_id
+            || !self.matches_stream_request_id(cur.request_id)
             || self
                 .active_stream_session_id
                 .is_some_and(|sid| sid != cur.session_id)
@@ -1199,7 +1987,7 @@ impl RemoteViewerState {
         telemetry: StreamTelemetrySnapshot,
     ) {
         if self.target.as_ref() != Some(target)
-            || request_id != self.active_stream_request_id
+            || !self.matches_stream_request_id(request_id)
             || self.stream_status == UspStreamStatus::Idle
             || self
                 .active_stream_session_id
@@ -1222,7 +2010,10 @@ impl RemoteViewerState {
         if self.target.as_ref() != Some(target) {
             return;
         }
-        if request_id > 0 && request_id != self.active_stream_request_id {
+        if request_id > 0 && !self.matches_stream_request_id(request_id) {
+            return;
+        }
+        if request_id == 0 && session_id.is_some() && self.active_stream_session_id.is_none() {
             return;
         }
         if let (Some(active), Some(stopped)) = (self.active_stream_session_id, session_id)
@@ -1230,10 +2021,19 @@ impl RemoteViewerState {
         {
             return;
         }
+        if unbezel_runtime::hub::is_usp_prewarm_request_id(request_id)
+            && request_id != unbezel_runtime::USP_PREWARM_REQUEST_ID
+        {
+            self.last_finished_hub_prewarm_request_id =
+                self.last_finished_hub_prewarm_request_id.max(request_id);
+        }
+        self.record_finished_hub_prewarm_request_id();
+        self.awaiting_hub_prewarm_min_request_id = None;
         let orientation_changed = reason
             .as_deref()
             .is_some_and(|r| r.contains("orientation_changed"));
         self.auto_stream_pending = orientation_changed;
+        self.clear_usp_viewer_presentation();
         self.stream_status = UspStreamStatus::Idle;
         self.active_stream_session_id = None;
         self.stream_telemetry = None;
@@ -1270,19 +2070,20 @@ impl RemoteViewerState {
         }
         match Bitmap::from_png(&frame.png_bytes) {
             Ok(bitmap) => {
-                self.last_frame = Some(DecodedRemoteFrame {
-                    target: frame.target,
+                self.last_cpu_bitmap = Some(bitmap.clone());
+                self.last_frame = Some(DecodedRemoteFrame::from_bitmap(
+                    frame.target,
                     bitmap,
-                    width: frame.width,
-                    height: frame.height,
-                    logical_width: frame.logical_width.max(1),
-                    logical_height: frame.logical_height.max(1),
-                    display_index: 0,
-                    logical_origin_x: 0.0,
-                    logical_origin_y: 0.0,
-                    bytes_len: frame.png_bytes.len(),
-                    received_at: now,
-                });
+                    frame.width,
+                    frame.height,
+                    frame.logical_width.max(1),
+                    frame.logical_height.max(1),
+                    0,
+                    0.0,
+                    0.0,
+                    frame.png_bytes.len(),
+                    now,
+                ));
             }
             Err(e) => {
                 self.last_error = Some(format!("解码画面帧失败: {e}"));
@@ -1561,10 +2362,12 @@ pub(crate) fn render_audio_toggle_button(
     if btn.clicked() {
         viewer.audio_muted = !viewer.audio_muted;
         viewer.user_muted_override = viewer.audio_muted;
-        commands.push(UiCommand::SetUspAudioMuted {
-            session_id: viewer.active_stream_session_id,
-            muted: viewer.audio_muted,
-        });
+        if let Some(session_id) = viewer.active_stream_session_id {
+            commands.push(UiCommand::SetUspAudioMuted {
+                session_id: Some(session_id),
+                muted: viewer.audio_muted,
+            });
+        }
     }
 }
 
@@ -2321,11 +3124,26 @@ pub(crate) fn render_floating_ime_pill(
 }
 
 /// Renders the dedicated independent Remote Control & Screen Viewer window UI.
-#[allow(clippy::too_many_lines)]
+/// Renders the dedicated independent Remote Screen Viewer window (defaulting to owning keyboard
+/// passthrough synchronization when focused).
+#[cfg(test)]
 pub(crate) fn render_viewer_window(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
     viewer: &mut RemoteViewerState,
+    commands: &mut Vec<UiCommand>,
+) {
+    render_viewer_window_with_focus(ui, snap, viewer, true, commands);
+}
+
+/// Renders the dedicated independent Remote Screen Viewer window while cooperating with concurrent
+/// multi-monitor slide viewports on single-owner keyboard passthrough (`allow_kb_sync`).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_viewer_window_with_focus(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    viewer: &mut RemoteViewerState,
+    allow_kb_sync: bool,
     commands: &mut Vec<UiCommand>,
 ) {
     if let Some(cmd) = viewer.sync_target_from_snapshot(snap) {
@@ -2404,12 +3222,30 @@ pub(crate) fn render_viewer_window(
     let monitors = target_monitors_for(snap, viewer.target.as_ref());
     let display_options = build_display_options(monitors);
 
-    ui.column()
-        .w_fill()
-        .h_fill()
-        .bg(Color::hex(STAGE_BACKDROP_HEX))
-        .children(|ui| {
-            // Single clean 46px light header row
+    let nav_reserved = if is_phone {
+        PHONE_NAV_BAR_HEIGHT + 1.0
+    } else {
+        0.0
+    };
+    let stage_w = win_w.max(240.0);
+    let stage_h = (win_h - VIEWER_HEADER_HEIGHT - 1.0 - nav_reserved).max(120.0);
+    let stage_rect = Rect {
+        x: 0.0,
+        y: VIEWER_HEADER_HEIGHT + 1.0,
+        w: win_w.max(1.0),
+        h: (win_h - VIEWER_HEADER_HEIGHT - 1.0 - nav_reserved).max(1.0),
+    };
+    let allow_native_gpu_layer = !is_phone;
+    let use_gpu_layer = viewer.can_use_mac_gpu_layer(ui, allow_native_gpu_layer, stage_w, stage_h);
+
+    let mut root_col = ui.column().w_fill().h_fill();
+    if !use_gpu_layer {
+        root_col = root_col.bg(Color::hex(STAGE_BACKDROP_HEX));
+    }
+    root_col.children(|ui| {
+        // Single clean 46px light header row + 1px divider on an opaque light surface so
+        // transparent GPU punch-through only applies to the video stage below.
+        ui.column().w_fill().bg(theme.surface).children(|ui| {
             ui.row()
                 .w_fill()
                 .h(VIEWER_HEADER_HEIGHT)
@@ -2440,7 +3276,9 @@ pub(crate) fn render_viewer_window(
                             && viewer.target != prev_target
                         {
                             commands.extend(viewer.release_all_control_now());
-                            if let Some(stop_cmd) = viewer.stop_stream() {
+                            if let Some(stop_cmd) =
+                                viewer.stop_stream_for_target(prev_target.as_ref())
+                            {
                                 commands.push(stop_cmd);
                             }
                             viewer.display_index = 0;
@@ -2555,69 +3393,112 @@ pub(crate) fn render_viewer_window(
                 });
 
             ui.separator();
+        });
 
-            // Full-height dark showcase viewport with floating status/drop banners & on-demand IME pill
-            let nav_reserved = if is_phone {
-                PHONE_NAV_BAR_HEIGHT + 1.0
-            } else {
-                0.0
-            };
-            let stage_w = win_w.max(240.0);
-            let stage_h = (win_h - VIEWER_HEADER_HEIGHT - 1.0 - nav_reserved).max(120.0);
-            let mut overlay_rects: Vec<Rect> = Vec::new();
-            let overlays_open = viewer.popover_open || viewer.hotkeys_open;
+        // Full-height dark showcase viewport with floating status/drop banners & on-demand IME pill
+        let mut overlay_rects: Vec<Rect> = Vec::new();
+        let overlays_open = viewer.popover_open || viewer.hotkeys_open;
 
-            ui.stack()
-                .w_fill()
-                .h(Sizing::FILL)
-                .bg(Color::hex(STAGE_BACKDROP_HEX))
-                .children(|ui| {
-                    let pointer_blocked = overlays_open
-                        || (viewer.ime_open
-                            && ui
-                                .pointer()
-                                .is_some_and(|(_, py)| py >= win_h - nav_reserved - 86.0));
-                    render_remote_frame_stage(
-                        ui,
-                        snap,
-                        viewer,
-                        stage_w,
-                        stage_h,
-                        if narrow_phone {
-                            4.0
-                        } else if compact {
-                            8.0
-                        } else {
-                            12.0
-                        },
-                        false,
-                        pointer_blocked,
-                        commands,
-                    );
+        let mut stage_stack = ui.stack().w_fill().h(Sizing::FILL);
+        if !use_gpu_layer {
+            stage_stack = stage_stack.bg(Color::hex(STAGE_BACKDROP_HEX));
+        }
+        stage_stack.children(|ui| {
+            let pointer_blocked = overlays_open
+                || (viewer.ime_open
+                    && ui
+                        .pointer()
+                        .is_some_and(|(_, py)| py >= win_h - nav_reserved - 86.0));
+            render_remote_frame_stage(
+                ui,
+                snap,
+                viewer,
+                stage_rect,
+                stage_w,
+                stage_h,
+                if narrow_phone {
+                    4.0
+                } else if compact {
+                    8.0
+                } else {
+                    12.0
+                },
+                false,
+                allow_native_gpu_layer,
+                pointer_blocked,
+                commands,
+            );
 
-                    // Top floating file-drop or stale-frame error toast inside the stage
-                    render_stage_top_banners(
-                        ui,
-                        snap,
-                        viewer,
-                        file_hover_remote,
-                        &mut overlay_rects,
-                        commands,
-                    );
+            // Top floating file-drop or stale-frame error toast inside the stage
+            render_stage_top_banners(
+                ui,
+                snap,
+                viewer,
+                file_hover_remote,
+                &mut overlay_rects,
+                commands,
+            );
 
-                    // On-demand bottom floating IME input capsule
-                    if let Some(ime_rect) = render_floating_ime_pill(ui, viewer, commands) {
-                        overlay_rects.push(ime_rect);
-                    }
-                });
-
-            if is_phone {
-                ui.separator();
-                render_phone_nav_bar(ui, viewer, commands);
+            // On-demand bottom floating IME input capsule
+            if let Some(ime_rect) = render_floating_ime_pill(ui, viewer, commands) {
+                overlay_rects.push(ime_rect);
             }
         });
 
-    sync_remote_window_keyboard_passthrough(ui, viewer, commands);
+        if is_phone {
+            ui.separator();
+            render_phone_nav_bar(ui, viewer, commands);
+        }
+    });
+
+    if allow_kb_sync {
+        sync_remote_window_keyboard_passthrough(ui, viewer, commands);
+    } else {
+        clear_unfocused_remote_window_passthrough(viewer, commands);
+    }
+}
+
+/// Clears local drag/relative-lock state on an unfocused remote window without emitting a
+/// `SetRemoteWindowControl` command that would overwrite another focused viewport's active target.
+pub(crate) fn clear_unfocused_remote_window_passthrough(
+    viewer: &mut RemoteViewerState,
+    commands: &mut Vec<UiCommand>,
+) {
+    if viewer.relative_pointer_lock {
+        viewer.relative_pointer_lock = false;
+        commands.push(UiCommand::SetRemoteWindowRelativeLock {
+            target: None,
+            locked: false,
+        });
+    }
+    if let Some(target) = viewer.target.clone() {
+        let (x_px, y_px) = viewer.hover_coords.unwrap_or((0.0, 0.0));
+        if viewer.drag_left_down {
+            viewer.drag_left_down = false;
+            commands.push(UiCommand::RemoteMouseButton {
+                target: target.clone(),
+                x_px,
+                y_px,
+                button: MouseButton::Left,
+                state: ButtonState::Up,
+            });
+        }
+        if viewer.drag_middle_down {
+            viewer.drag_middle_down = false;
+            commands.push(UiCommand::RemoteMouseButton {
+                target,
+                x_px,
+                y_px,
+                button: MouseButton::Middle,
+                state: ButtonState::Up,
+            });
+        }
+    } else {
+        viewer.drag_left_down = false;
+        viewer.drag_middle_down = false;
+    }
+    viewer.kb_passthrough_active = false;
+    viewer.kb_passthrough_target = None;
 }
 
 /// Computes the **logical** width/height plus real DPI `scale_factor` sent in
@@ -3453,8 +4334,11 @@ fn handle_frame_surface_pointer(
     }
 }
 
-/// Shared interactive remote frame stack: draws the decoded remote frame, optional hardware cursor
+/// Shared interactive remote frame stack: draws the decoded remote frame (or leaves a transparent
+/// punch-through when presented by the native macOS `CALayer`), renders optional hardware cursor
 /// overlay (suppressing synthetic cursor clutter when active), and routes pointer/scroll events.
+///
+/// Returns the layout `Rect` of the interactive remote video surface (if laid out).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_remote_frame_stack(
     ui: &mut Ui<'_>,
@@ -3463,9 +4347,10 @@ pub(crate) fn render_remote_frame_stack(
     frame: &DecodedRemoteFrame,
     draw_w: f32,
     draw_h: f32,
+    render_cpu_bitmap: bool,
     pointer_blocked: bool,
     commands: &mut Vec<UiCommand>,
-) {
+) -> Option<Rect> {
     // Keep click feedback visible for ~180 ms (aligned with DESIGN.md 150-190 ms motion baseline).
     let now = Instant::now();
     let click_ripple = viewer.last_click_feedback.and_then(|(cx, cy, at)| {
@@ -3502,7 +4387,20 @@ pub(crate) fn render_remote_frame_stack(
 
     let mut overlay_resp = None;
     ui.stack().w(draw_w).h(draw_h).children(|ui| {
-        ui.image(&frame.bitmap).size(draw_w, draw_h).alt(&alt_text);
+        if render_cpu_bitmap {
+            if let Some(bmp) = frame
+                .bitmap_if_ready()
+                .cloned()
+                .or_else(|| viewer.last_cpu_bitmap.clone())
+            {
+                ui.image(&bmp).size(draw_w, draw_h).alt(&alt_text);
+            } else if frame.gpu_surface.is_some() && viewer.is_usp_active() {
+                // `CpuScaled` presentation was already published before rendering; wait 1 frame
+                // for the background USP receiver worker to deliver pre-scaled CPU RGBA instead
+                // of stalling the UI thread on synchronous GPU readback.
+                ui.request_repaint_after(Duration::from_millis(16));
+            }
+        }
         if let Some((ref bmp, cx, cy, cw, ch)) = remote_cursor_draw {
             ui.container(Style::column().absolute().left(cx).top(cy).w(cw).h(ch))
                 .children(|ui| {
@@ -3516,6 +4414,7 @@ pub(crate) fn render_remote_frame_stack(
     });
 
     let is_phone = is_phone_target(snap, Some(&frame.target));
+    let video_rect = overlay_resp.as_ref().map(cpui::Response::rect);
     if let Some(resp) = overlay_resp {
         handle_frame_surface_pointer(
             ui,
@@ -3530,27 +4429,60 @@ pub(crate) fn render_remote_frame_stack(
             commands,
         );
     }
+    video_rect
 }
 
 /// Shared centered remote stage used by both `remote_viewer.rs` and `slide_viewport.rs`.
 ///
 /// Automatically frames portrait/mobile streams on landscape displays inside a sleek rounded
 /// phone card over a subtly dimmed backdrop instead of awkward black letterbox bars.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn render_remote_frame_stage(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
     viewer: &mut RemoteViewerState,
+    stage_rect: Rect,
     stage_w: f32,
     stage_h: f32,
     pad: f32,
     translucent_portrait_backdrop: bool,
+    allow_native_gpu_layer: bool,
     pointer_blocked: bool,
     commands: &mut Vec<UiCommand>,
 ) {
     let is_phone = is_phone_target(snap, viewer.target.as_ref());
     let is_windows = target_platform_for(snap, viewer.target.as_ref()) == Platform::Windows;
     let Some(frame) = viewer.last_frame.clone() else {
+        viewer.hide_mac_video_layer();
+        let pre_first_frame_pres = if viewer.is_usp_active()
+            && let Some((est_w, est_h)) =
+                estimate_target_display_pixels(snap, viewer.target.as_ref(), viewer.display_index)
+        {
+            let portrait = is_portrait_frame_on_landscape_host(est_w, est_h, stage_w, stage_h);
+            if viewer.wants_mac_gpu_layer(
+                ui,
+                allow_native_gpu_layer,
+                est_w,
+                est_h,
+                stage_w,
+                stage_h,
+            ) {
+                Some(UspViewerPresentation::NativeGpuLayer)
+            } else {
+                let (dw, dh) = if portrait {
+                    compute_portrait_card_size(est_w, est_h, stage_w, stage_h, ui.scale_factor())
+                } else {
+                    let max_w = (stage_w - pad * 2.0).max(120.0);
+                    let max_h = (stage_h - pad * 2.0).max(80.0);
+                    compute_fitted_surface_size(est_w, est_h, max_w, max_h, ui.scale_factor())
+                };
+                compute_viewer_target_physical_size(dw, dh, None, ui.scale_factor())
+                    .map(|(width, height)| UspViewerPresentation::CpuScaled { width, height })
+            }
+        } else {
+            None
+        };
+        viewer.sync_usp_viewer_presentation(pre_first_frame_pres);
         ui.column()
             .w_fill()
             .h_fill()
@@ -3564,17 +4496,29 @@ pub(crate) fn render_remote_frame_stage(
         return;
     };
 
-    let (bw, bh) = frame.bitmap.size();
+    let (bw, bh) = (frame.width.max(1), frame.height.max(1));
     let portrait_card = is_portrait_frame_on_landscape_host(bw, bh, stage_w, stage_h);
 
     if portrait_card {
+        viewer.hide_mac_video_layer();
         let (draw_w, draw_h) =
             compute_portrait_card_size(bw, bh, stage_w, stage_h, ui.scale_factor());
+        let pre_target_px =
+            compute_viewer_target_physical_size(draw_w, draw_h, None, ui.scale_factor());
+        // Publish explicit `CpuScaled` BEFORE rendering fallback frames so the background
+        // receiver worker switches out of `NativeGpuLayer` immediately with zero UI readback.
+        let pre_pres = if viewer.is_usp_active() {
+            pre_target_px.map(|(width, height)| UspViewerPresentation::CpuScaled { width, height })
+        } else {
+            None
+        };
+        viewer.sync_usp_viewer_presentation(pre_pres);
         let backdrop = if translucent_portrait_backdrop {
             Color::hex(0x0B0F1A).alpha(0.76)
         } else {
             Color::hex(STAGE_BACKDROP_HEX)
         };
+        let mut laid_out_rect = None;
         ui.column()
             .w_fill()
             .h_fill()
@@ -3610,43 +4554,163 @@ pub(crate) fn render_remote_frame_stage(
                                 .bg(Color::hex(0x090C12)),
                         )
                         .children(|ui| {
-                            render_remote_frame_stack(
+                            laid_out_rect = render_remote_frame_stack(
                                 ui,
                                 snap,
                                 viewer,
                                 &frame,
                                 draw_w,
                                 draw_h,
+                                true,
                                 pointer_blocked,
                                 commands,
                             );
                         });
                     });
             });
+        let pres = if viewer.is_usp_active() {
+            compute_viewer_target_physical_size(draw_w, draw_h, laid_out_rect, ui.scale_factor())
+                .map(|(width, height)| UspViewerPresentation::CpuScaled { width, height })
+        } else {
+            None
+        };
+        viewer.sync_usp_viewer_presentation(pres);
     } else {
         let max_w = (stage_w - pad * 2.0).max(120.0);
         let max_h = (stage_h - pad * 2.0).max(80.0);
         let (draw_w, draw_h) = compute_fitted_surface_size(bw, bh, max_w, max_h, ui.scale_factor());
-        ui.column()
+        let computed_video_rect = Rect {
+            x: stage_rect.x + ((stage_rect.w - draw_w) * 0.5).max(0.0),
+            y: stage_rect.y + ((stage_rect.h - draw_h) * 0.5).max(0.0),
+            w: draw_w,
+            h: draw_h,
+        };
+        let wants_gpu_layer =
+            viewer.wants_mac_gpu_layer(ui, allow_native_gpu_layer, bw, bh, stage_w, stage_h);
+        #[cfg(target_os = "macos")]
+        let gpu_layer_active = if wants_gpu_layer && let Some(ref surf) = frame.gpu_surface {
+            if viewer.sync_mac_video_layer(ui, stage_rect, computed_video_rect, surf.as_ref()) {
+                true
+            } else {
+                viewer.mac_gpu_layer_failed = true;
+                false
+            }
+        } else {
+            viewer.hide_mac_video_layer();
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let gpu_layer_active = {
+            let _ = (wants_gpu_layer, computed_video_rect);
+            viewer.hide_mac_video_layer();
+            false
+        };
+
+        let pre_target_px = (!gpu_layer_active)
+            .then(|| compute_viewer_target_physical_size(draw_w, draw_h, None, ui.scale_factor()))
+            .flatten();
+        // Publish presentation mode BEFORE rendering fallback frames so entering a slide animation
+        // or losing the native CALayer immediately requests background CPU scaling without any
+        // synchronous UI-thread GPU readback.
+        let pre_pres = if !viewer.is_usp_active() {
+            None
+        } else if viewer.wants_mac_gpu_layer(ui, allow_native_gpu_layer, bw, bh, stage_w, stage_h) {
+            Some(UspViewerPresentation::NativeGpuLayer)
+        } else {
+            pre_target_px.map(|(width, height)| UspViewerPresentation::CpuScaled { width, height })
+        };
+        viewer.sync_usp_viewer_presentation(pre_pres);
+
+        let mut stage_col = ui
+            .column()
             .w_fill()
             .h_fill()
             .p(pad)
-            .bg(Color::hex(STAGE_BACKDROP_HEX))
             .items_center()
-            .justify_center()
-            .children(|ui| {
-                render_remote_frame_stack(
-                    ui,
-                    snap,
-                    viewer,
-                    &frame,
-                    draw_w,
-                    draw_h,
-                    pointer_blocked,
-                    commands,
-                );
-            });
+            .justify_center();
+        if !gpu_layer_active {
+            stage_col = stage_col.bg(Color::hex(STAGE_BACKDROP_HEX));
+        }
+        let laid_out_rect = stage_col.children(|ui| {
+            render_remote_frame_stack(
+                ui,
+                snap,
+                viewer,
+                &frame,
+                draw_w,
+                draw_h,
+                !gpu_layer_active,
+                pointer_blocked,
+                commands,
+            )
+        });
+        #[cfg(target_os = "macos")]
+        if gpu_layer_active
+            && let Some(r) = laid_out_rect
+            && r.w > 1.0
+            && r.h > 1.0
+            && (r.w - draw_w).abs() < 1.0
+            && (r.h - draw_h).abs() < 1.0
+            && ((r.x - computed_video_rect.x).abs() > 0.25
+                || (r.y - computed_video_rect.y).abs() > 0.25)
+            && let Some(ref surf) = frame.gpu_surface
+            && !viewer.sync_mac_video_layer(ui, stage_rect, r, surf.as_ref())
+        {
+            viewer.mac_gpu_layer_failed = true;
+        }
+
+        let desired_pres = if !viewer.is_usp_active() {
+            None
+        } else if viewer.wants_mac_gpu_layer(ui, allow_native_gpu_layer, bw, bh, stage_w, stage_h) {
+            Some(UspViewerPresentation::NativeGpuLayer)
+        } else {
+            compute_viewer_target_physical_size(draw_w, draw_h, laid_out_rect, ui.scale_factor())
+                .map(|(width, height)| UspViewerPresentation::CpuScaled { width, height })
+        };
+        viewer.sync_usp_viewer_presentation(desired_pres);
     }
+}
+
+#[cfg(test)]
+static VIEWER_PRESENTATION_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+std::thread_local! {
+    static IN_VIEWER_PRESENTATION_EXCLUSIVE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn acquire_viewer_presentation_test_sync() -> Option<std::sync::MutexGuard<'static, ()>> {
+    if IN_VIEWER_PRESENTATION_EXCLUSIVE_TEST.with(std::cell::Cell::get) {
+        None
+    } else {
+        Some(
+            VIEWER_PRESENTATION_TEST_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+#[cfg(test)]
+struct ExclusiveViewerPresentationTestGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for ExclusiveViewerPresentationTestGuard {
+    fn drop(&mut self) {
+        IN_VIEWER_PRESENTATION_EXCLUSIVE_TEST.with(|flag| flag.set(false));
+    }
+}
+
+#[cfg(test)]
+fn lock_global_viewer_presentation_for_test() -> ExclusiveViewerPresentationTestGuard {
+    let guard = VIEWER_PRESENTATION_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    IN_VIEWER_PRESENTATION_EXCLUSIVE_TEST.with(|flag| flag.set(true));
+    ExclusiveViewerPresentationTestGuard { _guard: guard }
 }
 
 #[cfg(test)]
@@ -3783,19 +4847,19 @@ mod tests {
         let mut app = ViewerTest::default();
         app.0.select_target(UiTarget::Local);
         let bitmap = Bitmap::from_rgba(160, 100, vec![0x66; 160 * 100 * 4]).unwrap();
-        app.0.last_frame = Some(DecodedRemoteFrame {
-            target: UiTarget::Local,
+        app.0.last_frame = Some(DecodedRemoteFrame::from_bitmap(
+            UiTarget::Local,
             bitmap,
-            width: 160,
-            height: 100,
-            logical_width: 160,
-            logical_height: 100,
-            display_index: 0,
-            logical_origin_x: 0.0,
-            logical_origin_y: 0.0,
-            bytes_len: 1024,
-            received_at: Instant::now(),
-        });
+            160,
+            100,
+            160,
+            100,
+            0,
+            0.0,
+            0.0,
+            1024,
+            Instant::now(),
+        ));
         app.0.last_error = Some("刷新失败：连接已超时，请重试".to_owned());
 
         let mut ctx = cpui::Context::new(crate::unbezel_theme());
@@ -3929,6 +4993,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: rgba_arc,
+            gpu_surface: None,
             telemetry: telemetry.clone(),
         });
         assert_eq!(app.0.stream_status, UspStreamStatus::Streaming);
@@ -3937,7 +5002,8 @@ mod tests {
                 .last_frame
                 .as_ref()
                 .expect("stored")
-                .bitmap
+                .bitmap_if_ready()
+                .expect("cpu bitmap ready")
                 .rgba()
                 .as_ptr(),
             src_ptr,
@@ -4111,6 +5177,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: Arc::from(vec![0xFF; 4 * 4 * 4]),
+            gpu_surface: None,
             telemetry: StreamTelemetrySnapshot {
                 session_id: 999,
                 fps: 30.0,
@@ -4236,6 +5303,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: Arc::from(vec![0xAA; 4 * 4 * 4]),
+            gpu_surface: None,
             telemetry: stale_tel.clone(),
         });
         viewer.on_usp_telemetry(req1, &peer, stale_tel);
@@ -4278,6 +5346,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: Arc::from(vec![0xBB; 4 * 4 * 4]),
+            gpu_surface: None,
             telemetry: fresh_tel,
         });
         assert!(viewer.last_frame.is_some());
@@ -4332,20 +5401,19 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn remote_control_multi_display_offset_scroll_and_read_only_guard() {
-        let frame = DecodedRemoteFrame {
-            target: UiTarget::Peer("win-studio".into()),
-            bitmap: Bitmap::from_rgba(160, 90, Arc::<[u8]>::from(vec![0xFF; 160 * 90 * 4]))
-                .unwrap(),
-            width: 160,
-            height: 90,
-            logical_width: 1920,
-            logical_height: 1080,
-            display_index: 1,
-            logical_origin_x: 2560.0,
-            logical_origin_y: 180.0,
-            bytes_len: 160 * 90 * 4,
-            received_at: Instant::now(),
-        };
+        let frame = DecodedRemoteFrame::from_bitmap(
+            UiTarget::Peer("win-studio".into()),
+            Bitmap::from_rgba(160, 90, Arc::<[u8]>::from(vec![0xFF; 160 * 90 * 4])).unwrap(),
+            160,
+            90,
+            1920,
+            1080,
+            1,
+            2560.0,
+            180.0,
+            160 * 90 * 4,
+            Instant::now(),
+        );
         let rect = Rect {
             x: 100.0,
             y: 80.0,
@@ -4415,6 +5483,7 @@ mod tests {
             logical_origin_x: 2560.0,
             logical_origin_y: 180.0,
             rgba: Arc::from(vec![0x33; 160 * 90 * 4]),
+            gpu_surface: None,
             telemetry: StreamTelemetrySnapshot {
                 session_id: 55,
                 fps: 60.0,
@@ -4517,6 +5586,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: Arc::from(vec![0x55; 320 * 180 * 4]),
+            gpu_surface: None,
             telemetry: StreamTelemetrySnapshot {
                 session_id: 77,
                 fps: 60.0,
@@ -4688,6 +5758,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: Arc::<[u8]>::from(vec![0x44; 320 * 180 * 4]),
+            gpu_surface: None,
             telemetry: tel,
         });
         assert!(!app.viewer.has_active_remote_hw_cursor());
@@ -4845,6 +5916,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: Arc::<[u8]>::from(vec![0x66; 320 * 180 * 4]),
+            gpu_surface: None,
             telemetry: relay_tel,
         });
 
@@ -4963,6 +6035,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: Arc::<[u8]>::from(vec![0x55; 180 * 400 * 4]),
+            gpu_surface: None,
             telemetry: StreamTelemetrySnapshot {
                 session_id: 91,
                 fps: 60.0,
@@ -5532,5 +6605,1059 @@ mod tests {
             } if id == "Studio-Win"
                 && modifiers.as_slice() == [KeyCode::ControlLeft, KeyCode::AltLeft]
         )));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn viewer_pre_scaled_frame_preserves_source_resolution_aspect_cursor_pointer_and_1to1_cpui_size()
+     {
+        let snap = make_remote_peer_snapshot("Win4K", Platform::Windows, Vec::new());
+        let mut app = RemoteControlTestApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        let target = UiTarget::Peer("Win4K".into());
+        let _ = app.viewer.select_target(target.clone());
+        let start = app.viewer.start_stream().unwrap();
+        let req_id = match start {
+            UiCommand::StartUspStream { request_id, .. } => request_id,
+            other => panic!("expected StartUspStream, got {other:?}"),
+        };
+        app.viewer
+            .on_usp_started(req_id, 501, &target, UspStreamMode::HybridAdaptive);
+
+        // Compute the exact physical draw size CPUI will blit inside a 1120x720 @ 1.5x HiDPI window.
+        let win_w = 1120.0f32;
+        let win_h = 720.0f32;
+        let scale = 1.5f32;
+        let stage_w = win_w;
+        let stage_h = win_h - VIEWER_HEADER_HEIGHT - 1.0;
+        let pad = 12.0f32;
+        let (draw_w, draw_h) = compute_fitted_surface_size(
+            3840,
+            2160,
+            stage_w - pad * 2.0,
+            stage_h - pad * 2.0,
+            scale,
+        );
+        let (target_px_w, target_px_h) =
+            compute_viewer_target_physical_size(draw_w, draw_h, None, scale).unwrap();
+        assert!(
+            target_px_w < 3840 && target_px_h < 2160,
+            "window physical draw size {target_px_w}x{target_px_h} should be smaller than 4K source"
+        );
+
+        // Deliver a pre-scaled RGBA buffer sized 1:1 to physical draw pixels while source stays 4K.
+        let rgba_arc: Arc<[u8]> = Arc::from(vec![0x42u8; (target_px_w * target_px_h * 4) as usize]);
+        let rgba_ptr = rgba_arc.as_ptr();
+        let tel = StreamTelemetrySnapshot {
+            session_id: 501,
+            fps: 60.0,
+            bitrate_kbps: 14_000,
+            rtt_us: 900,
+            mode_label: "混合自适应".into(),
+            presented_width: target_px_w,
+            presented_height: target_px_h,
+            ..StreamTelemetrySnapshot::default()
+        };
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id: req_id,
+            session_id: 501,
+            target: target.clone(),
+            width: 3840,
+            height: 2160,
+            logical_width: 1920,
+            logical_height: 1080,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: rgba_arc,
+            gpu_surface: None,
+            telemetry: tel,
+        });
+
+        let stored = app
+            .viewer
+            .last_frame
+            .as_ref()
+            .expect("stored frame")
+            .clone();
+        assert_eq!(
+            (stored.width, stored.height),
+            (3840, 2160),
+            "source resolution must stay 3840x2160"
+        );
+        let bmp = stored.bitmap_if_ready().expect("pre-scaled bitmap ready");
+        assert_eq!(bmp.size(), (target_px_w, target_px_h));
+        assert_eq!(
+            bmp.rgba().as_ptr(),
+            rgba_ptr,
+            "pre-scaled RGBA must hand off zero-copy into cpui::Bitmap"
+        );
+
+        // Remote hardware cursor at source center (1920, 1080) maps to exact center of draw surface.
+        app.viewer.on_usp_cursor(UspUiCursor {
+            request_id: req_id,
+            session_id: 501,
+            target: target.clone(),
+            x: 1920,
+            y: 1080,
+            visible: true,
+            shape_id: 77,
+            shape: Some(crate::backend::UspUiCursorShape {
+                width: 16,
+                height: 16,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                rgba: Arc::from(vec![0xFFu8; 16 * 16 * 4]),
+            }),
+        });
+        let (_, cx, cy, _, _) =
+            compute_remote_cursor_draw(&app.viewer, &stored, draw_w, draw_h).expect("cursor draw");
+        assert!(
+            (cx - draw_w * 0.5).abs() < 1.0 && (cy - draw_h * 0.5).abs() < 1.0,
+            "cursor at 4K source center must map to draw center ({}, {}), got ({cx}, {cy})",
+            draw_w * 0.5,
+            draw_h * 0.5
+        );
+
+        // Render on a real 1.5x HiDPI cpui::Offscreen surface and verify exact physical target size
+        // reporting, 4K HUD telemetry text, and accurate mouse pointer mapping!
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(win_w, win_h, scale).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut surface, &mut app);
+        }
+
+        let reported = app
+            .viewer
+            .reported_viewer_target_px
+            .expect("viewer must report physical target px when not using native GPU layer");
+        let img_bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Win4K 远端实时画面"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("remote frame image bounds");
+        let actual_cpui_w = (cpui_round_half_up(img_bounds.x1 as f32 * scale)
+            - cpui_round_half_up(img_bounds.x0 as f32 * scale))
+        .max(0.0) as u32;
+        let actual_cpui_h = (cpui_round_half_up(img_bounds.y1 as f32 * scale)
+            - cpui_round_half_up(img_bounds.y0 as f32 * scale))
+        .max(0.0) as u32;
+        assert_eq!(
+            reported,
+            (actual_cpui_w, actual_cpui_h),
+            "reported target px must match cpui drawn_size 1:1 to bypass scale_rgba"
+        );
+
+        // Clicking exact center of the rendered frame maps to remote logical center (~959.5, ~539.5).
+        app.commands.clear();
+        let mid_x = img_bounds.x0.midpoint(img_bounds.x1) as f32;
+        let mid_y = img_bounds.y0.midpoint(img_bounds.y1) as f32;
+        ctx.input.pointer = Some((mid_x, mid_y));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.down = false;
+        let click_pos = app.commands.iter().find_map(|c| match c {
+            UiCommand::RemoteMouseButton { x_px, y_px, .. } => Some((*x_px, *y_px)),
+            _ => None,
+        });
+        let (rx, ry) = click_pos.expect("mouse click mapped to remote logical coordinates");
+        assert!(
+            (rx - 959.5).abs() <= 2.0 && (ry - 539.5).abs() <= 2.0,
+            "pointer click at center must map to remote 1920x1080 center, got ({rx}, {ry})"
+        );
+
+        // Quality popover HUD still reports native source 3840x2160 · 2.0x (not scaled bitmap dims).
+        let pill_label =
+            format_usp_telemetry_compact(app.viewer.stream_telemetry.as_ref().expect("telemetry"));
+        click_label(&mut ctx, &mut surface, &mut app, &pill_label);
+        assert!(
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| n.label().or_else(|| n.value()))
+                .any(|t| t.contains("3840×2160 · 2.0×")),
+            "HUD must preserve native 3840×2160 · 2.0× source telemetry"
+        );
+
+        // Resizing the viewer window updates reported_viewer_target_px to the new exact physical size.
+        let mut resized_surface = cpui::Offscreen::new(800.0, 520.0, 1.0).unwrap();
+        for _ in 0..2 {
+            ctx.frame(&mut resized_surface, &mut app);
+        }
+        let resized_target = app
+            .viewer
+            .reported_viewer_target_px
+            .expect("resized target px");
+        assert!(
+            resized_target.0 < reported.0 && resized_target.1 < reported.1,
+            "shrinking viewer window must lower reported physical target from {reported:?}, got {resized_target:?}"
+        );
+
+        // Stopping stream clears reported target size cleanly.
+        let _ = app.viewer.stop_stream();
+        assert_eq!(app.viewer.reported_viewer_target_px, None);
+    }
+
+    #[test]
+    fn decoded_remote_frame_lazy_gpu_surface_resolve_scales_and_preserves_source_dims() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use unbezel_runtime::{HwResult, NativeSurfaceHandle, PixelFormat};
+
+        #[derive(Debug)]
+        struct TestGpuSurface {
+            w: u32,
+            h: u32,
+            hw_scale: bool,
+            scaled_hits: AtomicUsize,
+        }
+        impl FrameSurface for TestGpuSurface {
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+            fn pixel_format(&self) -> PixelFormat {
+                PixelFormat::Bgra8
+            }
+            fn native_handle(&self) -> NativeSurfaceHandle {
+                NativeSurfaceHandle::CpuBuffer
+            }
+            fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()> {
+                for px in dst.as_chunks_mut::<4>().0 {
+                    *px = [0x80, 0x40, 0x10, 0xFF];
+                }
+                Ok(())
+            }
+            fn read_rgba_scaled_into(
+                &self,
+                dst_w: u32,
+                dst_h: u32,
+                dst: &mut [u8],
+            ) -> HwResult<bool> {
+                self.scaled_hits.fetch_add(1, Ordering::Relaxed);
+                if !self.hw_scale {
+                    return Ok(false);
+                }
+                let len = (dst_w as usize) * (dst_h as usize) * 4;
+                for px in dst[..len].as_chunks_mut::<4>().0 {
+                    *px = [0x12, 0x34, 0x56, 0x00];
+                }
+                Ok(true)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        // 1. Hardware scaled path on GPU surface.
+        let surf_hw = Arc::new(TestGpuSurface {
+            w: 1080,
+            h: 2400,
+            hw_scale: true,
+            scaled_hits: AtomicUsize::new(0),
+        });
+        let frame_hw = DecodedRemoteFrame::from_gpu_surface(
+            UiTarget::Peer("phone".into()),
+            surf_hw.clone(),
+            1080,
+            2400,
+            360,
+            800,
+            0,
+            0.0,
+            0.0,
+            1080 * 2400 * 4,
+            Instant::now(),
+        );
+        let bmp_hw = frame_hw
+            .resolve_bitmap_for_target(Some((270, 600)))
+            .expect("hw scaled bitmap");
+        assert_eq!((frame_hw.width, frame_hw.height), (1080, 2400));
+        assert_eq!(bmp_hw.size(), (270, 600));
+        assert_eq!(&bmp_hw.rgba()[..4], &[0x12, 0x34, 0x56, 0xFF]);
+        assert_eq!(surf_hw.scaled_hits.load(Ordering::Relaxed), 1);
+
+        // 2. Fallback CPU fast-scale path on GPU surface when read_rgba_scaled_into returns Ok(false).
+        let surf_sw = Arc::new(TestGpuSurface {
+            w: 240,
+            h: 480,
+            hw_scale: false,
+            scaled_hits: AtomicUsize::new(0),
+        });
+        let frame_sw = DecodedRemoteFrame::from_gpu_surface(
+            UiTarget::Peer("phone".into()),
+            surf_sw.clone(),
+            240,
+            480,
+            240,
+            480,
+            0,
+            0.0,
+            0.0,
+            240 * 480 * 4,
+            Instant::now(),
+        );
+        let bmp_sw = frame_sw
+            .resolve_bitmap_for_target(Some((120, 240)))
+            .expect("cpu fallback scaled bitmap");
+        assert_eq!((frame_sw.width, frame_sw.height), (240, 480));
+        assert_eq!(bmp_sw.size(), (120, 240));
+        assert_eq!(&bmp_sw.rgba()[..4], &[0x10, 0x40, 0x80, 0xFF]);
+        assert_eq!(surf_sw.scaled_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn viewer_presentation_requests_cpu_scaled_for_portrait_card_and_unavailable_or_failed_gpu_layer()
+     {
+        use unbezel_runtime::CpuFrameSurface;
+
+        struct StageTestApp {
+            snap: AppSnapshot,
+            viewer: RemoteViewerState,
+            allow_native_gpu_layer: bool,
+            commands: Vec<UiCommand>,
+            observed_wants_gpu: bool,
+            observed_can_use_gpu: bool,
+        }
+        impl cpui::App for StageTestApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let (stage_w, stage_h) = ui.window_size();
+                let stage_rect = Rect::new(0.0, 0.0, stage_w, stage_h);
+                if let Some(ref f) = self.viewer.last_frame {
+                    self.observed_wants_gpu = self.viewer.wants_mac_gpu_layer(
+                        ui,
+                        self.allow_native_gpu_layer,
+                        f.width,
+                        f.height,
+                        stage_w,
+                        stage_h,
+                    );
+                    self.observed_can_use_gpu = self.viewer.can_use_mac_gpu_layer(
+                        ui,
+                        self.allow_native_gpu_layer,
+                        stage_w,
+                        stage_h,
+                    );
+                }
+                render_remote_frame_stage(
+                    ui,
+                    &self.snap,
+                    &mut self.viewer,
+                    stage_rect,
+                    stage_w,
+                    stage_h,
+                    12.0,
+                    false,
+                    self.allow_native_gpu_layer,
+                    false,
+                    &mut self.commands,
+                );
+            }
+        }
+
+        let _exclusive = lock_global_viewer_presentation_for_test();
+
+        let target = UiTarget::Peer("PhoneOrDesktop".into());
+        let snap = make_remote_peer_snapshot("PhoneOrDesktop", Platform::MacOs, Vec::new());
+        let mut app = StageTestApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            allow_native_gpu_layer: true,
+            commands: Vec::new(),
+            observed_wants_gpu: true,
+            observed_can_use_gpu: true,
+        };
+        let _ = app.viewer.select_target(target.clone());
+        let UiCommand::StartUspStream { request_id, .. } = app.viewer.start_stream().unwrap()
+        else {
+            panic!("expected StartUspStream");
+        };
+        app.viewer
+            .on_usp_started(request_id, 601, &target, UspStreamMode::HybridAdaptive);
+
+        // 1. Portrait phone frame (1080x2400) on landscape host (1280x800@2x) must NEVER request
+        //    native GPU layer, and must publish explicit `CpuScaled` with portrait physical dims.
+        let portrait_surf: Arc<dyn FrameSurface> = Arc::new(
+            CpuFrameSurface::from_bgra(1080, 2400, vec![0x33u8; 1080 * 2400 * 4]).unwrap(),
+        );
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id,
+            session_id: 601,
+            target: target.clone(),
+            width: 1080,
+            height: 2400,
+            logical_width: 360,
+            logical_height: 800,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from([]),
+            gpu_surface: Some(portrait_surf),
+            telemetry: StreamTelemetrySnapshot {
+                session_id: 601,
+                fps: 60.0,
+                ..StreamTelemetrySnapshot::default()
+            },
+        });
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(1280.0, 800.0, 2.0).unwrap();
+        for _ in 0..2 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        assert!(
+            !app.observed_wants_gpu && !app.observed_can_use_gpu,
+            "portrait phone card must disable native GPU layer"
+        );
+        match app.viewer.reported_viewer_presentation {
+            Some(UspViewerPresentation::CpuScaled { width, height }) => {
+                assert!(
+                    width < height && width > 0 && height > 0,
+                    "portrait card must publish portrait CpuScaled target, got {width}x{height}"
+                );
+                assert_eq!(
+                    unbezel_runtime::usp_viewer_presentation(),
+                    Some(UspViewerPresentation::CpuScaled { width, height })
+                );
+            }
+            other => panic!("expected CpuScaled for portrait phone card, got {other:?}"),
+        }
+
+        // 2. Landscape desktop frame with unavailable native window handle (Offscreen surface ->
+        //    no AppKit layer) OR failed native layer (`mac_gpu_layer_failed = true`) must also
+        //    publish explicit `CpuScaled` so receiver worker scales off the UI thread.
+        let desktop_surf: Arc<dyn FrameSurface> = Arc::new(
+            CpuFrameSurface::from_bgra(1920, 1080, vec![0x55u8; 1920 * 1080 * 4]).unwrap(),
+        );
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id,
+            session_id: 601,
+            target: target.clone(),
+            width: 1920,
+            height: 1080,
+            logical_width: 1920,
+            logical_height: 1080,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from([]),
+            gpu_surface: Some(desktop_surf),
+            telemetry: StreamTelemetrySnapshot {
+                session_id: 601,
+                fps: 60.0,
+                ..StreamTelemetrySnapshot::default()
+            },
+        });
+        for _ in 0..2 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        assert!(
+            !app.observed_wants_gpu && !app.observed_can_use_gpu,
+            "unavailable native layer handle must fall back to explicit CpuScaled"
+        );
+        match app.viewer.reported_viewer_presentation {
+            Some(UspViewerPresentation::CpuScaled { width, height }) => {
+                assert!(
+                    width > height,
+                    "landscape stage must publish landscape CpuScaled target, got {width}x{height}"
+                );
+                assert_eq!(
+                    unbezel_runtime::usp_viewer_presentation(),
+                    Some(UspViewerPresentation::CpuScaled { width, height })
+                );
+            }
+            other => panic!("expected CpuScaled when native layer unavailable, got {other:?}"),
+        }
+
+        // 3. `mac_gpu_layer_failed` disables native layer and resets cleanly on new stream/clear.
+        app.viewer.mac_gpu_layer_failed = true;
+        ctx.frame(&mut surface, &mut app);
+        assert!(!app.observed_wants_gpu && !app.observed_can_use_gpu);
+        let _ = app.viewer.start_stream();
+        assert!(!app.viewer.mac_gpu_layer_failed);
+        app.viewer.mac_gpu_layer_failed = true;
+        app.viewer.clear_frame_state();
+        assert!(!app.viewer.mac_gpu_layer_failed);
+        let _ = app.viewer.stop_stream();
+        assert_eq!(unbezel_runtime::usp_viewer_presentation(), None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rapid_stop_start_preserves_session_b_runtime_presentation_after_delayed_stop_from_session_a()
+    {
+        let _exclusive = lock_global_viewer_presentation_for_test();
+
+        let peer = UiTarget::Peer("win-rapid".into());
+        let snap = make_remote_peer_snapshot("win-rapid", Platform::Windows, Vec::new());
+        let mut app = RemoteControlTestApp {
+            snap: snap.clone(),
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        let _ = app.viewer.select_target(peer.clone());
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface_a = cpui::Offscreen::new(960.0, 600.0, 1.0).unwrap();
+
+        // Session A starts and renders a live frame, publishing its presentation target.
+        let UiCommand::StartUspStream {
+            request_id: req_a, ..
+        } = app.viewer.start_stream().unwrap()
+        else {
+            panic!("expected StartUspStream A");
+        };
+        app.viewer
+            .on_usp_started(req_a, 10, &peer, UspStreamMode::HybridAdaptive);
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id: req_a,
+            session_id: 10,
+            target: peer.clone(),
+            width: 1920,
+            height: 1080,
+            logical_width: 1920,
+            logical_height: 1080,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from(vec![0x11u8; 1920 * 1080 * 4]),
+            gpu_surface: None,
+            telemetry: StreamTelemetrySnapshot {
+                session_id: 10,
+                fps: 60.0,
+                ..StreamTelemetrySnapshot::default()
+            },
+        });
+        for _ in 0..2 {
+            ctx.frame(&mut surface_a, &mut app);
+        }
+        assert!(app.viewer.reported_viewer_presentation.is_some());
+
+        // Rapidly stop session A and immediately start session B at a different window size.
+        let _ = app.viewer.stop_stream();
+        let UiCommand::StartUspStream {
+            request_id: req_b, ..
+        } = app.viewer.start_stream().unwrap()
+        else {
+            panic!("expected StartUspStream B");
+        };
+        assert_ne!(req_a, req_b);
+        app.viewer
+            .on_usp_started(req_b, 11, &peer, UspStreamMode::HybridAdaptive);
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id: req_b,
+            session_id: 11,
+            target: peer.clone(),
+            width: 3840,
+            height: 2160,
+            logical_width: 1920,
+            logical_height: 1080,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from(vec![0x22u8; 640 * 360 * 4]),
+            gpu_surface: None,
+            telemetry: StreamTelemetrySnapshot {
+                session_id: 11,
+                fps: 60.0,
+                presented_width: 640,
+                presented_height: 360,
+                ..StreamTelemetrySnapshot::default()
+            },
+        });
+        let mut surface_b = cpui::Offscreen::new(1120.0, 720.0, 1.5).unwrap();
+        for _ in 0..2 {
+            ctx.frame(&mut surface_b, &mut app);
+        }
+        let pres_b = app
+            .viewer
+            .reported_viewer_presentation
+            .expect("session B presentation must be published");
+        let target_b = app
+            .viewer
+            .reported_viewer_target_px
+            .expect("session B target px must be published");
+        assert_eq!(unbezel_runtime::usp_viewer_presentation(), Some(pres_b));
+
+        // Delayed stale `on_usp_stopped` from session A arrives while session B is active:
+        // session B's viewer cache AND process-wide runtime target MUST remain completely intact!
+        app.viewer.on_usp_stopped(
+            req_a,
+            Some(10),
+            &peer,
+            Some("delayed stop from session A".to_owned()),
+            true,
+        );
+        assert_eq!(app.viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(app.viewer.active_stream_session_id, Some(11));
+        assert_eq!(app.viewer.reported_viewer_presentation, Some(pres_b));
+        assert_eq!(app.viewer.reported_viewer_target_px, Some(target_b));
+        assert_eq!(
+            unbezel_runtime::usp_viewer_presentation(),
+            Some(pres_b),
+            "delayed stop from session A must NOT wipe session B's runtime target"
+        );
+
+        // Even if a second stale viewer instance owning an older token stops/clears now,
+        // session B's active runtime presentation must remain untouched.
+        let mut stale_viewer = RemoteViewerState::default();
+        let _ = stale_viewer.select_target(peer.clone());
+        let _ = stale_viewer.start_stream();
+        let _ = stale_viewer.stop_stream();
+        assert_eq!(
+            unbezel_runtime::usp_viewer_presentation(),
+            Some(pres_b),
+            "clearing a non-owning viewer must NOT wipe session B's runtime target"
+        );
+
+        // Stopping session B itself clears cleanly.
+        let _ = app.viewer.stop_stream();
+        assert_eq!(app.viewer.reported_viewer_presentation, None);
+        assert_eq!(unbezel_runtime::usp_viewer_presentation(), None);
+        let _ = snap;
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ui_fallback_never_reads_gpu_surface_on_ui_thread_and_thumbnail_worker_offloads_readback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread::ThreadId;
+        use unbezel_runtime::{HwResult, NativeSurfaceHandle, PixelFormat};
+
+        #[derive(Debug)]
+        struct NoUiReadbackSurface {
+            w: u32,
+            h: u32,
+            ui_thread: ThreadId,
+            ui_readbacks: AtomicUsize,
+            bg_readbacks: AtomicUsize,
+        }
+        impl NoUiReadbackSurface {
+            fn record_readback(&self) {
+                if std::thread::current().id() == self.ui_thread {
+                    self.ui_readbacks.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.bg_readbacks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        impl FrameSurface for NoUiReadbackSurface {
+            fn width(&self) -> u32 {
+                self.w
+            }
+            fn height(&self) -> u32 {
+                self.h
+            }
+            fn pixel_format(&self) -> PixelFormat {
+                PixelFormat::Bgra8
+            }
+            fn native_handle(&self) -> NativeSurfaceHandle {
+                NativeSurfaceHandle::CpuBuffer
+            }
+            fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()> {
+                self.record_readback();
+                for px in dst.as_chunks_mut::<4>().0 {
+                    *px = [0x90, 0x50, 0x20, 0xFF];
+                }
+                Ok(())
+            }
+            fn read_rgba_scaled_into(
+                &self,
+                dst_w: u32,
+                dst_h: u32,
+                dst: &mut [u8],
+            ) -> HwResult<bool> {
+                self.record_readback();
+                let len = (dst_w as usize) * (dst_h as usize) * 4;
+                for px in dst[..len].as_chunks_mut::<4>().0 {
+                    *px = [0x22, 0x44, 0x88, 0x00];
+                }
+                Ok(true)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        struct FallbackStageApp {
+            snap: AppSnapshot,
+            viewer: RemoteViewerState,
+            allow_native_gpu_layer: bool,
+            commands: Vec<UiCommand>,
+        }
+        impl cpui::App for FallbackStageApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let (w, h) = ui.window_size();
+                render_remote_frame_stage(
+                    ui,
+                    &self.snap,
+                    &mut self.viewer,
+                    Rect::new(0.0, 0.0, w, h),
+                    w,
+                    h,
+                    12.0,
+                    false,
+                    self.allow_native_gpu_layer,
+                    false,
+                    &mut self.commands,
+                );
+            }
+        }
+
+        let _exclusive = lock_global_viewer_presentation_for_test();
+        let ui_thread = std::thread::current().id();
+        let target = UiTarget::Peer("Mac4K".into());
+        let snap = make_remote_peer_snapshot("Mac4K", Platform::MacOs, Vec::new());
+
+        let mut app = FallbackStageApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            allow_native_gpu_layer: true,
+            commands: Vec::new(),
+        };
+        let _ = app.viewer.select_target(target.clone());
+        let UiCommand::StartUspStream { request_id, .. } = app.viewer.start_stream().unwrap()
+        else {
+            panic!("expected StartUspStream");
+        };
+        app.viewer
+            .on_usp_started(request_id, 701, &target, UspStreamMode::HybridAdaptive);
+
+        // Seed a prior CPU bitmap so fallback retains a valid displayable image during the 1-frame
+        // background switch without ever invoking synchronous GPU readback on the UI thread.
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id,
+            session_id: 701,
+            target: target.clone(),
+            width: 3840,
+            height: 2160,
+            logical_width: 1920,
+            logical_height: 1080,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from(vec![0x33u8; 320 * 180 * 4]),
+            gpu_surface: None,
+            telemetry: StreamTelemetrySnapshot {
+                session_id: 701,
+                fps: 60.0,
+                presented_width: 320,
+                presented_height: 180,
+                ..StreamTelemetrySnapshot::default()
+            },
+        });
+        assert!(app.viewer.last_cpu_bitmap.is_some());
+
+        // Deliver a 4K GPU-only frame whose `FrameSurface` records any UI-thread readback.
+        let gpu_4k = Arc::new(NoUiReadbackSurface {
+            w: 3840,
+            h: 2160,
+            ui_thread,
+            ui_readbacks: AtomicUsize::new(0),
+            bg_readbacks: AtomicUsize::new(0),
+        });
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id,
+            session_id: 701,
+            target: target.clone(),
+            width: 3840,
+            height: 2160,
+            logical_width: 1920,
+            logical_height: 1080,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from([]),
+            gpu_surface: Some(gpu_4k.clone()),
+            telemetry: StreamTelemetrySnapshot {
+                session_id: 701,
+                fps: 60.0,
+                gpu_zero_copy: true,
+                ..StreamTelemetrySnapshot::default()
+            },
+        });
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(1280.0, 800.0, 2.0).unwrap();
+
+        // 1. Native layer unavailable / failed (`mac_gpu_layer_failed = true`) fallback:
+        app.viewer.mac_gpu_layer_failed = true;
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(
+            gpu_4k.ui_readbacks.load(Ordering::Relaxed),
+            0,
+            "native layer failure fallback must NOT read GPU surface synchronously on UI thread"
+        );
+        assert!(matches!(
+            unbezel_runtime::usp_viewer_presentation(),
+            Some(UspViewerPresentation::CpuScaled { .. })
+        ));
+
+        // 2. Slide animation (`allow_native_gpu_layer = false`) fallback:
+        app.viewer.mac_gpu_layer_failed = false;
+        app.allow_native_gpu_layer = false;
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(
+            gpu_4k.ui_readbacks.load(Ordering::Relaxed),
+            0,
+            "slide animation fallback must NOT read GPU surface synchronously on UI thread"
+        );
+        assert!(matches!(
+            unbezel_runtime::usp_viewer_presentation(),
+            Some(UspViewerPresentation::CpuScaled { .. })
+        ));
+
+        // 3. Portrait phone card fallback with GPU-only surface:
+        let gpu_portrait = Arc::new(NoUiReadbackSurface {
+            w: 1080,
+            h: 2400,
+            ui_thread,
+            ui_readbacks: AtomicUsize::new(0),
+            bg_readbacks: AtomicUsize::new(0),
+        });
+        app.allow_native_gpu_layer = true;
+        app.viewer.on_usp_frame(UspUiFrame {
+            request_id,
+            session_id: 701,
+            target,
+            width: 1080,
+            height: 2400,
+            logical_width: 360,
+            logical_height: 800,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from([]),
+            gpu_surface: Some(gpu_portrait.clone()),
+            telemetry: StreamTelemetrySnapshot {
+                session_id: 701,
+                fps: 60.0,
+                gpu_zero_copy: true,
+                ..StreamTelemetrySnapshot::default()
+            },
+        });
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(
+            gpu_portrait.ui_readbacks.load(Ordering::Relaxed),
+            0,
+            "portrait phone card fallback must NOT read GPU surface synchronously on UI thread"
+        );
+        assert!(matches!(
+            unbezel_runtime::usp_viewer_presentation(),
+            Some(UspViewerPresentation::CpuScaled { width, height }) if width < height
+        ));
+
+        // 4. Switcher thumbnail worker offloads 4K GPU-surface thumbnail capture onto background
+        //    thread with zero UI-thread readbacks.
+        let mut thumb_worker = SwitcherThumbnailWorker::new();
+        assert!(thumb_worker.submit_if_due(
+            "Mac4K",
+            gpu_4k.clone(),
+            3840,
+            2160,
+            SWITCHER_THUMBNAIL_REFRESH_INTERVAL,
+        ));
+        // Duplicate submit within 3s interval is throttled immediately.
+        assert!(!thumb_worker.submit_if_due(
+            "Mac4K",
+            gpu_4k.clone(),
+            3840,
+            2160,
+            SWITCHER_THUMBNAIL_REFRESH_INTERVAL,
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut thumb_bmp = None;
+        while Instant::now() < deadline {
+            if let Some((pid, bmp)) = thumb_worker.drain_completed().into_iter().next() {
+                assert_eq!(pid, "Mac4K");
+                thumb_bmp = Some(bmp);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let bmp = thumb_bmp.expect("background thumbnail worker must deliver thumbnail bitmap");
+        assert_eq!(bmp.size(), (384, 216));
+        assert_eq!(&bmp.rgba()[..4], &[0x22, 0x44, 0x88, 0xFF]);
+        assert_eq!(
+            gpu_4k.ui_readbacks.load(Ordering::Relaxed),
+            0,
+            "switcher thumbnail capture must never read GPU surface on UI thread"
+        );
+        assert_eq!(
+            gpu_4k.bg_readbacks.load(Ordering::Relaxed),
+            1,
+            "switcher thumbnail capture must execute on the background worker thread"
+        );
+
+        let _ = app.viewer.stop_stream();
+    }
+
+    #[test]
+    fn delayed_prewarm_stop_cannot_clear_newer_starting_attempt_or_ownership_token() {
+        let _exclusive = lock_global_viewer_presentation_for_test();
+        let peer = UiTarget::Peer("win-prewarm-starting".into());
+        let mut viewer = RemoteViewerState::default();
+        let _ = viewer.select_target(peer.clone());
+
+        // 1. Exact monotonic prewarm request IDs: Attempt A stops late while Attempt B is Starting.
+        let req_a = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        let req_b = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        viewer.begin_hub_prewarm_attempt(req_a);
+        viewer.on_usp_started(req_a, 100, &peer, UspStreamMode::HybridAdaptive);
+        let _ = viewer.stop_stream();
+
+        viewer.begin_hub_prewarm_attempt(req_b);
+        let pres_b = UspViewerPresentation::CpuScaled {
+            width: 1280,
+            height: 720,
+        };
+        viewer.sync_usp_viewer_presentation(Some(pres_b));
+        let owner_b = viewer.viewer_presentation_owner.expect("owner B");
+        assert_eq!(viewer.stream_status, UspStreamStatus::Starting);
+        assert_eq!(viewer.active_stream_session_id, None);
+        assert_eq!(unbezel_runtime::usp_viewer_presentation(), Some(pres_b));
+
+        // Delayed stop from Attempt A (`req_a`, `session_id = Some(100)`) arrives while B is still
+        // `Starting` (`active_stream_session_id == None`).
+        viewer.on_usp_stopped(
+            req_a,
+            Some(100),
+            &peer,
+            Some("delayed stop from prewarm A".into()),
+            true,
+        );
+        assert_eq!(
+            viewer.stream_status,
+            UspStreamStatus::Starting,
+            "delayed stop from prewarm A must not reset newer Starting prewarm B to Idle"
+        );
+        assert_eq!(viewer.viewer_presentation_owner, Some(owner_b));
+        assert_eq!(unbezel_runtime::usp_viewer_presentation(), Some(pres_b));
+        assert!(viewer.last_error.is_none());
+
+        // Wildcard `request_id == 0` stop with an older concrete session_id also cannot clear B
+        // while B has not yet been assigned a session_id.
+        viewer.on_usp_stopped(
+            0,
+            Some(100),
+            &peer,
+            Some("stale wildcard stop".into()),
+            false,
+        );
+        assert_eq!(viewer.stream_status, UspStreamStatus::Starting);
+        assert_eq!(unbezel_runtime::usp_viewer_presentation(), Some(pres_b));
+
+        // Attempt B's Started notification succeeds cleanly.
+        viewer.on_usp_started(req_b, 101, &peer, UspStreamMode::HybridAdaptive);
+        assert_eq!(viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(viewer.active_stream_session_id, Some(101));
+
+        // 2. Pending/dormant hub prewarm floor (`begin_pending_hub_prewarm_attempt`) also rejects
+        //    older `req_b` stops while Starting and latches cleanly onto `req_c >= min_id`.
+        let _ = viewer.stop_stream();
+        let min_c = unbezel_runtime::hub::peek_next_usp_prewarm_request_id();
+        viewer.begin_pending_hub_prewarm_attempt(min_c);
+        viewer.sync_usp_viewer_presentation(Some(pres_b));
+        let owner_c = viewer.viewer_presentation_owner.expect("owner C");
+
+        viewer.on_usp_stopped(req_b, Some(101), &peer, Some("late B stop".into()), true);
+        assert_eq!(viewer.stream_status, UspStreamStatus::Starting);
+        assert_eq!(viewer.viewer_presentation_owner, Some(owner_c));
+        assert_eq!(unbezel_runtime::usp_viewer_presentation(), Some(pres_b));
+
+        let req_c = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        assert!(req_c >= min_c);
+        viewer.on_usp_started(req_c, 102, &peer, UspStreamMode::HybridAdaptive);
+        assert_eq!(viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(viewer.active_stream_request_id, req_c);
+        assert_eq!(viewer.active_stream_session_id, Some(102));
+
+        let _ = viewer.stop_stream();
+        assert_eq!(unbezel_runtime::usp_viewer_presentation(), None);
+    }
+
+    #[test]
+    fn starting_stream_cancel_and_handoff_use_peer_scoped_stop_never_wildcard() {
+        let peer_c = UiTarget::Peer("mac-c".into());
+        let peer_d = UiTarget::Peer("linux-d".into());
+
+        // 1. Cancelling a `Starting` viewer (session_id == None) emits StopUspStreamForPeer(linux-d),
+        //    NEVER wildcard StopUspStream { session_id: None }!
+        let mut starting = RemoteViewerState::default();
+        let _ = starting.select_target(peer_d.clone());
+        let _ = starting.start_stream();
+        assert_eq!(starting.stream_status, UspStreamStatus::Starting);
+        assert_eq!(starting.active_stream_session_id, None);
+        let cancel_cmd = starting.stop_stream();
+        assert!(
+            matches!(cancel_cmd, Some(UiCommand::StopUspStreamForPeer { ref target }) if *target == peer_d),
+            "starting cancel must emit peer-scoped StopUspStreamForPeer: {cancel_cmd:?}"
+        );
+
+        // 2. Peer disconnect while Starting also emits peer-scoped StopUspStreamForPeer.
+        let _ = starting.start_stream();
+        let disc_cmd = starting.sync_target_from_snapshot(&AppSnapshot::default());
+        assert!(
+            matches!(disc_cmd, Some(UiCommand::StopUspStreamForPeer { ref target }) if *target == peer_d),
+            "disconnect while starting must emit StopUspStreamForPeer: {disc_cmd:?}"
+        );
+
+        // 3. `handoff_stream_to` when `dst` is Starting a DIFFERENT peer cancels ONLY `dst`'s peer.
+        let mut src = RemoteViewerState::default();
+        let _ = src.select_target(peer_c.clone());
+        let UiCommand::StartUspStream { request_id, .. } = src.start_stream().unwrap() else {
+            panic!("expected StartUspStream");
+        };
+        src.on_usp_started(request_id, 77, &peer_c, UspStreamMode::HybridAdaptive);
+
+        let mut dst_other = RemoteViewerState::default();
+        let _ = dst_other.select_target(peer_d.clone());
+        let _ = dst_other.start_stream();
+        let cmds = src.handoff_stream_to(&mut dst_other);
+        assert!(
+            cmds.iter().any(
+                |c| matches!(c, UiCommand::StopUspStreamForPeer { target } if *target == peer_d)
+            ),
+            "handoff over dst starting different peer must cancel dst's peer: {cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { session_id: None })),
+            "handoff must never emit wildcard StopUspStream(None): {cmds:?}"
+        );
+        assert_eq!(dst_other.active_stream_session_id, Some(77));
+
+        // 4. `handoff_stream_to` when `dst` is Starting the SAME peer MUST NOT emit StopUspStreamForPeer!
+        let mut dst_same = RemoteViewerState::default();
+        let _ = dst_same.select_target(peer_c.clone());
+        let _ = dst_same.start_stream();
+        let same_cmds = dst_other.handoff_stream_to(&mut dst_same);
+        assert!(
+            !same_cmds.iter().any(|c| matches!(
+                c,
+                UiCommand::StopUspStream { .. } | UiCommand::StopUspStreamForPeer { .. }
+            )),
+            "handoff onto dst starting same peer must not cancel handed-off peer: {same_cmds:?}"
+        );
+        assert_eq!(dst_same.active_stream_session_id, Some(77));
+        let _ = dst_same.stop_stream();
     }
 }

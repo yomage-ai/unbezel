@@ -1,3 +1,4 @@
+#import <AppKit/AppKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
@@ -5,13 +6,16 @@
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <dispatch/dispatch.h>
+#import <mach/mach_time.h>
 
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -1604,6 +1608,7 @@ typedef struct UnbezelVtEncoder {
     bool low_latency_rc;
     bool is_hardware;
     bool ltr_enabled;
+    bool data_rate_limits_applied;
     uint32_t actual_chroma;
     uint32_t actual_bit_depth;
 
@@ -1836,8 +1841,11 @@ static void vt_set_int_property(
 static OSStatus vt_apply_bitrate_properties(
     VTCompressionSessionRef session,
     uint32_t bitrate_bps,
-    bool apply_data_rate_limits
+    bool *out_data_rate_limits_applied
 ) {
+    if (out_data_rate_limits_applied != NULL) {
+        *out_data_rate_limits_applied = false;
+    }
     int32_t avg_bps = bitrate_bps > (uint32_t)INT32_MAX ? INT32_MAX : (int32_t)bitrate_bps;
     CFNumberRef avg_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &avg_bps);
     if (avg_num == NULL) {
@@ -1846,16 +1854,12 @@ static OSStatus vt_apply_bitrate_properties(
     OSStatus st = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, avg_num);
     CFRelease(avg_num);
 
-    if (!apply_data_rate_limits) {
-        return st;
-    }
-
-    // Best-effort tight low-latency VBV DataRateLimits (1.25x bitrate over a 0.25 s window).
-    // Tighter than a 1.0 s window so post-idle frames cannot burst 4x over the target rate and
-    // overwhelm Wi-Fi / WAN router queues. Some hardware rate controllers return
-    // kVTPropertyNotSupportedErr, which is benign.
-    double window_sec = 0.25;
-    double bytes_per_window = ((double)bitrate_bps / 8.0) * 1.25 * window_sec;
+    // Attempt relaxed low-latency VBV DataRateLimits (2.0x bitrate over a 0.5 s window) across
+    // both standard and low-latency rate-control sessions. Encoders whose rate controller manages
+    // its own VBV ceiling return kVTPropertyNotSupportedErr / kVTParameterErr, which we record
+    // explicitly without failing AverageBitRate.
+    double window_sec = 0.5;
+    double bytes_per_window = ((double)bitrate_bps / 8.0) * 2.0 * window_sec;
     CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &bytes_per_window);
     CFNumberRef secs_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &window_sec);
     if (bytes_num != NULL && secs_num != NULL) {
@@ -1867,7 +1871,11 @@ static OSStatus vt_apply_bitrate_properties(
             &kCFTypeArrayCallBacks
         );
         if (limits != NULL) {
-            (void)VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits);
+            OSStatus drl_st =
+                VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits);
+            if (drl_st == noErr && out_data_rate_limits_applied != NULL) {
+                *out_data_rate_limits_applied = true;
+            }
             CFRelease(limits);
         }
     }
@@ -2013,9 +2021,10 @@ static OSStatus configure_and_prepare_encoder_session(
         }
     }
 
-    // Keep speed-over-quality enabled for high-frame-rate (>= 60 fps) LAN sessions, while letting
-    // <= 30 fps WAN/desktop streams use full Apple VideoToolbox quality for crisper text edges.
-    if (enc->low_latency && enc->fps > 30) {
+    // Preserve full Apple Silicon VideoToolbox perceptual quality for <= 90 fps desktop/video
+    // streams; only prioritize raw speed over quality at ultra-high refresh (> 90 fps) where
+    // encode budget drops below ~8 ms per frame.
+    if (enc->low_latency && enc->fps > 90) {
         if (@available(macOS 11.0, *)) {
             (void)VTSessionSetProperty(
                 session,
@@ -2091,7 +2100,10 @@ static OSStatus configure_and_prepare_encoder_session(
         }
     }
 
-    (void)vt_apply_bitrate_properties(session, enc->bitrate_bps, !enable_low_latency_rc);
+    (void)enable_low_latency_rc;
+    bool drl_applied = false;
+    (void)vt_apply_bitrate_properties(session, enc->bitrate_bps, &drl_applied);
+    enc->data_rate_limits_applied = drl_applied;
     return VTCompressionSessionPrepareToEncodeFrames(session);
 }
 
@@ -2249,17 +2261,27 @@ int32_t unbezel_vt_encoder_create(
         CFStringRef target_444 = want_10bit
                                      ? CFSTR("HEVC_Main44410_AutoLevel")
                                      : CFSTR("HEVC_Main444_AutoLevel");
-        st = try_build_encoder_session(
-            enc, true, false, want_ltr, target_444, true, max_keyframe_interval,
-            actual_bit_depth, want_hdr, slice_count, &session, &ltr_enabled
-        );
+        if (want_ltr) {
+            st = try_build_encoder_session(
+                enc, true, true, true, target_444, true, max_keyframe_interval,
+                actual_bit_depth, want_hdr, slice_count, &session, &ltr_enabled
+            );
+        }
         if (st == noErr && session != NULL) {
             hw_required_succeeded = true;
         } else {
             st = try_build_encoder_session(
-                enc, false, false, want_ltr, target_444, true, max_keyframe_interval,
+                enc, true, false, want_ltr, target_444, true, max_keyframe_interval,
                 actual_bit_depth, want_hdr, slice_count, &session, &ltr_enabled
             );
+            if (st == noErr && session != NULL) {
+                hw_required_succeeded = true;
+            } else {
+                st = try_build_encoder_session(
+                    enc, false, false, want_ltr, target_444, true, max_keyframe_interval,
+                    actual_bit_depth, want_hdr, slice_count, &session, &ltr_enabled
+                );
+            }
         }
         if (st != noErr || session == NULL) {
             // Clean fallback for older hardware/macOS lacking HEVC 4:4:4 RExt.
@@ -2410,13 +2432,22 @@ int32_t unbezel_vt_encoder_set_bitrate(
         write_err(err_buf, err_buf_len, "invalid argument to encoder_set_bitrate");
         return UNBEZEL_VT_INVALID_ARG;
     }
-    OSStatus st = vt_apply_bitrate_properties(enc->session, bitrate_bps, !enc->low_latency_rc);
+    bool drl_applied = false;
+    OSStatus st = vt_apply_bitrate_properties(enc->session, bitrate_bps, &drl_applied);
     if (st != noErr) {
         write_osstatus_err(err_buf, err_buf_len, "AverageBitRate update failed", st);
         return UNBEZEL_VT_CODEC_ERROR;
     }
+    enc->data_rate_limits_applied = drl_applied;
     enc->bitrate_bps = bitrate_bps;
     return UNBEZEL_VT_OK;
+}
+
+uint8_t unbezel_vt_encoder_data_rate_limits_applied(const UnbezelVtEncoder *enc) {
+    if (enc == NULL) {
+        return 0;
+    }
+    return enc->data_rate_limits_applied ? 1u : 0u;
 }
 
 int32_t unbezel_vt_encoder_encode(
@@ -3464,6 +3495,44 @@ static void sck_push_audio_sample_buffer(UnbezelSckRingState *st, CMSampleBuffer
     pthread_mutex_unlock(&st->_lock);
 }
 
+static void sck_merge_dirty_rects(
+    UnbezelVtRect *dst,
+    uint32_t *dst_count,
+    const UnbezelVtRect *src,
+    uint32_t src_count
+) {
+    if (dst == NULL || dst_count == NULL) {
+        return;
+    }
+    // Empty dirty-rect list signals full-frame/unknown damage; preserve conservatively.
+    if (*dst_count == 0 || src == NULL || src_count == 0) {
+        *dst_count = 0;
+        return;
+    }
+    for (uint32_t i = 0; i < src_count; i++) {
+        UnbezelVtRect r = src[i];
+        if (r.width == 0 || r.height == 0) {
+            continue;
+        }
+        if (*dst_count < UNBEZEL_SCK_MAX_DIRTY_RECTS) {
+            dst[*dst_count] = r;
+            (*dst_count)++;
+        } else {
+            UnbezelVtRect *last = &dst[UNBEZEL_SCK_MAX_DIRTY_RECTS - 1];
+            uint32_t x1 = last->x < r.x ? last->x : r.x;
+            uint32_t y1 = last->y < r.y ? last->y : r.y;
+            uint32_t r1 = last->x + last->width;
+            uint32_t r2 = r.x + r.width;
+            uint32_t b1 = last->y + last->height;
+            uint32_t b2 = r.y + r.height;
+            last->x = x1;
+            last->y = y1;
+            last->width = (r1 > r2 ? r1 : r2) - x1;
+            last->height = (b1 > b2 ? b1 : b2) - y1;
+        }
+    }
+}
+
 API_AVAILABLE(macos(12.3))
 @implementation UnbezelSckStreamDelegate
 
@@ -3590,14 +3659,31 @@ API_AVAILABLE(macos(12.3))
     }
 
     if (st->_count == st->_capacity) {
-        // Drop oldest queued frame to bound latency and surface memory.
+        // Drop oldest queued frame to bound latency and surface memory, preserving its damage.
         UnbezelSckSlot *oldest = &st->_slots[st->_head];
+        UnbezelVtRect dropped_rects[UNBEZEL_SCK_MAX_DIRTY_RECTS];
+        uint32_t dropped_count = oldest->dirty_count;
+        if (dropped_count > 0) {
+            memcpy(dropped_rects, oldest->dirty_rects, sizeof(UnbezelVtRect) * dropped_count);
+        }
         if (oldest->pixel_buffer != NULL) {
             CVPixelBufferRelease(oldest->pixel_buffer);
             oldest->pixel_buffer = NULL;
         }
+        oldest->dirty_count = 0;
         st->_head = (st->_head + 1) % st->_capacity;
         st->_count--;
+        if (st->_count > 0) {
+            UnbezelSckSlot *next_head = &st->_slots[st->_head];
+            sck_merge_dirty_rects(
+                next_head->dirty_rects,
+                &next_head->dirty_count,
+                dropped_rects,
+                dropped_count
+            );
+        } else {
+            sck_merge_dirty_rects(rects, &rect_count, dropped_rects, dropped_count);
+        }
     }
 
     uint32_t tail = (st->_head + st->_count) % st->_capacity;
@@ -4040,6 +4126,26 @@ int32_t unbezel_sck_stream_next_frame(
             }
 
             if (st->_count > 0) {
+                // Latest-wins drain: skip any stale queued frames while folding their dirty rects
+                // into the freshest compositor surface so capture never adds 1-2 frames of lag.
+                while (st->_count > 1) {
+                    UnbezelSckSlot *stale = &st->_slots[st->_head];
+                    uint32_t next_head = (st->_head + 1) % st->_capacity;
+                    UnbezelSckSlot *newer = &st->_slots[next_head];
+                    sck_merge_dirty_rects(
+                        newer->dirty_rects,
+                        &newer->dirty_count,
+                        stale->dirty_rects,
+                        stale->dirty_count
+                    );
+                    if (stale->pixel_buffer != NULL) {
+                        CVPixelBufferRelease(stale->pixel_buffer);
+                        stale->pixel_buffer = NULL;
+                    }
+                    stale->dirty_count = 0;
+                    st->_head = next_head;
+                    st->_count--;
+                }
                 UnbezelSckSlot *slot = &st->_slots[st->_head];
                 out_frame->pixel_buffer = slot->pixel_buffer; // Transfers +1 retain to caller.
                 out_frame->capture_ts_us = slot->capture_ts_us;
@@ -4212,6 +4318,8 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
  * 5. Zero-Copy Metal IOSurface -> CVMetalTextureCache -> MTLTexture Presenter
  * ========================================================================= */
 
+#define UNBEZEL_METAL_OUT_RING_SIZE 4
+
 typedef struct UnbezelMetalPresenter {
     void *mtl_device_retained;
     void *mtl_queue_retained;
@@ -4219,6 +4327,11 @@ typedef struct UnbezelMetalPresenter {
     void *mtl_output_tex_retained;
     uint32_t output_tex_w;
     uint32_t output_tex_h;
+    IOSurfaceRef out_ring_iosurf[UNBEZEL_METAL_OUT_RING_SIZE];
+    uint64_t out_ring_gen;
+    uint32_t out_ring_w;
+    uint32_t out_ring_h;
+    uint32_t out_ring_next;
     void *mtl_lossless_tex_retained;
     uint32_t lossless_tex_w;
     uint32_t lossless_tex_h;
@@ -4279,7 +4392,7 @@ static NSString *const kUnbezelHybridCasMslSource =
 "static inline float3 sample_video_rgb(\n"
 "    uint2 pos,\n"
 "    texture2d<float, access::read> plane0,\n"
-"    texture2d<float, access::read> plane1,\n"
+"    texture2d<float, access::sample> plane1,\n"
 "    constant Uniforms &u\n"
 ") {\n"
 "    uint2 p = uint2(min(pos.x, u.width - 1u), min(pos.y, u.height - 1u));\n"
@@ -4287,10 +4400,22 @@ static NSString *const kUnbezelHybridCasMslSource =
 "        return plane0.read(p).rgb;\n"
 "    }\n"
 "    float y_raw = plane0.read(p).r;\n"
-"    uint2 cpos = (u.mode == 1u || u.mode == 2u)\n"
-"        ? uint2(min(p.x >> 1u, plane1.get_width() - 1u), min(p.y >> 1u, plane1.get_height() - 1u))\n"
-"        : uint2(min(p.x, plane1.get_width() - 1u), min(p.y, plane1.get_height() - 1u));\n"
-"    float2 uv_raw = plane1.read(cpos).rg;\n"
+"    float2 uv_raw;\n"
+"    if (u.mode == 1u || u.mode == 2u) {\n"
+"        // Hardware bilinear 4:2:0 chroma upsampling eliminates 2x2 color staircase artifacts\n"
+"        // on colored desktop text and icons.\n"
+"        constexpr sampler uv_linear(coord::normalized, filter::linear, address::clamp_to_edge);\n"
+"        float2 uv_coord = (float2(p) + 0.5f) / float2(float(u.width), float(u.height));\n"
+"        uv_raw = plane1.sample(uv_linear, uv_coord).rg;\n"
+"    } else {\n"
+"        // Exact 1:1 chroma fetch for full-resolution 4:4:4 planes.\n"
+"        constexpr sampler uv_point(coord::pixel, filter::nearest, address::clamp_to_edge);\n"
+"        float2 cpos = float2(\n"
+"            float(min(p.x, plane1.get_width() - 1u)) + 0.5f,\n"
+"            float(min(p.y, plane1.get_height() - 1u)) + 0.5f\n"
+"        );\n"
+"        uv_raw = plane1.sample(uv_point, cpos).rg;\n"
+"    }\n"
 "    float yv;\n"
 "    float uu;\n"
 "    float vv;\n"
@@ -4314,7 +4439,7 @@ static NSString *const kUnbezelHybridCasMslSource =
 "\n"
 "kernel void unbezel_hybrid_cas_compose(\n"
 "    texture2d<float, access::read> plane0 [[texture(0)]],\n"
-"    texture2d<float, access::read> plane1 [[texture(1)]],\n"
+"    texture2d<float, access::sample> plane1 [[texture(1)]],\n"
 "    texture2d<float, access::read> lossless_tex [[texture(2)]],\n"
 "    texture2d<uint, access::read> mask_tex [[texture(3)]],\n"
 "    texture2d<float, access::write> out_tex [[texture(4)]],\n"
@@ -4361,6 +4486,80 @@ static void metal_presenter_release_active_locked(UnbezelMetalPresenter *p) {
         }
     }
     p->active_plane_count = 0;
+}
+
+static void metal_presenter_release_out_ring_locked(UnbezelMetalPresenter *p) {
+    for (size_t i = 0; i < UNBEZEL_METAL_OUT_RING_SIZE; i++) {
+        if (p->out_ring_iosurf[i] != NULL) {
+            CFRelease(p->out_ring_iosurf[i]);
+            p->out_ring_iosurf[i] = NULL;
+        }
+    }
+    p->out_ring_w = 0;
+    p->out_ring_h = 0;
+    p->out_ring_next = 0;
+}
+
+static bool metal_presenter_ensure_out_ring_locked(
+    UnbezelMetalPresenter *p,
+    uint32_t w,
+    uint32_t h
+) {
+    if (p->out_ring_w == w && p->out_ring_h == h && p->out_ring_iosurf[0] != NULL) {
+        return true;
+    }
+    metal_presenter_release_out_ring_locked(p);
+
+    // Align bytesPerRow to 64 bytes for optimal Metal / Apple Silicon IOSurface DMA.
+    size_t bytes_per_row = (((size_t)w * 4u) + 63u) & ~(size_t)63u;
+    size_t alloc_size = bytes_per_row * (size_t)h;
+    NSDictionary *io_props = @{
+        (NSString *)kIOSurfaceWidth : @(w),
+        (NSString *)kIOSurfaceHeight : @(h),
+        (NSString *)kIOSurfaceBytesPerElement : @4,
+        (NSString *)kIOSurfaceBytesPerRow : @(bytes_per_row),
+        (NSString *)kIOSurfaceAllocSize : @(alloc_size),
+        (NSString *)kIOSurfacePixelFormat : @(kCVPixelFormatType_32BGRA),
+    };
+
+    for (size_t i = 0; i < UNBEZEL_METAL_OUT_RING_SIZE; i++) {
+        IOSurfaceRef io_surf = IOSurfaceCreate((__bridge CFDictionaryRef)io_props);
+        if (io_surf == NULL) {
+            metal_presenter_release_out_ring_locked(p);
+            return false;
+        }
+        IOSurfaceSetValue(io_surf, kIOSurfaceColorSpace, kCGColorSpaceSRGB);
+        // Ring holds bare `IOSurfaceRef`s (useCount == 0 when idle) — NOT long-lived
+        // `CVPixelBuffer` or `CVMetalTextureRef` wrappers that permanently increment useCount.
+        // Per-frame `CVPixelBufferCreateWithIOSurface` increments useCount strictly for the
+        // returned `MacSurface`'s lifetime, so `IOSurfaceIsInUse()` accurately detects BOTH
+        // live Rust consumers and cross-process WindowServer / CoreAnimation scanout.
+        p->out_ring_iosurf[i] = io_surf;
+    }
+    p->out_ring_w = w;
+    p->out_ring_h = h;
+    p->out_ring_next = 0;
+    p->out_ring_gen += 1ULL;
+    return true;
+}
+
+static int32_t metal_presenter_acquire_out_slot_locked(
+    UnbezelMetalPresenter *p,
+    uint32_t busy_mask
+) {
+    for (size_t step = 0; step < UNBEZEL_METAL_OUT_RING_SIZE; step++) {
+        size_t idx = (p->out_ring_next + step) % UNBEZEL_METAL_OUT_RING_SIZE;
+        if ((busy_mask & (1u << idx)) != 0u) {
+            continue;
+        }
+        IOSurfaceRef surf = p->out_ring_iosurf[idx];
+        // System-wide cross-process WindowServer scanout check + explicit Rust lease mask.
+        if (surf != NULL && !IOSurfaceIsInUse(surf)) {
+            p->out_ring_next = (uint32_t)((idx + 1) % UNBEZEL_METAL_OUT_RING_SIZE);
+            return (int32_t)idx;
+        }
+    }
+    return -1;
 }
 
 static id<MTLTexture> metal_ensure_shared_texture(
@@ -4520,7 +4719,7 @@ int32_t unbezel_metal_presenter_create(
     }
 }
 
-int32_t unbezel_metal_presenter_compose_hybrid_cas(
+static int32_t metal_presenter_compose_impl(
     UnbezelMetalPresenter *p,
     CVPixelBufferRef pb,
     const uint8_t *lossless_rgba,
@@ -4532,12 +4731,26 @@ int32_t unbezel_metal_presenter_compose_hybrid_cas(
     float cas_sharpness,
     uint8_t *dst_rgba,
     size_t dst_rgba_len,
+    uint64_t expected_ring_gen,
+    uint32_t busy_mask,
+    CVPixelBufferRef *out_surface_pb,
+    uint64_t *out_ring_gen,
+    uint32_t *out_slot_index,
     UnbezelMetalComposeOut *out_info,
     char *err_buf,
     size_t err_buf_len
 ) {
     if (out_info != NULL) {
         memset(out_info, 0, sizeof(*out_info));
+    }
+    if (out_surface_pb != NULL) {
+        *out_surface_pb = NULL;
+    }
+    if (out_ring_gen != NULL) {
+        *out_ring_gen = 0;
+    }
+    if (out_slot_index != NULL) {
+        *out_slot_index = 0;
     }
     if (p == NULL || p->texture_cache == NULL || pb == NULL || out_info == NULL) {
         write_err(err_buf, err_buf_len, "invalid argument to metal_presenter_compose_hybrid_cas");
@@ -4721,16 +4934,58 @@ int32_t unbezel_metal_presenter_compose_hybrid_cas(
         }
         uint64_t bind_t1_ns = monotonic_now_ns();
 
-        id<MTLTexture> out_tex = metal_ensure_shared_texture(
-            device,
-            &p->mtl_output_tex_retained,
-            &p->output_tex_w,
-            &p->output_tex_h,
-            (uint32_t)w,
-            (uint32_t)h,
-            MTLPixelFormatRGBA8Unorm,
-            MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead
-        );
+        id<MTLTexture> out_tex = nil;
+        IOSurfaceRef selected_out_iosurf = NULL;
+        int32_t selected_slot_idx = -1;
+        uint64_t selected_ring_gen = 0;
+        if (out_surface_pb != NULL) {
+            if (!metal_presenter_ensure_out_ring_locked(p, (uint32_t)w, (uint32_t)h)) {
+                CFRelease(new_tex[0]);
+                if (new_tex[1] != NULL) CFRelease(new_tex[1]);
+                mutex_locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                write_err(err_buf, err_buf_len, "failed to allocate zero-copy BGRA8 IOSurface output ring");
+                return UNBEZEL_VT_ERROR;
+            }
+            selected_ring_gen = p->out_ring_gen;
+            uint32_t effective_busy_mask =
+                (selected_ring_gen == expected_ring_gen) ? busy_mask : 0u;
+            selected_slot_idx = metal_presenter_acquire_out_slot_locked(p, effective_busy_mask);
+            if (selected_slot_idx < 0) {
+                CFRelease(new_tex[0]);
+                if (new_tex[1] != NULL) CFRelease(new_tex[1]);
+                mutex_locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                write_err(err_buf, err_buf_len, "all Metal output ring surfaces are currently leased or in use");
+                return UNBEZEL_VT_UNAVAILABLE;
+            }
+            selected_out_iosurf = p->out_ring_iosurf[(size_t)selected_slot_idx];
+            if (selected_out_iosurf != NULL) {
+                MTLTextureDescriptor *out_desc = [MTLTextureDescriptor
+                    texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                 width:w
+                                                height:h
+                                             mipmapped:NO];
+                out_desc.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+                if (device.hasUnifiedMemory) {
+                    out_desc.storageMode = MTLStorageModeShared;
+                }
+                out_tex = [device newTextureWithDescriptor:out_desc
+                                                 iosurface:selected_out_iosurf
+                                                     plane:0];
+            }
+        } else {
+            out_tex = metal_ensure_shared_texture(
+                device,
+                &p->mtl_output_tex_retained,
+                &p->output_tex_w,
+                &p->output_tex_h,
+                (uint32_t)w,
+                (uint32_t)h,
+                MTLPixelFormatRGBA8Unorm,
+                MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead
+            );
+        }
         if (out_tex == nil) {
             CFRelease(new_tex[0]);
             if (new_tex[1] != NULL) CFRelease(new_tex[1]);
@@ -4814,33 +5069,74 @@ int32_t unbezel_metal_presenter_compose_hybrid_cas(
         u.c_bu = (float)c_bu;
 
         uint64_t gpu_t0_ns = monotonic_now_ns();
-        id<MTLCommandBuffer> cmd = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-        [enc setComputePipelineState:pso];
-        [enc setTexture:mtl0 atIndex:0];
-        [enc setTexture:mtl1 atIndex:1];
-        [enc setTexture:lossless_tex atIndex:2];
-        [enc setTexture:mask_tex atIndex:3];
-        [enc setTexture:out_tex atIndex:4];
-        [enc setBytes:&u length:sizeof(u) atIndex:0];
-        MTLSize tg = MTLSizeMake(16, 16, 1);
-        MTLSize groups = MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1);
-        [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
-        [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
+        MTLCommandBufferStatus cmd_status = MTLCommandBufferStatusCompleted;
+        @autoreleasepool {
+            id<MTLCommandBuffer> cmd = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            [enc setTexture:mtl0 atIndex:0];
+            [enc setTexture:mtl1 atIndex:1];
+            [enc setTexture:lossless_tex atIndex:2];
+            [enc setTexture:mask_tex atIndex:3];
+            [enc setTexture:out_tex atIndex:4];
+            [enc setBytes:&u length:sizeof(u) atIndex:0];
+            MTLSize tg = MTLSizeMake(16, 16, 1);
+            MTLSize groups = MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1);
+            [enc dispatchThreadgroups:groups threadsPerThreadgroup:tg];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            cmd_status = cmd.status;
+        }
         uint64_t gpu_t1_ns = monotonic_now_ns();
+        if (out_surface_pb != NULL) {
+            // Drop transient Metal IOSurface texture immediately after GPU completion so
+            // `IOSurfaceIsInUse()` accurately reflects external/WindowServer consumers only.
+            out_tex = nil;
+        }
 
-        if (cmd.status == MTLCommandBufferStatusError) {
+        if (cmd_status == MTLCommandBufferStatusError) {
             CFRelease(new_tex[0]);
             if (new_tex[1] != NULL) CFRelease(new_tex[1]);
+            mutex_locked = NO;
             pthread_mutex_unlock(&p->lock);
             write_err(err_buf, err_buf_len, "Metal hybrid CAS compute command buffer failed");
             return UNBEZEL_VT_ERROR;
         }
 
         uint64_t readback_us = 0;
-        if (dst_rgba != NULL) {
+        if (out_surface_pb != NULL && selected_out_iosurf != NULL) {
+            NSDictionary *wrap_attrs = @{
+                (NSString *)kCVPixelBufferMetalCompatibilityKey : @YES,
+            };
+            CVPixelBufferRef wrapped_pb = NULL;
+            CVReturn wrap_ret = CVPixelBufferCreateWithIOSurface(
+                kCFAllocatorDefault,
+                selected_out_iosurf,
+                (__bridge CFDictionaryRef)wrap_attrs,
+                &wrapped_pb
+            );
+            if (wrap_ret != kCVReturnSuccess || wrapped_pb == NULL) {
+                CFRelease(new_tex[0]);
+                if (new_tex[1] != NULL) CFRelease(new_tex[1]);
+                mutex_locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                write_osstatus_err(
+                    err_buf,
+                    err_buf_len,
+                    "CVPixelBufferCreateWithIOSurface failed for Metal output",
+                    (OSStatus)wrap_ret
+                );
+                return UNBEZEL_VT_ERROR;
+            }
+            *out_surface_pb = wrapped_pb;
+            if (out_ring_gen != NULL) {
+                *out_ring_gen = selected_ring_gen;
+            }
+            if (out_slot_index != NULL && selected_slot_idx >= 0) {
+                *out_slot_index = (uint32_t)selected_slot_idx;
+            }
+        } else if (dst_rgba != NULL) {
             uint64_t rb_t0_ns = monotonic_now_ns();
             [out_tex getBytes:dst_rgba
                   bytesPerRow:w * 4
@@ -4865,7 +5161,11 @@ int32_t unbezel_metal_presenter_compose_hybrid_cas(
         out_info->total_us = (total_t1_ns >= total_t0_ns) ? ((total_t1_ns - total_t0_ns) / 1000ULL) : 0;
         out_info->width = (uint32_t)w;
         out_info->height = (uint32_t)h;
-        out_info->iosurface_id = expected_surface_id;
+        if (selected_out_iosurf != NULL) {
+            out_info->iosurface_id = (uint32_t)IOSurfaceGetID(selected_out_iosurf);
+        } else {
+            out_info->iosurface_id = expected_surface_id;
+        }
         out_info->sharp_tiles = sharp_tiles;
         out_info->video_tiles = video_tiles;
         out_info->zero_copy = is_zero_copy ? 1 : 0;
@@ -4888,6 +5188,133 @@ int32_t unbezel_metal_presenter_compose_hybrid_cas(
             write_nsexception(err_buf, err_buf_len, "Metal hybrid CAS compose threw exception", ex);
             return UNBEZEL_VT_ERROR;
         }
+    }
+}
+
+int32_t unbezel_metal_presenter_compose_hybrid_cas(
+    UnbezelMetalPresenter *p,
+    CVPixelBufferRef pb,
+    const uint8_t *lossless_rgba,
+    size_t lossless_rgba_len,
+    const uint8_t *tile_mask_r8,
+    uint32_t mask_cols,
+    uint32_t mask_rows,
+    uint32_t tile_size,
+    float cas_sharpness,
+    uint8_t *dst_rgba,
+    size_t dst_rgba_len,
+    UnbezelMetalComposeOut *out_info,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    return metal_presenter_compose_impl(
+        p,
+        pb,
+        lossless_rgba,
+        lossless_rgba_len,
+        tile_mask_r8,
+        mask_cols,
+        mask_rows,
+        tile_size,
+        cas_sharpness,
+        dst_rgba,
+        dst_rgba_len,
+        0ULL,
+        0u,
+        NULL,
+        NULL,
+        NULL,
+        out_info,
+        err_buf,
+        err_buf_len
+    );
+}
+
+int32_t unbezel_metal_presenter_compose_to_surface(
+    UnbezelMetalPresenter *p,
+    CVPixelBufferRef pb,
+    const uint8_t *lossless_rgba,
+    size_t lossless_rgba_len,
+    const uint8_t *tile_mask_r8,
+    uint32_t mask_cols,
+    uint32_t mask_rows,
+    uint32_t tile_size,
+    float cas_sharpness,
+    uint64_t expected_ring_gen,
+    uint32_t busy_mask,
+    CVPixelBufferRef *out_surface_pb,
+    uint64_t *out_ring_gen,
+    uint32_t *out_slot_index,
+    UnbezelMetalComposeOut *out_info,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    @autoreleasepool {
+        @try {
+            if (out_surface_pb == NULL || out_ring_gen == NULL || out_slot_index == NULL) {
+                write_err(err_buf, err_buf_len, "out_surface_pb, out_ring_gen, and out_slot_index must not be null");
+                return UNBEZEL_VT_INVALID_ARG;
+            }
+            return metal_presenter_compose_impl(
+                p,
+                pb,
+                lossless_rgba,
+                lossless_rgba_len,
+                tile_mask_r8,
+                mask_cols,
+                mask_rows,
+                tile_size,
+                cas_sharpness,
+                NULL,
+                0,
+                expected_ring_gen,
+                busy_mask,
+                out_surface_pb,
+                out_ring_gen,
+                out_slot_index,
+                out_info,
+                err_buf,
+                err_buf_len
+            );
+        } @catch (NSException *ex) {
+            write_nsexception(err_buf, err_buf_len, "Metal compose_to_surface threw exception", ex);
+            return UNBEZEL_VT_ERROR;
+        }
+    }
+}
+
+uint8_t unbezel_iosurface_id_is_in_use(uint32_t surface_id) {
+    if (surface_id == 0) {
+        return 0;
+    }
+    IOSurfaceRef surf = IOSurfaceLookup(surface_id);
+    if (surf == NULL) {
+        return 0;
+    }
+    uint8_t in_use = IOSurfaceIsInUse(surf) ? 1 : 0;
+    CFRelease(surf);
+    return in_use;
+}
+
+void unbezel_iosurface_id_inc_use_count(uint32_t surface_id) {
+    if (surface_id == 0) {
+        return;
+    }
+    IOSurfaceRef surf = IOSurfaceLookup(surface_id);
+    if (surf != NULL) {
+        IOSurfaceIncrementUseCount(surf);
+        CFRelease(surf);
+    }
+}
+
+void unbezel_iosurface_id_dec_use_count(uint32_t surface_id) {
+    if (surface_id == 0) {
+        return;
+    }
+    IOSurfaceRef surf = IOSurfaceLookup(surface_id);
+    if (surf != NULL) {
+        IOSurfaceDecrementUseCount(surf);
+        CFRelease(surf);
     }
 }
 
@@ -5131,6 +5558,7 @@ void unbezel_metal_presenter_destroy(UnbezelMetalPresenter *p) {
             pthread_mutex_lock(&p->lock);
             mutex_locked = YES;
             metal_presenter_release_active_locked(p);
+            metal_presenter_release_out_ring_locked(p);
             if (p->texture_cache != NULL) {
                 CVMetalTextureCacheFlush(p->texture_cache, 0);
                 CFRelease(p->texture_cache);
@@ -5180,3 +5608,507 @@ void unbezel_metal_presenter_destroy(UnbezelMetalPresenter *p) {
         free(p);
     }
 }
+
+/* =========================================================================
+ * 6. Native Zero-Copy macOS CALayer Video Presenter (NSView sublayer host)
+ * ========================================================================= */
+
+typedef struct UnbezelMacVideoLayerHost {
+    void *host_layer_retained;
+    void *backdrop_layer_retained;
+    void *video_layer_retained;
+    void *attached_view_ptr;
+    uint32_t last_iosurface_id;
+    uint32_t last_backdrop_rgb;
+    bool visible;
+} UnbezelMacVideoLayerHost;
+
+static CGColorRef create_srgb_cgcolor_from_hex(uint32_t rgb_hex) {
+    CGFloat r = ((rgb_hex >> 16) & 0xFF) / 255.0;
+    CGFloat g = ((rgb_hex >> 8) & 0xFF) / 255.0;
+    CGFloat b = (rgb_hex & 0xFF) / 255.0;
+    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGFloat comps[4] = { r, g, b, 1.0 };
+    CGColorRef color = (cs != NULL) ? CGColorCreate(cs, comps) : NULL;
+    if (cs != NULL) {
+        CGColorSpaceRelease(cs);
+    }
+    return color;
+}
+
+int32_t unbezel_macos_video_layer_create(
+    UnbezelMacVideoLayerHost **out_host,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (out_host != NULL) {
+        *out_host = NULL;
+    }
+    if (out_host == NULL) {
+        write_err(err_buf, err_buf_len, "null out_host for video_layer_create");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    @autoreleasepool {
+        @try {
+            if (![NSThread isMainThread]) {
+                write_err(err_buf, err_buf_len, "video_layer_create must run on main thread");
+                return UNBEZEL_VT_ERROR;
+            }
+            CALayer *host_layer = [CALayer layer];
+            host_layer.anchorPoint = CGPointMake(0.0, 0.0);
+            host_layer.geometryFlipped = NO;
+            host_layer.zPosition = -1.0;
+            host_layer.opaque = NO;
+            host_layer.hidden = YES;
+            host_layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+
+            CALayer *backdrop_layer = [CALayer layer];
+            backdrop_layer.anchorPoint = CGPointMake(0.0, 0.0);
+            backdrop_layer.zPosition = 0.0;
+            backdrop_layer.opaque = YES;
+            CGColorRef bg = create_srgb_cgcolor_from_hex(0x0F131Cu);
+            if (bg != NULL) {
+                backdrop_layer.backgroundColor = bg;
+                CGColorRelease(bg);
+            }
+            [host_layer addSublayer:backdrop_layer];
+
+            CALayer *video_layer = [CALayer layer];
+            video_layer.anchorPoint = CGPointMake(0.0, 0.0);
+            video_layer.zPosition = 1.0;
+            video_layer.opaque = YES;
+            video_layer.contentsGravity = kCAGravityResize;
+            video_layer.minificationFilter = kCAFilterTrilinear;
+            video_layer.magnificationFilter = kCAFilterLinear;
+            [host_layer addSublayer:video_layer];
+
+            UnbezelMacVideoLayerHost *h =
+                (UnbezelMacVideoLayerHost *)calloc(1, sizeof(UnbezelMacVideoLayerHost));
+            if (h == NULL) {
+                write_err(err_buf, err_buf_len, "calloc failed for UnbezelMacVideoLayerHost");
+                return UNBEZEL_VT_ERROR;
+            }
+            h->host_layer_retained = (void *)CFBridgingRetain(host_layer);
+            h->backdrop_layer_retained = (void *)CFBridgingRetain(backdrop_layer);
+            h->video_layer_retained = (void *)CFBridgingRetain(video_layer);
+            h->attached_view_ptr = NULL;
+            h->last_iosurface_id = 0;
+            h->last_backdrop_rgb = 0x0F131Cu;
+            h->visible = false;
+            *out_host = h;
+            return UNBEZEL_VT_OK;
+        } @catch (NSException *ex) {
+            write_nsexception(err_buf, err_buf_len, "video_layer_create threw exception", ex);
+            return UNBEZEL_VT_ERROR;
+        }
+    }
+}
+
+int32_t unbezel_macos_video_layer_sync(
+    UnbezelMacVideoLayerHost *h,
+    void *raw_ns_view,
+    double stage_x,
+    double stage_y,
+    double stage_w,
+    double stage_h,
+    double vid_x,
+    double vid_y,
+    double vid_w,
+    double vid_h,
+    double backing_scale,
+    CVPixelBufferRef pb,
+    uint32_t backdrop_rgb,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (h == NULL || raw_ns_view == NULL || pb == NULL) {
+        write_err(err_buf, err_buf_len, "invalid argument to video_layer_sync");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    @autoreleasepool {
+        @try {
+            if (![NSThread isMainThread]) {
+                write_err(err_buf, err_buf_len, "video_layer_sync must run on main thread");
+                return UNBEZEL_VT_ERROR;
+            }
+            NSView *view = (__bridge NSView *)raw_ns_view;
+            if (view == nil) {
+                write_err(err_buf, err_buf_len, "nil NSView in video_layer_sync");
+                return UNBEZEL_VT_INVALID_ARG;
+            }
+            [view setWantsLayer:YES];
+            CALayer *root = [view layer];
+            if (root == nil) {
+                write_err(err_buf, err_buf_len, "NSView has no root CALayer");
+                return UNBEZEL_VT_ERROR;
+            }
+            IOSurfaceRef surf = CVPixelBufferGetIOSurface(pb);
+            if (surf == NULL) {
+                write_err(err_buf, err_buf_len, "CVPixelBuffer has no IOSurface for CALayer");
+                return UNBEZEL_VT_UNAVAILABLE;
+            }
+
+            CALayer *host_layer = (__bridge CALayer *)h->host_layer_retained;
+            CALayer *backdrop_layer = (__bridge CALayer *)h->backdrop_layer_retained;
+            CALayer *video_layer = (__bridge CALayer *)h->video_layer_retained;
+
+            // Preserve native drop shadow for titled desktop windows that enabled transparent
+            // cpui punch-through for zero-copy video compositing.
+            NSWindow *win = [view window];
+            if (win != nil && (win.styleMask & NSWindowStyleMaskTitled) != 0 && !win.hasShadow) {
+                [win setHasShadow:YES];
+            }
+
+            [CATransaction begin];
+            @try {
+                [CATransaction setDisableActions:YES];
+
+                if (h->attached_view_ptr != raw_ns_view || host_layer.superlayer != root) {
+                    [host_layer removeFromSuperlayer];
+                    [root addSublayer:host_layer];
+                    h->attached_view_ptr = raw_ns_view;
+                }
+
+                // Ensure host_layer's sublayer space always has top-left origin without double-flipping
+                // flipped AppKit views (e.g. winit's WinitView where root.isGeometryFlipped == YES).
+                host_layer.geometryFlipped = root.isGeometryFlipped ? NO : YES;
+                double scale = backing_scale > 0.0 ? backing_scale : 1.0;
+                host_layer.contentsScale = scale;
+                host_layer.frame = root.bounds;
+                host_layer.hidden = NO;
+
+                if (backdrop_rgb != h->last_backdrop_rgb) {
+                    CGColorRef bg = create_srgb_cgcolor_from_hex(backdrop_rgb);
+                    if (bg != NULL) {
+                        backdrop_layer.backgroundColor = bg;
+                        CGColorRelease(bg);
+                    }
+                    h->last_backdrop_rgb = backdrop_rgb;
+                }
+                backdrop_layer.contentsScale = scale;
+                backdrop_layer.frame = CGRectMake(stage_x, stage_y, stage_w, stage_h);
+
+                video_layer.contentsScale = scale;
+                video_layer.frame = CGRectMake(vid_x, vid_y, vid_w, vid_h);
+
+                uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
+                if (sid != 0 && sid == h->last_iosurface_id) {
+                    // Force CoreAnimation refresh when presenting an updated IOSurface with identical ID.
+                    video_layer.contents = nil;
+                }
+                video_layer.contents = (__bridge id)surf;
+                h->last_iosurface_id = sid;
+                h->visible = true;
+            } @finally {
+                [CATransaction commit];
+            }
+            return UNBEZEL_VT_OK;
+        } @catch (NSException *ex) {
+            write_nsexception(err_buf, err_buf_len, "video_layer_sync threw exception", ex);
+            return UNBEZEL_VT_ERROR;
+        }
+    }
+}
+
+void unbezel_macos_video_layer_hide(UnbezelMacVideoLayerHost *h) {
+    if (h == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        @try {
+            if (![NSThread isMainThread]) {
+                return;
+            }
+            if (!h->visible) {
+                return;
+            }
+            CALayer *host_layer = (__bridge CALayer *)h->host_layer_retained;
+            CALayer *video_layer = (__bridge CALayer *)h->video_layer_retained;
+            [CATransaction begin];
+            @try {
+                [CATransaction setDisableActions:YES];
+                host_layer.hidden = YES;
+                video_layer.contents = nil;
+            } @finally {
+                [CATransaction commit];
+            }
+            h->last_iosurface_id = 0;
+            h->visible = false;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+}
+
+void unbezel_macos_video_layer_destroy(UnbezelMacVideoLayerHost *h) {
+    if (h == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        @try {
+            CALayer *host_layer = h->host_layer_retained
+                ? (CALayer *)CFBridgingRelease(h->host_layer_retained)
+                : nil;
+            CALayer *backdrop_layer = h->backdrop_layer_retained
+                ? (CALayer *)CFBridgingRelease(h->backdrop_layer_retained)
+                : nil;
+            CALayer *video_layer = h->video_layer_retained
+                ? (CALayer *)CFBridgingRelease(h->video_layer_retained)
+                : nil;
+            h->host_layer_retained = NULL;
+            h->backdrop_layer_retained = NULL;
+            h->video_layer_retained = NULL;
+            h->attached_view_ptr = NULL;
+            free(h);
+
+            if (host_layer != nil) {
+                if ([NSThread isMainThread]) {
+                    [CATransaction begin];
+                    @try {
+                        [CATransaction setDisableActions:YES];
+                        video_layer.contents = nil;
+                        [host_layer removeFromSuperlayer];
+                    } @finally {
+                        [CATransaction commit];
+                    }
+                } else {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        @autoreleasepool {
+                            @try {
+                                [CATransaction begin];
+                                @try {
+                                    [CATransaction setDisableActions:YES];
+                                    video_layer.contents = nil;
+                                    (void)backdrop_layer;
+                                    [host_layer removeFromSuperlayer];
+                                } @finally {
+                                    [CATransaction commit];
+                                }
+                            } @catch (NSException *ex) {
+                                (void)ex;
+                            }
+                        }
+                    });
+                }
+            }
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+}
+
+/* =========================================================================
+ * 7. macOS Display Refresh Rate & CVDisplayLink Hardware VBlank Tracker
+ * ========================================================================= */
+
+uint32_t unbezel_macos_main_display_refresh_hz(void) {
+    @autoreleasepool {
+        @try {
+            CGDirectDisplayID main_id = CGMainDisplayID();
+            double hz = 0.0;
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(main_id);
+            if (mode != NULL) {
+                hz = CGDisplayModeGetRefreshRate(mode);
+                CGDisplayModeRelease(mode);
+            }
+            if (hz < 24.0 || !isfinite(hz)) {
+                // Thread-safe CoreVideo nominal refresh period query (handles Apple Silicon
+                // ProMotion / built-in panels where CGDisplayModeGetRefreshRate returns 0).
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                CVDisplayLinkRef dl = NULL;
+                if (CVDisplayLinkCreateWithCGDisplay(main_id, &dl) == kCVReturnSuccess && dl != NULL) {
+                    CVTime nominal = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(dl);
+                    if ((nominal.flags & kCVTimeIsIndefinite) == 0 &&
+                        nominal.timeValue > 0 && nominal.timeScale > 0) {
+                        hz = (double)nominal.timeScale / (double)nominal.timeValue;
+                    }
+                    CVDisplayLinkRelease(dl);
+                }
+#pragma clang diagnostic pop
+            }
+            if ((hz < 24.0 || !isfinite(hz)) && [NSThread isMainThread]) {
+                if (@available(macOS 12.0, *)) {
+                    NSScreen *screen = [NSScreen mainScreen];
+                    if (screen != nil && screen.maximumFramesPerSecond >= 24) {
+                        hz = (double)screen.maximumFramesPerSecond;
+                    }
+                }
+            }
+            if (hz < 24.0 || !isfinite(hz)) {
+                return 60u;
+            }
+            if (hz > 240.0) {
+                return 240u;
+            }
+            return (uint32_t)llround(hz);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return 60u;
+        }
+    }
+}
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+typedef struct UnbezelDisplayLinkVblank {
+    CVDisplayLinkRef link;
+    _Atomic uint64_t last_output_vblank_ns;
+    _Atomic uint64_t last_callback_ns;
+    _Atomic uint64_t period_ns;
+    uint32_t timebase_numer;
+    uint32_t timebase_denom;
+} UnbezelDisplayLinkVblank;
+
+static uint64_t host_time_to_ns(uint64_t host_time, uint32_t numer, uint32_t denom) {
+    if (denom == 0) {
+        return host_time;
+    }
+    __uint128_t scaled = ((__uint128_t)host_time * (__uint128_t)numer) / (__uint128_t)denom;
+    return (uint64_t)scaled;
+}
+
+static CVReturn display_link_vblank_callback(
+    CVDisplayLinkRef display_link,
+    const CVTimeStamp *in_now,
+    const CVTimeStamp *in_output_time,
+    CVOptionFlags flags_in,
+    CVOptionFlags *flags_out,
+    void *ctx
+) {
+    (void)display_link;
+    (void)in_now;
+    (void)flags_in;
+    (void)flags_out;
+    UnbezelDisplayLinkVblank *dl = (UnbezelDisplayLinkVblank *)ctx;
+    if (dl == NULL || in_output_time == NULL) {
+        return kCVReturnSuccess;
+    }
+    uint64_t now_ns = host_time_to_ns(
+        mach_absolute_time(),
+        dl->timebase_numer,
+        dl->timebase_denom
+    );
+    uint64_t out_ns = host_time_to_ns(
+        in_output_time->hostTime,
+        dl->timebase_numer,
+        dl->timebase_denom
+    );
+    atomic_store_explicit(&dl->last_output_vblank_ns, out_ns, memory_order_release);
+    atomic_store_explicit(&dl->last_callback_ns, now_ns, memory_order_release);
+    if (in_output_time->videoRefreshPeriod > 0 && in_output_time->videoTimeScale > 0) {
+        uint64_t per_ns = (uint64_t)(
+            ((__uint128_t)in_output_time->videoRefreshPeriod * 1000000000ULL)
+            / (__uint128_t)in_output_time->videoTimeScale
+        );
+        if (per_ns >= 2000000ULL && per_ns <= 100000000ULL) {
+            atomic_store_explicit(&dl->period_ns, per_ns, memory_order_release);
+        }
+    }
+    return kCVReturnSuccess;
+}
+
+int32_t unbezel_macos_display_link_create(UnbezelDisplayLinkVblank **out_dl) {
+    if (out_dl != NULL) {
+        *out_dl = NULL;
+    }
+    if (out_dl == NULL) {
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    UnbezelDisplayLinkVblank *dl =
+        (UnbezelDisplayLinkVblank *)calloc(1, sizeof(UnbezelDisplayLinkVblank));
+    if (dl == NULL) {
+        return UNBEZEL_VT_ERROR;
+    }
+    mach_timebase_info_data_t tb;
+    memset(&tb, 0, sizeof(tb));
+    if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.denom > 0) {
+        dl->timebase_numer = tb.numer;
+        dl->timebase_denom = tb.denom;
+    } else {
+        dl->timebase_numer = 1;
+        dl->timebase_denom = 1;
+    }
+    uint32_t hz = unbezel_macos_main_display_refresh_hz();
+    uint64_t init_period = 1000000000ULL / (hz > 0 ? (uint64_t)hz : 60ULL);
+    atomic_init(&dl->last_output_vblank_ns, 0ULL);
+    atomic_init(&dl->last_callback_ns, 0ULL);
+    atomic_init(&dl->period_ns, init_period);
+
+    CVDisplayLinkRef link = NULL;
+    CVReturn ret = CVDisplayLinkCreateWithActiveCGDisplays(&link);
+    if (ret != kCVReturnSuccess || link == NULL) {
+        free(dl);
+        return UNBEZEL_VT_UNAVAILABLE;
+    }
+    ret = CVDisplayLinkSetOutputCallback(link, display_link_vblank_callback, dl);
+    if (ret != kCVReturnSuccess) {
+        CVDisplayLinkRelease(link);
+        free(dl);
+        return UNBEZEL_VT_ERROR;
+    }
+    ret = CVDisplayLinkStart(link);
+    if (ret != kCVReturnSuccess) {
+        CVDisplayLinkRelease(link);
+        free(dl);
+        return UNBEZEL_VT_UNAVAILABLE;
+    }
+    dl->link = link;
+    *out_dl = dl;
+    return UNBEZEL_VT_OK;
+}
+
+uint8_t unbezel_macos_display_link_next_vblank(
+    UnbezelDisplayLinkVblank *dl,
+    uint64_t *out_delta_us,
+    uint64_t *out_period_us
+) {
+    if (dl == NULL || out_delta_us == NULL || out_period_us == NULL) {
+        return 0;
+    }
+    uint64_t vblank_ns = atomic_load_explicit(&dl->last_output_vblank_ns, memory_order_acquire);
+    uint64_t last_cb_ns = atomic_load_explicit(&dl->last_callback_ns, memory_order_acquire);
+    uint64_t period_ns = atomic_load_explicit(&dl->period_ns, memory_order_acquire);
+    if (period_ns == 0) {
+        period_ns = 16666667ULL;
+    }
+    *out_period_us = period_ns / 1000ULL;
+    uint64_t now_ns = host_time_to_ns(mach_absolute_time(), dl->timebase_numer, dl->timebase_denom);
+    // Reject stale callbacks (e.g. display sleep/disconnect or paused CVDisplayLink) so the
+    // receiver never extrapolates expired VBlank timestamps indefinitely.
+    uint64_t stale_limit_ns = period_ns * 6ULL;
+    if (stale_limit_ns < 150000000ULL) {
+        stale_limit_ns = 150000000ULL;
+    }
+    if (vblank_ns == 0 || last_cb_ns == 0 || now_ns < last_cb_ns ||
+        (now_ns - last_cb_ns) > stale_limit_ns) {
+        *out_delta_us = *out_period_us / 2ULL;
+        return 0;
+    }
+    if (vblank_ns <= now_ns) {
+        uint64_t elapsed = now_ns - vblank_ns;
+        uint64_t steps = (elapsed / period_ns) + 1ULL;
+        vblank_ns += steps * period_ns;
+    }
+    uint64_t delta_ns = vblank_ns - now_ns;
+    if (delta_ns > period_ns * 2ULL) {
+        delta_ns = delta_ns % period_ns;
+    }
+    *out_delta_us = delta_ns / 1000ULL;
+    return 1;
+}
+
+void unbezel_macos_display_link_destroy(UnbezelDisplayLinkVblank *dl) {
+    if (dl == NULL) {
+        return;
+    }
+    if (dl->link != NULL) {
+        CVDisplayLinkStop(dl->link);
+        CVDisplayLinkRelease(dl->link);
+        dl->link = NULL;
+    }
+    free(dl);
+}
+
+#pragma clang diagnostic pop

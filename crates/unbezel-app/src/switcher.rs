@@ -12,6 +12,7 @@
 //!   target-identity pinning.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use cpui::{
     Bitmap, Color, CursorIcon, IconName, Key, Options, Rect, Sizing, Theme, Ui, Window,
@@ -98,6 +99,7 @@ pub(crate) struct SpaceSwitcherState {
     pub(crate) selected_index: usize,
     pub(crate) hovered_drop_target: Option<FileRecipient>,
     pub(crate) thumbnails: HashMap<String, Bitmap>,
+    pub(crate) thumbnail_updated_at: HashMap<String, Instant>,
 }
 
 impl SpaceSwitcherState {
@@ -122,6 +124,15 @@ impl SpaceSwitcherState {
         self.hovered_drop_target = None;
     }
 
+    pub(crate) fn thumbnail_needs_refresh(&self, device_id: &str, min_interval: Duration) -> bool {
+        if device_id.trim().is_empty() {
+            return false;
+        }
+        self.thumbnail_updated_at
+            .get(device_id)
+            .is_none_or(|at| at.elapsed() >= min_interval)
+    }
+
     pub(crate) fn record_thumbnail(&mut self, device_id: &str, bitmap: Bitmap) {
         if device_id.trim().is_empty() {
             return;
@@ -131,8 +142,11 @@ impl SpaceSwitcherState {
             && let Some(oldest) = self.thumbnails.keys().next().cloned()
         {
             self.thumbnails.remove(&oldest);
+            self.thumbnail_updated_at.remove(&oldest);
         }
         self.thumbnails.insert(device_id.to_owned(), bitmap);
+        self.thumbnail_updated_at
+            .insert(device_id.to_owned(), Instant::now());
     }
 }
 
@@ -172,10 +186,21 @@ pub(crate) fn switcher_window_options(snap: &AppSnapshot) -> Options {
 }
 
 /// Builds the ordered, filtered list of workspace devices shown inside the Global Space Switcher.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn build_switcher_entries(
     snap: &AppSnapshot,
     active_remote_id: Option<&str>,
+    query: &str,
+) -> Vec<SwitcherEntry> {
+    let ids: Vec<String> = active_remote_id.into_iter().map(str::to_owned).collect();
+    build_switcher_entries_for_active(snap, &ids, query)
+}
+
+/// Multi-viewport-aware builder marking every concurrently viewed remote peer as `画面中 / 小窗中`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn build_switcher_entries_for_active(
+    snap: &AppSnapshot,
+    active_remote_ids: &[String],
     query: &str,
 ) -> Vec<SwitcherEntry> {
     let q = query.trim().to_ascii_lowercase();
@@ -211,7 +236,7 @@ pub(crate) fn build_switcher_entries(
         let id = peer.device.id.as_str().to_owned();
         let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
         seen_fps.push(fp_lower);
-        let viewing = active_remote_id == Some(id.as_str());
+        let viewing = active_remote_ids.iter().any(|active| active == id.as_str());
         let focused = snap.active_focus == id;
         let is_phone = is_phone_platform(peer.device.platform);
         let status_badge = if viewing {
@@ -323,11 +348,24 @@ fn action_for_entry(entry: &SwitcherEntry, shift_enter: bool, tab_focus: bool) -
 }
 
 /// Renders the floating light-themed frosted Global Space Switcher window.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn render_space_switcher_window(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
     active_remote_id: Option<&str>,
+    state: &mut SpaceSwitcherState,
+    commands: &mut Vec<UiCommand>,
+) -> Option<SwitcherAction> {
+    let ids: Vec<String> = active_remote_id.into_iter().map(str::to_owned).collect();
+    render_space_switcher_window_for_active(ui, snap, &ids, state, commands)
+}
+
+/// Renders the Global Space Switcher marking all concurrently viewed remote peers.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_space_switcher_window_for_active(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    active_remote_ids: &[String],
     state: &mut SpaceSwitcherState,
     _commands: &mut Vec<UiCommand>,
 ) -> Option<SwitcherAction> {
@@ -345,7 +383,7 @@ pub(crate) fn render_space_switcher_window(
         return Some(SwitcherAction::Close);
     }
 
-    let entries = build_switcher_entries(snap, active_remote_id, &state.query);
+    let entries = build_switcher_entries_for_active(snap, active_remote_ids, &state.query);
     if entries.is_empty() {
         state.selected_index = 0;
     } else if state.selected_index >= entries.len() {

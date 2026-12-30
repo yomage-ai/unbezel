@@ -17,7 +17,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU16, AtomicU64, Ordering},
     },
     time::Duration,
@@ -27,6 +27,7 @@ use tokio::{
     task::JoinSet,
     time::{self, Instant, timeout},
 };
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::{
     ClipboardIsolation, ControlMessage, DeviceId, DeviceInfo, DisplaySpec, Edge, ImageFormat,
     InlineClipboard, KeyCode, MouseButton, PROTOCOL_VERSION, PayloadId, PayloadKind, PayloadOffer,
@@ -309,7 +310,7 @@ pub struct OtpDeliveryReport {
     pub remaining_eligible: usize,
 }
 
-type LiveTargets = Arc<Mutex<Vec<(DeviceId, u64, String)>>>;
+type LiveTargets = Arc<OrderedMutex<Vec<(DeviceId, u64, String)>>>;
 
 #[derive(Clone)]
 pub struct MobileSpace {
@@ -323,8 +324,8 @@ pub struct MobileSpace {
     logs: Arc<UnbezelLogStore>,
     tx: mpsc::UnboundedSender<ActorCmd>,
     port: Arc<AtomicU16>,
-    latest_frame: Arc<Mutex<Option<LatestUspFrame>>>,
-    latest_cursor: Arc<Mutex<LatestUspCursor>>,
+    latest_frame: Arc<OrderedMutex<Option<LatestUspFrame>>>,
+    latest_cursor: Arc<OrderedMutex<LatestUspCursor>>,
     fast_input: Arc<FastInputController>,
 }
 
@@ -434,9 +435,16 @@ impl MobileSpace {
         );
 
         let fast_input = Arc::new(FastInputController::new(hub.client(), platform_events_tx));
-        let latest_frame: Arc<Mutex<Option<LatestUspFrame>>> = Arc::new(Mutex::new(None));
-        let latest_cursor: Arc<Mutex<LatestUspCursor>> =
-            Arc::new(Mutex::new(LatestUspCursor::default()));
+        let latest_frame: Arc<OrderedMutex<Option<LatestUspFrame>>> = Arc::new(OrderedMutex::new(
+            None,
+            LockRank::LEAF,
+            "MobileSpace::latest_frame",
+        ));
+        let latest_cursor: Arc<OrderedMutex<LatestUspCursor>> = Arc::new(OrderedMutex::new(
+            LatestUspCursor::default(),
+            LockRank::LEAF,
+            "MobileSpace::latest_cursor",
+        ));
 
         let (tx, rx) = mpsc::unbounded_channel();
         #[cfg(test)]
@@ -445,7 +453,11 @@ impl MobileSpace {
         let initial_node = node.clone();
         let peer_addrs_path = space.path().with_file_name("personal-peer-addrs-v1.json");
         let peer_addrs = load_peer_addrs(&peer_addrs_path);
-        let live_targets: LiveTargets = Arc::new(Mutex::new(Vec::new()));
+        let live_targets: LiveTargets = Arc::new(OrderedMutex::new(
+            Vec::new(),
+            LockRank::SESSION_STATE,
+            "MobileSpace::live_targets",
+        ));
         let actor = Actor {
             local_fp,
             space: space.clone(),
@@ -851,8 +863,8 @@ struct Actor {
     pending_wake: Option<PendingWake>,
     deferred_p2p_ready: HashMap<String, (DeviceId, SocketAddr)>,
     active_adaptive_display: Option<ActiveAdaptiveDisplay>,
-    latest_frame: Arc<Mutex<Option<LatestUspFrame>>>,
-    latest_cursor: Arc<Mutex<LatestUspCursor>>,
+    latest_frame: Arc<OrderedMutex<Option<LatestUspFrame>>>,
+    latest_cursor: Arc<OrderedMutex<LatestUspCursor>>,
     frame_seq: Arc<AtomicU64>,
     frame_callback: Option<UspFrameCallback>,
     fast_input: Arc<FastInputController>,

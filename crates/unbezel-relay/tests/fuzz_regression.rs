@@ -210,3 +210,51 @@ async fn relay_http_parser_survives_malformed_requests_and_stays_healthy() {
 
     server.shutdown().await;
 }
+
+#[test]
+fn relay_http_head_and_token_file_parsers_reject_hostile_inputs() {
+    use unbezel_relay::{extract_query_param, parse_http_request_head, parse_token_file_str};
+
+    let head = parse_http_request_head(
+        b"POST /v1/rendezvous?fp=abcd&mode=media HTTP/1.1\r\nContent-Length: 42\r\nAuthorization: Bearer secret-tok\r\n",
+    )
+    .expect("valid head");
+    assert_eq!(head.method, "POST");
+    assert_eq!(head.path, "/v1/rendezvous");
+    assert_eq!(
+        extract_query_param(head.query.as_deref(), "fp"),
+        Some("abcd")
+    );
+    assert_eq!(head.content_length, 42);
+    assert_eq!(head.bearer_token.as_deref(), Some("secret-tok"));
+    // Debug must never leak bearer_token secret
+    assert!(!format!("{head:?}").contains("secret-tok"));
+
+    for bad in [
+        b"".as_slice(),
+        b"ONLYMETHOD",
+        b"\xFF\xFE / HTTP/1.1",
+        b"GET / HTTP/1.1\r\nContent-Length: -1",
+        b"GET / HTTP/1.1\r\nContent-Length: 999999999",
+    ] {
+        assert!(parse_http_request_head(bad).is_err());
+    }
+    assert!(parse_http_request_head(&vec![b'A'; 16_384]).is_err());
+
+    let tf = parse_token_file_str("# comment\nadmin:0123456789abcdef\n1:fedcba9876543210\n")
+        .expect("valid token file");
+    assert!(tf.admin_token.is_some());
+    assert_eq!(tf.account_tokens.len(), 1);
+    for bad_tf in [
+        "",
+        "# only comment",
+        "no_colon_line",
+        "admin:short",
+        "0:0123456789abcdef",
+        "notnum:0123456789abcdef",
+        "admin:0123456789abcdef\nadmin:fedcba9876543210",
+        "1:0123456789abcdef\n1:fedcba9876543210",
+    ] {
+        assert!(parse_token_file_str(bad_tf).is_err());
+    }
+}

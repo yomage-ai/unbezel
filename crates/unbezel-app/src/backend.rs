@@ -145,7 +145,23 @@ pub(crate) struct UspUiFrame {
     pub(crate) logical_origin_x: f32,
     pub(crate) logical_origin_y: f32,
     pub(crate) rgba: Arc<[u8]>,
+    pub(crate) gpu_surface: Option<Arc<dyn unbezel_runtime::FrameSurface>>,
     pub(crate) telemetry: StreamTelemetrySnapshot,
+}
+
+impl UspUiFrame {
+    /// Actual pixel dimensions of `self.rgba`, falling back to remote source `(width, height)`
+    /// when unscaled (`telemetry.presented_width == 0 || telemetry.presented_height == 0`).
+    pub(crate) const fn bitmap_dimensions(&self) -> (u32, u32) {
+        if self.telemetry.presented_width > 0 && self.telemetry.presented_height > 0 {
+            (
+                self.telemetry.presented_width,
+                self.telemetry.presented_height,
+            )
+        } else {
+            (self.width, self.height)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -302,12 +318,14 @@ pub(crate) enum UiPushEvent {
         entry_display_index: u32,
         has_chained_parent: bool,
         monitor_index: usize,
+        return_edge_occupied: bool,
         cursor_anchor_frac: Option<f32>,
         needs_connect: bool,
     },
     SlideFocusExited {
         device_id: String,
         edge: Edge,
+        monitor_index: usize,
     },
     ViewModeHandoff {
         device_id: String,
@@ -564,14 +582,21 @@ pub(crate) enum UiCommand {
     StopUspStream {
         session_id: Option<u64>,
     },
+    /// Peer-scoped USP stream cancel/stop used when a viewer is still `Starting` (`session_id: None`)
+    /// so cancelling one monitor's pending stream never tears down sibling monitors' live streams.
+    StopUspStreamForPeer {
+        target: UiTarget,
+    },
     /// Arms a bounded keep-warm standby timer for a hidden Phone Drawer stream so rapid re-entry
     /// renders frame 0 instantaneously while guaranteeing clean teardown after `timeout_ms`.
     ParkSlideStreamKeepWarm {
         session_id: u64,
         timeout_ms: u64,
     },
-    /// Cancels any armed keep-warm standby timer once the stream is resumed or handed off.
-    CancelSlideStreamKeepWarm,
+    /// Cancels armed keep-warm standby timer(s) once a stream is resumed or handed off.
+    CancelSlideStreamKeepWarm {
+        session_id: Option<u64>,
+    },
     SetUspAudioMuted {
         session_id: Option<u64>,
         muted: bool,
@@ -612,9 +637,13 @@ pub(crate) enum UiCommand {
         key: KeyCode,
     },
     SlideCrossOuterEdge {
+        monitor_index: usize,
         edge: Edge,
         display_index: u32,
         cursor_frac: f32,
+    },
+    ExitSlideMonitor {
+        monitor_index: usize,
     },
     WarpLocalSlideMonitorCursor {
         monitor_index: usize,
@@ -745,6 +774,7 @@ pub(crate) enum UiCommand {
     },
     SyncSlideViewportTarget {
         device_id: String,
+        monitor_index: usize,
         edge: Option<Edge>,
     },
     SetPeerPortalSlot {
@@ -1054,7 +1084,7 @@ struct BackendState {
     cached_release: Option<AvailableRelease>,
     update_in_flight: bool,
     update_channel: String,
-    keep_warm_deadline: Option<(u64, time::Instant)>,
+    keep_warm_deadlines: HashMap<u64, time::Instant>,
     trace_watch_gen: Arc<AtomicU64>,
     relay: relay::RelayState,
     _shortcut_manager: Option<GlobalShortcutManager>,
@@ -1281,7 +1311,7 @@ async fn run_backend(
         cached_release: None,
         update_in_flight: false,
         update_channel: "stable".into(),
-        keep_warm_deadline: None,
+        keep_warm_deadlines: HashMap::new(),
         trace_watch_gen: Arc::new(AtomicU64::new(0)),
         relay: relay::RelayState::load(),
         _shortcut_manager: Some(shortcut_mgr),
@@ -1353,17 +1383,24 @@ async fn run_backend(
                 handle_internal_event(&mut st, ev).await;
             }
             () = async {
-                if let Some((_, deadline)) = st.keep_warm_deadline {
-                    time::sleep_until(deadline).await;
+                if let Some(earliest) = st.keep_warm_deadlines.values().copied().min() {
+                    time::sleep_until(earliest).await;
                 }
-            }, if st.keep_warm_deadline.is_some() => {
-                if let Some((sid, _)) = st.keep_warm_deadline.take()
-                    && let Some(ref hub) = st.hub_client
-                {
-                    let _ = hub.stop_usp_stream(
-                        Some(sid),
-                        Some("keep-warm idle expired".to_owned()),
-                    );
+            }, if !st.keep_warm_deadlines.is_empty() => {
+                let now = time::Instant::now();
+                let expired: Vec<u64> = st
+                    .keep_warm_deadlines
+                    .iter()
+                    .filter_map(|(&sid, &dl)| (dl <= now).then_some(sid))
+                    .collect();
+                for sid in expired {
+                    st.keep_warm_deadlines.remove(&sid);
+                    if let Some(ref hub) = st.hub_client {
+                        let _ = hub.stop_usp_stream(
+                            Some(sid),
+                            Some("keep-warm idle expired".to_owned()),
+                        );
+                    }
                 }
             }
             _ = update_tick.tick(), if st.config.auto_check_updates => {
@@ -3750,7 +3787,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             });
         }
         UiCommand::StopSession => {
-            st.keep_warm_deadline = None;
+            st.keep_warm_deadlines.clear();
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.stop_usp_stream(None, Some("session stopped".to_owned()));
             }
@@ -3841,7 +3878,6 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             display_index,
             enable_audio,
         } => {
-            st.keep_warm_deadline = None;
             handle_start_usp_stream(
                 st,
                 request_id,
@@ -3853,9 +3889,33 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             );
         }
         UiCommand::StopUspStream { session_id } => {
-            st.keep_warm_deadline = None;
+            if let Some(sid) = session_id {
+                st.keep_warm_deadlines.remove(&sid);
+            } else {
+                st.keep_warm_deadlines.clear();
+            }
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.stop_usp_stream(session_id, Some("viewer stopped".to_owned()));
+            }
+        }
+        UiCommand::StopUspStreamForPeer { target } => {
+            if let Some(ref hub) = st.hub_client {
+                let hub_target = match target {
+                    UiTarget::Local => Some(None),
+                    UiTarget::Peer(id) => {
+                        match resolve_ui_target(&st.connected_peers, &UiTarget::Peer(id.clone())) {
+                            Ok(Some(peer_id)) => Some(Some(peer_id)),
+                            _ if !id.trim().is_empty() => Some(Some(DeviceId::new(id.as_str()))),
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(peer_target) = hub_target {
+                    let _ = hub.stop_usp_stream_for_peer(
+                        peer_target,
+                        Some("viewer stopped".to_owned()),
+                    );
+                }
             }
         }
         UiCommand::ParkSlideStreamKeepWarm {
@@ -3863,13 +3923,23 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             timeout_ms,
         } => {
             let clamped = timeout_ms.clamp(1_000, 60_000);
-            st.keep_warm_deadline = Some((
+            st.keep_warm_deadlines.insert(
                 session_id,
                 time::Instant::now() + Duration::from_millis(clamped),
-            ));
+            );
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.park_usp_stream_keep_warm(session_id, clamped);
+            }
         }
-        UiCommand::CancelSlideStreamKeepWarm => {
-            st.keep_warm_deadline = None;
+        UiCommand::CancelSlideStreamKeepWarm { session_id } => {
+            if let Some(sid) = session_id {
+                st.keep_warm_deadlines.remove(&sid);
+            } else {
+                st.keep_warm_deadlines.clear();
+            }
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.cancel_usp_stream_keep_warm(session_id);
+            }
         }
         UiCommand::SetUspAudioMuted { session_id, muted } => {
             if let Some(ref hub) = st.hub_client {
@@ -3950,12 +4020,23 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             }
         }
         UiCommand::SlideCrossOuterEdge {
+            monitor_index,
             edge,
             display_index,
             cursor_frac,
         } => {
             if let Some(ref hub) = st.hub_client {
-                let _ = hub.slide_cross_outer_edge(edge, display_index, cursor_frac);
+                let _ = hub.slide_cross_outer_edge(
+                    monitor_index,
+                    edge,
+                    display_index,
+                    cursor_frac,
+                );
+            }
+        }
+        UiCommand::ExitSlideMonitor { monitor_index } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.exit_slide_monitor(monitor_index);
             }
         }
         UiCommand::WarpLocalSlideMonitorCursor {
@@ -4510,9 +4591,17 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 let _ = hub.demote_target_to_physical(DeviceId::new(device_id.as_str()));
             }
         }
-        UiCommand::SyncSlideViewportTarget { device_id, edge } => {
+        UiCommand::SyncSlideViewportTarget {
+            device_id,
+            monitor_index,
+            edge,
+        } => {
             if let Some(ref hub) = st.hub_client {
-                let _ = hub.sync_slide_viewport_target(DeviceId::new(device_id.as_str()), edge);
+                let _ = hub.sync_slide_viewport_target(
+                    DeviceId::new(device_id.as_str()),
+                    monitor_index,
+                    edge,
+                );
             }
         }
         UiCommand::SetPeerPortalSlot { device_id, slot } => {
@@ -5953,10 +6042,10 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 entry_display_index,
                 has_chained_parent,
                 monitor_index,
+                return_edge_occupied,
                 cursor_anchor_frac,
                 needs_connect,
             } => {
-                st.keep_warm_deadline = None;
                 let dev_id_str = device_id.as_str().to_owned();
                 if needs_connect
                     && let Some(fp) = st.peer_fingerprint_for_device(&dev_id_str)
@@ -5976,14 +6065,20 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     entry_display_index,
                     has_chained_parent,
                     monitor_index,
+                    return_edge_occupied,
                     cursor_anchor_frac,
                     needs_connect,
                 });
             }
-            HubNotification::SlideFocusExited { device_id, edge } => {
+            HubNotification::SlideFocusExited {
+                device_id,
+                edge,
+                monitor_index,
+            } => {
                 let _ = st.proxy.send_event(UiPushEvent::SlideFocusExited {
                     device_id: device_id.as_str().to_owned(),
                     edge,
+                    monitor_index,
                 });
             }
             HubNotification::ViewModeHandoff { target, from, to } => {
@@ -6426,20 +6521,28 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let ui_target = frame
                     .source
                     .map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
-                let _ = st.proxy.send_event(UiPushEvent::UspStreamFrame(Box::new(UspUiFrame {
-                    request_id: frame.request_id,
-                    session_id: frame.session_id,
-                    target: ui_target,
-                    width: frame.width,
-                    height: frame.height,
-                    logical_width: frame.logical_width,
-                    logical_height: frame.logical_height,
-                    display_index: frame.display_index,
-                    logical_origin_x: frame.logical_origin_x,
-                    logical_origin_y: frame.logical_origin_y,
-                    rgba: frame.rgba,
-                    telemetry: frame.telemetry,
-                })));
+                let mut telemetry = frame.telemetry;
+                if !frame.rgba.is_empty() && frame.rgba_width > 0 && frame.rgba_height > 0 {
+                    telemetry.presented_width = frame.rgba_width;
+                    telemetry.presented_height = frame.rgba_height;
+                }
+                let _ = st
+                    .proxy
+                    .send_event(UiPushEvent::UspStreamFrame(Box::new(UspUiFrame {
+                        request_id: frame.request_id,
+                        session_id: frame.session_id,
+                        target: ui_target,
+                        width: frame.width,
+                        height: frame.height,
+                        logical_width: frame.logical_width,
+                        logical_height: frame.logical_height,
+                        display_index: frame.display_index,
+                        logical_origin_x: frame.logical_origin_x,
+                        logical_origin_y: frame.logical_origin_y,
+                        rgba: frame.rgba,
+                        gpu_surface: frame.gpu_surface,
+                        telemetry,
+                    })));
             }
             HubNotification::UspStreamCursor(cur) => {
                 let ui_target = cur
@@ -6504,11 +6607,10 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 reason,
                 is_error,
             } => {
-                if st
-                    .keep_warm_deadline
-                    .is_some_and(|(sid, _)| session_id == 0 || sid == session_id)
-                {
-                    st.keep_warm_deadline = None;
+                if session_id == 0 {
+                    st.keep_warm_deadlines.clear();
+                } else {
+                    st.keep_warm_deadlines.remove(&session_id);
                 }
                 let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
                 let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
@@ -6936,11 +7038,12 @@ fn handle_start_usp_stream(
         ),
     );
     tokio::spawn(async move {
+        let target_fps = unbezel_runtime::local_display_refresh_hz().clamp(60, 120);
         let req = UspStreamRequest {
             request_id,
             mode,
             max_width: clamped_width,
-            target_fps: 60,
+            target_fps,
             display_index,
             enable_audio,
         };

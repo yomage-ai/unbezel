@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -14,8 +14,8 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 use unbezel_core::{
-    Alignment, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout,
-    default_alignment_for_edge,
+    Alignment, DeskEngine, EngineConfig, EngineEffect, EngineInput, LockRank, OrderedMutex,
+    PlacedDevice, SpaceLayout, default_alignment_for_edge,
 };
 use unbezel_platform::{
     ClipboardBackend, EdgeCatcher, InputCapture, InputInjector, PlatformBundle, PlatformEvent,
@@ -515,7 +515,7 @@ pub struct LivePeerRuntime {
     last_clipboard_offer: Option<PayloadOffer>,
     shelf_count: usize,
     staged_files: HashMap<PayloadId, Vec<(String, PathBuf)>>,
-    active_shelf_sends: Arc<Mutex<HashSet<PayloadId>>>,
+    active_shelf_sends: Arc<OrderedMutex<HashSet<PayloadId>>>,
     next_remote_req_id: u64,
     pending_captures: HashMap<u64, PendingSessionRpc<CapturedScreen>>,
     pending_actions: HashMap<u64, PendingSessionRpc<AgentActionResponse>>,
@@ -525,7 +525,7 @@ pub struct LivePeerRuntime {
     pending_file_prepares: HashMap<u64, PendingSessionRpc<FileOpResponse>>,
     pending_file_pushes: HashMap<u64, PendingSessionRpc<FileOpResponse>>,
     pending_file_pulls: HashMap<u64, PendingSessionPull>,
-    active_cmd_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    active_cmd_cancels: Arc<OrderedMutex<HashMap<u64, watch::Sender<bool>>>>,
     agent_lease_until: Option<Instant>,
     notify_tx: mpsc::UnboundedSender<RuntimeNotification>,
 }
@@ -630,7 +630,11 @@ impl LivePeerRuntime {
             table: mobile::Board::default(),
             shelf_count: 0,
             staged_files: HashMap::new(),
-            active_shelf_sends: Arc::new(Mutex::new(HashSet::new())),
+            active_shelf_sends: Arc::new(OrderedMutex::new(
+                HashSet::new(),
+                LockRank::SESSION_STATE,
+                "LivePeerRuntime::active_shelf_sends",
+            )),
             next_remote_req_id: 0,
             pending_captures: HashMap::new(),
             pending_actions: HashMap::new(),
@@ -640,7 +644,11 @@ impl LivePeerRuntime {
             pending_file_prepares: HashMap::new(),
             pending_file_pushes: HashMap::new(),
             pending_file_pulls: HashMap::new(),
-            active_cmd_cancels: Arc::new(Mutex::new(HashMap::new())),
+            active_cmd_cancels: Arc::new(OrderedMutex::new(
+                HashMap::new(),
+                LockRank::SESSION_STATE,
+                "LivePeerRuntime::active_cmd_cancels",
+            )),
             agent_lease_until: None,
             notify_tx,
         };

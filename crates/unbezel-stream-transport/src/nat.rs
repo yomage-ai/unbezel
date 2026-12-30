@@ -536,12 +536,10 @@ mod tests {
         let _ = rogue.send_to(&encode_punch_packet(PUNCH_OP_PROBE, bad_token), ref_a);
 
         let token = derive_punch_token(&[0x42u8; 32], b"usp-wan-punch-session-1");
-        let t_a = thread::spawn(move || {
-            punch_udp_hole(&sock_a, &[ref_b], token, Duration::from_secs(2))
-        });
-        let t_b = thread::spawn(move || {
-            punch_udp_hole(&sock_b, &[ref_a], token, Duration::from_secs(2))
-        });
+        let t_a =
+            thread::spawn(move || punch_udp_hole(&sock_a, &[ref_b], token, Duration::from_secs(2)));
+        let t_b =
+            thread::spawn(move || punch_udp_hole(&sock_b, &[ref_a], token, Duration::from_secs(2)));
 
         assert_eq!(t_a.join().unwrap().unwrap(), ref_b);
         assert_eq!(t_b.join().unwrap().unwrap(), ref_a);

@@ -25,6 +25,7 @@ use unbezel_stream_transport::{
     MtuAction, MtuConfig, MtuDiscovery, PacerHook, PacketPool, PollMode, RttTracker, SessionRole,
     UBR3_SAFE_INNER_MTU, USP_CRYPTO_OVERHEAD, USP_HEADER_LEN, Ubr3MediaTransport,
     Ubr3TransportConfig, UdpMediaTransport, UdpTransportConfig, WireHeader,
+    udp::{GsoProbeController, GsoProbeState},
 };
 
 struct CountingAllocator;
@@ -238,6 +239,48 @@ fn steady_state_crypto_pool_pacer_rtt_mtu_zero_alloc() {
 
     verify_live_udp_loopback_zero_alloc(&exporter, session_id);
     verify_live_ubr3_loopback_zero_alloc(&exporter, session_id);
+    verify_gso_probe_controller_zero_alloc();
+}
+
+fn verify_gso_probe_controller_zero_alloc() {
+    let probe_confirm = GsoProbeController::new(64);
+    let probe_blackhole = GsoProbeController::new(64);
+    let probe_disabled = GsoProbeController::new(1);
+    let t0 = Instant::now();
+
+    let (allocs, bytes) = measure_allocs(|| {
+        // 1. Probing -> Confirmed + steady-state Confirmed fast-path checks.
+        let tok = probe_confirm.try_begin_probe(1, &[10, 11, 12, 13], t0);
+        debug_assert!(tok.is_some());
+        probe_confirm.on_sack_feedback_at(1, 13, 0b111, t0 + Duration::from_millis(5));
+        debug_assert_eq!(probe_confirm.state(), GsoProbeState::Confirmed);
+        for i in 0u16..10_000 {
+            probe_confirm.on_sack_feedback(1, i, u64::MAX);
+            black_box(probe_confirm.state());
+        }
+
+        // 2. Probing -> Attempt 1 fail -> Attempt 2 fail -> Disabled + steady-state Disabled fast-path.
+        let tok1 = probe_blackhole.try_begin_probe(2, &[1, 2, 3, 4], t0);
+        debug_assert!(tok1.is_some());
+        probe_blackhole.on_sack_feedback_at(2, 12, 0b111_1111, t0 + Duration::from_millis(5));
+        let t2 = t0 + Duration::from_millis(260);
+        let tok2 = probe_blackhole.try_begin_probe(2, &[20, 21, 22, 23], t2);
+        debug_assert!(tok2.is_some());
+        probe_blackhole.on_sack_feedback_at(2, 31, 0b111_1111, t2 + Duration::from_millis(5));
+        debug_assert_eq!(probe_blackhole.state(), GsoProbeState::Disabled);
+        for i in 0u16..10_000 {
+            probe_blackhole.on_sack_feedback(2, i, u64::MAX);
+            probe_disabled.on_sack_feedback(0, i, u64::MAX);
+            black_box(probe_disabled.state());
+        }
+    });
+
+    assert_eq!(
+        allocs, 0,
+        "GsoProbeController transitions & steady-state fast path allocated {allocs} times ({bytes} bytes)!"
+    );
+    assert_eq!(bytes, 0);
+    println!("[ZERO-ALLOC] GsoProbeController (probing + confirmed + disabled): allocs=0 bytes=0");
 }
 
 #[allow(clippy::too_many_lines)]
@@ -382,6 +425,7 @@ fn verify_live_ubr3_loopback_zero_alloc(exporter: &[u8; 32], session_id: &[u8]) 
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_live_udp_loopback_zero_alloc(exporter: &[u8; 32], session_id: &[u8]) {
     let mode = PollMode::SpinYield {
         spin_iters: 1024,
@@ -461,6 +505,39 @@ fn verify_live_udp_loopback_zero_alloc(exporter: &[u8; 32], session_id: &[u8]) {
             debug_assert_eq!(rx.payload().len(), payload_len);
             black_box(rx.payload());
             drop(rx);
+        }
+
+        // Also send a 16-packet uniform burst back-to-back to exercise live TX GSO batching
+        // and RX 64 KiB GRO scratch unpacking with zero steady-state allocations.
+        let burst = 16u16;
+        for j in 0..burst {
+            let seq = count + j + 2;
+            let mut pkt = client.pool().try_acquire().expect("pool ready");
+            WireHeader {
+                stream_id: 0,
+                packet_seq: seq,
+                frame_id: u32::from(seq),
+                ..WireHeader::default()
+            }
+            .encode_into(pkt.as_full_mut())
+            .unwrap();
+            pkt.as_full_mut()[USP_HEADER_LEN..USP_HEADER_LEN + payload_len].fill(0x5B);
+            pkt.set_len(USP_HEADER_LEN + payload_len);
+            client.send_packet(pkt).unwrap();
+        }
+        let mut burst_rx = 0u16;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while burst_rx < burst {
+            if let Some(rx) = server.try_recv_packet().unwrap() {
+                debug_assert_eq!(rx.payload().len(), payload_len);
+                black_box(rx.payload());
+                drop(rx);
+                burst_rx += 1;
+                client.on_gso_sack_feedback(0, count + burst_rx + 1, u64::MAX);
+            } else {
+                assert!(Instant::now() < deadline, "zero-alloc burst timed out");
+                std::hint::spin_loop();
+            }
         }
     });
 

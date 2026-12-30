@@ -12,9 +12,14 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+serde_json = "1.0"
+unbezel-core = { path = "../crates/unbezel-core" }
+unbezel-mobile = { path = "../crates/unbezel-mobile" }
 unbezel-proto = { path = "../crates/unbezel-proto" }
 unbezel-relay = { path = "../crates/unbezel-relay" }
 unbezel-relay-proto = { path = "../crates/unbezel-relay-proto" }
+unbezel-runtime = { path = "../crates/unbezel-runtime" }
+unbezel-stream-hw = { path = "../crates/unbezel-stream-hw" }
 unbezel-stream-hybrid = { path = "../crates/unbezel-stream-hybrid" }
 unbezel-stream-proto = { path = "../crates/unbezel-stream-proto" }
 unbezel-transport = { path = "../crates/unbezel-transport" }
@@ -34,6 +39,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_relay_http"
+path = "fuzz_targets/fuzz_relay_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_stream_proto"
 path = "fuzz_targets/fuzz_stream_proto.rs"
 test = false
@@ -48,8 +60,29 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_stream_nalu"
+path = "fuzz_targets/fuzz_stream_nalu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_transport_paths_and_p2p"
 path = "fuzz_targets/fuzz_transport_paths_and_p2p.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_p2p_dns"
+path = "fuzz_targets/fuzz_p2p_dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_mobile_and_space"
+path = "fuzz_targets/fuzz_mobile_and_space.rs"
 test = false
 doc = false
 bench = false

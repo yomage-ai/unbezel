@@ -1,10 +1,14 @@
 //! Malformed-input & path-traversal fuzz-regression suite for `unbezel-transport`.
 
+use std::net::Ipv4Addr;
 use std::path::Component;
 
 use unbezel_transport::{
     bulk::sanitize_relative_path,
-    quic::{PUNCH_OP_ACK, PUNCH_OP_PROBE, decode_p2p_punch_packet, encode_p2p_punch_packet},
+    quic::{
+        PUNCH_OP_ACK, PUNCH_OP_PROBE, decode_p2p_punch_packet, encode_p2p_punch_packet,
+        parse_dns_a_response,
+    },
 };
 
 #[test]
@@ -131,5 +135,64 @@ fn p2p_punch_packet_decoder_rejects_malformed_and_forged_tokens() {
             buf[0..4].copy_from_slice(b"UBHP");
         }
         assert_eq!(decode_p2p_punch_packet(&buf, secret), None);
+    }
+}
+
+#[test]
+fn dns_a_response_parser_survives_malformed_packets_and_filters_private_ips() {
+    // 1. Valid response with one private IP (10.0.0.1), one Fake-IP (198.18.0.5), and one public IP (1.1.1.1).
+    let tx_id: u16 = 0x4242;
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x81, 0x80]); // standard response, NOERROR
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&3u16.to_be_bytes()); // ANCOUNT=3
+    pkt.extend_from_slice(&[0, 0, 0, 0]); // NSCOUNT, ARCOUNT
+    // Question: "a.b\0", QTYPE=A, QCLASS=IN
+    pkt.extend_from_slice(&[1, b'a', 1, b'b', 0, 0, 1, 0, 1]);
+    for ip in [[10, 0, 0, 1], [198, 18, 0, 5], [1, 1, 1, 1]] {
+        pkt.extend_from_slice(&[0xC0, 0x0C]); // compressed pointer
+        pkt.extend_from_slice(&[0, 1, 0, 1]); // A / IN
+        pkt.extend_from_slice(&[0, 0, 0, 60]); // TTL
+        pkt.extend_from_slice(&[0, 4]); // RDLENGTH=4
+        pkt.extend_from_slice(&ip);
+    }
+    assert_eq!(
+        parse_dns_a_response(&pkt, tx_id),
+        vec![Ipv4Addr::new(1, 1, 1, 1)]
+    );
+    assert!(parse_dns_a_response(&pkt, tx_id.wrapping_add(1)).is_empty());
+
+    // 2. Hostile compression pointers, oversized counts, and truncated records must never panic.
+    let crafted: &[&[u8]] = &[
+        b"",
+        &[0x42, 0x42, 0x81, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0],
+        &[0x42, 0x42, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0], // truncated ptr
+        &[0x42, 0x42, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0x40, 0x00], // reserved label bits
+        &[
+            0x42, 0x42, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0xFF, 0xFF,
+        ],
+    ];
+    for raw in crafted {
+        assert!(parse_dns_a_response(raw, tx_id).is_empty());
+    }
+
+    let mut x = 0xDEAD_BEEF_CAFE_BABEu64;
+    for iter in 0..2_000u64 {
+        let len = (iter as usize * 13) % 160;
+        let mut raw = Vec::with_capacity(len);
+        for _ in 0..len {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            raw.push((x >> 56) as u8);
+        }
+        if raw.len() >= 4 {
+            raw[0] = 0x42;
+            raw[1] = 0x42;
+            raw[2] |= 0x80;
+            raw[3] &= 0xF0;
+        }
+        for ip in parse_dns_a_response(&raw, tx_id) {
+            assert!(!ip.is_private() && !ip.is_loopback() && !ip.is_unspecified());
+        }
     }
 }

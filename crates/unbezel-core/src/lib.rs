@@ -17,15 +17,16 @@ pub mod resistance;
 
 pub use clipboard::{ClipboardCoordinator, SpatialShelf};
 pub use engine::{
-    CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, PeerAvailability, PeerState,
-    WorkspaceMode,
+    CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, MonitorSlideEntry,
+    PeerAvailability, PeerState, WorkspaceMode,
 };
 pub use error::CoreError;
 pub use keymap::{KeyTranslator, KeymapConfig};
 pub use layout::{
-    Alignment, CrossingMatch, PlacedDevice, PortalSlot, SEAM_EPSILON_MM, SpaceLayout,
-    default_alignment_for_edge, find_adjacent_monitor, monitor_edge_to_desktop_px,
-    screens_can_cross, select_entry_monitor_index,
+    Alignment, CrossingMatch, MonitorEdgeKind, PlacedDevice, PortalSlot, SEAM_EPSILON_MM,
+    SpaceLayout, classify_monitor_edge, default_alignment_for_edge, find_adjacent_monitor,
+    monitor_edge_has_adjacent, monitor_edge_to_desktop_px, screens_can_cross,
+    select_entry_monitor_index,
 };
 pub use lock_order::{LockRank, OrderedMutex, OrderedRwLock};
 pub use otp::{ExtractedOtp, extract_sms_otp};

@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -11,6 +11,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::{
     CommandOutcome, RemoteCommandRequest, RemoteCommandResult,
     ops::{SecretEnv, SecretValue, TaskAction},
@@ -41,8 +42,18 @@ struct Grant {
     value: SecretValue,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Vault(Mutex<HashMap<String, Grant>>);
+#[derive(Debug)]
+pub(crate) struct Vault(OrderedMutex<HashMap<String, Grant>>);
+
+impl Default for Vault {
+    fn default() -> Self {
+        Self(OrderedMutex::new(
+            HashMap::new(),
+            LockRank::TASK_VAULT,
+            "tasks::Vault",
+        ))
+    }
+}
 
 fn valid_value(value: &SecretValue) -> bool {
     !value.0.is_empty() && value.0.len() <= 16_384 && !value.0.contains('\0')
@@ -240,10 +251,19 @@ impl Job {
     }
 }
 
-type Jobs = VecDeque<Arc<Mutex<Job>>>;
+type Jobs = VecDeque<Arc<OrderedMutex<Job>>>;
 
-#[derive(Default)]
-pub(crate) struct Registry(Arc<Mutex<Jobs>>);
+pub(crate) struct Registry(Arc<OrderedMutex<Jobs>>);
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self(Arc::new(OrderedMutex::new(
+            VecDeque::new(),
+            LockRank::TASK_REGISTRY,
+            "tasks::Registry",
+        )))
+    }
+}
 
 impl std::fmt::Debug for Registry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -364,17 +384,21 @@ impl Registry {
         } else {
             "native_quic"
         };
-        let job = Arc::new(Mutex::new(Job {
-            id: id.clone(),
-            owner,
-            target: target.clone(),
-            transport,
-            start: Instant::now(),
-            cancel,
-            private: !secrets.is_empty(),
-            output: Output::default(),
-            result: None,
-        }));
+        let job = Arc::new(OrderedMutex::new(
+            Job {
+                id: id.clone(),
+                owner,
+                target: target.clone(),
+                transport,
+                start: Instant::now(),
+                cancel,
+                private: !secrets.is_empty(),
+                output: Output::default(),
+                result: None,
+            },
+            LockRank::TASK_JOB,
+            "tasks::Job",
+        ));
         let status = job.lock().expect("job").status();
         jobs.push_back(job.clone());
         let weak = Arc::downgrade(&self.0);

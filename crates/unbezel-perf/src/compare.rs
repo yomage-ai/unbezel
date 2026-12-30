@@ -188,6 +188,123 @@ pub fn compare_reports(
     }
 }
 
+/// Dual-anchor comparison combining a rolling baseline (catches sudden PR/nightly jumps) with a
+/// fixed release anchor (catches gradual "boiling-frog" cumulative drift).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DualAnchorCompareReport {
+    pub rolling: CompareReport,
+    pub anchor: CompareReport,
+    pub passed: bool,
+}
+
+/// Evaluates `current` against both a rolling `baseline` and a fixed `anchor` release baseline.
+pub fn compare_reports_with_anchor(
+    rolling_baseline: &GateReport,
+    anchor_baseline: &GateReport,
+    current: &GateReport,
+    max_rolling_pct: f64,
+    max_anchor_pct: f64,
+) -> DualAnchorCompareReport {
+    let rolling = compare_reports(rolling_baseline, current, max_rolling_pct);
+    let anchor = compare_reports(anchor_baseline, current, max_anchor_pct);
+    let passed = rolling.passed && anchor.passed;
+    DualAnchorCompareReport {
+        rolling,
+        anchor,
+        passed,
+    }
+}
+
+/// Formats a unified dual-anchor Markdown summary suitable for `$GITHUB_STEP_SUMMARY`.
+pub fn format_dual_markdown(report: &DualAnchorCompareReport) -> String {
+    use std::fmt::Write as _;
+
+    let anchor_map: BTreeMap<&str, &MetricDiff> = report
+        .anchor
+        .diffs
+        .iter()
+        .map(|d| (d.name.as_str(), d))
+        .collect();
+
+    let mut out = String::new();
+    let verdict = if report.passed {
+        "PASSED"
+    } else {
+        "REGRESSION DETECTED"
+    };
+    let _ = writeln!(
+        out,
+        "## Unbezel Dual-Anchor Performance Comparison ({verdict})\n"
+    );
+    let _ = writeln!(
+        out,
+        "Rolling threshold: max `{:.1}%` (regressed `{}`) · Anchor threshold: max `{:.1}%` (regressed `{}`)\n",
+        report.rolling.max_regression_pct,
+        report.rolling.regressed_count,
+        report.anchor.max_regression_pct,
+        report.anchor.regressed_count
+    );
+    out.push_str(
+        "| Metric | Rolling Base | Anchor Base | Current | Rolling Δ | Anchor Δ | Status |\n",
+    );
+    out.push_str("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n");
+
+    for d in &report.rolling.diffs {
+        let fmt_delta = |pct: f64| {
+            if pct.is_infinite() {
+                "FAIL".to_owned()
+            } else {
+                format!("{pct:+.1}%")
+            }
+        };
+        let (anchor_base, anchor_delta, anchor_status) =
+            if let Some(ad) = anchor_map.get(d.name.as_str()) {
+                (
+                    format!("{} {}", ad.baseline, ad.unit),
+                    fmt_delta(ad.regression_pct),
+                    ad.status,
+                )
+            } else {
+                ("-".to_owned(), "-".to_owned(), RegressionStatus::Skipped)
+            };
+        let worst = if matches!(d.status, RegressionStatus::HardGateFailed)
+            || matches!(anchor_status, RegressionStatus::HardGateFailed)
+        {
+            "FAIL (hard gate)"
+        } else if d.status == RegressionStatus::Regressed
+            && anchor_status == RegressionStatus::Regressed
+        {
+            "REGRESSED (rolling+anchor)"
+        } else if d.status == RegressionStatus::Regressed {
+            "REGRESSED (rolling)"
+        } else if anchor_status == RegressionStatus::Regressed {
+            "REGRESSED (anchor drift)"
+        } else if d.status == RegressionStatus::Improved {
+            "IMPROVED"
+        } else if d.status == RegressionStatus::WithinBudgetNoise {
+            "OK (noise)"
+        } else if d.status == RegressionStatus::Skipped {
+            "SKIP"
+        } else {
+            "OK"
+        };
+        let _ = writeln!(
+            out,
+            "| `{}` | {} {} | {} | {} {} | {} | {} | **{}** |",
+            d.name,
+            d.baseline,
+            d.unit,
+            anchor_base,
+            d.current,
+            d.unit,
+            fmt_delta(d.regression_pct),
+            anchor_delta,
+            worst
+        );
+    }
+    out
+}
+
 /// Formats a GitHub-flavored Markdown summary suitable for `$GITHUB_STEP_SUMMARY`.
 pub fn format_markdown(report: &CompareReport) -> String {
     use std::fmt::Write as _;
@@ -379,5 +496,37 @@ mod tests {
         let md = format_markdown(&bad_cmp);
         assert!(md.contains("REGRESSION DETECTED"));
         assert!(md.contains("`lat.hot`"));
+    }
+
+    #[test]
+    fn dual_anchor_catches_gradual_drift_that_passes_rolling_threshold() {
+        let budget = M0Budget::default();
+        let make = |val: f64| {
+            GateReport::build(
+                "release",
+                budget,
+                vec![sample_check(
+                    "lat.drift",
+                    GateValue::Float(val),
+                    GateValue::Float(200.0),
+                    GateValue::Float(1000.0),
+                    true,
+                    GateStatus::PassTarget,
+                )],
+            )
+        };
+        let anchor = make(100.0);
+        let yesterday = make(120.0);
+        let today = make(135.0); // +12.5% vs yesterday (passes 15%), +35% vs anchor (fails 30%)
+
+        let dual = compare_reports_with_anchor(&yesterday, &anchor, &today, 15.0, 30.0);
+        assert!(
+            dual.rolling.passed,
+            "rolling delta (+12.5%) stays under 15%"
+        );
+        assert!(!dual.anchor.passed, "anchor delta (+35%) must catch drift");
+        assert!(!dual.passed);
+        let md = format_dual_markdown(&dual);
+        assert!(md.contains("REGRESSED (anchor drift)"));
     }
 }

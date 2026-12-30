@@ -15,9 +15,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use tokio::sync::{oneshot, watch};
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::DeviceInfo;
 use unbezel_transport::{PeerSession, QuicNode, storage::write_atomic_with};
 
@@ -48,16 +49,16 @@ struct Inner {
     load_error: Option<String>,
     local: Device,
     dir: PathBuf,
-    inbox: Mutex<PathBuf>,
+    inbox: OrderedMutex<PathBuf>,
     emit: Emit,
     db: watch::Sender<Arc<Replica>>,
-    writer: Mutex<()>,
-    rendering: Mutex<()>,
-    peers: Mutex<HashMap<String, Arc<PeerSession>>>,
-    pending: Mutex<Option<(String, oneshot::Sender<bool>)>>,
-    routes: Mutex<link::Routes>,
+    writer: OrderedMutex<()>,
+    rendering: OrderedMutex<()>,
+    peers: OrderedMutex<HashMap<String, Arc<PeerSession>>>,
+    pending: OrderedMutex<Option<(String, oneshot::Sender<bool>)>>,
+    routes: OrderedMutex<link::Routes>,
     connected: tokio::sync::Notify,
-    downloads: Mutex<HashSet<String>>,
+    downloads: OrderedMutex<HashSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -121,16 +122,20 @@ impl Tables {
             load_error,
             local,
             dir,
-            inbox: Mutex::new(inbox),
+            inbox: OrderedMutex::new(inbox, LockRank::TABLE_LEAF, "Tables::inbox"),
             emit,
             db: watch::channel(Arc::new(replica)).0,
-            writer: Mutex::default(),
-            rendering: Mutex::default(),
-            peers: Mutex::default(),
-            pending: Mutex::default(),
-            routes: Mutex::default(),
+            writer: OrderedMutex::new((), LockRank::TABLE_WRITER, "Tables::writer"),
+            rendering: OrderedMutex::new((), LockRank::TABLE_RENDERING, "Tables::rendering"),
+            peers: OrderedMutex::new(HashMap::new(), LockRank::TABLE_PEERS, "Tables::peers"),
+            pending: OrderedMutex::new(None, LockRank::TABLE_LEAF, "Tables::pending"),
+            routes: OrderedMutex::new(
+                link::Routes::default(),
+                LockRank::TABLE_ROUTES,
+                "Tables::routes",
+            ),
             connected: tokio::sync::Notify::new(),
-            downloads: Mutex::default(),
+            downloads: OrderedMutex::new(HashSet::new(), LockRank::TABLE_LEAF, "Tables::downloads"),
         }));
         tables.reconcile();
         tables

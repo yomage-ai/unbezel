@@ -746,7 +746,9 @@ pub struct UspCc {
     suggested_qp_delta: i8,
     state: BandwidthState,
     last_cut_ts_us: u64,
+    last_overuse_sample_ts_us: u64,
     prev_smoothed_queue_us: f64,
+    overuse_streak: u8,
 
     // Clock-offset-free OWD & queuing delay estimator:
     owd_initialized: bool,
@@ -783,7 +785,9 @@ pub struct UspCc {
     // Sliding delivery-rate measurement:
     rate_window_start_us: u64,
     rate_window_bytes: u64,
+    rate_window_packets: u32,
     delivery_rate_bps: u64,
+    app_limited: bool,
 
     // Receiver decode-pipeline backpressure state (`FeedbackAck::decode_queue_depth`):
     decode_queue_depth: u8,
@@ -817,7 +821,9 @@ impl UspCc {
             suggested_qp_delta: 0,
             state: BandwidthState::Normal,
             last_cut_ts_us: 0,
+            last_overuse_sample_ts_us: 0,
             prev_smoothed_queue_us: 0.0,
+            overuse_streak: 0,
             owd_initialized: false,
             owd_anchor_u32: 0,
             min_rel_owd_us: 0,
@@ -844,7 +850,9 @@ impl UspCc {
             trendline_slope: 0.0,
             rate_window_start_us: 0,
             rate_window_bytes: 0,
+            rate_window_packets: 0,
             delivery_rate_bps: initial_bitrate,
+            app_limited: false,
             decode_queue_depth: 0,
             decode_backlog_streak: 0,
             decode_clean_streak: 0,
@@ -878,6 +886,7 @@ impl UspCc {
             self.trend_origin_ts_us = recv_ts_us;
             self.rate_window_start_us = recv_ts_us;
             self.rate_window_bytes = payload_bytes as u64;
+            self.rate_window_packets = 1;
             return;
         }
 
@@ -930,21 +939,32 @@ impl UspCc {
 
         // Fast delivery-rate window (50 ms).
         self.rate_window_bytes += payload_bytes as u64;
+        self.rate_window_packets = self.rate_window_packets.saturating_add(1);
         let rate_dt = recv_ts_us.saturating_sub(self.rate_window_start_us);
         if rate_dt >= 50_000 {
             let measured_bps = (self.rate_window_bytes.saturating_mul(8_000_000)) / rate_dt;
+            // Application-limited sparse desktop windows (e.g. idle screen or slow typing with
+            // low packet rate and healthy queue) do not reflect link capacity; avoid crashing the
+            // EWMA delivery-rate estimate down into the floor where the next burst would collapse.
+            let app_limited_sparse = self.rate_window_packets < 12
+                && queue_us < self.target_queue_us
+                && self.smoothed_queue_us < self.target_queue_us;
+            self.app_limited = app_limited_sparse;
             if self.delivery_rate_bps == 0 {
                 self.delivery_rate_bps = measured_bps;
-            } else {
-                // Fast downward tracking on bandwidth drop, smooth upward tracking.
-                if measured_bps < self.delivery_rate_bps {
-                    self.delivery_rate_bps = (self.delivery_rate_bps * 3 + measured_bps * 7) / 10;
+            } else if measured_bps < self.delivery_rate_bps {
+                if app_limited_sparse {
+                    self.delivery_rate_bps = (self.delivery_rate_bps * 19 + measured_bps) / 20;
                 } else {
-                    self.delivery_rate_bps = (self.delivery_rate_bps * 7 + measured_bps * 3) / 10;
+                    // Fast downward tracking on real bandwidth drop.
+                    self.delivery_rate_bps = (self.delivery_rate_bps * 3 + measured_bps * 7) / 10;
                 }
+            } else {
+                self.delivery_rate_bps = (self.delivery_rate_bps * 7 + measured_bps * 3) / 10;
             }
             self.rate_window_start_us = recv_ts_us;
             self.rate_window_bytes = 0;
+            self.rate_window_packets = 0;
         }
 
         // Trigger full Kalman + trendline control step at frame boundaries or control_interval_us.
@@ -1049,9 +1069,11 @@ impl UspCc {
         delay_gradient: f64,
         delivery_rate_bps: u64,
     ) {
-        let dt_us = recv_ts_us
-            .saturating_sub(self.last_control_ts_us)
-            .max(self.config.control_interval_us);
+        let dt_us = if self.last_control_ts_us == 0 {
+            self.config.control_interval_us
+        } else {
+            recv_ts_us.saturating_sub(self.last_control_ts_us)
+        };
         self.prev_smoothed_queue_us = self.smoothed_queue_us;
         self.smoothed_queue_us = queue_delay_us.max(0.0);
         self.trendline_slope = delay_gradient;
@@ -1104,7 +1126,7 @@ impl UspCc {
 
     /// Zero-queue bitrate and QP control law.
     fn apply_rate_control(&mut self, dt_us: u64, now_us: u64) {
-        let dt_sec = (dt_us as f64 / 1_000_000.0).clamp(0.001, 0.25);
+        let dt_sec = (dt_us as f64 / 1_000_000.0).clamp(0.0, 0.25);
         let q = self.smoothed_queue_us;
         let budget = self.target_queue_us;
 
@@ -1117,6 +1139,17 @@ impl UspCc {
         if overusing {
             let entering_overuse = self.state != BandwidthState::Overusing;
             self.state = BandwidthState::Overusing;
+            let min_streak_gap_us = if is_wan_relay {
+                (self.config.control_interval_us / 2).clamp(50_000, 125_000)
+            } else {
+                (self.config.control_interval_us / 2).clamp(15_000, 40_000)
+            };
+            if self.overuse_streak == 0
+                || now_us.saturating_sub(self.last_overuse_sample_ts_us) >= min_streak_gap_us
+            {
+                self.overuse_streak = self.overuse_streak.saturating_add(1);
+                self.last_overuse_sample_ts_us = now_us;
+            }
             let queue_growing =
                 q > self.prev_smoothed_queue_us + 20.0 || self.trendline_slope > 0.02;
             let since_last_cut = now_us.saturating_sub(self.last_cut_ts_us);
@@ -1136,11 +1169,22 @@ impl UspCc {
                 let next_bps = if self.delivery_rate_bps > 0 {
                     // Anchor toward 88% of measured bottleneck delivery rate on initial step-down
                     // so a 1 Gbps -> 20 Mbps drop drains immediately without spiraling below capacity.
-                    // On sparse desktop WAN relay streams, ignore tiny idle delivery-rate dips below
-                    // `min_bitrate_bps` and only anchor under deep standing queue (`q > 2.5 * budget`).
+                    // Protect application-limited sparse desktop streams (where recent idle delivery
+                    // rate sits far below target bitrate, or packet-driven windows flagged sparse
+                    // traffic) from collapsing straight to `min_bitrate_bps` on a single transient
+                    // burst: require sustained standing queue (`streak >= 2` and `q > 2.5 * budget`)
+                    // before anchoring down to a low delivery rate.
                     let drain_target = ((self.delivery_rate_bps as f64) * 0.88) as u64;
+                    let sparse_floor_bps = self.config.min_bitrate_bps.saturating_mul(2);
+                    let looks_app_limited = self.app_limited
+                        || self.delivery_rate_bps <= sparse_floor_bps
+                        || self.delivery_rate_bps.saturating_mul(4) < self.target_bitrate_bps;
                     let anchor_allowed = if is_wan_relay {
-                        q > 2.5 * budget && self.delivery_rate_bps >= self.config.min_bitrate_bps
+                        self.overuse_streak >= 2
+                            && q > 2.5 * budget
+                            && self.delivery_rate_bps >= self.config.min_bitrate_bps
+                    } else if looks_app_limited {
+                        self.overuse_streak >= 2 && q > 2.5 * budget
                     } else {
                         q > 1.5 * budget
                     };
@@ -1156,9 +1200,10 @@ impl UspCc {
                     next_bps.clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
                 self.last_cut_ts_us = now_us;
             }
-            let max_qp_delta = if is_wan_relay { 6 } else { 12 };
+            let max_qp_delta = if is_wan_relay { 6 } else { 8 };
             self.suggested_qp_delta = (self.suggested_qp_delta + 2).min(max_qp_delta);
         } else if underusing {
+            self.overuse_streak = 0;
             if self.decode_fps_divisor > 1 {
                 // Hold steady instead of probing upward while receiver decode queue is backed up.
                 self.state = BandwidthState::Normal;
@@ -1166,7 +1211,7 @@ impl UspCc {
                 self.state = BandwidthState::Underusing;
                 let mult_inc =
                     (self.target_bitrate_bps as f64) * self.config.probe_gain_per_sec * dt_sec;
-                let add_inc = 500_000.0 * dt_sec; // minimum 500 kbps/s smooth additive ramp
+                let add_inc = 1_200_000.0 * dt_sec; // minimum 1.2 Mbps/s smooth additive recovery
                 let next_bps = self
                     .target_bitrate_bps
                     .saturating_add(mult_inc.max(add_inc) as u64);
@@ -1175,6 +1220,7 @@ impl UspCc {
                 self.suggested_qp_delta = (self.suggested_qp_delta - 1).max(-4);
             }
         } else {
+            self.overuse_streak = 0;
             self.state = BandwidthState::Normal;
             if self.suggested_qp_delta > 0 {
                 self.suggested_qp_delta -= 1;

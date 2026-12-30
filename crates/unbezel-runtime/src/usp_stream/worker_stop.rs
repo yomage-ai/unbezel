@@ -1,21 +1,31 @@
 //! A worker's stop signal is one-way. Each replacement gets a fresh signal.
 use std::{
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::ControlMessage;
 use unbezel_stream_transport::{
     MediaDatagramTransport, PacketBuf, PacketPool, ReceivedPacket, TelemetrySnapshot,
     TransportError, TransportKind,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct WorkerStop {
     pub(super) flag: AtomicBool,
-    delivery: Mutex<()>,
+    delivery: OrderedMutex<()>,
+}
+
+impl Default for WorkerStop {
+    fn default() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            delivery: OrderedMutex::new((), LockRank::WORKER_STOP, "WorkerStop::delivery"),
+        }
+    }
 }
 
 impl WorkerStop {

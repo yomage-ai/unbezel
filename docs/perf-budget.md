@@ -187,11 +187,11 @@ cargo perf-gate
 # 导出 JSON 报告供基线对比 / CI 归档
 cargo run --release -p unbezel-perf -- json > current.json
 
-# 与历史基线 JSON 对比相对回归（默认阈值 15%，可选导出 Markdown 汇总）
-cargo run --release -p unbezel-perf -- compare baseline.json current.json --max-regression-pct 15 --markdown summary.md
+# 与历史滚动基线 + 版本固定锚点做双锚点对比（防单次突变与温水煮青蛙慢漂移）
+cargo run --release -p unbezel-perf -- compare baseline.json current.json --max-regression-pct 15 --anchor anchor.json --max-anchor-regression-pct 30 --markdown summary.md
 
-# 运行长稳与资源泄漏（RSS / FD）门控
-cargo run --release -p unbezel-perf -- soak --duration-secs 30
+# 运行长稳与资源泄漏（RSS / FD / OS 线程数）门控（支持 micro / runtime / all）
+cargo run --release -p unbezel-perf -- soak --mode all --duration-secs 30
 ```
 
 ### 移动端权威投影门控（Mobile）

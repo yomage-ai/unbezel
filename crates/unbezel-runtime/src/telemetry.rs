@@ -7,13 +7,14 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_platform::{CaptureDiagnostics, InjectorDiagnostics, WindowsElevatedInputStatus};
 use unbezel_proto::{APP_VERSION, DisplaySpec};
 
@@ -45,6 +46,7 @@ pub enum FlightEventKind {
     UipiBlocked,
     UspStream,
     Warning,
+    StallDetected,
 }
 
 /// Single timestamped entry stored in the bounded [`FlightRecorder`] ring buffer.
@@ -80,6 +82,10 @@ pub struct TelemetryCounters {
     pub bulk_bytes_rx: u64,
     pub bulk_bytes_tx: u64,
     pub bulk_errors: u64,
+    pub ui_stall_events: u64,
+    pub ui_max_stall_ms: u64,
+    pub hook_stall_events: u64,
+    pub hook_max_stall_ms: u64,
 }
 
 /// Per-peer QUIC RTT summary included in [`DiagnosticsSnapshot`].
@@ -265,7 +271,7 @@ fn now_epoch_ms() -> u64 {
 pub struct StreamTraceRecorder {
     active_until_ms: AtomicU64,
     started_ts_ms: AtomicU64,
-    samples: Mutex<VecDeque<TraceSample>>,
+    samples: OrderedMutex<VecDeque<TraceSample>>,
 }
 
 impl Default for StreamTraceRecorder {
@@ -279,7 +285,11 @@ impl StreamTraceRecorder {
         Self {
             active_until_ms: AtomicU64::new(0),
             started_ts_ms: AtomicU64::new(0),
-            samples: Mutex::new(VecDeque::with_capacity(256)),
+            samples: OrderedMutex::new(
+                VecDeque::with_capacity(256),
+                LockRank::TELEMETRY,
+                "StreamTraceRecorder::samples",
+            ),
         }
     }
 
@@ -366,15 +376,28 @@ impl StreamTraceRecorder {
 }
 
 /// Shared registry collecting live/recent USP sender & receiver diagnostics plus optional trace.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UspDiagnosticsRegistry {
-    streams: Mutex<VecDeque<UspStreamDiagnostics>>,
+    streams: OrderedMutex<VecDeque<UspStreamDiagnostics>>,
     trace: StreamTraceRecorder,
+}
+
+impl Default for UspDiagnosticsRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl UspDiagnosticsRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            streams: OrderedMutex::new(
+                VecDeque::with_capacity(MAX_USP_STREAM_DIAG_ENTRIES),
+                LockRank::TELEMETRY,
+                "UspDiagnosticsRegistry::streams",
+            ),
+            trace: StreamTraceRecorder::new(),
+        }
     }
 
     pub fn trace(&self) -> &StreamTraceRecorder {
@@ -669,13 +692,15 @@ impl FlightRecorder {
         while self.events.len() >= self.capacity {
             self.events.pop_front();
         }
-        self.events.push_back(FlightEvent {
+        let event = FlightEvent {
             seq: self.next_seq,
             ts_ms,
             kind,
             peer_id: peer_id.map(ToOwned::to_owned),
             detail: detail.into(),
-        });
+        };
+        crate::crash::record_crash_breadcrumb(&event);
+        self.events.push_back(event);
     }
 
     /// Increments the outgoing unreliable datagram counter (hot-path, zero-alloc).
@@ -880,6 +905,11 @@ impl FlightRecorder {
         counters.bulk_bytes_tx = counters
             .bulk_bytes_tx
             .saturating_add(self.bulk_bytes_tx_atomic.load(Ordering::Relaxed));
+        let wd = crate::watchdog::watchdog_counters_snapshot();
+        counters.ui_stall_events = counters.ui_stall_events.max(wd.ui_stall_events);
+        counters.ui_max_stall_ms = counters.ui_max_stall_ms.max(wd.ui_max_stall_ms);
+        counters.hook_stall_events = counters.hook_stall_events.max(wd.hook_stall_events);
+        counters.hook_max_stall_ms = counters.hook_max_stall_ms.max(wd.hook_max_stall_ms);
 
         let mut peer_rtt: Vec<PeerRttStats> = active_peers
             .iter()

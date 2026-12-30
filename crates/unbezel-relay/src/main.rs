@@ -20,7 +20,47 @@ use unbezel_relay::{
     Config, DynamicConfig, RelayServer, ServerConfig, TlsMode, Worker, load_token_file,
 };
 
+fn install_relay_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let loc = info.location().map_or_else(
+            || "<unknown>".to_owned(),
+            |l| format!("{}:{}:{}", l.file(), l.line(), l.column()),
+        );
+        // Never print arbitrary panic payloads verbatim on a public relay server in case an
+        // upstream error formatted a bearer token or ticket material.
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "non-string panic payload"
+        };
+        let redacted = if payload.to_ascii_lowercase().contains("bearer")
+            || payload.to_ascii_lowercase().contains("token")
+            || payload.to_ascii_lowercase().contains("secret")
+        {
+            "[redacted-sensitive-panic-message]"
+        } else {
+            let cut = payload.len().min(256);
+            let mut end = cut;
+            while end > 0 && !payload.is_char_boundary(end) {
+                end -= 1;
+            }
+            &payload[..end]
+        };
+        let _ = writeln!(
+            io::stderr(),
+            "[unbezel-relay] unexpected panic on thread `{thread_name}` at {loc}: {redacted}"
+        );
+        previous(info);
+    }));
+}
+
 fn main() -> io::Result<()> {
+    install_relay_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("serve") => match serve() {

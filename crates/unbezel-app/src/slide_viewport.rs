@@ -31,10 +31,11 @@ use crate::a_card_shadow;
 use crate::backend::{UiCommand, UiTarget, UspUiCursor, UspUiFrame};
 use crate::remote_viewer::{
     PHONE_NAV_BAR_HEIGHT, RemoteTransitionPhase, RemoteViewerState, STAGE_BACKDROP_HEX,
-    UspStreamStatus, build_display_options, handle_remote_file_drop, phone_target_aspect,
-    render_audio_toggle_button, render_control_mode_segmented, render_floating_ime_pill,
-    render_hotkeys_menu_button, render_ime_toggle_button, render_phone_nav_bar,
-    render_remote_frame_stage, render_stage_top_banners, render_telemetry_quality_popover,
+    UspStreamStatus, build_display_options, clear_unfocused_remote_window_passthrough,
+    handle_remote_file_drop, phone_target_aspect, render_audio_toggle_button,
+    render_control_mode_segmented, render_floating_ime_pill, render_hotkeys_menu_button,
+    render_ime_toggle_button, render_phone_nav_bar, render_remote_frame_stage,
+    render_stage_top_banners, render_telemetry_quality_popover,
     sync_remembered_adaptive_display_profile, sync_remote_window_keyboard_passthrough,
     target_monitors_for,
 };
@@ -69,6 +70,12 @@ const EDGE_GLOW_CORE_PX: f32 = 4.0;
 const HUD_CAPSULE_H: f32 = 46.0;
 /// Top inset of the revealed floating HUD capsule.
 const HUD_CAPSULE_TOP: f32 = 12.0;
+/// Compact frosted mini-capsule height shown when `return_edge_occupied == true`.
+const MINI_PILL_H: f32 = 24.0;
+/// Top inset of the persistent mini-capsule when `return_edge_occupied == true`.
+const MINI_PILL_TOP: f32 = 8.0;
+/// Initial entry helper hint duration when `return_edge_occupied == true`.
+pub(crate) const OCCUPIED_RETURN_HINT_DURATION: Duration = Duration::from_secs(2);
 /// Distance from a viewport edge within which crossing dwell accumulates (logical px).
 const RETURN_EDGE_BAND_PX: f32 = 3.0;
 /// Inward travel required away from `entry_edge` before outer-edge re-crossing arms (anti-bounce).
@@ -116,8 +123,33 @@ pub(crate) enum SlidePresentation {
     PhoneDrawer,
 }
 
-pub(crate) fn slide_viewport_window() -> Window {
-    Window::named("unbezel_slide_viewport")
+/// Per-monitor borderless slide viewport window identifier (`unbezel_slide_viewport_{monitor_index}`).
+pub(crate) fn slide_viewport_window_for(monitor_index: usize) -> Window {
+    Window::named(format!("unbezel_slide_viewport_{monitor_index}"))
+}
+
+/// Unique OS window title per monitor index & presentation so macOS `elevate_window_above_dock`
+/// elevates each concurrent slide viewport to its own monitor frame without clobbering siblings.
+pub(crate) fn slide_viewport_window_title(
+    monitor_index: usize,
+    presentation: SlidePresentation,
+) -> String {
+    match presentation {
+        SlidePresentation::FullDisplay => {
+            if monitor_index == 0 {
+                "Unbezel 虚拟滑屏".to_owned()
+            } else {
+                format!("Unbezel 虚拟滑屏 ({})", monitor_index + 1)
+            }
+        }
+        SlidePresentation::PhoneDrawer => {
+            if monitor_index == 0 {
+                "Unbezel 手机小窗".to_owned()
+            } else {
+                format!("Unbezel 手机小窗 ({})", monitor_index + 1)
+            }
+        }
+    }
 }
 
 pub(crate) fn edge_glow_window() -> Window {
@@ -126,16 +158,18 @@ pub(crate) fn edge_glow_window() -> Window {
 
 /// Window creation options for the borderless slide-in viewport (`FullDisplay` or `PhoneDrawer`).
 pub(crate) fn slide_viewport_window_options(
+    monitor_index: usize,
     bounds: Rect,
     presentation: SlidePresentation,
 ) -> Options {
-    let (title, min_w, min_h) = match presentation {
-        SlidePresentation::FullDisplay => ("Unbezel 虚拟滑屏", 640.0, 400.0),
-        SlidePresentation::PhoneDrawer => ("Unbezel 手机小窗", 320.0, 420.0),
+    let title = slide_viewport_window_title(monitor_index, presentation);
+    let (min_w, min_h) = match presentation {
+        SlidePresentation::FullDisplay => (640.0, 400.0),
+        SlidePresentation::PhoneDrawer => (320.0, 420.0),
     };
     let w = bounds.w.max(min_w);
     let h = bounds.h.max(min_h);
-    crate::desktop_window(title)
+    crate::desktop_window(&title)
         .size(w, h)
         .position(bounds.x, bounds.y)
         .decorations(false)
@@ -437,6 +471,139 @@ pub(crate) struct SlideViewportActions {
     pub(crate) retry_connect: bool,
 }
 
+fn point_in_rect(pointer: Option<(f32, f32)>, rect: Rect) -> bool {
+    let Some((px, py)) = pointer else {
+        return false;
+    };
+    px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h
+}
+
+/// Returns whether local monitor `monitor_index`'s `edge` at `cursor_frac` touches an adjacent
+/// local physical monitor (OS-internal seam), delegating to `unbezel-core`'s single source of truth.
+pub(crate) fn is_local_edge_internal(
+    snap: &AppSnapshot,
+    monitor_index: usize,
+    edge: Edge,
+    cursor_frac: f32,
+) -> bool {
+    matches!(
+        unbezel_runtime::classify_monitor_edge(
+            &snap.local_monitors,
+            monitor_index,
+            edge,
+            cursor_frac,
+        ),
+        unbezel_runtime::MonitorEdgeKind::OsInternal { .. }
+    )
+}
+
+/// Returns whether `return_edge` of local monitor `monitor_index` is occupied by an adjacent local
+/// physical monitor anywhere along the edge, delegating to `unbezel-core`.
+pub(crate) fn is_local_return_edge_occupied(
+    snap: &AppSnapshot,
+    monitor_index: usize,
+    return_edge: Edge,
+) -> bool {
+    unbezel_runtime::monitor_edge_has_adjacent(&snap.local_monitors, monitor_index, return_edge)
+}
+
+/// Directional return arrow shown on the frosted toggle-back edge pill when pushing `push_edge`.
+pub(crate) const fn return_arrow_for_push_edge(push_edge: Edge) -> &'static str {
+    match push_edge {
+        Edge::Right => "←",
+        Edge::Left => "→",
+        Edge::Bottom => "↑",
+        Edge::Top => "↓",
+    }
+}
+
+/// Formats the frosted reverse pill shown while dwelling on an entry outer edge (`dock_edge`)
+/// when the opposite `return_edge` is occupied by an adjacent local monitor.
+/// Core P4 toggle-back always clears the monitor's slide stack back to `LocalNative`.
+pub(crate) fn format_toggle_back_pill(push_edge: Edge, device_name: &str) -> String {
+    let arrow = return_arrow_for_push_edge(push_edge);
+    let name = device_name.trim();
+    if name.is_empty() {
+        format!("{arrow} 收起远程画面 · 还原此屏")
+    } else {
+        format!("{arrow} 收起 {name} · 还原此屏")
+    }
+}
+
+/// Subtle 2-second helper hint shown below the persistent top mini-capsule on entry when
+/// `return_edge_occupied == true`.
+pub(crate) const fn occupied_return_hint_copy(dock_edge: Edge) -> &'static str {
+    match dock_edge {
+        Edge::Right => "推回右边缘或点「还原」可恢复此屏",
+        Edge::Left => "推回左边缘或点「还原」可恢复此屏",
+        Edge::Top => "推回上边缘或点「还原」可恢复此屏",
+        Edge::Bottom => "推回下边缘或点「还原」可恢复此屏",
+    }
+}
+
+/// Computes the idle repaint polling interval when `ui.pointer()` is `None` in an active
+/// `FullDisplay` slide viewport:
+/// - `150 ms` when the OS global pointer is known to lie on a DIFFERENT local monitor (avoids
+///   unnecessary 30 Hz background wakeups while the user works on another monitor).
+/// - `32 ms` when the OS global pointer is still on this monitor (e.g. macOS Dock / Menu Bar) or
+///   unavailable, keeping return-edge crossing responsive.
+pub(crate) fn idle_edge_poll_interval(
+    pointer: Option<(f32, f32)>,
+    global_pointer: Option<(f32, f32)>,
+    monitor_bounds: Rect,
+) -> Option<Duration> {
+    if pointer.is_some() {
+        return None;
+    }
+    if let Some((gx, gy)) = global_pointer
+        && monitor_bounds.w >= 320.0
+        && monitor_bounds.h >= 240.0
+    {
+        let tol = 2.0;
+        let on_this_monitor = gx >= monitor_bounds.x - tol
+            && gx <= monitor_bounds.x + monitor_bounds.w + tol
+            && gy >= monitor_bounds.y - tol
+            && gy <= monitor_bounds.y + monitor_bounds.h + tol;
+        if !on_this_monitor {
+            return Some(Duration::from_millis(150));
+        }
+    }
+    Some(Duration::from_millis(32))
+}
+
+/// Best-effort lookup of which local OS monitor currently contains the global pointer (used by
+/// `Ctrl/Cmd + Shift + S` when no slide viewport currently holds window focus).
+pub(crate) fn current_pointer_monitor_index(local_os_monitors: &[Rect]) -> Option<usize> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let _ = local_os_monitors;
+        unbezel_platform::win::pointer_on_monitor().map(|(idx, _, _)| idx)
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let (gx, gy) = unbezel_platform::mac::global_pointer_position()?;
+        let tol = 2.0;
+        local_os_monitors.iter().position(|b| {
+            gx >= b.x - tol && gx <= b.x + b.w + tol && gy >= b.y - tol && gy <= b.y + b.h + tol
+        })
+    }
+    #[cfg(any(test, not(any(windows, target_os = "macos"))))]
+    {
+        let _ = local_os_monitors;
+        None
+    }
+}
+
+/// Classifies the active edge dwell so the viewport renders the right feedback (e.g. frosted
+/// toggle-back pill `← 收起 设备名 · 还原此屏` when dismissing via the entry outer edge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingSlideEdgeKind {
+    InternalMonitor,
+    NormalReturn,
+    ChainPeer,
+    ToggleBack,
+}
+
 /// Spatial edge-crossing action detected while inside an active full-display `SlideScreen`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum SlideEdgeAction {
@@ -446,9 +613,14 @@ pub(crate) enum SlideEdgeAction {
         push_edge: Edge,
         mapped_frac: f32,
     },
-    /// Push an outer boundary of the active remote host (either stepping back along the slide stack
-    /// toward a chained parent/local host, or chaining forward into another same-side `SlideScreen` peer).
-    CrossOuterEdge { push_edge: Edge, cursor_frac: f32 },
+    /// Push an outer boundary of the active remote host (stepping back along the slide stack,
+    /// chaining forward into another same-side `SlideScreen` peer, or toggling back via the entry
+    /// outer edge when `return_edge` is occupied by an adjacent local monitor).
+    CrossOuterEdge {
+        push_edge: Edge,
+        cursor_frac: f32,
+        is_toggle_back: bool,
+    },
 }
 
 /// State for the borderless Edge Slide-In Viewport (`FullDisplay` or `PhoneDrawer`).
@@ -461,6 +633,9 @@ pub(crate) struct SlideViewportState {
     pub(crate) edge: Edge,
     /// Outer edge that steps back along the slide stack (`dock_edge.opposite()`).
     pub(crate) return_edge: Edge,
+    /// `true` when `return_edge` touches an adjacent local physical monitor (OS-internal seam),
+    /// enabling entry-edge toggle-back and the persistent compact top-center mini-capsule.
+    pub(crate) return_edge_occupied: bool,
     /// Viewport edge where the local cursor arrived on the most recent entry or monitor switch.
     pub(crate) entry_edge: Edge,
     /// `true` when stepping back via `return_edge` returns to a chained parent peer instead of local.
@@ -482,6 +657,8 @@ pub(crate) struct SlideViewportState {
     pub(crate) hud_revealed: bool,
     pub(crate) hud_reveal_t: f32,
     pub(crate) hud_hide_at: Option<Instant>,
+    pub(crate) mini_pill_rect: Option<Rect>,
+    pub(crate) mini_pill_restore_rect: Option<Rect>,
     pub(crate) popover_open: bool,
     pub(crate) ime_open: bool,
     pub(crate) hotkeys_open: bool,
@@ -489,6 +666,8 @@ pub(crate) struct SlideViewportState {
     pub(crate) return_edge_armed: bool,
     pub(crate) return_edge_dwell_since: Option<Instant>,
     pub(crate) pending_edge_push: Option<(Edge, Instant)>,
+    pub(crate) pending_edge_kind: Option<PendingSlideEdgeKind>,
+    pub(crate) pending_edge_cursor_frac: f32,
     pub(crate) pending_edge_progress: f32,
     pub(crate) placed: bool,
     pub(crate) mac_elevated: bool,
@@ -509,6 +688,7 @@ impl Default for SlideViewportState {
             target: None,
             edge: Edge::Right,
             return_edge: Edge::Left,
+            return_edge_occupied: false,
             entry_edge: Edge::Left,
             has_chained_parent: false,
             monitor_bounds,
@@ -533,6 +713,8 @@ impl Default for SlideViewportState {
             hud_revealed: false,
             hud_reveal_t: 0.0,
             hud_hide_at: None,
+            mini_pill_rect: None,
+            mini_pill_restore_rect: None,
             popover_open: false,
             ime_open: false,
             hotkeys_open: false,
@@ -540,6 +722,8 @@ impl Default for SlideViewportState {
             return_edge_armed: false,
             return_edge_dwell_since: None,
             pending_edge_push: None,
+            pending_edge_kind: None,
+            pending_edge_cursor_frac: 0.5,
             pending_edge_progress: 0.0,
             placed: false,
             mac_elevated: false,
@@ -577,6 +761,7 @@ impl SlideViewportState {
             self.placed = false;
         }
         self.presentation = presentation;
+        self.viewer.hide_mac_video_layer();
         self.phone_pinned = false;
         self.drawer_opened_at = Some(now);
         self.drawer_pointer_seen = false;
@@ -624,9 +809,30 @@ impl SlideViewportState {
         }
     }
 
-    /// Attaches to the hub-initiated 0-RTT pre-warmed USP stream (`USP_PREWARM_REQUEST_ID`) while
-    /// pushing against a `SlideScreen` edge (`EdgeApproach` `progress >= 0.25`) without issuing a
-    /// duplicate `StartUspStream` command.
+    fn attach_hub_prewarm_request(&mut self, needs_connect: bool) {
+        let peer_id = match self.target.as_ref() {
+            Some(UiTarget::Peer(id)) => Some(id.as_str()),
+            _ => None,
+        };
+        if !needs_connect
+            && let Some(pid) = peer_id
+            && let Some(req_id) = unbezel_runtime::hub::latest_usp_prewarm_request_id_for_peer(pid)
+            && req_id > self.viewer.last_finished_hub_prewarm_request_id
+        {
+            self.viewer.begin_hub_prewarm_attempt(req_id);
+        } else {
+            let min_req_id = unbezel_runtime::hub::peek_next_usp_prewarm_request_id().max(
+                self.viewer
+                    .last_finished_hub_prewarm_request_id
+                    .saturating_add(1),
+            );
+            self.viewer.begin_pending_hub_prewarm_attempt(min_req_id);
+        }
+    }
+
+    /// Attaches to the hub-initiated 0-RTT pre-warmed USP stream while pushing against a
+    /// `SlideScreen` edge (`EdgeApproach` `progress >= 0.25`) without issuing a duplicate
+    /// `StartUspStream` command.
     pub(crate) fn attach_hub_prewarm(
         &mut self,
         target: UiTarget,
@@ -643,6 +849,11 @@ impl SlideViewportState {
         let mut cmds = Vec::new();
         if self.target.as_ref() != Some(&target) {
             cmds.extend(self.viewer.release_all_control_now());
+            // Stop any outgoing peer's live/starting stream before switching targets so concurrent
+            // multi-viewer runtime never leaks video/audio from the replaced peer.
+            if let Some(stop_cmd) = self.viewer.stop_stream() {
+                cmds.push(stop_cmd);
+            }
             self.viewer.target = Some(target.clone());
             self.viewer.display_index = 0;
             self.viewer.control_enabled = matches!(target, UiTarget::Peer(_));
@@ -653,19 +864,14 @@ impl SlideViewportState {
             self.target = Some(target);
         }
         if !self.viewer.is_usp_active() {
-            self.viewer.active_stream_request_id = unbezel_runtime::USP_PREWARM_REQUEST_ID;
-            self.viewer.active_stream_session_id = None;
-            self.viewer.stream_status = UspStreamStatus::Starting;
-            self.viewer.last_error = None;
-            self.viewer.auto_stream_pending = false;
+            self.attach_hub_prewarm_request(false);
         }
         cmds
     }
 
     /// Starts the 220 ms slide-in animation onto `monitor_bounds` from `edge` for `target`,
     /// adopting either an already-active stream (pre-warmed or handed off from the standalone
-    /// viewer) or the hub-initiated `USP_PREWARM_REQUEST_ID` stream without sending a duplicate
-    /// `StartUspStream` command.
+    /// viewer) or the hub-initiated pre-warm stream without sending a duplicate `StartUspStream`.
     #[cfg(test)]
     pub(crate) fn begin_slide_in_with_hub_stream(
         &mut self,
@@ -681,14 +887,17 @@ impl SlideViewportState {
             edge,
             0,
             false,
+            false,
+            false,
             monitor_bounds,
             monitor_index,
             now,
         )
     }
 
-    /// Extended hub-driven slide-in supporting multi-monitor entry display selection and chained
-    /// peer-to-peer slide transitions where `travel_edge` may differ from the dock `edge`.
+    /// Extended hub-driven slide-in supporting multi-monitor entry display selection, occupied
+    /// return edges, and chained peer-to-peer slide transitions where `travel_edge` may differ
+    /// from the dock `edge`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_slide_in_with_hub_stream_ex(
         &mut self,
@@ -697,6 +906,8 @@ impl SlideViewportState {
         travel_edge: Edge,
         entry_display_index: u32,
         has_chained_parent: bool,
+        return_edge_occupied: bool,
+        needs_connect: bool,
         monitor_bounds: Rect,
         monitor_index: usize,
         now: Instant,
@@ -708,9 +919,17 @@ impl SlideViewportState {
             if self.is_visible()
                 && let Some(ref outgoing) = self.viewer.last_frame
             {
-                self.local_snapshot = Some(outgoing.bitmap.clone());
+                self.local_snapshot = outgoing
+                    .bitmap_if_ready()
+                    .cloned()
+                    .or_else(|| self.viewer.last_cpu_bitmap.clone());
             }
             cmds.extend(self.viewer.release_all_control_now());
+            // Stop the replaced/chained-from peer's stream explicitly so its 60fps decoder &
+            // audio track do not keep running in the background under concurrent multi-viewers.
+            if let Some(stop_cmd) = self.viewer.stop_stream() {
+                cmds.push(stop_cmd);
+            }
             self.viewer.target = Some(target.clone());
             self.viewer.display_index = entry_display_index;
             self.viewer.control_enabled = matches!(target, UiTarget::Peer(_));
@@ -722,20 +941,25 @@ impl SlideViewportState {
             self.viewer.active_stream_session_id = None;
             self.target = Some(target);
         } else if display_changed {
+            // Stop only an established prior display session (never a peer-wide cancel that could
+            // race with the hub's newly started stream for the same peer).
+            if let Some(prev_sid) = self.viewer.active_stream_session_id {
+                self.viewer.clear_usp_viewer_presentation();
+                self.viewer.active_stream_session_id = None;
+                cmds.push(UiCommand::StopUspStream {
+                    session_id: Some(prev_sid),
+                });
+            }
             self.viewer.display_index = entry_display_index;
             self.viewer.stream_status = UspStreamStatus::Idle;
-            self.viewer.active_stream_session_id = None;
             self.viewer.clear_frame_state();
         }
         if !self.viewer.is_usp_active() {
-            self.viewer.active_stream_request_id = unbezel_runtime::USP_PREWARM_REQUEST_ID;
-            self.viewer.active_stream_session_id = None;
-            self.viewer.stream_status = UspStreamStatus::Starting;
-            self.viewer.last_error = None;
-            self.viewer.auto_stream_pending = false;
+            self.attach_hub_prewarm_request(needs_connect);
         }
         self.edge = travel_edge;
         self.return_edge = dock_edge.opposite();
+        self.return_edge_occupied = return_edge_occupied;
         self.entry_edge = travel_edge.opposite();
         self.has_chained_parent = has_chained_parent;
         self.monitor_bounds = monitor_bounds;
@@ -754,6 +978,8 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.mini_pill_rect = None;
+        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -763,6 +989,8 @@ impl SlideViewportState {
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
         self.pending_edge_push = None;
+        self.pending_edge_kind = None;
+        self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.drawer_opened_at = Some(now);
         self.drawer_pointer_seen = false;
@@ -804,6 +1032,7 @@ impl SlideViewportState {
         }
         self.edge = edge;
         self.return_edge = edge.opposite();
+        self.return_edge_occupied = false;
         self.entry_edge = edge.opposite();
         self.has_chained_parent = false;
         self.monitor_bounds = monitor_bounds;
@@ -821,6 +1050,8 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.mini_pill_rect = None;
+        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -830,6 +1061,8 @@ impl SlideViewportState {
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
         self.pending_edge_push = None;
+        self.pending_edge_kind = None;
+        self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.drawer_opened_at = Some(now);
         self.drawer_pointer_seen = false;
@@ -895,6 +1128,7 @@ impl SlideViewportState {
         self.viewer.last_error = None;
         self.edge = dock_edge;
         self.return_edge = dock_edge.opposite();
+        self.return_edge_occupied = false;
         self.entry_edge = dock_edge.opposite();
         self.has_chained_parent = false;
         self.monitor_bounds = monitor_bounds;
@@ -912,6 +1146,8 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.mini_pill_rect = None;
+        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -921,6 +1157,8 @@ impl SlideViewportState {
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
         self.pending_edge_push = None;
+        self.pending_edge_kind = None;
+        self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.drawer_opened_at = Some(now);
         self.drawer_pointer_seen = false;
@@ -946,6 +1184,7 @@ impl SlideViewportState {
         self.target = self.viewer.target.clone();
         self.edge = dock_edge;
         self.return_edge = dock_edge.opposite();
+        self.return_edge_occupied = false;
         self.entry_edge = dock_edge.opposite();
         self.has_chained_parent = false;
         self.monitor_bounds = monitor_bounds;
@@ -959,6 +1198,8 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.mini_pill_rect = None;
+        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -968,6 +1209,8 @@ impl SlideViewportState {
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
         self.pending_edge_push = None;
+        self.pending_edge_kind = None;
+        self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.placed = false;
         self.mac_elevated = false;
@@ -998,19 +1241,23 @@ impl SlideViewportState {
             }
             if self.viewer.audio_muted {
                 self.viewer.audio_muted = false;
-                return Some(UiCommand::SetUspAudioMuted {
-                    session_id: self.viewer.active_stream_session_id,
-                    muted: false,
-                });
+                if let Some(session_id) = self.viewer.active_stream_session_id {
+                    return Some(UiCommand::SetUspAudioMuted {
+                        session_id: Some(session_id),
+                        muted: false,
+                    });
+                }
             }
         } else {
             self.audio_follow_active = false;
             if !self.viewer.audio_muted {
                 self.viewer.audio_muted = true;
-                return Some(UiCommand::SetUspAudioMuted {
-                    session_id: self.viewer.active_stream_session_id,
-                    muted: true,
-                });
+                if let Some(session_id) = self.viewer.active_stream_session_id {
+                    return Some(UiCommand::SetUspAudioMuted {
+                        session_id: Some(session_id),
+                        muted: true,
+                    });
+                }
             }
         }
         None
@@ -1025,15 +1272,19 @@ impl SlideViewportState {
             && !self.viewer.audio_muted
         {
             self.viewer.audio_muted = true;
-            cmds.push(UiCommand::SetUspAudioMuted {
-                session_id: self.viewer.active_stream_session_id,
-                muted: true,
-            });
+            if let Some(session_id) = self.viewer.active_stream_session_id {
+                cmds.push(UiCommand::SetUspAudioMuted {
+                    session_id: Some(session_id),
+                    muted: true,
+                });
+            }
         }
         self.audio_follow_active = false;
         self.demoting_to_physical = false;
         self.hud_revealed = false;
         self.hud_hide_at = None;
+        self.mini_pill_rect = None;
+        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1043,6 +1294,8 @@ impl SlideViewportState {
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
         self.pending_edge_push = None;
+        self.pending_edge_kind = None;
+        self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.drawer_leave_since = None;
         if self.phase != SlidePhase::Hidden {
@@ -1065,15 +1318,19 @@ impl SlideViewportState {
             && !self.viewer.audio_muted
         {
             self.viewer.audio_muted = true;
-            cmds.push(UiCommand::SetUspAudioMuted {
-                session_id: self.viewer.active_stream_session_id,
-                muted: true,
-            });
+            if let Some(session_id) = self.viewer.active_stream_session_id {
+                cmds.push(UiCommand::SetUspAudioMuted {
+                    session_id: Some(session_id),
+                    muted: true,
+                });
+            }
         }
         self.audio_follow_active = false;
         self.demoting_to_physical = true;
         self.hud_revealed = false;
         self.hud_hide_at = None;
+        self.mini_pill_rect = None;
+        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1083,6 +1340,8 @@ impl SlideViewportState {
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
         self.pending_edge_push = None;
+        self.pending_edge_kind = None;
+        self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.drawer_leave_since = None;
         if self.phase != SlidePhase::Hidden {
@@ -1104,6 +1363,7 @@ impl SlideViewportState {
         self.phase = SlidePhase::Hidden;
         self.presentation = SlidePresentation::FullDisplay;
         self.target = None;
+        self.viewer.hide_mac_video_layer();
         self.phone_pinned = false;
         self.drawer_opened_at = None;
         self.drawer_pointer_seen = false;
@@ -1113,6 +1373,8 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.mini_pill_rect = None;
+        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.ime_open = false;
         self.hotkeys_open = false;
@@ -1120,10 +1382,13 @@ impl SlideViewportState {
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
         self.pending_edge_push = None;
+        self.pending_edge_kind = None;
+        self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.entered_at = None;
         self.monitor_switched_at = None;
         self.has_chained_parent = false;
+        self.return_edge_occupied = false;
         self.placed = false;
         self.mac_elevated = false;
         self.audio_follow_active = false;
@@ -1142,6 +1407,7 @@ impl SlideViewportState {
             });
         }
         self.phase = SlidePhase::Hidden;
+        self.viewer.hide_mac_video_layer();
         self.phone_pinned = false;
         self.drawer_opened_at = None;
         self.drawer_pointer_seen = false;
@@ -1151,6 +1417,8 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.mini_pill_rect = None;
+        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.ime_open = false;
         self.hotkeys_open = false;
@@ -1158,10 +1426,13 @@ impl SlideViewportState {
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
         self.pending_edge_push = None;
+        self.pending_edge_kind = None;
+        self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.entered_at = None;
         self.monitor_switched_at = None;
         self.has_chained_parent = false;
+        self.return_edge_occupied = false;
         self.placed = false;
         self.mac_elevated = false;
         self.demoting_to_physical = false;
@@ -1179,6 +1450,7 @@ impl SlideViewportState {
         self.phase = SlidePhase::Hidden;
         self.presentation = SlidePresentation::FullDisplay;
         self.target = None;
+        self.viewer.hide_mac_video_layer();
         self.phone_pinned = false;
         self.drawer_opened_at = None;
         self.drawer_pointer_seen = false;
@@ -1188,6 +1460,8 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.mini_pill_rect = None;
+        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.ime_open = false;
         self.hotkeys_open = false;
@@ -1195,10 +1469,13 @@ impl SlideViewportState {
         self.return_edge_armed = false;
         self.return_edge_dwell_since = None;
         self.pending_edge_push = None;
+        self.pending_edge_kind = None;
+        self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.entered_at = None;
         self.monitor_switched_at = None;
         self.has_chained_parent = false;
+        self.return_edge_occupied = false;
         self.placed = false;
         self.mac_elevated = false;
         self.audio_follow_active = false;
@@ -1327,7 +1604,16 @@ impl SlideViewportState {
             return None;
         }
         let pinned_by_overlay = self.popover_open || self.hotkeys_open || self.ime_open;
-        let in_zone = pointer_in_hud_hotzone(pointer, win_w, self.hud_revealed);
+        let over_mini_restore = !self.hud_revealed
+            && self
+                .mini_pill_restore_rect
+                .is_some_and(|r| point_in_rect(pointer, r));
+        let in_zone = !over_mini_restore
+            && (pointer_in_hud_hotzone(pointer, win_w, self.hud_revealed)
+                || (!self.hud_revealed
+                    && self
+                        .mini_pill_rect
+                        .is_some_and(|r| point_in_rect(pointer, r))));
         if in_zone || pinned_by_overlay {
             self.hud_revealed = true;
             self.hud_hide_at = None;
@@ -1378,12 +1664,14 @@ impl SlideViewportState {
             || win_h < 64.0
         {
             self.pending_edge_push = None;
+            self.pending_edge_kind = None;
             self.pending_edge_progress = 0.0;
             self.return_edge_dwell_since = None;
             return (None, None);
         }
         let Some((px, py)) = pointer else {
             self.pending_edge_push = None;
+            self.pending_edge_kind = None;
             self.pending_edge_progress = 0.0;
             self.return_edge_dwell_since = None;
             return (None, None);
@@ -1403,10 +1691,21 @@ impl SlideViewportState {
 
         let Some((push_edge, cursor_frac)) = detect_viewport_edge_band(px, py, win_w, win_h) else {
             self.pending_edge_push = None;
+            self.pending_edge_kind = None;
             self.pending_edge_progress = 0.0;
             self.return_edge_dwell_since = None;
             return (None, None);
         };
+
+        // Priority 0: OS-internal local monitor seam ALWAYS takes priority so the cursor crosses
+        // freely between adjacent local monitors without sticking or dismissing this viewport.
+        if is_local_edge_internal(snap, self.monitor_index, push_edge, cursor_frac) {
+            self.pending_edge_push = None;
+            self.pending_edge_kind = None;
+            self.pending_edge_progress = 0.0;
+            self.return_edge_dwell_since = None;
+            return (None, None);
+        }
 
         let monitors = target_monitors_for(snap, self.target.as_ref());
 
@@ -1421,6 +1720,7 @@ impl SlideViewportState {
         {
             if push_edge == self.entry_edge && !self.return_edge_armed {
                 self.pending_edge_push = None;
+                self.pending_edge_kind = None;
                 self.pending_edge_progress = 0.0;
                 return (None, None);
             }
@@ -1428,6 +1728,7 @@ impl SlideViewportState {
                 let since = now.saturating_duration_since(ref_time);
                 if since < INTERNAL_MONITOR_SWITCH_GRACE {
                     self.pending_edge_push = None;
+                    self.pending_edge_kind = None;
                     self.pending_edge_progress = 0.0;
                     return (None, Some(INTERNAL_MONITOR_SWITCH_GRACE.saturating_sub(since)));
                 }
@@ -1439,11 +1740,14 @@ impl SlideViewportState {
                     now
                 }
             };
+            self.pending_edge_kind = Some(PendingSlideEdgeKind::InternalMonitor);
+            self.pending_edge_cursor_frac = cursor_frac;
             let elapsed = now.saturating_duration_since(started);
             self.pending_edge_progress =
                 (elapsed.as_secs_f32() / INTERNAL_MONITOR_DWELL.as_secs_f32()).clamp(0.0, 1.0);
             if elapsed >= INTERNAL_MONITOR_DWELL {
                 self.pending_edge_push = None;
+                self.pending_edge_kind = None;
                 self.pending_edge_progress = 0.0;
                 self.return_edge_armed = false;
                 return (
@@ -1458,9 +1762,12 @@ impl SlideViewportState {
             return (None, Some(INTERNAL_MONITOR_DWELL.saturating_sub(elapsed)));
         }
 
-        // Priority 2: Outer boundary of the remote peer (return to parent/local, or chain forward).
-        let is_return = push_edge == self.return_edge;
-        let can_chain = !is_return
+        // Priority 2 / 3 / 4: Outer boundary of the remote peer on an OS outer edge.
+        let effective_return_occupied = self.return_edge_occupied
+            || is_local_return_edge_occupied(snap, self.monitor_index, self.return_edge);
+        let dock_edge = self.return_edge.opposite();
+        let is_normal_return = push_edge == self.return_edge && !effective_return_occupied;
+        let can_chain = !is_normal_return
             && self.active_peer_id().is_some_and(|peer_id| {
                 has_chained_slide_neighbor(
                     snap,
@@ -1470,16 +1777,26 @@ impl SlideViewportState {
                     cursor_frac,
                 )
             });
-        if !is_return && !can_chain {
+        let is_toggle_back =
+            effective_return_occupied && push_edge == dock_edge && !can_chain;
+        let edge_kind = if is_normal_return {
+            PendingSlideEdgeKind::NormalReturn
+        } else if can_chain {
+            PendingSlideEdgeKind::ChainPeer
+        } else if is_toggle_back {
+            PendingSlideEdgeKind::ToggleBack
+        } else {
             self.pending_edge_push = None;
+            self.pending_edge_kind = None;
             self.pending_edge_progress = 0.0;
             self.return_edge_dwell_since = None;
             return (None, None);
-        }
+        };
 
         // Corner guard protects window close buttons (top-right `X`) & taskbar corners.
         if is_in_outer_edge_corner_guard(push_edge, px, py, win_w, win_h) {
             self.pending_edge_push = None;
+            self.pending_edge_kind = None;
             self.pending_edge_progress = 0.0;
             self.return_edge_dwell_since = None;
             return (None, None);
@@ -1488,6 +1805,7 @@ impl SlideViewportState {
         // Anti-bounce 1: must first move > 80 px inward from the edge we just arrived on.
         if push_edge == self.entry_edge && !self.return_edge_armed {
             self.pending_edge_push = None;
+            self.pending_edge_kind = None;
             self.pending_edge_progress = 0.0;
             self.return_edge_dwell_since = None;
             return (None, None);
@@ -1498,6 +1816,7 @@ impl SlideViewportState {
             let since_enter = now.saturating_duration_since(entered_at);
             if since_enter < POST_ENTRY_OUTER_EDGE_GRACE {
                 self.pending_edge_push = None;
+                self.pending_edge_kind = None;
                 self.pending_edge_progress = 0.0;
                 self.return_edge_dwell_since = None;
                 return (
@@ -1515,11 +1834,14 @@ impl SlideViewportState {
                 now
             }
         };
+        self.pending_edge_kind = Some(edge_kind);
+        self.pending_edge_cursor_frac = cursor_frac;
         let elapsed = now.saturating_duration_since(started);
         self.pending_edge_progress =
             (elapsed.as_secs_f32() / RETURN_EDGE_DWELL.as_secs_f32()).clamp(0.0, 1.0);
         if elapsed >= RETURN_EDGE_DWELL {
             self.pending_edge_push = None;
+            self.pending_edge_kind = None;
             self.pending_edge_progress = 0.0;
             self.return_edge_dwell_since = None;
             self.return_edge_armed = false;
@@ -1527,6 +1849,7 @@ impl SlideViewportState {
                 Some(SlideEdgeAction::CrossOuterEdge {
                     push_edge,
                     cursor_frac,
+                    is_toggle_back,
                 }),
                 None,
             )
@@ -1654,8 +1977,10 @@ fn is_in_outer_edge_corner_guard(edge: Edge, px: f32, py: f32, win_w: f32, win_h
     pos < guard || pos > span - guard
 }
 
-/// Checks whether the active `SlideScreen` peer (`active_peer_id`) has another connected
-/// `SlideScreen` peer touching `push_edge` in the 2D millimeter Desk Space topology.
+/// Checks whether the active `SlideScreen` peer (`active_peer_id`) has another eligible
+/// `SlideScreen` peer touching `push_edge` in the 2D millimeter Desk Space topology (including
+/// bridge-collapse across offline/asleep intermediates and slide-edge fallback), matching
+/// `DeskEngine::resolve_chained_slide_neighbor` in `unbezel-core`.
 fn has_chained_slide_neighbor(
     snap: &AppSnapshot,
     active_peer_id: &str,
@@ -1666,52 +1991,65 @@ fn has_chained_slide_neighbor(
     let Some(cur) = snap
         .connected_peers
         .iter()
-        .find(|p| p.connected && p.device.id.as_str() == active_peer_id)
+        .find(|p| (p.connected || p.reachable) && p.device.id.as_str() == active_peer_id)
     else {
         return false;
     };
-    let display = cur.device.display;
-    let (_px, _py) = unbezel_runtime::monitor_edge_to_desktop_px(
+    let mut layout = unbezel_runtime::SpaceLayout::new();
+    if let Some(ref local) = snap.local_device {
+        let placed = unbezel_runtime::PlacedDevice::new(local.clone(), 0.0, 0.0);
+        let _ = layout.upsert_device(placed);
+        if !snap.local_monitors.is_empty() {
+            let _ = layout.update_desktop(&local.id, local.display, snap.local_monitors.clone());
+        }
+    }
+    for peer in &snap.connected_peers {
+        let placed = unbezel_runtime::PlacedDevice::new(
+            peer.device.clone(),
+            peer.origin_x_mm,
+            peer.origin_y_mm,
+        );
+        let _ = layout.upsert_device(placed);
+        if !peer.monitors.is_empty() {
+            let _ = layout.update_desktop(
+                &peer.device.id,
+                peer.device.display,
+                peer.monitors.clone(),
+            );
+        }
+        layout.set_screen_asleep(&peer.device.id, peer.screen_off);
+    }
+    let frac = if cursor_frac.is_finite() {
+        cursor_frac.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let (px, py) = unbezel_runtime::monitor_edge_to_desktop_px(
         &cur.monitors,
-        display,
+        cur.device.display,
         display_index,
         push_edge,
-        cursor_frac,
+        frac,
     );
-    let ax0 = cur.origin_x_mm;
-    let ay0 = cur.origin_y_mm;
-    let ax1 = ax0 + display.physical_width_mm;
-    let ay1 = ay0 + display.physical_height_mm;
-
-    snap.connected_peers.iter().any(|cand| {
-        let cid = cand.device.id.as_str();
-        if !cand.connected
-            || cid == active_peer_id
-            || cid == snap.local_id()
-            || !cand.device.role.accepts_edge_crossing()
-            || !snap.is_slide_screen(cid)
-        {
+    let from_id = cur.device.id.clone();
+    let local_id = snap.local_id();
+    let eligible = |cand_id: &unbezel_proto::DeviceId| {
+        let cid = cand_id.as_str();
+        if cid == active_peer_id || cid == local_id {
             return false;
         }
-        let bx0 = cand.origin_x_mm;
-        let by0 = cand.origin_y_mm;
-        let bx1 = bx0 + cand.device.display.physical_width_mm;
-        let by1 = by0 + cand.device.display.physical_height_mm;
-        let seam_gap = match push_edge {
-            Edge::Right => (bx0 - ax1).abs(),
-            Edge::Left => (ax0 - bx1).abs(),
-            Edge::Bottom => (by0 - ay1).abs(),
-            Edge::Top => (ay0 - by1).abs(),
-        };
-        if seam_gap > unbezel_runtime::SEAM_EPSILON_MM {
-            return false;
-        }
-        if push_edge.is_horizontal_crossing() {
-            ay1.min(by1) - ay0.max(by0) >= -unbezel_runtime::SEAM_EPSILON_MM
-        } else {
-            ax1.min(bx1) - ax0.max(bx0) >= -unbezel_runtime::SEAM_EPSILON_MM
-        }
-    })
+        snap.connected_peers.iter().any(|cand| {
+            (cand.connected || cand.reachable)
+                && !cand.screen_off
+                && cand.device.id.as_str() == cid
+                && cand.device.role.accepts_edge_crossing()
+                && snap.is_slide_screen(cid)
+        })
+    };
+    layout
+        .find_crossing_with_bridge(&from_id, push_edge, px, py, eligible)
+        .or_else(|| layout.find_slide_edge_fallback(&from_id, push_edge, px, py, eligible))
+        .is_some()
 }
 
 /// Resolves the edge-crossing pointer in monitor-local coordinates `(px, py)` together with
@@ -1848,21 +2186,147 @@ fn paint_slide_seam(p: &mut Painter<'_>, edge: Edge, alpha: f32) {
     }
 }
 
-/// Renders the auto-hiding top-center floating capsule HUD (matching `control_banner.rs` visual language).
+/// Renders the auto-hiding top-center floating capsule HUD (matching `control_banner.rs` visual language),
+/// or the compact persistent top-center mini-capsule when `return_edge_occupied == true`.
 #[allow(clippy::too_many_lines)]
 fn render_slide_hud_capsule(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
     state: &mut SlideViewportState,
     win_w: f32,
+    now: Instant,
     commands: &mut Vec<UiCommand>,
     actions: &mut SlideViewportActions,
 ) -> Option<Rect> {
     let theme = ui.theme();
+    let device_name = slide_device_display_name(snap, state.target.as_ref());
+    let dot_color = if state.viewer.last_error.is_some() {
+        Color::hex(0xEF4444)
+    } else if state.viewer.stream_status == UspStreamStatus::Starting {
+        Color::hex(0xF59E0B)
+    } else if state.viewer.is_live_control_active() {
+        Color::hex(0x10B981)
+    } else {
+        theme.accent
+    };
+    let effective_return_occupied = state.return_edge_occupied
+        || is_local_return_edge_occupied(snap, state.monitor_index, state.return_edge);
     let reveal_t = ease_out_cubic(state.hud_reveal_t);
     if reveal_t <= 0.01 && !state.hud_revealed {
-        // Quiet 44×4 whisper handle at top-center so users always know where to reveal the HUD.
         if state.phase == SlidePhase::Active {
+            if effective_return_occupied {
+                let dock_edge = state.return_edge.opposite();
+                let hint_tip = occupied_return_hint_copy(dock_edge);
+                let mini_theme = Theme {
+                    control_height_sm: 18.0,
+                    radius: 8.0,
+                    font_size_sm: 11.5,
+                    ..theme
+                };
+                let mut mini_restore_clicked = false;
+                let mut pill_rect = None;
+                let mut restore_rect = None;
+                ui.row()
+                    .absolute()
+                    .top(MINI_PILL_TOP)
+                    .left(0)
+                    .w(win_w)
+                    .justify_center()
+                    .children(|ui| {
+                        let ((), resp) = ui
+                            .row()
+                            .h(MINI_PILL_H)
+                            .max_w((win_w - 24.0).clamp(160.0, 260.0))
+                            .px(8)
+                            .gap(6)
+                            .rounded(12)
+                            .bg(theme.surface.alpha(0.92))
+                            .border(1, theme.border_strong.alpha(0.86))
+                            .shadow(10, 2, a_card_shadow())
+                            .items_center()
+                            .children_with_response(|ui| {
+                                ui.with_theme(mini_theme, |ui| {
+                                    ui.row()
+                                        .w(6)
+                                        .h(6)
+                                        .rounded(3)
+                                        .bg(dot_color)
+                                        .children(|_| {});
+                                    ui.row().max_w(116).children(|ui| {
+                                        ui.text(&device_name)
+                                            .text_size(11.5)
+                                            .font_semibold()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .tooltip(&device_name);
+                                    });
+                                    ui.row()
+                                        .w(1)
+                                        .h(12)
+                                        .bg(theme.border)
+                                        .children(|_| {});
+                                    let (clicked, btn_resp) = ui
+                                        .row()
+                                        .items_center()
+                                        .children_with_response(|ui| {
+                                            ui.button("还原")
+                                                .outline()
+                                                .small()
+                                                .tooltip(hint_tip)
+                                                .clicked()
+                                        });
+                                    mini_restore_clicked = clicked;
+                                    restore_rect = Some(btn_resp.rect());
+                                });
+                            });
+                        pill_rect = Some(resp.rect());
+                    });
+
+                state.mini_pill_rect = pill_rect;
+                state.mini_pill_restore_rect = restore_rect;
+
+                if let Some(entered_at) = state.entered_at {
+                    let elapsed = now.saturating_duration_since(entered_at);
+                    if elapsed < OCCUPIED_RETURN_HINT_DURATION {
+                        let remaining = OCCUPIED_RETURN_HINT_DURATION.saturating_sub(elapsed);
+                        ui.request_repaint_after(remaining);
+                        ui.row()
+                            .absolute()
+                            .top(MINI_PILL_TOP + MINI_PILL_H + 6.0)
+                            .left(0)
+                            .w(win_w)
+                            .justify_center()
+                            .children(|ui| {
+                                ui.row()
+                                    .h(22)
+                                    .px(10)
+                                    .rounded(11)
+                                    .bg(theme.surface.alpha(0.90))
+                                    .border(1, theme.border.alpha(0.90))
+                                    .shadow(8, 2, a_card_shadow())
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.text(hint_tip)
+                                            .text_size(11.5)
+                                            .text_color(theme.muted_foreground);
+                                    });
+                            });
+                    }
+                }
+
+                if mini_restore_clicked {
+                    commands.extend(state.begin_slide_out(now));
+                    commands.push(UiCommand::ExitSlideMonitor {
+                        monitor_index: state.monitor_index,
+                    });
+                    actions.return_to_local = true;
+                }
+                return pill_rect;
+            }
+
+            state.mini_pill_rect = None;
+            state.mini_pill_restore_rect = None;
+            // Quiet 48×4 whisper handle at top-center on single-monitor setups.
             let handle_w = 48.0;
             let left = (win_w - handle_w) * 0.5;
             ui.row()
@@ -1874,35 +2338,16 @@ fn render_slide_hud_capsule(
                 .rounded(2)
                 .bg(Color::hex(0xE2E8F0).alpha(0.34))
                 .children(|_| {});
+        } else {
+            state.mini_pill_rect = None;
+            state.mini_pill_restore_rect = None;
         }
         return None;
     }
 
+    state.mini_pill_rect = None;
+    state.mini_pill_restore_rect = None;
     let compact = win_w < 900.0;
-    let device_name = state
-        .target
-        .as_ref()
-        .map_or_else(|| "远程设备".to_owned(), |t| {
-            if let UiTarget::Peer(id) = t
-                && let Some(peer) = snap
-                    .connected_peers
-                    .iter()
-                    .find(|p| p.device.id.as_str() == id)
-                && !peer.device.name.trim().is_empty()
-            {
-                return peer.device.name.clone();
-            }
-            t.display_label(snap.local_id()).to_owned()
-        });
-    let dot_color = if state.viewer.last_error.is_some() {
-        Color::hex(0xEF4444)
-    } else if state.viewer.stream_status == UspStreamStatus::Starting {
-        Color::hex(0xF59E0B)
-    } else if state.viewer.is_live_control_active() {
-        Color::hex(0x10B981)
-    } else {
-        theme.accent
-    };
     let monitors = target_monitors_for(snap, state.target.as_ref());
     let display_options = build_display_options(monitors);
 
@@ -2052,9 +2497,10 @@ fn render_slide_hud_capsule(
     } else if handoff_clicked {
         actions.handoff_to_window = true;
     } else if return_clicked {
-        let now = Instant::now();
         commands.extend(state.begin_slide_out(now));
-        commands.push(UiCommand::EmergencyEscape);
+        commands.push(UiCommand::ExitSlideMonitor {
+            monitor_index: state.monitor_index,
+        });
         actions.return_to_local = true;
     }
 
@@ -2135,6 +2581,98 @@ fn slide_device_display_name(snap: &AppSnapshot, target: Option<&UiTarget>) -> S
     )
 }
 
+/// Renders the frosted light reverse pill (`← 收起 设备名 · 还原此屏`) next to the cobalt edge
+/// dwell glow when toggling back via the entry outer edge.
+fn render_toggle_back_edge_pill(
+    ui: &mut Ui<'_>,
+    push_edge: Edge,
+    progress: f32,
+    cursor_frac: f32,
+    pill_text: &str,
+    win_w: f32,
+    win_h: f32,
+) {
+    if pill_text.is_empty() || win_w < 160.0 || win_h < 120.0 {
+        return;
+    }
+    let pill_h = 28.0_f32;
+    let pill_max_w = 280.0_f32.min((win_w - 32.0).max(120.0));
+    let pill_alpha = (0.35 + 0.65 * ease_out_cubic(progress.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+    let frac = cursor_frac.clamp(0.12, 0.88);
+    let cobalt = Color::hex(0x284EF5);
+    let render_card = |ui: &mut Ui<'_>| {
+        ui.row()
+            .h(pill_h)
+            .max_w(pill_max_w)
+            .px(10)
+            .gap(6)
+            .rounded(14)
+            .bg(Color::hex(0xFFFFFF).alpha(0.94 * pill_alpha))
+            .border(1, Color::hex(0xE5E9F0).alpha(pill_alpha))
+            .shadow(12, 3, a_card_shadow())
+            .items_center()
+            .children(|ui| {
+                ui.row()
+                    .w(6)
+                    .h(6)
+                    .rounded(3)
+                    .bg(cobalt.alpha(pill_alpha))
+                    .children(|_| {});
+                ui.text(pill_text)
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(Color::hex(0x14161C).alpha(pill_alpha))
+                    .truncate();
+            });
+    };
+
+    match push_edge {
+        Edge::Right => {
+            let top =
+                (win_h * frac - pill_h * 0.5).clamp(14.0, (win_h - pill_h - 14.0).max(14.0));
+            ui.row()
+                .absolute()
+                .left((win_w - pill_max_w - 14.0).max(12.0))
+                .top(top)
+                .w(pill_max_w)
+                .h(pill_h)
+                .justify_end()
+                .items_center()
+                .children(render_card);
+        }
+        Edge::Left => {
+            let top =
+                (win_h * frac - pill_h * 0.5).clamp(14.0, (win_h - pill_h - 14.0).max(14.0));
+            ui.row()
+                .absolute()
+                .left(14)
+                .top(top)
+                .w(pill_max_w)
+                .h(pill_h)
+                .items_center()
+                .children(render_card);
+        }
+        Edge::Top | Edge::Bottom => {
+            let left =
+                (win_w * frac - pill_max_w * 0.5).clamp(14.0, (win_w - pill_max_w - 14.0).max(14.0));
+            let top = if push_edge == Edge::Top {
+                14.0
+            } else {
+                (win_h - pill_h - 14.0).max(14.0)
+            };
+            ui.row()
+                .absolute()
+                .left(left)
+                .top(top)
+                .w(pill_max_w)
+                .h(pill_h)
+                .justify_center()
+                .items_center()
+                .children(render_card);
+        }
+    }
+}
+
 /// Renders the compact edge-docked Phone Drawer presentation (`SlidePresentation::PhoneDrawer`).
 #[allow(clippy::too_many_lines)]
 fn render_phone_drawer_viewport(
@@ -2142,6 +2680,7 @@ fn render_phone_drawer_viewport(
     snap: &AppSnapshot,
     state: &mut SlideViewportState,
     now: Instant,
+    allow_kb_sync: bool,
     commands: &mut Vec<UiCommand>,
     actions: &mut SlideViewportActions,
 ) {
@@ -2181,7 +2720,9 @@ fn render_phone_drawer_viewport(
         if is_double {
             state.viewer.transition_phase = RemoteTransitionPhase::None;
             commands.extend(state.begin_slide_out(now));
-            commands.push(UiCommand::EmergencyEscape);
+            commands.push(UiCommand::ExitSlideMonitor {
+                monitor_index: state.monitor_index,
+            });
             actions.return_to_local = true;
         } else {
             state.esc_last_pressed_at = Some(now);
@@ -2199,6 +2740,9 @@ fn render_phone_drawer_viewport(
         state.update_phone_drawer_auto_collapse(now, pointer_inside);
     if collapse_now {
         commands.extend(state.begin_slide_out(now));
+        commands.push(UiCommand::ExitSlideMonitor {
+            monitor_index: state.monitor_index,
+        });
         actions.return_to_local = true;
     } else if let Some(delay) = collapse_delay {
         ui.request_repaint_after(delay);
@@ -2213,6 +2757,7 @@ fn render_phone_drawer_viewport(
         ui.request_repaint();
     }
     if state.phase == SlidePhase::Hidden {
+        state.viewer.hide_mac_video_layer();
         actions.close_viewport = true;
         return;
     }
@@ -2424,9 +2969,16 @@ fn render_phone_drawer_viewport(
                                 ui,
                                 snap,
                                 &mut state.viewer,
+                                Rect {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    w: stage_w,
+                                    h: stage_h,
+                                },
                                 stage_w,
                                 stage_h,
                                 2.0,
+                                false,
                                 false,
                                 pointer_blocked,
                                 commands,
@@ -2473,27 +3025,47 @@ fn render_phone_drawer_viewport(
         actions.handoff_to_window = true;
     } else if collapse_clicked {
         commands.extend(state.begin_slide_out(now));
-        commands.push(UiCommand::EmergencyEscape);
+        commands.push(UiCommand::ExitSlideMonitor {
+            monitor_index: state.monitor_index,
+        });
         actions.return_to_local = true;
     }
 
     if state.phase == SlidePhase::Active {
-        sync_remote_window_keyboard_passthrough(ui, &mut state.viewer, commands);
+        if allow_kb_sync {
+            sync_remote_window_keyboard_passthrough(ui, &mut state.viewer, commands);
+        } else {
+            clear_unfocused_remote_window_passthrough(&mut state.viewer, commands);
+        }
     }
 }
 
 /// Renders the borderless Slide-In Viewport window (`FullDisplay` or `PhoneDrawer`).
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(crate) fn render_slide_viewport_window(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
     state: &mut SlideViewportState,
     commands: &mut Vec<UiCommand>,
 ) -> SlideViewportActions {
+    render_slide_viewport_window_with_focus(ui, snap, state, true, commands)
+}
+
+/// Renders the borderless Slide-In Viewport window while cooperating with sibling monitor
+/// viewports on single-owner keyboard passthrough (`allow_kb_sync`).
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_slide_viewport_window_with_focus(
+    ui: &mut Ui<'_>,
+    snap: &AppSnapshot,
+    state: &mut SlideViewportState,
+    allow_kb_sync: bool,
+    commands: &mut Vec<UiCommand>,
+) -> SlideViewportActions {
     let mut actions = SlideViewportActions::default();
     let now = Instant::now();
 
     if state.phase == SlidePhase::Hidden {
+        state.viewer.hide_mac_video_layer();
         actions.close_viewport = true;
         return actions;
     }
@@ -2530,7 +3102,7 @@ pub(crate) fn render_slide_viewport_window(
     }
 
     if state.presentation == SlidePresentation::PhoneDrawer {
-        render_phone_drawer_viewport(ui, snap, state, now, commands, &mut actions);
+        render_phone_drawer_viewport(ui, snap, state, now, allow_kb_sync, commands, &mut actions);
         return actions;
     }
 
@@ -2563,20 +3135,23 @@ pub(crate) fn render_slide_viewport_window(
     if !state.mac_elevated
         && state.monitor_bounds.w >= 320.0
         && state.monitor_bounds.h >= 240.0
-        && unbezel_platform::mac::elevate_window_above_dock(
-            "Unbezel 虚拟滑屏",
+    {
+        let title = slide_viewport_window_title(state.monitor_index, state.presentation);
+        if unbezel_platform::mac::elevate_window_above_dock(
+            &title,
             (
                 state.monitor_bounds.x,
                 state.monitor_bounds.y,
                 state.monitor_bounds.w,
                 state.monitor_bounds.h,
             ),
-        )
-    {
-        state.mac_elevated = true;
+        ) {
+            state.mac_elevated = true;
+        }
     }
 
     // Local double-Esc quick return when IME pill isn't consuming Esc (including connecting/waking).
+    // Scoped strictly to this monitor (`ExitSlideMonitor`) so sibling monitor viewports remain intact.
     if matches!(state.phase, SlidePhase::Active | SlidePhase::SlidingIn)
         && !state.viewer.ime_open
         && ui.key_pressed(Key::Escape)
@@ -2587,7 +3162,9 @@ pub(crate) fn render_slide_viewport_window(
         if is_double {
             state.viewer.transition_phase = RemoteTransitionPhase::None;
             commands.extend(state.begin_slide_out(now));
-            commands.push(UiCommand::EmergencyEscape);
+            commands.push(UiCommand::ExitSlideMonitor {
+                monitor_index: state.monitor_index,
+            });
             actions.return_to_local = true;
         } else {
             state.esc_last_pressed_at = Some(now);
@@ -2617,7 +3194,10 @@ pub(crate) fn render_slide_viewport_window(
             mapped_frac,
         }) => {
             if let Some(ref outgoing) = state.viewer.last_frame {
-                state.local_snapshot = Some(outgoing.bitmap.clone());
+                state.local_snapshot = outgoing
+                    .bitmap_if_ready()
+                    .cloned()
+                    .or_else(|| state.viewer.last_cpu_bitmap.clone());
             }
             state.viewer.display_index = next_index;
             state.edge = push_edge;
@@ -2671,14 +3251,19 @@ pub(crate) fn render_slide_viewport_window(
         Some(SlideEdgeAction::CrossOuterEdge {
             push_edge,
             cursor_frac,
+            is_toggle_back,
         }) => {
-            if push_edge == state.return_edge && !state.has_chained_parent {
+            if is_toggle_back || (push_edge == state.return_edge && !state.has_chained_parent) {
                 state.edge = state.return_edge.opposite();
                 commands.extend(state.begin_slide_out(now));
             } else if let Some(ref outgoing) = state.viewer.last_frame {
-                state.local_snapshot = Some(outgoing.bitmap.clone());
+                state.local_snapshot = outgoing
+                    .bitmap_if_ready()
+                    .cloned()
+                    .or_else(|| state.viewer.last_cpu_bitmap.clone());
             }
             commands.push(UiCommand::SlideCrossOuterEdge {
+                monitor_index: state.monitor_index,
                 edge: push_edge,
                 display_index: state.viewer.display_index,
                 cursor_frac,
@@ -2690,11 +3275,13 @@ pub(crate) fn render_slide_viewport_window(
                 ui.request_repaint_after(delay);
             } else {
                 #[cfg(not(test))]
-                if state.phase == SlidePhase::Active && pointer.is_none() {
-                    // When an OS system surface (e.g. macOS Dock / Menu Bar) takes pointer hover
-                    // and stops window MouseMoved events, poll global pointer smoothly so edge
-                    // return crossing still completes reliably.
-                    ui.request_repaint_after(Duration::from_millis(32));
+                if state.phase == SlidePhase::Active
+                    && let Some(poll_interval) =
+                        idle_edge_poll_interval(pointer, global_pointer, state.monitor_bounds)
+                {
+                    // Poll OS global pointer when window MouseMoved is paused (e.g. macOS Dock /
+                    // Menu Bar at 32 ms), backing off to 150 ms while the pointer is on another monitor.
+                    ui.request_repaint_after(poll_interval);
                 }
             }
         }
@@ -2706,6 +3293,7 @@ pub(crate) fn render_slide_viewport_window(
         ui.request_repaint();
     }
     if state.phase == SlidePhase::Hidden {
+        state.viewer.hide_mac_video_layer();
         actions.close_viewport = true;
         return actions;
     }
@@ -2724,6 +3312,10 @@ pub(crate) fn render_slide_viewport_window(
     let overlays_blocking = state.popover_open
         || state.hotkeys_open
         || (state.hud_revealed && pointer_in_hud_hotzone(pointer, win_w, true))
+        || (!state.hud_revealed
+            && state
+                .mini_pill_rect
+                .is_some_and(|r| point_in_rect(pointer, r)))
         || (uipi_banner_visible && pointer_in_hud_hotzone(pointer, win_w, true))
         || (state.viewer.ime_open && pointer.is_some_and(|(_, py)| py >= win_h - 86.0));
     let pointer_blocked = is_animating || overlays_blocking;
@@ -2766,10 +3358,12 @@ pub(crate) fn render_slide_viewport_window(
                     ui,
                     snap,
                     &mut state.viewer,
+                    rr,
                     rr.w,
                     rr.h,
                     0.0,
                     true,
+                    !is_animating,
                     pointer_blocked,
                     commands,
                 );
@@ -2789,6 +3383,7 @@ pub(crate) fn render_slide_viewport_window(
                         snap,
                         state,
                         rr.w,
+                        now,
                         commands,
                         &mut actions,
                     ) {
@@ -2842,6 +3437,19 @@ pub(crate) fn render_slide_viewport_window(
                         paint_edge_glow(p, push_edge, progress);
                     });
                 });
+                if state.pending_edge_kind == Some(PendingSlideEdgeKind::ToggleBack) {
+                    let device_name = slide_device_display_name(snap, state.target.as_ref());
+                    let pill_text = format_toggle_back_pill(push_edge, &device_name);
+                    render_toggle_back_edge_pill(
+                        ui,
+                        push_edge,
+                        progress,
+                        state.pending_edge_cursor_frac,
+                        &pill_text,
+                        win_w,
+                        win_h,
+                    );
+                }
             }
         });
 
@@ -2849,7 +3457,9 @@ pub(crate) fn render_slide_viewport_window(
         state.viewer.pending_return_to_local = false;
         state.viewer.transition_phase = RemoteTransitionPhase::None;
         commands.extend(state.begin_slide_out(now));
-        commands.push(UiCommand::EmergencyEscape);
+        commands.push(UiCommand::ExitSlideMonitor {
+            monitor_index: state.monitor_index,
+        });
         actions.return_to_local = true;
     }
     if state.viewer.pending_retry_connect {
@@ -2858,7 +3468,11 @@ pub(crate) fn render_slide_viewport_window(
     }
 
     if state.phase == SlidePhase::Active {
-        sync_remote_window_keyboard_passthrough(ui, &mut state.viewer, commands);
+        if allow_kb_sync {
+            sync_remote_window_keyboard_passthrough(ui, &mut state.viewer, commands);
+        } else {
+            clear_unfocused_remote_window_passthrough(&mut state.viewer, commands);
+        }
     }
 
     actions
@@ -3284,6 +3898,7 @@ mod tests {
             logical_origin_x: 0.0,
             logical_origin_y: 0.0,
             rgba: Arc::from(vec![0x44; (w * h * 4) as usize]),
+            gpu_surface: None,
             telemetry: StreamTelemetrySnapshot {
                 session_id,
                 fps: 60.0,
@@ -3625,7 +4240,7 @@ mod tests {
         assert!(standalone_viewer.last_frame.is_some());
         assert_eq!(app.state.phase, SlidePhase::Hidden);
 
-        // 4. Test 「返回本机」 button triggers SlidingOut + EmergencyEscape.
+        // 4. Test 「返回本机」 button triggers SlidingOut + per-monitor ExitSlideMonitor.
         app.saw_return = false;
         app.commands.clear();
         app.state
@@ -3642,7 +4257,7 @@ mod tests {
         assert!(
             app.commands
                 .iter()
-                .any(|c| matches!(c, UiCommand::EmergencyEscape))
+                .any(|c| matches!(c, UiCommand::ExitSlideMonitor { monitor_index: 0 }))
         );
     }
 
@@ -3896,6 +4511,8 @@ mod tests {
             Edge::Left,
             Edge::Left,
             1,
+            false,
+            false,
             false,
             Rect::new(0.0, 0.0, 1920.0, 1080.0),
             0,
@@ -4606,6 +5223,673 @@ mod tests {
                 UiCommand::SetRemoteWindowControl { .. }
             )),
             "reset after demote must not send SetRemoteWindowControl(None) / FocusLeave: {reset_cmds:?}"
+        );
+    }
+
+    #[test]
+    fn slide_viewport_delayed_prewarm_stop_does_not_clear_newer_starting_attempt() {
+        let peer_id = "slide-prewarm-m4-peer";
+        let peer = UiTarget::Peer(peer_id.into());
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let t0 = Instant::now();
+        let mut st = SlideViewportState::default();
+
+        // Attempt A: hub allocates req_a, pre-warms, and starts session 501.
+        let req_a = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        unbezel_runtime::hub::record_usp_prewarm_request_id(peer_id, req_a);
+        let _ = st.attach_hub_prewarm(peer.clone(), Edge::Right, bounds, 0);
+        st.on_usp_started(req_a, 501, &peer, UspStreamMode::HybridAdaptive);
+        assert_eq!(st.viewer.active_stream_session_id, Some(501));
+
+        // Attempt A stops locally, and hub immediately launches Attempt B (`req_b > req_a`).
+        let _ = st.viewer.stop_stream();
+        let req_b = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        unbezel_runtime::hub::record_usp_prewarm_request_id(peer_id, req_b);
+        let _ = st.begin_slide_in_with_hub_stream_ex(
+            peer.clone(),
+            Edge::Right,
+            Edge::Right,
+            0,
+            false,
+            false,
+            false,
+            bounds,
+            0,
+            t0,
+        );
+        assert_eq!(st.viewer.stream_status, UspStreamStatus::Starting);
+        assert_eq!(st.viewer.active_stream_session_id, None);
+        let owner_b = st
+            .viewer
+            .viewer_presentation_owner
+            .expect("attempt B must hold a fresh presentation owner token");
+
+        // Delayed stop from Attempt A arrives while Attempt B is STILL `Starting (session_id=None)`:
+        // must be ignored so Attempt B stays Starting, keeps its owner token, and adopts Started(B).
+        st.on_usp_stopped(
+            req_a,
+            Some(501),
+            &peer,
+            Some("delayed prewarm retreat".into()),
+            false,
+        );
+        assert_eq!(st.viewer.stream_status, UspStreamStatus::Starting);
+        assert_eq!(st.viewer.viewer_presentation_owner, Some(owner_b));
+
+        st.on_usp_started(req_b, 502, &peer, UspStreamMode::HybridAdaptive);
+        assert_eq!(st.viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(st.viewer.active_stream_session_id, Some(502));
+        let _ = st.viewer.stop_stream();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn occupied_return_edge_os_internal_ignored_and_entry_edge_toggle_back_triggers() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect,
+            Platform,
+        };
+        use unbezel_transport::ConnectionPath;
+
+        let local_monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorRect {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        let mac_display = DisplaySpec::from_diagonal_inches(1920, 1080, 16.0, 2.0);
+        let mut snap = make_peer_snap("mac-c", "MacBook", Platform::MacOs, Vec::new());
+        snap.local_monitors = local_monitors;
+        snap.local_device = Some(DeviceInfo::new(
+            DeviceId::new("win-dual"),
+            "Windows Dual",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec {
+                pixel_width: 3840,
+                pixel_height: 1080,
+                physical_width_mm: 1000.0,
+                physical_height_mm: 300.0,
+                scale_factor: 1.0,
+            },
+            DeviceCapabilities::desktop_full(),
+        ));
+        snap.connected_peers[0].origin_x_mm = 1000.0;
+        snap.connected_peers[0].origin_y_mm = 0.0;
+        snap.connected_peers[0].device.display = mac_display;
+        snap.slide_screen_peers.push("mac-c".to_owned());
+
+        // 1. OS-internal classification on Monitor 1 (Right monitor of [A | B]).
+        assert!(is_local_edge_internal(&snap, 1, Edge::Left, 0.5));
+        assert!(!is_local_edge_internal(&snap, 1, Edge::Right, 0.5));
+        assert!(is_local_return_edge_occupied(&snap, 1, Edge::Left));
+        assert!(!is_local_return_edge_occupied(&snap, 0, Edge::Left));
+
+        // 2. Directional reverse pill formatting across all 4 push edges.
+        assert_eq!(
+            format_toggle_back_pill(Edge::Right, "MacBook"),
+            "← 收起 MacBook · 还原此屏"
+        );
+        assert_eq!(
+            format_toggle_back_pill(Edge::Left, "MacBook"),
+            "→ 收起 MacBook · 还原此屏"
+        );
+        assert_eq!(
+            format_toggle_back_pill(Edge::Bottom, "MacBook"),
+            "↑ 收起 MacBook · 还原此屏"
+        );
+        assert_eq!(
+            format_toggle_back_pill(Edge::Top, "MacBook"),
+            "↓ 收起 MacBook · 还原此屏"
+        );
+
+        let t0 = Instant::now();
+        let mut st = SlideViewportState::default();
+        let _ = st.begin_slide_in_with_hub_stream_ex(
+            UiTarget::Peer("mac-c".into()),
+            Edge::Right,
+            Edge::Right,
+            0,
+            false,
+            true,
+            false,
+            Rect::new(1920.0, 0.0, 1920.0, 1080.0),
+            1,
+            t0,
+        );
+        st.phase = SlidePhase::Active;
+        st.anim_t = 1.0;
+
+        // Move > 80px inward past post-entry grace to arm outer edges.
+        let t_armed = t0 + POST_ENTRY_OUTER_EDGE_GRACE + Duration::from_millis(50);
+        let _ = st.update_slide_edge_crossing(
+            t_armed,
+            Some((960.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert!(st.return_edge_armed);
+
+        // 3. P0 OS-Internal Priority: dwelling on Monitor 1's Left seam (A | B) MUST NOT stick or close B!
+        let (left_act0, left_wait0) = st.update_slide_edge_crossing(
+            t_armed + Duration::from_millis(10),
+            Some((1.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert_eq!((left_act0, left_wait0), (None, None));
+        let (left_act1, left_wait1) = st.update_slide_edge_crossing(
+            t_armed + Duration::from_millis(400),
+            Some((1.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert_eq!((left_act1, left_wait1), (None, None));
+        assert_eq!(st.pending_edge_kind, None);
+
+        // 4. P4 Entry-edge toggle-back: pushing Monitor 1's Right outer edge dwells 220ms with
+        //    ToggleBack kind and triggers CrossOuterEdge { is_toggle_back: true }.
+        let t_push = t_armed + Duration::from_millis(450);
+        let (a0, wait0) = st.update_slide_edge_crossing(
+            t_push,
+            Some((1918.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert_eq!(a0, None);
+        assert!(wait0.is_some());
+        assert_eq!(st.pending_edge_kind, Some(PendingSlideEdgeKind::ToggleBack));
+
+        let (a1, _) = st.update_slide_edge_crossing(
+            t_push + RETURN_EDGE_DWELL + Duration::from_millis(10),
+            Some((1918.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert!(matches!(
+            a1,
+            Some(SlideEdgeAction::CrossOuterEdge {
+                push_edge: Edge::Right,
+                is_toggle_back: true,
+                ..
+            })
+        ));
+
+        // 5. P3 Chained peer priority over P4 toggle-back: add chained peer to the Right of mac-c.
+        let mut chained = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("ipad-chain"),
+                "iPad",
+                Platform::Ios,
+                DeviceRole::Control,
+                mac_display,
+                DeviceCapabilities::desktop_full(),
+            ),
+            "22".repeat(32),
+            1000.0 + mac_display.physical_width_mm,
+            0.0,
+            true,
+        );
+        chained.connection_path = ConnectionPath::default();
+        snap.connected_peers.push(chained);
+        snap.slide_screen_peers.push("ipad-chain".to_owned());
+
+        st.return_edge_armed = true;
+        let t_chain = t_push + Duration::from_millis(500);
+        let _ = st.update_slide_edge_crossing(
+            t_chain,
+            Some((1918.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert_eq!(st.pending_edge_kind, Some(PendingSlideEdgeKind::ChainPeer));
+        let (a_chain, _) = st.update_slide_edge_crossing(
+            t_chain + RETURN_EDGE_DWELL + Duration::from_millis(10),
+            Some((1918.0, 540.0)),
+            1920.0,
+            1080.0,
+            &snap,
+        );
+        assert!(matches!(
+            a_chain,
+            Some(SlideEdgeAction::CrossOuterEdge {
+                push_edge: Edge::Right,
+                is_toggle_back: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn occupied_return_edge_mini_capsule_entry_hint_toggle_pill_and_single_monitor_whisper() {
+        let mut snap = make_peer_snap("mac-c", "MacBook Pro", Platform::MacOs, Vec::new());
+        snap.local_monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            },
+            MonitorRect {
+                x: 1280,
+                y: 0,
+                width: 1280,
+                height: 720,
+            },
+        ];
+        let peer = UiTarget::Peer("mac-c".into());
+        let bounds = Rect::new(1280.0, 0.0, 1280.0, 720.0);
+        let t0 = Instant::now();
+
+        let mut app = SlideTestApp {
+            snap,
+            state: SlideViewportState::default(),
+            commands: Vec::new(),
+            last_actions: SlideViewportActions::default(),
+            saw_handoff: false,
+            saw_demote: false,
+            saw_return: false,
+        };
+        let _ = app.state.begin_slide_in_with_hub_stream_ex(
+            peer.clone(),
+            Edge::Right,
+            Edge::Right,
+            0,
+            false,
+            true,
+            false,
+            bounds,
+            1,
+            t0,
+        );
+        app.state.on_usp_started(
+            unbezel_runtime::USP_PREWARM_REQUEST_ID,
+            77,
+            &peer,
+            UspStreamMode::HybridAdaptive,
+        );
+        app.state.on_usp_frame(make_frame(
+            peer,
+            unbezel_runtime::USP_PREWARM_REQUEST_ID,
+            77,
+            320,
+            180,
+        ));
+        app.state.phase = SlidePhase::Active;
+        app.state.anim_t = 1.0;
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(1280.0, 720.0, 1.0).unwrap();
+
+        // 1. Collapsed HUD on occupied return edge shows compact mini-pill ("还原") + 2s helper hint.
+        ctx.input.pointer = Some((640.0, 400.0));
+        ctx.frame(&mut surface, &mut app);
+        ctx.frame(&mut surface, &mut app);
+        let texts: Vec<String> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| [n.label(), n.value()])
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        assert!(texts.iter().any(|t| t == "MacBook Pro"));
+        assert!(texts.iter().any(|t| t == "还原"));
+        assert!(texts.iter().any(|t| t == "推回右边缘或点「还原」可恢复此屏"));
+        assert!(app.state.mini_pill_rect.is_some());
+        assert!(app.state.mini_pill_restore_rect.is_some());
+
+        // 2. Past 2s entry hint window, hint vanishes while persistent mini-pill remains.
+        app.state.entered_at = Instant::now().checked_sub(Duration::from_secs(3));
+        ctx.frame(&mut surface, &mut app);
+        let texts_after: Vec<String> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| [n.label(), n.value()])
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        assert!(texts_after.iter().any(|t| t == "还原"));
+        assert!(
+            !texts_after
+                .iter()
+                .any(|t| t == "推回右边缘或点「还原」可恢复此屏")
+        );
+
+        // 3. During toggle-back dwell, frosted reverse pill renders cleanly inside viewport.
+        app.state.pending_edge_push = Some((
+            Edge::Right,
+            Instant::now()
+                .checked_sub(Duration::from_millis(120))
+                .expect("instant minus 120ms"),
+        ));
+        ctx.input.pointer = Some((1278.0, 360.0));
+        ctx.frame(&mut surface, &mut app);
+        let pill_rect = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.value() == Some("← 收起 MacBook Pro · 还原此屏")
+                    || n.label() == Some("← 收起 MacBook Pro · 还原此屏")
+            })
+            .and_then(|(_, n)| n.bounds())
+            .expect("missing frosted toggle-back edge pill");
+        assert!(pill_rect.x0 >= 0.0 && pill_rect.x1 <= 1280.0);
+        assert!(pill_rect.y0 >= 0.0 && pill_rect.y1 <= 720.0);
+
+        // 4. Clicking compact 「还原」 button restores ONLY monitor 1 via ExitSlideMonitor.
+        ctx.input.pointer = Some((640.0, 400.0));
+        ctx.frame(&mut surface, &mut app);
+        app.commands.clear();
+        app.saw_return = false;
+        click_label(&mut ctx, &mut surface, &mut app, "还原");
+        assert!(app.saw_return);
+        assert_eq!(app.state.phase, SlidePhase::SlidingOut);
+        assert!(
+            app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::ExitSlideMonitor { monitor_index: 1 }))
+        );
+        assert!(
+            !app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::EmergencyEscape))
+        );
+
+        // 5. On single-monitor setup (return_edge_occupied == false), collapsed HUD stays quiet
+        //    48×4 whisper line without showing 「还原」.
+        app.snap.local_monitors.clear();
+        app.state.return_edge_occupied = false;
+        app.state.phase = SlidePhase::Active;
+        app.state.anim_t = 1.0;
+        app.state.hud_revealed = false;
+        app.state.hud_reveal_t = 0.0;
+        ctx.input.pointer = Some((640.0, 400.0));
+        ctx.frame(&mut surface, &mut app);
+        assert!(
+            !ctx.accessibility()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("还原")),
+            "single-monitor setup must keep quiet 48x4 whisper handle instead of mini-pill"
+        );
+    }
+
+    #[test]
+    fn idle_edge_poll_interval_backs_off_to_150ms_on_other_monitor_and_unique_window_titles() {
+        let mon_b = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(
+            idle_edge_poll_interval(Some((100.0, 100.0)), Some((500.0, 500.0)), mon_b),
+            None
+        );
+        assert_eq!(
+            idle_edge_poll_interval(None, Some((2500.0, 1079.0)), mon_b),
+            Some(Duration::from_millis(32))
+        );
+        assert_eq!(
+            idle_edge_poll_interval(None, None, mon_b),
+            Some(Duration::from_millis(32))
+        );
+        assert_eq!(
+            idle_edge_poll_interval(None, Some((500.0, 500.0)), mon_b),
+            Some(Duration::from_millis(150))
+        );
+
+        assert_ne!(slide_viewport_window_for(0), slide_viewport_window_for(1));
+        assert_ne!(
+            slide_viewport_window_title(0, SlidePresentation::FullDisplay),
+            slide_viewport_window_title(1, SlidePresentation::FullDisplay)
+        );
+        assert_ne!(
+            slide_viewport_window_title(0, SlidePresentation::PhoneDrawer),
+            slide_viewport_window_title(1, SlidePresentation::PhoneDrawer)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn peer_replace_chain_stops_outgoing_stream_and_chained_neighbor_bridges_asleep_wan_fallback() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect,
+            Platform,
+        };
+        use unbezel_transport::ConnectionPath;
+
+        let bounds = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+        let t0 = Instant::now();
+        let peer_c = UiTarget::Peer("mac-c".into());
+        let peer_e = UiTarget::Peer("linux-e".into());
+
+        // 1. Replacing/chaining an active peer via begin_slide_in_with_hub_stream_ex MUST stop
+        //    the outgoing peer's established session (zero background 60fps video/audio leak).
+        let mut st = SlideViewportState::default();
+        let _ = st.begin_slide_in_with_hub_stream_ex(
+            peer_c.clone(),
+            Edge::Right,
+            Edge::Right,
+            0,
+            false,
+            true,
+            false,
+            bounds,
+            1,
+            t0,
+        );
+        st.on_usp_started(
+            unbezel_runtime::USP_PREWARM_REQUEST_ID,
+            42,
+            &peer_c,
+            UspStreamMode::HybridAdaptive,
+        );
+        st.phase = SlidePhase::Active;
+        let chain_cmds = st.begin_slide_in_with_hub_stream_ex(
+            peer_e.clone(),
+            Edge::Right,
+            Edge::Right,
+            0,
+            true,
+            true,
+            false,
+            bounds,
+            1,
+            t0 + Duration::from_secs(1),
+        );
+        assert!(
+            chain_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { session_id: Some(42) })),
+            "chaining C -> E must stop C's active session 42: {chain_cmds:?}"
+        );
+
+        // 2. attach_hub_prewarm switching away from a parked peer MUST also stop its parked stream.
+        st.on_usp_started(
+            unbezel_runtime::USP_PREWARM_REQUEST_ID,
+            43,
+            &peer_e,
+            UspStreamMode::HybridAdaptive,
+        );
+        st.phase = SlidePhase::Hidden;
+        let prewarm_cmds = st.attach_hub_prewarm(peer_c.clone(), Edge::Right, bounds, 1);
+        assert!(
+            prewarm_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { session_id: Some(43) })),
+            "prewarming a different peer must stop parked session 43: {prewarm_cmds:?}"
+        );
+
+        // 3. Chained neighbor detection bridges across asleep intermediates, accepts dormant
+        //    WAN-reachable peers, and uses slide-edge fallback for vertically offset neighbors.
+        let disp = DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0);
+        let w_mm = disp.physical_width_mm;
+        let h_mm = disp.physical_height_mm;
+        let mut snap = make_peer_snap("mac-c", "MacBook C", Platform::MacOs, Vec::new());
+        snap.local_monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            MonitorRect {
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+        ];
+        snap.local_device = Some(DeviceInfo::new(
+            DeviceId::new("win-dual"),
+            "Windows Dual",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec {
+                pixel_width: 3840,
+                pixel_height: 1080,
+                physical_width_mm: 1000.0,
+                physical_height_mm: 300.0,
+                scale_factor: 1.0,
+            },
+            DeviceCapabilities::desktop_full(),
+        ));
+        snap.connected_peers[0].device.display = disp;
+        snap.connected_peers[0].origin_x_mm = 1000.0;
+        snap.connected_peers[0].origin_y_mm = 0.0;
+
+        let mut asleep_mid = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("mid-asleep"),
+                "Asleep Mid",
+                Platform::Windows,
+                DeviceRole::Control,
+                disp,
+                DeviceCapabilities::desktop_full(),
+            ),
+            "33".repeat(32),
+            1000.0 + w_mm,
+            0.0,
+            true,
+        );
+        asleep_mid.screen_off = true;
+        asleep_mid.connection_path = ConnectionPath::default();
+
+        let mut wan_far = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("wan-far"),
+                "WAN Far",
+                Platform::MacOs,
+                DeviceRole::Control,
+                disp,
+                DeviceCapabilities::desktop_full(),
+            ),
+            "44".repeat(32),
+            1000.0 + w_mm * 2.0,
+            0.0,
+            false,
+        );
+        wan_far.reachable = true;
+        wan_far.connection_path = ConnectionPath::DirectWan;
+
+        snap.connected_peers.push(asleep_mid);
+        snap.connected_peers.push(wan_far);
+        snap.slide_screen_peers
+            .extend(["mac-c".to_owned(), "mid-asleep".to_owned(), "wan-far".to_owned()]);
+
+        assert!(
+            has_chained_slide_neighbor(&snap, "mac-c", 0, Edge::Right, 0.5),
+            "must bridge across asleep intermediate to WAN-reachable slide peer"
+        );
+
+        // Vertically offset neighbor (no direct Y-overlap at cursor_frac=0.95) still resolves via
+        // `find_slide_edge_fallback`, preventing false P4 toggle-back when core routes to P3!
+        snap.connected_peers.retain(|p| p.device.id.as_str() == "mac-c");
+        let mut offset_peer = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("offset-peer"),
+                "Offset Peer",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1280, 720, 11.0, 2.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "55".repeat(32),
+            1000.0 + w_mm,
+            0.0,
+            true,
+        );
+        offset_peer.connection_path = ConnectionPath::default();
+        snap.connected_peers.push(offset_peer);
+        snap.slide_screen_peers.push("offset-peer".to_owned());
+        let _ = h_mm;
+        assert!(
+            has_chained_slide_neighbor(&snap, "mac-c", 0, Edge::Right, 0.95),
+            "vertically offset chained peer on same outer edge must match via find_slide_edge_fallback"
+        );
+
+        // 4. Chained P4 toggle-back (`has_chained_parent = true`) slides out immediately via
+        //    render_slide_viewport_window and uses `还原此屏` copy.
+        snap.connected_peers.retain(|p| p.device.id.as_str() == "mac-c");
+        let mut app = SlideTestApp {
+            snap,
+            state: SlideViewportState::default(),
+            commands: Vec::new(),
+            last_actions: SlideViewportActions::default(),
+            saw_handoff: false,
+            saw_demote: false,
+            saw_return: false,
+        };
+        let t_enter = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .expect("2s ago");
+        let _ = app.state.begin_slide_in_with_hub_stream_ex(
+            peer_c,
+            Edge::Right,
+            Edge::Right,
+            0,
+            true, // has_chained_parent!
+            true,
+            false,
+            Rect::new(1280.0, 0.0, 1280.0, 720.0),
+            1,
+            t_enter,
+        );
+        app.state.phase = SlidePhase::Active;
+        app.state.anim_t = 1.0;
+        app.state.return_edge_armed = true;
+        app.state.pending_edge_push = Some((
+            Edge::Right,
+            Instant::now()
+                .checked_sub(RETURN_EDGE_DWELL + Duration::from_millis(20))
+                .expect("dwell elapsed"),
+        ));
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(1280.0, 720.0, 1.0).unwrap();
+        ctx.input.pointer = Some((1278.0, 360.0));
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(
+            app.state.phase,
+            SlidePhase::SlidingOut,
+            "chained P4 toggle-back must immediately begin_slide_out to LocalNative"
         );
     }
 }

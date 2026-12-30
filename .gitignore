@@ -1,4 +1,8 @@
 /target
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/loom/target
 /dist
 /android/.gradle
 /android/build

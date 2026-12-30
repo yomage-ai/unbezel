@@ -157,6 +157,46 @@ impl LtrController {
         }
     }
 
+    /// Constrains the active LTR slot pool to `slot_count` (`1..=MAX_LTR_SLOTS`), clearing any
+    /// slots outside the new physical bound so logical slot indices never alias physical slots.
+    pub fn set_slot_count(&mut self, slot_count: usize) {
+        let clamped = slot_count.clamp(1, MAX_LTR_SLOTS);
+        if clamped < self.slot_count {
+            for slot in &mut self.slots[clamped..self.slot_count] {
+                *slot = LtrSlot::default();
+            }
+        }
+        self.slot_count = clamped;
+        self.config.slot_count = clamped;
+    }
+
+    /// Clears a single `PendingAck` slot when the encoder did not honor the requested LTR mark
+    /// for `frame_id`, preventing phantom unconfirmed candidates from lingering in the pool.
+    pub fn clear_pending_slot(&mut self, slot_idx: u8, frame_id: u32) {
+        let idx = usize::from(slot_idx);
+        let fid = frame_id & FRAME_ID_MASK;
+        if idx < self.slot_count
+            && self.slots[idx].state == LtrSlotState::PendingAck
+            && self.slots[idx].frame_id == fid
+        {
+            self.slots[idx] = LtrSlot::default();
+        }
+    }
+
+    /// Clears all tracked LTR slots without altering `recovery_needed` or IDR statistics (e.g.
+    /// when a verified IDR output dropped native LTR marking).
+    pub fn clear_all_slots(&mut self) {
+        self.slots.fill(LtrSlot::default());
+    }
+
+    /// Invalidates every tracked LTR anchor and arms an unavoidable IDR on the next encode call
+    /// (used when hardware native LTR fails output validation or becomes unavailable mid-stream).
+    pub fn invalidate_anchors_and_require_idr(&mut self) {
+        self.slots.fill(LtrSlot::default());
+        self.last_good_frame_id = None;
+        self.recovery_needed = true;
+    }
+
     /// Resets all slots and state (e.g. on stream restart).
     pub fn reset(&mut self) {
         self.slots = [LtrSlot::default(); MAX_LTR_SLOTS];
@@ -486,5 +526,112 @@ impl LtrController {
             marked_ts_us: now_us,
             acked_ts_us: 0,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_physical_slot_never_aliases_or_evicts_sole_confirmed_anchor() {
+        let mut ltr = LtrController::new(LtrConfig {
+            slot_count: 1,
+            refresh_interval_frames: 2,
+            pending_timeout_us: 100,
+            max_reference_age_frames: 0,
+        });
+        assert_eq!(ltr.slots().len(), 1);
+
+        // Initial IDR seeds slot 0.
+        assert_eq!(
+            ltr.on_encode_frame(10, 1_000, false),
+            EncodeDirective::ForceIdr {
+                mark_as_ltr_slot: Some(0)
+            }
+        );
+        ltr.on_decoder_ack(10, Some(10), 1_050);
+        assert_eq!(ltr.confirmed_count(), 1);
+
+        // Subsequent P-frames past refresh_interval MUST NOT promote or overwrite slot 0.
+        for f in 11..=16 {
+            assert_eq!(
+                ltr.on_encode_frame(f, 2_000 + u64::from(f) * 100, false),
+                EncodeDirective::NormalPFrame {
+                    mark_as_ltr_slot: None
+                }
+            );
+        }
+
+        // Loss recovers from physical slot 0 WITHOUT promoting over slot 0.
+        ltr.on_unrecoverable_loss(16);
+        assert_eq!(
+            ltr.on_encode_frame(17, 5_000, false),
+            EncodeDirective::RecoverFromLtr {
+                reference_frame_id: 10,
+                reference_slot: 0,
+                mark_as_ltr_slot: None,
+            }
+        );
+        assert_eq!(ltr.slots()[0].state, LtrSlotState::Confirmed);
+        assert_eq!(ltr.slots()[0].frame_id, 10);
+    }
+
+    #[test]
+    fn two_physical_slots_keep_indices_in_range_across_lost_promotion_frames() {
+        let mut ltr = LtrController::new(LtrConfig {
+            slot_count: 4,
+            refresh_interval_frames: 1,
+            pending_timeout_us: 100,
+            max_reference_age_frames: 0,
+        });
+        // Constrain to 2 physical slots (Codex #5).
+        ltr.set_slot_count(2);
+        assert_eq!(ltr.slots().len(), 2);
+
+        // Seed and confirm slot 0.
+        assert_eq!(
+            ltr.on_encode_frame(1, 100, false),
+            EncodeDirective::ForceIdr {
+                mark_as_ltr_slot: Some(0)
+            }
+        );
+        ltr.on_decoder_ack(1, Some(1), 110);
+
+        // Frame 2 promotes into slot 1; never emits slot >= 2.
+        assert_eq!(
+            ltr.on_encode_frame(2, 120, false),
+            EncodeDirective::NormalPFrame {
+                mark_as_ltr_slot: Some(1)
+            }
+        );
+
+        // Frame 2 (the promotion frame) is lost! Slot 1 clears, slot 0 stays Confirmed.
+        ltr.on_unrecoverable_loss(2);
+        assert_eq!(ltr.slots()[0].state, LtrSlotState::Confirmed);
+        assert_eq!(ltr.slots()[1].state, LtrSlotState::Empty);
+
+        // Recovery uses physical slot 0 and promotes into slot 1 (zero aliasing).
+        assert_eq!(
+            ltr.on_encode_frame(3, 130, false),
+            EncodeDirective::RecoverFromLtr {
+                reference_frame_id: 1,
+                reference_slot: 0,
+                mark_as_ltr_slot: Some(1),
+            }
+        );
+
+        // If encoder failed to mark slot 1, clear_pending_slot cleans it without touching slot 0.
+        ltr.clear_pending_slot(1, 3);
+        assert_eq!(ltr.slots()[0].state, LtrSlotState::Confirmed);
+        assert_eq!(ltr.slots()[1].state, LtrSlotState::Empty);
+
+        // If native LTR drops out, invalidate_anchors_and_require_idr forces an IDR.
+        ltr.invalidate_anchors_and_require_idr();
+        assert_eq!(ltr.confirmed_count(), 0);
+        assert!(matches!(
+            ltr.on_encode_frame(4, 140, false),
+            EncodeDirective::ForceIdr { .. }
+        ));
     }
 }

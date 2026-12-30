@@ -5,7 +5,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use unbezel_stream_core::{
     DecoderFeedback, EncodeDirective, LinkProfile, LtrController, SendTimestampTracker, UspCc,
@@ -44,7 +44,7 @@ use crate::cursor::{
 use crate::error::{StreamError, StreamResult};
 use crate::packetizer::{
     FramePacketizer, encode_hybrid_blits, encode_hybrid_tiles, send_usp_packet,
-    split_annexb_into_blocks, split_encoded_tiles_into_batches,
+    send_usp_packet_until, split_annexb_into_blocks, split_encoded_tiles_into_batches,
 };
 use crate::session::{
     SendFrameReport, SenderConfig, SenderStats, SessionCredentials, video_codec_to_wire,
@@ -55,6 +55,147 @@ use crate::session::{
 const AUDIO_WIRE_SLICE_ID: u8 = 14;
 /// Dedicated 4-bit wire `slice_id` domain tag for hardware `PacketType::CursorShape` packets.
 const CURSOR_WIRE_SLICE_ID: u8 = 15;
+
+/// Bounded capacity of the sender's pre-allocated plaintext hybrid desktop symbol retransmit ring
+/// (holds up to 3 full `MAX_FEC_DATA_K = 128` blocks with zero hot-path allocations).
+const HYBRID_RETX_CACHE_SLOTS: usize = 384;
+/// Maximum retransmissions permitted per cached `(frame_id, sym_idx)` symbol to prevent NACK loops.
+const MAX_RETX_PER_SYMBOL: u8 = 2;
+/// Maximum packets retransmitted in response to a single `ControlSync::Nack` packet (anti-amplification).
+const MAX_RETX_PER_NACK: usize = 32;
+/// Minimum interval between consecutive retransmissions of the same symbol (microseconds).
+const MIN_RETX_INTERVAL_US: u64 = 2_000;
+/// Maximum monotonic packet-sequence distance across ALL traffic types before a cached hybrid
+/// symbol is evicted so a 16-bit `packet_seq` wraparound can NEVER repeat an AEAD nonce (RFC §3.3).
+const HYBRID_RETX_MAX_TX_SEQ_AGE: u64 = 32_768;
+/// Total TX queue/pool backpressure budget shared across all NACK retransmissions in one feedback
+/// poll round so saturated transports never stall past the 15 ms LAN / 40 ms WAN deadlines.
+const HYBRID_RETX_SEND_BUDGET: Duration = Duration::from_millis(2);
+
+#[derive(Debug, Clone, Copy)]
+struct RetxSlotMeta {
+    valid: bool,
+    frame_id: u32,
+    sym_idx: u8,
+    data_k: u8,
+    parity_m: u8,
+    slice_id: u8,
+    key_epoch: u8,
+    transport_epoch_gen: u64,
+    packet_type: PacketType,
+    codec_mode: CodecMode,
+    flags: PacketFlags,
+    capture_ts_us: u32,
+    payload_len: u16,
+    inserted_tx_seq: u64,
+    retx_count: u8,
+    last_retx_ts_us: u64,
+}
+
+impl Default for RetxSlotMeta {
+    fn default() -> Self {
+        Self {
+            valid: false,
+            frame_id: 0,
+            sym_idx: 0,
+            data_k: 0,
+            parity_m: 0,
+            slice_id: 0,
+            key_epoch: 0,
+            transport_epoch_gen: 0,
+            packet_type: PacketType::DamageTile,
+            codec_mode: CodecMode::YCoCgRLossless,
+            flags: PacketFlags::EMPTY,
+            capture_ts_us: 0,
+            payload_len: 0,
+            inserted_tx_seq: 0,
+            retx_count: 0,
+            last_retx_ts_us: 0,
+        }
+    }
+}
+
+/// Bounded pre-allocated ring buffer storing **plaintext** (pre-encryption) hybrid desktop source
+/// symbols (`BlitOp` / `DamageTile`) for selective NACK retransmission.
+///
+/// SECURITY (RFC §3.3): NEVER caches ciphertext — every retransmission assigns a fresh monotonic
+/// `packet_seq` and passes plaintext through `transport.send_packet(...)` so the TX AEAD cipher
+/// seals it with a brand-new 12-byte nonce that also advances cleanly past the 64-packet
+/// receiver `ReplayWindow`.
+struct HybridRetransmitCache {
+    slot_stride: usize,
+    cursor: usize,
+    meta: Vec<RetxSlotMeta>,
+    storage: Vec<u8>,
+}
+
+impl HybridRetransmitCache {
+    fn new(slot_count: usize, slot_stride: usize) -> Self {
+        let stride = slot_stride.max(64);
+        Self {
+            slot_stride: stride,
+            cursor: 0,
+            meta: vec![RetxSlotMeta::default(); slot_count],
+            storage: vec![0u8; slot_count * stride],
+        }
+    }
+
+    fn clear(&mut self) {
+        for m in &mut self.meta {
+            m.valid = false;
+        }
+        self.cursor = 0;
+    }
+
+    #[inline]
+    fn insert(
+        &mut self,
+        hdr: &PacketHeader,
+        plaintext_payload: &[u8],
+        inserted_tx_seq: u64,
+        key_epoch: u8,
+        transport_epoch_gen: u64,
+    ) {
+        if plaintext_payload.len() > self.slot_stride
+            || u16::try_from(plaintext_payload.len()).is_err()
+            || !matches!(hdr.packet_type, PacketType::BlitOp | PacketType::DamageTile)
+        {
+            return;
+        }
+        let idx = self.cursor;
+        self.cursor += 1;
+        if self.cursor >= self.meta.len() {
+            self.cursor = 0;
+        }
+        let off = idx * self.slot_stride;
+        self.storage[off..off + plaintext_payload.len()].copy_from_slice(plaintext_payload);
+        self.meta[idx] = RetxSlotMeta {
+            valid: true,
+            frame_id: hdr.frame_id & unbezel_stream_proto::FRAME_ID_MASK,
+            sym_idx: hdr.sym_idx,
+            data_k: hdr.data_k,
+            parity_m: hdr.parity_m,
+            slice_id: hdr.slice_id,
+            key_epoch,
+            transport_epoch_gen,
+            packet_type: hdr.packet_type,
+            codec_mode: hdr.codec_mode,
+            flags: hdr.flags.without(PacketFlags::ENCRYPTED),
+            capture_ts_us: hdr.capture_ts_us,
+            payload_len: plaintext_payload.len() as u16,
+            inserted_tx_seq,
+            retx_count: 0,
+            last_retx_ts_us: 0,
+        };
+    }
+
+    #[inline]
+    fn payload(&self, idx: usize) -> &[u8] {
+        let len = usize::from(self.meta[idx].payload_len);
+        let off = idx * self.slot_stride;
+        &self.storage[off..off + len]
+    }
+}
 
 /// A successful datagram send is not a delivery confirmation. Keep one
 /// deadline for the latest configuration, including failed local sends.
@@ -120,6 +261,8 @@ pub struct UspSender {
     // Wire counters & feedback state:
     next_frame_id: u32,
     next_packet_seq: u16,
+    tx_seq_counter: u64,
+    tx_key_epoch: u8,
     pending_hybrid_keyframe: bool,
     keyframe_request_taken: bool,
     deferred_capture: bool,
@@ -128,9 +271,11 @@ pub struct UspSender {
     settle_idle_ticks: u16,
     small_dirty_while_stale: u16,
     last_sack_high: Option<u16>,
+    last_cc_feedback_sig: Option<(u16, u64, u32)>,
     last_encoder_bitrate_bps: u64,
     last_fec_parity_m: u8,
     ltr_native_recovery: bool,
+    ltr_native_from_encoder: bool,
     last_ltr_recovery: Option<(u32, u8)>,
     source_scale_x100: u16,
     resolution_changed_ever: bool,
@@ -160,6 +305,8 @@ pub struct UspSender {
     blit_payload_buf: Vec<u8>,
     tile_payload_buf: Vec<u8>,
     hybrid_roi_buf: Vec<HybridRect>,
+    hybrid_dirty_rects_buf: Vec<HybridRect>,
+    hybrid_retx_cache: HybridRetransmitCache,
     active_hybrid_roi_sent: bool,
     bgra_scratch: Vec<u8>,
     rx_batch: Vec<ReceivedPacket>,
@@ -181,6 +328,7 @@ pub struct UspSender {
     wire_bytes_sent: u64,
     feedback_acks_received: u64,
     control_syncs_received: u64,
+    nack_retransmits_sent: u64,
 }
 
 impl fmt::Debug for UspSender {
@@ -211,8 +359,8 @@ impl UspSender {
         let cipher = creds.derive_cipher(SessionRole::Initiator)?;
         let (pacer_opt, pacer_hook): (Option<Arc<MicrosecondPacer>>, Arc<dyn PacerHook>) =
             if config.enable_pacer {
-                let initial_pace = (config.cc.initial_bitrate_bps * 115) / 100;
-                let p = Arc::new(MicrosecondPacer::new(initial_pace, 250));
+                let initial_pace = (config.cc.initial_bitrate_bps * 135) / 100;
+                let p = Arc::new(MicrosecondPacer::new(initial_pace, 2_000));
                 let hook: Arc<dyn PacerHook> = Arc::clone(&p) as Arc<dyn PacerHook>;
                 (Some(p), hook)
             } else {
@@ -278,10 +426,19 @@ impl UspSender {
         cc_cfg.loss_tracker.reorder_window = cc_cfg.loss_tracker.reorder_window.min(12);
         let cc = UspCc::new(cc_cfg);
         let initial_bitrate = cc.target_bitrate_bps();
-
-        let ltr_native_recovery = video_encoder
+        let initial_encoder_bitrate = video_encoder
             .as_ref()
-            .is_some_and(|e| e.supports_native_ltr());
+            .map_or(initial_bitrate, |e| u64::from(e.config().bitrate_bps));
+
+        let hw_ltr_slots = video_encoder
+            .as_ref()
+            .filter(|e| e.supports_native_ltr())
+            .map_or(0, |e| e.max_ltr_slots());
+        let ltr_native_recovery = hw_ltr_slots > 0;
+        let mut ltr_cfg = config.ltr;
+        if ltr_native_recovery {
+            ltr_cfg.slot_count = ltr_cfg.slot_count.min(hw_ltr_slots).max(1);
+        }
         Ok(Self {
             config,
             transport,
@@ -296,10 +453,12 @@ impl UspSender {
             last_twcc_rtt_us: None,
             decode_skip_counter: 0,
             decode_backpressure_skips: 0,
-            ltr: LtrController::new(config.ltr),
+            ltr: LtrController::new(ltr_cfg),
             vsync_pll: VsyncPll::new(config.vsync_pll),
             next_frame_id: 0,
             next_packet_seq: 0,
+            tx_seq_counter: 0,
+            tx_key_epoch: 0,
             pending_hybrid_keyframe: true,
             keyframe_request_taken: false,
             deferred_capture: false,
@@ -308,9 +467,11 @@ impl UspSender {
             settle_idle_ticks: 0,
             small_dirty_while_stale: 0,
             last_sack_high: None,
-            last_encoder_bitrate_bps: initial_bitrate,
+            last_cc_feedback_sig: None,
+            last_encoder_bitrate_bps: initial_encoder_bitrate,
             last_fec_parity_m: config.min_fec_parity_m,
             ltr_native_recovery,
+            ltr_native_from_encoder: ltr_native_recovery,
             last_ltr_recovery: None,
             source_scale_x100: 100,
             resolution_changed_ever: false,
@@ -334,6 +495,8 @@ impl UspSender {
             blit_payload_buf: Vec::with_capacity(512),
             tile_payload_buf: Vec::with_capacity(65_536),
             hybrid_roi_buf: Vec::with_capacity(8),
+            hybrid_dirty_rects_buf: Vec::with_capacity(16),
+            hybrid_retx_cache: HybridRetransmitCache::new(HYBRID_RETX_CACHE_SLOTS, max_sym_bytes),
             active_hybrid_roi_sent: false,
             bgra_scratch: Vec::new(),
             rx_batch: Vec::with_capacity(64),
@@ -353,6 +516,7 @@ impl UspSender {
             wire_bytes_sent: 0,
             feedback_acks_received: 0,
             control_syncs_received: 0,
+            nack_retransmits_sent: 0,
         })
     }
 
@@ -383,6 +547,12 @@ impl UspSender {
         self.cc.recommended_fps_divisor()
     }
 
+    /// Returns the current `VSync` PLL-adjusted sender capture interval in microseconds.
+    #[inline]
+    pub fn vsync_capture_interval_us(&self) -> f64 {
+        self.vsync_pll.snapshot().capture_interval_us
+    }
+
     /// Returns `true` when the caller should skip submitting the current non-keyframe capture
     /// to relieve sustained receiver decode backlog (`FeedbackAck::decode_queue_depth`).
     ///
@@ -400,6 +570,34 @@ impl UspSender {
             self.decode_backpressure_skips = self.decode_backpressure_skips.saturating_add(1);
         }
         skip
+    }
+
+    /// Marks that a non-idle captured frame was skipped before submission (e.g. due to decode
+    /// backpressure pacing), invalidating cached BGRA scratch and arming a full-frame recovery
+    /// readback/scan on the next capture (even if OS capture reports `is_idle`).
+    pub fn on_capture_skipped(&mut self) {
+        self.settled_bgra_valid = false;
+        self.deferred_capture = true;
+    }
+
+    /// Reserves and advances both the 16-bit wire `packet_seq` and the monotonic 64-bit
+    /// `tx_seq_counter` BEFORE passing a packet to transport, ensuring failed sends never
+    /// reuse a sequence number or AEAD nonce.
+    #[inline]
+    fn alloc_tx_seq(&mut self) -> (u16, u64) {
+        let seq = self.next_packet_seq;
+        let full = self.tx_seq_counter;
+        self.next_packet_seq = seq.wrapping_add(1);
+        self.tx_seq_counter = full.wrapping_add(1);
+        (seq, full)
+    }
+
+    /// Advances `tx_seq_counter` by the exact number of wire sequence numbers consumed by
+    /// `FramePacketizer` since `seq_before` (must be called unconditionally, including on error).
+    #[inline]
+    fn advance_tx_seq_counter_by_wrap(&mut self, seq_before: u16) {
+        let delta = u64::from(self.next_packet_seq.wrapping_sub(seq_before));
+        self.tx_seq_counter = self.tx_seq_counter.wrapping_add(delta);
     }
 
     /// Returns a reference to the underlying datagram transport.
@@ -465,6 +663,22 @@ impl UspSender {
     /// manages DPB LTR slots natively (default `false` falls back cleanly to IDR on recovery).
     pub fn set_ltr_native_recovery(&mut self, enabled: bool) {
         self.ltr_native_recovery = enabled;
+        if enabled {
+            let hw_slots = self
+                .video_encoder
+                .as_ref()
+                .filter(|e| e.supports_native_ltr())
+                .map_or(0, |e| e.max_ltr_slots());
+            if hw_slots > 0 {
+                self.ltr
+                    .set_slot_count(self.config.ltr.slot_count.min(hw_slots).max(1));
+                self.ltr_native_from_encoder = true;
+            } else {
+                self.ltr_native_from_encoder = false;
+            }
+        } else {
+            self.ltr_native_from_encoder = false;
+        }
     }
 
     /// Returns the most recent `(reference_frame_id, reference_slot)` honored from an
@@ -633,7 +847,7 @@ impl UspSender {
                 .copy_from_slice(&self.audio_primary_scratch[..encoded_bytes]);
         }
 
-        let wire_seq = self.next_packet_seq;
+        let (wire_seq, _) = self.alloc_tx_seq();
         let mut flags = PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME;
         if self.transport.active_mtu() > 1500 {
             flags |= PacketFlags::JUMBO_MTU;
@@ -642,7 +856,7 @@ impl UspSender {
             PacketType::AudioFrame,
             flags,
             self.config.stream_id,
-            0,
+            self.tx_key_epoch,
             AUDIO_WIRE_SLICE_ID,
             CodecMode::Opus,
             wire_seq,
@@ -658,8 +872,8 @@ impl UspSender {
             &self.audio_payload_buf[..payload_len],
         )?;
 
-        // Commit sequence numbers and RED cache ONLY after encode, MTU validation, and send succeed
-        // so failed sends never create phantom audio sequence gaps or spurious PLC.
+        // Commit audio sequence numbers and RED cache ONLY after encode, MTU validation, and send
+        // succeed so failed sends never create phantom audio sequence gaps or spurious PLC.
         if self.audio_red_enabled && u16::try_from(encoded_bytes).is_ok() {
             if self.audio_red_prev.bytes.len() < encoded_bytes {
                 self.audio_red_prev.bytes.resize(encoded_bytes, 0);
@@ -676,7 +890,6 @@ impl UspSender {
         }
         self.audio_seq = seq.wrapping_add(1);
         self.audio_frame_id = frame_id_wrapping_add(fid, 1);
-        self.next_packet_seq = wire_seq.wrapping_add(1);
 
         let wire_bytes = payload_len + MEDIA_OVERHEAD_LEN;
         self.audio_frames_sent += 1;
@@ -711,14 +924,14 @@ impl UspSender {
         let mut payload = [0u8; CURSOR_MOVE_LEN];
         encode_cursor_move_into(x, y, visible, shape_id, &mut payload)?;
 
-        let seq = self.next_packet_seq;
+        let (seq, _) = self.alloc_tx_seq();
         let fid = self.cursor_frame_id;
         let flags = PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME;
         let hdr = PacketHeader::new(
             PacketType::CursorShape,
             flags,
             self.config.stream_id,
-            0,
+            self.tx_key_epoch,
             CURSOR_WIRE_SLICE_ID,
             CodecMode::RawControl,
             seq,
@@ -730,7 +943,6 @@ impl UspSender {
         );
         send_usp_packet(self.transport.as_ref(), &hdr, &payload)?;
 
-        self.next_packet_seq = seq.wrapping_add(1);
         self.cursor_frame_id = frame_id_wrapping_add(fid, 1);
 
         let wire_bytes = CURSOR_MOVE_LEN + MEDIA_OVERHEAD_LEN;
@@ -789,8 +1001,8 @@ impl UspSender {
         for c in 0..chunk_count {
             let start = c * mtu_payload;
             let end = (start + mtu_payload).min(payload_len);
+            let (seq, _) = self.alloc_tx_seq();
             let chunk = &self.cursor_wire_buf[start..end];
-            let seq = self.next_packet_seq;
             let mut flags = PacketFlags::EMPTY;
             if c + 1 == chunk_count {
                 flags |= PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME;
@@ -802,7 +1014,7 @@ impl UspSender {
                 PacketType::CursorShape,
                 flags,
                 self.config.stream_id,
-                0,
+                self.tx_key_epoch,
                 CURSOR_WIRE_SLICE_ID,
                 CodecMode::RawControl,
                 seq,
@@ -813,7 +1025,6 @@ impl UspSender {
                 capture_ts_us,
             );
             send_usp_packet(self.transport.as_ref(), &hdr, chunk)?;
-            self.next_packet_seq = seq.wrapping_add(1);
             if c == 0 {
                 self.cursor_frame_id = frame_id_wrapping_add(fid, 1);
             }
@@ -853,6 +1064,7 @@ impl UspSender {
         self.settled_bgra_valid = false;
         self.settle_idle_ticks = 0;
         self.small_dirty_while_stale = 0;
+        self.hybrid_retx_cache.clear();
         if self.resolution_changed_ever {
             self.pending_resolution_sync = true;
         }
@@ -888,10 +1100,7 @@ impl UspSender {
         if self.shutdown_called {
             return Err(StreamError::Shutdown);
         }
-        if width == 0
-            || height == 0
-            || width > u32::from(u16::MAX)
-            || height > u32::from(u16::MAX)
+        if width == 0 || height == 0 || width > u32::from(u16::MAX) || height > u32::from(u16::MAX)
         {
             return Err(StreamError::InvalidConfig(
                 "resolution width and height must be in 1..=65535",
@@ -927,6 +1136,7 @@ impl UspSender {
             self.config.width = width;
             self.config.height = height;
             self.ltr = LtrController::new(self.config.ltr);
+            self.sync_native_ltr_encoder_health();
             self.last_ltr_recovery = None;
             self.pending_hybrid_keyframe = true;
             self.keyframe_request_taken = false;
@@ -935,6 +1145,7 @@ impl UspSender {
             self.settled_bgra_valid = false;
             self.settle_idle_ticks = 0;
             self.small_dirty_while_stale = 0;
+            self.hybrid_retx_cache.clear();
         }
 
         self.source_scale_x100 = new_scale_x100;
@@ -946,6 +1157,14 @@ impl UspSender {
     }
 
     fn emit_resolution_change_sync(&mut self, effective_frame_id: u32) -> StreamResult<()> {
+        self.emit_resolution_change_sync_inner(effective_frame_id, None)
+    }
+
+    fn emit_resolution_change_sync_inner(
+        &mut self,
+        effective_frame_id: u32,
+        deadline: Option<Instant>,
+    ) -> StreamResult<()> {
         let now_us = monotonic_now_us();
         let msg = ControlSync::ResolutionChange {
             width: self.config.width as u16,
@@ -955,12 +1174,12 @@ impl UspSender {
         };
         let mut payload = [0u8; CONTROL_SYNC_LEN];
         encode_control_sync_into(&msg, &mut payload)?;
-        let seq = self.next_packet_seq;
+        let (seq, _) = self.alloc_tx_seq();
         let hdr = PacketHeader::new(
             PacketType::ControlSync,
             PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
             self.config.stream_id,
-            0,
+            self.tx_key_epoch,
             0,
             CodecMode::RawControl,
             seq,
@@ -970,12 +1189,18 @@ impl UspSender {
             0,
             now_us as u32,
         );
-        let result = send_usp_packet(self.transport.as_ref(), &hdr, &payload);
-        let interval_us = self.resolution_retry.map_or(250_000, |retry| {
-            (retry.interval_us * 2).min(2_000_000)
-        });
-        let mut attempts = self.resolution_retry.map_or([None; 2], |retry| retry.attempts);
-        // A failed send does not consume seq. A later media packet may use it.
+        let result = match deadline {
+            Some(dl) => send_usp_packet_until(self.transport.as_ref(), &hdr, &payload, dl),
+            None => send_usp_packet(self.transport.as_ref(), &hdr, &payload),
+        };
+        let interval_us = self
+            .resolution_retry
+            .map_or(250_000, |retry| (retry.interval_us * 2).min(2_000_000));
+        let mut attempts = self
+            .resolution_retry
+            .map_or([None; 2], |retry| retry.attempts);
+        // Only record `seq` in `attempts` when transmission succeeded (while `alloc_tx_seq`
+        // already consumed `seq` so no later packet can ever reuse its AEAD nonce).
         if result.is_ok() {
             attempts = [Some(seq), attempts[0]];
         }
@@ -985,7 +1210,6 @@ impl UspSender {
             attempts,
         });
         result?;
-        self.next_packet_seq = seq.wrapping_add(1);
         self.packets_sent += 1;
         self.payload_bytes_sent += CONTROL_SYNC_LEN as u64;
         self.wire_bytes_sent += (CONTROL_SYNC_LEN + MEDIA_OVERHEAD_LEN) as u64;
@@ -1015,6 +1239,13 @@ impl UspSender {
     /// next OS event is an idle tick rather than a new change.
     pub const fn has_deferred_capture(&self) -> bool {
         self.deferred_capture
+    }
+
+    /// Cumulative hybrid desktop (`BlitOp` / `DamageTile`) source symbols retransmitted in
+    /// response to receiver `ControlSync::Nack` requests (each with a fresh `packet_seq` & nonce).
+    #[inline]
+    pub const fn nack_retransmits_sent(&self) -> u64 {
+        self.nack_retransmits_sent
     }
 
     /// Takes the one-shot external encoder notification. The obligation in
@@ -1120,7 +1351,8 @@ impl UspSender {
 
         if single_block_syms <= self.config.max_fec_data_k {
             let parity_m = self.select_parity_m(annex_b.len());
-            let summary = self.packetizer.packetize_and_send(
+            let seq_before = self.next_packet_seq;
+            let res = self.packetizer.packetize_and_send(
                 self.transport.as_ref(),
                 self.config.stream_id,
                 PacketType::VideoSlice,
@@ -1131,7 +1363,9 @@ impl UspSender {
                 &mut self.next_packet_seq,
                 &[annex_b],
                 parity_m,
-            )?;
+            );
+            self.advance_tx_seq_counter_by_wrap(seq_before);
+            let summary = res?;
             self.record_tx_summary(&mut report, fid, capture_ts_us, summary);
             report.blocks_sent = 1;
         } else {
@@ -1221,7 +1455,8 @@ impl UspSender {
             self.hybrid_prev_stale = false;
             self.settled_bgra_valid = true;
             self.small_dirty_while_stale = 0;
-            let res = self.send_desktop_frame_inner(view, &[], monotonic_now_us() as u32, None);
+            let res =
+                self.send_desktop_frame_inner(view, &[], monotonic_now_us() as u32, None, None);
             self.bgra_scratch = bgra_copy;
             let rep = res?;
             return Ok((!rep.is_idle).then_some(rep));
@@ -1243,7 +1478,7 @@ impl UspSender {
             HybridPixelFormat::Bgra8,
         )
         .map_err(unbezel_stream_hybrid::HybridError::Tile)?;
-        let res = self.send_desktop_frame_inner(view, &[], monotonic_now_us() as u32, None);
+        let res = self.send_desktop_frame_inner(view, &[], monotonic_now_us() as u32, None, None);
         self.bgra_scratch = bgra_copy;
         let rep = res?;
         Ok((!rep.is_idle).then_some(rep))
@@ -1263,6 +1498,8 @@ impl UspSender {
         let mut drained = Vec::new();
         std::mem::swap(&mut drained, &mut self.rx_batch);
         let mut processed = 0usize;
+        let nack_deadline = Instant::now() + HYBRID_RETX_SEND_BUDGET;
+        let mut nack_budget_exhausted = false;
 
         for pkt in drained.drain(..) {
             let bytes = pkt.buf.as_slice();
@@ -1276,14 +1513,19 @@ impl UspSender {
             match hdr.packet_type {
                 PacketType::FeedbackAck => {
                     if let Ok(ack) = decode_feedback_ack(payload) {
-                        self.handle_feedback_ack(ack, now_us);
+                        self.handle_feedback_ack_for_stream(hdr.stream_id, ack, now_us);
                         self.feedback_acks_received += 1;
                         processed += 1;
                     }
                 }
                 PacketType::ControlSync => {
                     if let Ok(ctrl) = decode_control_sync(payload) {
-                        self.handle_control_sync(ctrl, now_us)?;
+                        self.handle_control_sync(
+                            ctrl,
+                            now_us,
+                            nack_deadline,
+                            &mut nack_budget_exhausted,
+                        )?;
                         self.control_syncs_received += 1;
                         processed += 1;
                     }
@@ -1295,8 +1537,12 @@ impl UspSender {
         let _ = n;
         // Process any queued ACK before expiring the timer. The capture loop
         // polls feedback even when idle and sends no visual frames.
-        if self.resolution_retry.is_some_and(|retry| now_us >= retry.deadline_us) {
-            let _ = self.emit_resolution_change_sync(self.next_frame_id);
+        if !nack_budget_exhausted
+            && self
+                .resolution_retry
+                .is_some_and(|retry| now_us >= retry.deadline_us)
+        {
+            let _ = self.emit_resolution_change_sync_inner(self.next_frame_id, Some(nack_deadline));
         }
         Ok(processed)
     }
@@ -1314,7 +1560,8 @@ impl UspSender {
         move_hints: &[HybridMoveRect],
         capture_ts_us: u32,
     ) -> StreamResult<SendFrameReport> {
-        self.send_desktop_frame_inner(frame, move_hints, capture_ts_us, None)
+        self.settled_bgra_valid = false;
+        self.send_desktop_frame_inner(frame, move_hints, capture_ts_us, None, None)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1324,6 +1571,7 @@ impl UspSender {
         move_hints: &[HybridMoveRect],
         capture_ts_us: u32,
         captured_gpu: Option<&CapturedFrame>,
+        dirty_rects: Option<&[HybridRect]>,
     ) -> StreamResult<SendFrameReport> {
         if self.shutdown_called {
             return Err(StreamError::Shutdown);
@@ -1374,6 +1622,7 @@ impl UspSender {
             // The inner video path can defer independently under WAN
             // backpressure, or buffer a frame without emitting packets.
             if video_rep.packets_sent == 0 {
+                self.settled_bgra_valid = false;
                 return Ok(video_rep);
             }
             if let Some(hybrid) = self.hybrid.as_mut() {
@@ -1392,6 +1641,7 @@ impl UspSender {
                 .is_some_and(|h| h.has_pending_settle() && h.is_frame_identical_to_prev(frame));
             if self.should_defer_wan_non_keyframe(maybe_settle_only) {
                 self.deferred_capture = true;
+                self.settled_bgra_valid = false;
                 return Ok(SendFrameReport {
                     is_idle: true,
                     ..SendFrameReport::default()
@@ -1408,7 +1658,13 @@ impl UspSender {
         let Some(hybrid) = self.hybrid.as_mut() else {
             return Err(StreamError::InvalidConfig("hybrid encoder not initialized"));
         };
-        let plan = match hybrid.encode_frame(frame, move_hints) {
+        let encode_res = match dirty_rects {
+            Some(rects) if !rects.is_empty() && move_hints.is_empty() => {
+                hybrid.encode_frame_with_dirty_rects(frame, move_hints, rects)
+            }
+            _ => hybrid.encode_frame(frame, move_hints),
+        };
+        let plan = match encode_res {
             Ok(plan) => plan,
             Err(err) => {
                 self.request_keyframe();
@@ -1576,12 +1832,12 @@ impl UspSender {
             if encode_control_sync_into(&msg, &mut payload).is_err() {
                 continue;
             }
-            let seq = self.next_packet_seq;
+            let (seq, _) = self.alloc_tx_seq();
             let hdr = PacketHeader::new(
                 PacketType::ControlSync,
                 PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
                 self.config.stream_id,
-                0,
+                self.tx_key_epoch,
                 0,
                 CodecMode::RawControl,
                 seq,
@@ -1592,7 +1848,6 @@ impl UspSender {
                 capture_ts_us,
             );
             if send_usp_packet(self.transport.as_ref(), &hdr, &payload).is_ok() {
-                self.next_packet_seq = seq.wrapping_add(1);
                 any_sent = true;
             }
         }
@@ -1617,12 +1872,12 @@ impl UspSender {
         if encode_control_sync_into(&msg, &mut payload).is_err() {
             return;
         }
-        let seq = self.next_packet_seq;
+        let (seq, _) = self.alloc_tx_seq();
         let hdr = PacketHeader::new(
             PacketType::ControlSync,
             PacketFlags::END_OF_SLICE | PacketFlags::END_OF_FRAME,
             self.config.stream_id,
-            0,
+            self.tx_key_epoch,
             0,
             CodecMode::RawControl,
             seq,
@@ -1632,9 +1887,52 @@ impl UspSender {
             0,
             capture_ts_us,
         );
-        if send_usp_packet(self.transport.as_ref(), &hdr, &payload).is_ok() {
-            self.next_packet_seq = seq.wrapping_add(1);
-        }
+        let _ = send_usp_packet(self.transport.as_ref(), &hdr, &payload);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_hybrid_block_with_retx(
+        &mut self,
+        packet_type: PacketType,
+        codec_mode: CodecMode,
+        flags: PacketFlags,
+        fid: u32,
+        capture_ts_us: u32,
+        parity_m: u8,
+        payload: &[u8],
+        report: &mut SendFrameReport,
+    ) -> StreamResult<()> {
+        let seq_before = self.next_packet_seq;
+        let base_tx_seq = self.tx_seq_counter;
+        let tx_key_epoch = self.tx_key_epoch;
+        let transport_epoch_gen = self.transport.tx_key_epoch_generation();
+        let res = self.packetizer.packetize_and_send_observing(
+            self.transport.as_ref(),
+            self.config.stream_id,
+            packet_type,
+            codec_mode,
+            flags,
+            fid,
+            capture_ts_us,
+            &mut self.next_packet_seq,
+            &[payload],
+            parity_m,
+            |hdr, sym_payload| {
+                let sym_tx_seq =
+                    base_tx_seq.wrapping_add(u64::from(hdr.packet_seq.wrapping_sub(seq_before)));
+                self.hybrid_retx_cache.insert(
+                    hdr,
+                    sym_payload,
+                    sym_tx_seq,
+                    tx_key_epoch,
+                    transport_epoch_gen,
+                );
+            },
+        );
+        self.advance_tx_seq_counter_by_wrap(seq_before);
+        let summary = res?;
+        self.record_tx_summary(report, fid, capture_ts_us, summary);
+        Ok(())
     }
 
     fn transmit_staged_hybrid_buffers(
@@ -1658,33 +1956,40 @@ impl UspSender {
             if self.config.cc.profile == LinkProfile::WanRelay && self.config.max_fec_parity_m > 0 {
                 parity_m = parity_m.max(1);
             }
-            let summary = self.packetizer.packetize_and_send(
-                self.transport.as_ref(),
-                self.config.stream_id,
+            let blit_buf = std::mem::take(&mut self.blit_payload_buf);
+            let res = self.send_hybrid_block_with_retx(
                 PacketType::BlitOp,
                 CodecMode::BlitOps,
                 flags,
                 fid,
                 capture_ts_us,
-                &mut self.next_packet_seq,
-                &[&self.blit_payload_buf],
                 parity_m,
-            )?;
-            self.record_tx_summary(report, fid, capture_ts_us, summary);
+                &blit_buf,
+                report,
+            );
+            self.blit_payload_buf = blit_buf;
+            res?;
         }
 
         if has_tiles {
             let max_block_bytes = self
                 .packetizer
                 .max_frame_payload_bytes(self.transport.as_ref());
-            let batches =
-                split_encoded_tiles_into_batches(&self.tile_payload_buf, max_block_bytes)?;
+            let tile_buf = std::mem::take(&mut self.tile_payload_buf);
+            let batches_res = split_encoded_tiles_into_batches(&tile_buf, max_block_bytes);
+            let batches = match batches_res {
+                Ok(b) => b,
+                Err(err) => {
+                    self.tile_payload_buf = tile_buf;
+                    return Err(err);
+                }
+            };
             let batch_count = batches.len();
             let is_kf = self.pending_hybrid_keyframe;
+            let mut send_res = Ok(());
             for (idx, (start, end)) in batches.into_iter().enumerate() {
                 let fid = self.alloc_frame_id();
-                let batch_len = end - start;
-                let parity_m = self.select_parity_m(batch_len);
+                let parity_m = self.select_parity_m(end - start);
                 let mut tile_flags = PacketFlags::EMPTY;
                 if idx == 0 && is_kf {
                     tile_flags |= PacketFlags::KEYFRAME;
@@ -1692,20 +1997,22 @@ impl UspSender {
                 if idx + 1 == batch_count {
                     tile_flags |= PacketFlags::END_OF_FRAME;
                 }
-                let summary = self.packetizer.packetize_and_send(
-                    self.transport.as_ref(),
-                    self.config.stream_id,
+                send_res = self.send_hybrid_block_with_retx(
                     PacketType::DamageTile,
                     CodecMode::YCoCgRLossless,
                     tile_flags,
                     fid,
                     capture_ts_us,
-                    &mut self.next_packet_seq,
-                    &[&self.tile_payload_buf[start..end]],
                     parity_m,
-                )?;
-                self.record_tx_summary(report, fid, capture_ts_us, summary);
+                    &tile_buf[start..end],
+                    report,
+                );
+                if send_res.is_err() {
+                    break;
+                }
             }
+            self.tile_payload_buf = tile_buf;
+            send_res?;
             if is_kf {
                 self.pending_hybrid_keyframe = false;
                 report.is_keyframe = true;
@@ -1792,11 +2099,8 @@ impl UspSender {
         } else {
             12
         };
-        let should_resync = self.hybrid_prev_stale
-            && !cpu_tripped
-            && !initial_gpu_keyframe
-            && is_small_dirty
-            && {
+        let should_resync =
+            self.hybrid_prev_stale && !cpu_tripped && !initial_gpu_keyframe && is_small_dirty && {
                 self.small_dirty_while_stale = self.small_dirty_while_stale.saturating_add(1);
                 self.small_dirty_while_stale >= resync_threshold
             };
@@ -1870,6 +2174,7 @@ impl UspSender {
             });
         }
 
+        let was_deferred = self.deferred_capture;
         self.deferred_capture = false;
         match self.config.mode {
             StreamMode::UltraLowLatencyVideo => self.send_video_captured_frame(frame),
@@ -1880,12 +2185,8 @@ impl UspSender {
                     return Ok(video_rep);
                 }
 
-                let needed = (frame.width as usize) * (frame.height as usize) * 4;
-                if self.bgra_scratch.len() != needed {
-                    self.bgra_scratch.resize(needed, 0);
-                }
-                frame.surface.read_bgra_into(&mut self.bgra_scratch)?;
-                self.settled_bgra_valid = true;
+                let use_partial =
+                    self.read_captured_surface_bgra(frame, needs_initial_frame, was_deferred)?;
                 self.settle_idle_ticks = 0;
                 self.small_dirty_while_stale = 0;
                 let mut hints = Vec::with_capacity(frame.move_rects.len());
@@ -1895,6 +2196,7 @@ impl UspSender {
                     ));
                 }
                 let bgra_copy = std::mem::take(&mut self.bgra_scratch);
+                let dirty_copy = std::mem::take(&mut self.hybrid_dirty_rects_buf);
                 let view = HybridFrameView::new(
                     &bgra_copy,
                     frame.width,
@@ -1907,13 +2209,72 @@ impl UspSender {
                     &hints,
                     frame.capture_ts_us as u32,
                     Some(frame),
+                    use_partial.then_some(dirty_copy.as_slice()),
                 );
                 self.bgra_scratch = bgra_copy;
+                self.hybrid_dirty_rects_buf = dirty_copy;
                 // Avoid double-counting frames_submitted.
                 self.frames_submitted = self.frames_submitted.saturating_sub(1);
                 res
             }
         }
+    }
+
+    /// Reads either only the clamped OS dirty rects (when `bgra_scratch` and `HybridEncoder`'s
+    /// previous reference are both valid and clean) or the full BGRA surface into `bgra_scratch`.
+    /// Returns `true` when a partial dirty-rect readback succeeded and `hybrid_dirty_rects_buf`
+    /// holds the clamped rects to pass into `HybridEncoder::encode_frame_with_dirty_rects`.
+    fn read_captured_surface_bgra(
+        &mut self,
+        frame: &CapturedFrame,
+        needs_initial_frame: bool,
+        was_deferred: bool,
+    ) -> StreamResult<bool> {
+        let needed = (frame.width as usize) * (frame.height as usize) * 4;
+        self.hybrid_dirty_rects_buf.clear();
+        let can_partial_readback = self.settled_bgra_valid
+            && self.bgra_scratch.len() == needed
+            && !self.hybrid_prev_stale
+            && !needs_initial_frame
+            && !self.pending_hybrid_keyframe
+            && !was_deferred
+            && frame.move_rects.is_empty()
+            && !frame.dirty_rects.is_empty()
+            && self
+                .hybrid
+                .as_ref()
+                .is_some_and(HybridEncoder::has_prev_frame);
+        if can_partial_readback {
+            for r in &frame.dirty_rects {
+                if let Some(clamped) = r.clamp_to(frame.width, frame.height) {
+                    self.hybrid_dirty_rects_buf.push(HybridRect::new(
+                        clamped.x,
+                        clamped.y,
+                        clamped.width,
+                        clamped.height,
+                    ));
+                }
+            }
+        }
+        if !self.hybrid_dirty_rects_buf.is_empty() {
+            if let Err(err) = frame
+                .surface
+                .read_bgra_rects_into(&mut self.bgra_scratch, &frame.dirty_rects)
+            {
+                self.settled_bgra_valid = false;
+                return Err(err.into());
+            }
+            return Ok(true);
+        }
+        if self.bgra_scratch.len() != needed {
+            self.bgra_scratch.resize(needed, 0);
+        }
+        if let Err(err) = frame.surface.read_bgra_into(&mut self.bgra_scratch) {
+            self.settled_bgra_valid = false;
+            return Err(err.into());
+        }
+        self.settled_bgra_valid = true;
+        Ok(false)
     }
 
     fn should_defer_wan_non_keyframe(&self, is_settle_frame: bool) -> bool {
@@ -1993,6 +2354,7 @@ impl UspSender {
         if self.pending_resolution_sync {
             let _ = self.emit_resolution_change_sync(self.next_frame_id);
         }
+        self.sync_native_ltr_encoder_health();
         let fid = self.next_frame_id;
         let directive = self
             .ltr
@@ -2039,12 +2401,19 @@ impl UspSender {
             encoder.encode_frame(frame)?
         };
         let encode_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let native_dropped = self.ltr_native_from_encoder
+            && (!encoder.supports_native_ltr() || encoder.max_ltr_slots() == 0);
+        if native_dropped {
+            self.ltr_native_recovery = false;
+            self.ltr_native_from_encoder = false;
+        }
         let has_data = slices.iter().any(|s| !s.payload.is_empty());
         let is_keyframe = slices
             .iter()
             .any(|s| s.is_keyframe && !s.payload.is_empty());
         let must_start = matches!(directive, EncodeDirective::ForceIdr { .. })
-            || (is_ltr_recovery && !self.ltr_native_recovery && !used_intra_refresh);
+            || (is_ltr_recovery && !self.ltr_native_recovery && !used_intra_refresh)
+            || (native_dropped && recover_ltr_slot.is_some());
         if !has_data || (must_start && !is_keyframe) {
             return Ok(SendFrameReport {
                 is_idle: true,
@@ -2055,25 +2424,16 @@ impl UspSender {
 
         let fid = self.alloc_frame_id();
         let is_ltr = slices.iter().any(|s| s.is_ltr && !s.payload.is_empty());
-        if is_keyframe {
-            if !matches!(directive, EncodeDirective::ForceIdr { .. }) {
-                // A periodic IDR or hardware fallback replaces the DPB too.
-                // Native encoders may retain only the slot actually marked.
-                let retained = if self.ltr_native_recovery {
-                    mark_ltr_slot.filter(|_| is_ltr)
-                } else {
-                    Some(0)
-                };
-                self.ltr.on_unplanned_idr(fid, retained, now_us);
-            }
-            base_flags |= PacketFlags::KEYFRAME | PacketFlags::LTR_CANDIDATE;
-        } else if mark_ltr_slot.is_some() && !is_ltr {
-            // Encoder did not mark this non-keyframe as an LTR reference (e.g., Media Foundation
-            // fallback); clear the candidate bit so the receiver does not overwrite its confirmed
-            // LTR anchor with an unmarked P-frame.
-            base_flags =
-                PacketFlags::from_bits(base_flags.bits() & !PacketFlags::LTR_CANDIDATE.bits());
-        }
+        self.reconcile_post_encode_ltr(
+            fid,
+            now_us,
+            directive,
+            mark_ltr_slot,
+            is_keyframe,
+            is_ltr,
+            native_dropped,
+            &mut base_flags,
+        );
 
         let mut report = SendFrameReport {
             is_keyframe,
@@ -2090,6 +2450,93 @@ impl UspSender {
             &mut report,
         )?;
         Ok(report)
+    }
+
+    fn sync_native_ltr_encoder_health(&mut self) {
+        if !self.ltr_native_from_encoder {
+            return;
+        }
+        let Some(encoder) = self.video_encoder.as_ref() else {
+            return;
+        };
+        let live_slots = if encoder.supports_native_ltr() {
+            encoder.max_ltr_slots()
+        } else {
+            0
+        };
+        if live_slots == 0 {
+            self.ltr_native_recovery = false;
+            self.ltr_native_from_encoder = false;
+            self.ltr.invalidate_anchors_and_require_idr();
+            self.pending_hybrid_keyframe = true;
+        } else if live_slots < self.ltr.slots().len() {
+            self.ltr.set_slot_count(live_slots);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_post_encode_ltr(
+        &mut self,
+        fid: u32,
+        now_us: u64,
+        directive: EncodeDirective,
+        mark_ltr_slot: Option<u8>,
+        is_keyframe: bool,
+        is_ltr: bool,
+        native_dropped: bool,
+        base_flags: &mut PacketFlags,
+    ) {
+        if native_dropped {
+            // Native hardware LTR failed output validation mid-encode: never advertise an
+            // unconfirmed `LTR_CANDIDATE`, clear all LTR slots, and if this output was not already
+            // a verified IDR, arm an unavoidable IDR on the very next frame.
+            *base_flags = base_flags.without(PacketFlags::LTR_CANDIDATE);
+            if is_keyframe {
+                if matches!(directive, EncodeDirective::ForceIdr { .. }) {
+                    self.ltr.clear_all_slots();
+                } else {
+                    self.ltr.on_unplanned_idr(fid, None, now_us);
+                }
+                *base_flags |= PacketFlags::KEYFRAME;
+            } else {
+                self.ltr.invalidate_anchors_and_require_idr();
+                self.pending_hybrid_keyframe = true;
+            }
+        } else if is_keyframe {
+            *base_flags |= PacketFlags::KEYFRAME;
+            if matches!(directive, EncodeDirective::ForceIdr { .. }) {
+                if self.ltr_native_recovery && mark_ltr_slot.is_some() && !is_ltr {
+                    if let Some(slot) = mark_ltr_slot {
+                        self.ltr.clear_pending_slot(slot, fid);
+                    }
+                    *base_flags = base_flags.without(PacketFlags::LTR_CANDIDATE);
+                } else {
+                    *base_flags |= PacketFlags::LTR_CANDIDATE;
+                }
+            } else {
+                // A periodic IDR or hardware fallback replaces the DPB too.
+                // Native encoders may retain only the slot actually marked.
+                let retained = if self.ltr_native_recovery {
+                    mark_ltr_slot.filter(|_| is_ltr)
+                } else {
+                    Some(0)
+                };
+                self.ltr.on_unplanned_idr(fid, retained, now_us);
+                if retained.is_some() {
+                    *base_flags |= PacketFlags::LTR_CANDIDATE;
+                } else {
+                    *base_flags = base_flags.without(PacketFlags::LTR_CANDIDATE);
+                }
+            }
+        } else if mark_ltr_slot.is_some() && !is_ltr {
+            // Encoder did not mark this non-keyframe as an LTR reference (e.g., Media Foundation
+            // fallback or out-of-range slot); clear the candidate bit and pending LTR slot so
+            // neither sender nor receiver retains a phantom anchor.
+            if let Some(slot) = mark_ltr_slot {
+                self.ltr.clear_pending_slot(slot, fid);
+            }
+            *base_flags = base_flags.without(PacketFlags::LTR_CANDIDATE);
+        }
     }
 
     fn packetize_video_slices(
@@ -2119,7 +2566,8 @@ impl UspSender {
             let total_slice_bytes: usize = slices.iter().map(|s| s.payload.len()).sum();
             let parity_m = self.select_parity_m(total_slice_bytes);
             let slice_refs: Vec<&[u8]> = slices.iter().map(|s| s.payload.as_slice()).collect();
-            let summary = self.packetizer.packetize_and_send(
+            let seq_before = self.next_packet_seq;
+            let res = self.packetizer.packetize_and_send(
                 self.transport.as_ref(),
                 self.config.stream_id,
                 PacketType::VideoSlice,
@@ -2130,7 +2578,9 @@ impl UspSender {
                 &mut self.next_packet_seq,
                 &slice_refs,
                 parity_m,
-            )?;
+            );
+            self.advance_tx_seq_counter_by_wrap(seq_before);
+            let summary = res?;
             self.record_tx_summary(report, fid, capture_ts_us, summary);
             report.blocks_sent = 1;
         } else {
@@ -2208,7 +2658,8 @@ impl UspSender {
             let wire_slice_id = block_idx.min(13) as u8;
             let block_payload = &slices[s_idx].payload[start_off..end_off];
             let parity_m = self.select_parity_m(block_payload.len());
-            let summary = self.packetizer.packetize_and_send_block(
+            let seq_before = self.next_packet_seq;
+            let res = self.packetizer.packetize_and_send_block(
                 self.transport.as_ref(),
                 self.config.stream_id,
                 PacketType::VideoSlice,
@@ -2221,7 +2672,9 @@ impl UspSender {
                 is_slice_end,
                 block_payload,
                 parity_m,
-            )?;
+            );
+            self.advance_tx_seq_counter_by_wrap(seq_before);
+            let summary = res?;
             self.record_tx_summary(report, block_fid, capture_ts_us, summary);
         }
         self.video_chunk_plan = chunk_plan;
@@ -2324,14 +2777,24 @@ impl UspSender {
         self.wire_bytes_sent += summary.wire_bytes as u64;
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn handle_feedback_ack(&mut self, ack: FeedbackAck, now_us: u64) {
+        self.handle_feedback_ack_for_stream(self.config.stream_id, ack, now_us);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_feedback_ack_for_stream(&mut self, stream_id: u8, ack: FeedbackAck, now_us: u64) {
         if self.resolution_retry.is_some_and(|retry| {
-            retry.attempts.into_iter().flatten().any(|seq| ack.is_acked(seq))
+            retry
+                .attempts
+                .into_iter()
+                .flatten()
+                .any(|seq| ack.is_acked(seq))
         }) {
             self.resolution_retry = None;
         }
-        // 1. Feed exact SACK bitmap sequence observations into the sender's Gilbert-Elliott tracker.
+        // 1. Feed exact SACK bitmap sequence observations into the sender's Gilbert-Elliott tracker
+        //    and transport-plane UDP GSO probe controller.
         {
             let high = ack.highest_packet_seq;
             let jump = self
@@ -2341,6 +2804,8 @@ impl UspSender {
             // Ignore ancient out-of-order FeedbackAcks entirely so we never rewind `last_sack_high`
             // or corrupt sequence-window state.
             if jump.is_none_or(|d| d >= -64) {
+                self.transport
+                    .on_gso_sack_feedback(stream_id, high, ack.sack_bitmap);
                 let tracker = self.cc.loss_tracker_mut();
                 if let Some(d) = jump
                     && d > 64
@@ -2399,14 +2864,25 @@ impl UspSender {
             0.0
         };
         let delivery_rate_bps = u64::from(ack.recv_rate_kbps).saturating_mul(1_000);
-        self.cc
-            .on_rate_feedback(now_us, queue_delay_us, delay_gradient, delivery_rate_bps);
+        // Only advance congestion control on fresh media feedback windows — periodic idle
+        // heartbeats repeating the exact same `(highest_packet_seq, sack_bitmap, echo_capture_ts_us)`
+        // still update SACK / decode backlog / LTR / keyframe above without re-triggering rate cuts.
+        let cc_sig = (
+            ack.highest_packet_seq,
+            ack.sack_bitmap,
+            ack.echo_capture_ts_us,
+        );
+        if self.last_cc_feedback_sig != Some(cc_sig) {
+            self.last_cc_feedback_sig = Some(cc_sig);
+            self.cc
+                .on_rate_feedback(now_us, queue_delay_us, delay_gradient, delivery_rate_bps);
+        }
 
         if let Some(pacer) = self.pacer.as_ref() {
             let headroom_pct = if self.config.cc.profile == LinkProfile::WanRelay {
                 125
             } else {
-                115
+                135
             };
             let paced = (self.cc.target_bitrate_bps() * headroom_pct) / 100;
             pacer.set_target_bps(paced);
@@ -2447,7 +2923,13 @@ impl UspSender {
         }
     }
 
-    fn handle_control_sync(&mut self, ctrl: ControlSync, now_us: u64) -> StreamResult<()> {
+    fn handle_control_sync(
+        &mut self,
+        ctrl: ControlSync,
+        now_us: u64,
+        nack_deadline: Instant,
+        nack_budget_exhausted: &mut bool,
+    ) -> StreamResult<()> {
         match ctrl {
             ControlSync::VsyncPhase { phase_error_us, .. } => {
                 // Convert filtered phase error back into margin relative to target margin.
@@ -2478,6 +2960,9 @@ impl UspSender {
                 probe_mtu,
                 ..
             } => {
+                if *nack_budget_exhausted {
+                    return Ok(());
+                }
                 let reply = ControlSync::MtuProbeReply {
                     probe_id,
                     acked_mtu: probe_mtu,
@@ -2485,13 +2970,12 @@ impl UspSender {
                 };
                 let mut payload = [0u8; CONTROL_SYNC_LEN];
                 encode_control_sync_into(&reply, &mut payload)?;
-                let seq = self.next_packet_seq;
-                self.next_packet_seq = self.next_packet_seq.wrapping_add(1);
+                let (seq, _) = self.alloc_tx_seq();
                 let hdr = PacketHeader::new(
                     PacketType::ControlSync,
                     PacketFlags::EMPTY,
                     self.config.stream_id,
-                    0,
+                    self.tx_key_epoch,
                     0,
                     CodecMode::RawControl,
                     seq,
@@ -2501,13 +2985,39 @@ impl UspSender {
                     0,
                     now_us as u32,
                 );
-                send_usp_packet(self.transport.as_ref(), &hdr, &payload)?;
+                match send_usp_packet_until(self.transport.as_ref(), &hdr, &payload, nack_deadline)
+                {
+                    Ok(()) => {}
+                    Err(StreamError::Transport(
+                        unbezel_stream_transport::TransportError::QueueFull
+                        | unbezel_stream_transport::TransportError::PoolExhausted,
+                    )) => {
+                        *nack_budget_exhausted = true;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             ControlSync::Resume {
                 request_keyframe: true,
                 ..
             } => {
                 self.request_keyframe();
+            }
+            ControlSync::Nack {
+                frame_id,
+                base_sym_idx,
+                missing_mask_lo,
+                missing_mask_hi,
+            } => {
+                let missing_mask = u64::from(missing_mask_lo) | (u64::from(missing_mask_hi) << 32);
+                self.handle_hybrid_nack(
+                    frame_id,
+                    base_sym_idx,
+                    missing_mask,
+                    now_us,
+                    nack_deadline,
+                    nack_budget_exhausted,
+                );
             }
             ControlSync::MtuProbeReply { .. }
             | ControlSync::Pause { .. }
@@ -2517,6 +3027,105 @@ impl UspSender {
             | ControlSync::VideoRegionRect { .. } => {}
         }
         Ok(())
+    }
+
+    fn handle_hybrid_nack(
+        &mut self,
+        frame_id: u32,
+        base_sym_idx: u8,
+        missing_mask: u64,
+        now_us: u64,
+        nack_deadline: Instant,
+        nack_budget_exhausted: &mut bool,
+    ) {
+        let target_fid = frame_id & unbezel_stream_proto::FRAME_ID_MASK;
+        let mut remaining = missing_mask;
+        if remaining == 0 || *nack_budget_exhausted {
+            return;
+        }
+        let total_slots = self.hybrid_retx_cache.meta.len();
+        let start = self.hybrid_retx_cache.cursor;
+        let current_epoch_gen = self.transport.tx_key_epoch_generation();
+        let mut sent = 0usize;
+
+        for step in 0..total_slots {
+            if remaining == 0 || sent >= MAX_RETX_PER_NACK || *nack_budget_exhausted {
+                break;
+            }
+            let idx = (start + step) % total_slots;
+            let meta = self.hybrid_retx_cache.meta[idx];
+            if !meta.valid || meta.frame_id != target_fid || meta.sym_idx < base_sym_idx {
+                continue;
+            }
+            let rel = meta.sym_idx - base_sym_idx;
+            if rel >= 64 {
+                continue;
+            }
+            let bit = 1u64 << rel;
+            if (remaining & bit) == 0 {
+                continue;
+            }
+            remaining &= !bit;
+
+            // SECURITY (RFC §3.3): Reject & invalidate entries from another key epoch, a prior
+            // transport epoch rotation (`UdpMediaTransport::request_tx_epoch_rotation`), or whose
+            // transmission distance across ALL traffic types reached >= 32,768 packets so 16-bit
+            // `packet_seq` wraparound can NEVER collide a deterministic 12-byte AEAD nonce.
+            if meta.key_epoch != self.tx_key_epoch
+                || meta.transport_epoch_gen != current_epoch_gen
+                || self.tx_seq_counter.saturating_sub(meta.inserted_tx_seq)
+                    >= HYBRID_RETX_MAX_TX_SEQ_AGE
+            {
+                self.hybrid_retx_cache.meta[idx].valid = false;
+                continue;
+            }
+
+            if meta.retx_count >= MAX_RETX_PER_SYMBOL {
+                continue;
+            }
+            if meta.retx_count > 0
+                && now_us.saturating_sub(meta.last_retx_ts_us) < MIN_RETX_INTERVAL_US
+            {
+                continue;
+            }
+            if sent > 0 && Instant::now() >= nack_deadline {
+                *nack_budget_exhausted = true;
+                break;
+            }
+
+            // Reserve & advance `packet_seq` / `tx_seq_counter` BEFORE handing to transport so
+            // even a failed send never reuses a sequence number or AEAD nonce.
+            let (fresh_seq, _) = self.alloc_tx_seq();
+            let hdr = PacketHeader::new(
+                meta.packet_type,
+                meta.flags.without(PacketFlags::ENCRYPTED) | PacketFlags::RETRANSMIT_HINT,
+                self.config.stream_id,
+                self.tx_key_epoch,
+                meta.slice_id,
+                meta.codec_mode,
+                fresh_seq,
+                meta.frame_id,
+                meta.sym_idx,
+                meta.data_k,
+                meta.parity_m,
+                meta.capture_ts_us,
+            );
+            let payload = self.hybrid_retx_cache.payload(idx);
+            let payload_len = payload.len();
+            if send_usp_packet_until(self.transport.as_ref(), &hdr, payload, nack_deadline).is_err()
+            {
+                *nack_budget_exhausted = true;
+                break;
+            }
+            self.hybrid_retx_cache.meta[idx].retx_count = meta.retx_count.saturating_add(1);
+            self.hybrid_retx_cache.meta[idx].last_retx_ts_us = now_us;
+            let wire_bytes = payload_len + MEDIA_OVERHEAD_LEN;
+            self.packets_sent += 1;
+            self.payload_bytes_sent += payload_len as u64;
+            self.wire_bytes_sent += wire_bytes as u64;
+            self.nack_retransmits_sent += 1;
+            sent += 1;
+        }
     }
 }
 
@@ -3528,8 +4137,14 @@ mod tests {
                 20_000,
             )
             .unwrap();
-        assert!(rep1.is_keyframe, "first frame after resize must be a keyframe");
-        assert_eq!(rep1.blit_count, 0, "first frame after resize must emit 0 BlitOps");
+        assert!(
+            rep1.is_keyframe,
+            "first frame after resize must be a keyframe"
+        );
+        assert_eq!(
+            rep1.blit_count, 0,
+            "first frame after resize must emit 0 BlitOps"
+        );
 
         assert!(
             receiver
@@ -3632,16 +4247,11 @@ mod tests {
 
         let s_cfg = SenderConfig::new(128, 128, 60, StreamMode::HybridAdaptive);
         let r_cfg = crate::ReceiverConfig::new(128, 128, 60, StreamMode::HybridAdaptive);
-        let enc = SyntheticVideoEncoder::new(EncodeConfig::low_latency(
-            128,
-            128,
-            60,
-            VideoCodec::Hevc,
-        ))
-        .unwrap();
-        let dec =
-            SyntheticVideoDecoder::new(DecodeConfig::low_latency(128, 128, VideoCodec::Hevc))
+        let enc =
+            SyntheticVideoEncoder::new(EncodeConfig::low_latency(128, 128, 60, VideoCodec::Hevc))
                 .unwrap();
+        let dec = SyntheticVideoDecoder::new(DecodeConfig::low_latency(128, 128, VideoCodec::Hevc))
+            .unwrap();
 
         let mut sender = UspSender::with_transport(
             s_cfg,
@@ -3707,7 +4317,9 @@ mod tests {
 
     #[test]
     fn hybrid_adaptive_does_not_swallow_hw_encoder_resize_error() {
-        use unbezel_stream_hw::{EncodeConfig, EncodedSlice, HardwareVideoEncoder, HwResult, VideoCodec};
+        use unbezel_stream_hw::{
+            EncodeConfig, EncodedSlice, HardwareVideoEncoder, HwResult, VideoCodec,
+        };
 
         #[derive(Debug)]
         struct NoResizeEncoder {
@@ -3762,7 +4374,9 @@ mod tests {
     #[test]
     fn send_preencoded_video_frame_reemits_pending_resolution_sync() {
         use unbezel_stream_hw::VideoCodec;
-        use unbezel_stream_proto::{ControlSync, HEADER_LEN, PacketType, decode_control_sync, decode_header};
+        use unbezel_stream_proto::{
+            ControlSync, HEADER_LEN, PacketType, decode_control_sync, decode_header,
+        };
 
         let (tx_backend, rx_backend) = InMemoryQuicDatagramPair::connected(128, 1500);
         let tx_transport = Arc::new(QuicDatagramFallback::new(
@@ -3845,10 +4459,583 @@ mod tests {
             &mut last_rec,
         );
         assert!(is_ltr_rec);
-        assert!(used_ir, "non-LTR encoder with intra_refresh must use gradual intra-refresh");
+        assert!(
+            used_ir,
+            "non-LTR encoder with intra_refresh must use gradual intra-refresh"
+        );
         assert!(flags.contains(PacketFlags::RETRANSMIT_HINT));
         assert!(mark.is_none());
         assert!(recover.is_none());
         assert_eq!(encoder.intra_refresh_requests(), 1);
+    }
+
+    #[test]
+    fn hybrid_nack_handler_rate_limits_and_bounds_amplification() {
+        use unbezel_stream_transport::QuicDatagramBackend;
+
+        let (tx_backend, rx_backend) = InMemoryQuicDatagramPair::connected(512, 1452);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            tx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = SenderConfig::new(256, 256, 60, StreamMode::SharpDesktop);
+        cfg.max_fec_parity_m = 0;
+        let mut sender = UspSender::with_transport(cfg, transport, None, None).unwrap();
+
+        // Generate a high-entropy desktop keyframe spanning > MAX_RETX_PER_NACK (32) source symbols.
+        let mut pixels = vec![0u8; 256 * 256 * 4];
+        let mut x = 0x1357_9BDFu32;
+        for px in pixels.as_chunks_mut::<4>().0 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px.copy_from_slice(&x.to_le_bytes());
+            px[3] = 255;
+        }
+        let view = HybridFrameView::new(&pixels, 256, 256, HybridPixelFormat::Bgra8).unwrap();
+        let rep = sender.send_desktop_frame(view, &[], 1_000).unwrap();
+        assert!(rep.packets_sent > MAX_RETX_PER_NACK);
+
+        // Find the first frame_id emitted and drain initial wire packets.
+        let mut first_fid = None;
+        let mut max_initial_seq = 0u16;
+        while let Some(pkt) = rx_backend.try_recv_datagram().unwrap() {
+            let hdr = decode_header(&pkt).unwrap();
+            if first_fid.is_none() {
+                first_fid = Some(hdr.frame_id);
+            }
+            max_initial_seq = hdr.packet_seq;
+        }
+        let fid = first_fid.expect("at least one hybrid packet sent");
+
+        // 1. Amplification cap: an all-ones mask (64 bits) must send at most MAX_RETX_PER_NACK (32) packets.
+        let mut exhausted = false;
+        sender.handle_hybrid_nack(
+            fid,
+            0,
+            u64::MAX,
+            10_000,
+            Instant::now() + Duration::from_secs(1),
+            &mut exhausted,
+        );
+        assert!(!exhausted);
+        let mut burst = 0usize;
+        while let Some(pkt) = rx_backend.try_recv_datagram().unwrap() {
+            let hdr = decode_header(&pkt).unwrap();
+            assert!(hdr.flags.contains(PacketFlags::RETRANSMIT_HINT));
+            assert!(
+                unbezel_stream_proto::seq_is_newer(hdr.packet_seq, max_initial_seq),
+                "retransmit must carry a strictly fresh monotonic packet_seq"
+            );
+            max_initial_seq = hdr.packet_seq;
+            burst += 1;
+        }
+        assert_eq!(burst, MAX_RETX_PER_NACK);
+
+        // 2. Immediate duplicate NACK (< MIN_RETX_INTERVAL_US) for sym 0 must be suppressed.
+        sender.handle_hybrid_nack(
+            fid,
+            0,
+            1,
+            10_500,
+            Instant::now() + Duration::from_secs(1),
+            &mut exhausted,
+        );
+        assert!(rx_backend.try_recv_datagram().unwrap().is_none());
+
+        // 3. Retry after MIN_RETX_INTERVAL_US succeeds (attempt #2), then attempt #3 is capped!
+        sender.handle_hybrid_nack(
+            fid,
+            0,
+            1,
+            10_000 + MIN_RETX_INTERVAL_US,
+            Instant::now() + Duration::from_secs(1),
+            &mut exhausted,
+        );
+        let retry_pkt = rx_backend
+            .try_recv_datagram()
+            .unwrap()
+            .expect("2nd attempt after interval must transmit");
+        let retry_hdr = decode_header(&retry_pkt).unwrap();
+        assert_eq!(retry_hdr.sym_idx, 0);
+        assert!(unbezel_stream_proto::seq_is_newer(
+            retry_hdr.packet_seq,
+            max_initial_seq
+        ));
+
+        // 3rd attempt exceeds MAX_RETX_PER_SYMBOL (2) -> suppressed even long after!
+        sender.handle_hybrid_nack(
+            fid,
+            0,
+            1,
+            1_000_000,
+            Instant::now() + Duration::from_secs(1),
+            &mut exhausted,
+        );
+        assert!(rx_backend.try_recv_datagram().unwrap().is_none());
+    }
+
+    #[test]
+    fn hybrid_nack_evicts_before_seq_wraparound_and_advances_seq_on_failure() {
+        use unbezel_stream_transport::QuicDatagramBackend;
+
+        let (tx_backend, rx_backend) = InMemoryQuicDatagramPair::connected(512, 1452);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            tx_backend,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = SenderConfig::new(64, 64, 60, StreamMode::SharpDesktop);
+        cfg.max_fec_parity_m = 0;
+        let mut sender = UspSender::with_transport(cfg, transport, None, None).unwrap();
+
+        let pixels = vec![0x42u8; 64 * 64 * 4];
+        let view = HybridFrameView::new(&pixels, 64, 64, HybridPixelFormat::Bgra8).unwrap();
+        let rep = sender.send_desktop_frame(view, &[], 1_000).unwrap();
+        assert!(rep.packets_sent >= 1);
+
+        let first_pkt = rx_backend.try_recv_datagram().unwrap().unwrap();
+        let first_hdr = decode_header(&first_pkt).unwrap();
+        let fid = first_hdr.frame_id;
+        let orig_seq = first_hdr.packet_seq;
+        while rx_backend.try_recv_datagram().unwrap().is_some() {}
+
+        // Send 65,536 intervening non-hybrid cursor packets so the 16-bit `packet_seq` wraps all
+        // the way back around past `orig_seq` under the same `key_epoch`.
+        for i in 0..65_536u32 {
+            sender
+                .send_cursor_move((i & 0x3F) as i16, 10, true, 1, 2_000 + i)
+                .unwrap();
+            if (i & 0xFF) == 0xFF {
+                while rx_backend.try_recv_datagram().unwrap().is_some() {}
+            }
+        }
+        while rx_backend.try_recv_datagram().unwrap().is_some() {}
+
+        // Verify 16-bit `next_packet_seq` wrapped past the original seq, while `tx_seq_counter`
+        // recorded >= 65,536 packets!
+        assert!(sender.tx_seq_counter >= 65_536);
+
+        // NACK for the pre-wraparound cached hybrid symbol MUST be rejected & invalidated so
+        // AEAD nonces can NEVER collide after 16-bit `packet_seq` wraparound (Codex #1).
+        let mut exhausted = false;
+        sender.handle_hybrid_nack(
+            fid,
+            0,
+            1,
+            100_000,
+            Instant::now() + Duration::from_secs(1),
+            &mut exhausted,
+        );
+        assert!(
+            rx_backend.try_recv_datagram().unwrap().is_none(),
+            "stale hybrid symbol past 32,768 tx packets must NEVER be retransmitted (orig_seq={orig_seq})"
+        );
+        assert_eq!(sender.nack_retransmits_sent(), 0);
+
+        // Send a fresh desktop frame, then verify key_epoch mismatch also rejects retransmission.
+        let pixels2 = vec![0x99u8; 64 * 64 * 4];
+        let view2 = HybridFrameView::new(&pixels2, 64, 64, HybridPixelFormat::Bgra8).unwrap();
+        sender.send_desktop_frame(view2, &[], 200_000).unwrap();
+        let pkt2 = rx_backend.try_recv_datagram().unwrap().unwrap();
+        let fid2 = decode_header(&pkt2).unwrap().frame_id;
+        while rx_backend.try_recv_datagram().unwrap().is_some() {}
+
+        sender.tx_key_epoch = 1;
+        sender.handle_hybrid_nack(
+            fid2,
+            0,
+            1,
+            250_000,
+            Instant::now() + Duration::from_secs(1),
+            &mut exhausted,
+        );
+        assert!(
+            rx_backend.try_recv_datagram().unwrap().is_none(),
+            "cached symbol from prior key_epoch must NEVER be retransmitted under a new epoch"
+        );
+
+        // Send another fresh desktop frame under epoch 1, then saturate the TX queue so the
+        // retransmit attempt fails: `next_packet_seq` and `tx_seq_counter` MUST STILL advance so
+        // the failed sequence number is never reused!
+        let pixels3 = vec![0x11u8; 64 * 64 * 4];
+        let view3 = HybridFrameView::new(&pixels3, 64, 64, HybridPixelFormat::Bgra8).unwrap();
+        sender.send_desktop_frame(view3, &[], 300_000).unwrap();
+        let pkt3 = rx_backend.try_recv_datagram().unwrap().unwrap();
+        let fid3 = decode_header(&pkt3).unwrap().frame_id;
+        while rx_backend.try_recv_datagram().unwrap().is_some() {}
+
+        // Shut down underlying transport so `send_usp_packet_until` fails immediately.
+        sender.transport.shutdown();
+        let seq_before_fail = sender.next_packet_seq;
+        let tx_counter_before_fail = sender.tx_seq_counter;
+        let mut fail_exhausted = false;
+        sender.handle_hybrid_nack(fid3, 0, 1, 350_000, Instant::now(), &mut fail_exhausted);
+        assert!(fail_exhausted);
+        assert_eq!(
+            sender.next_packet_seq,
+            seq_before_fail.wrapping_add(1),
+            "failed retransmit send must still consume packet_seq so it can never be reused"
+        );
+        assert_eq!(sender.tx_seq_counter, tx_counter_before_fail + 1);
+    }
+
+    #[derive(Debug)]
+    struct MockLtrCapEncoder {
+        cfg: unbezel_stream_hw::EncodeConfig,
+        native_supported: bool,
+        max_slots: usize,
+        force_next_idr: bool,
+        drop_native_on_next_mark: bool,
+        drop_native_on_next_recover: bool,
+        skip_mark_once: bool,
+        seen_marks: Vec<u8>,
+        seen_recovers: Vec<u8>,
+        frame_counter: u64,
+    }
+
+    impl MockLtrCapEncoder {
+        fn new(max_slots: usize) -> Self {
+            Self {
+                cfg: unbezel_stream_hw::EncodeConfig::low_latency(
+                    64,
+                    64,
+                    60,
+                    unbezel_stream_hw::VideoCodec::H264,
+                ),
+                native_supported: max_slots > 0,
+                max_slots,
+                force_next_idr: true,
+                drop_native_on_next_mark: false,
+                drop_native_on_next_recover: false,
+                skip_mark_once: false,
+                seen_marks: Vec::new(),
+                seen_recovers: Vec::new(),
+                frame_counter: 0,
+            }
+        }
+    }
+
+    impl unbezel_stream_hw::HardwareVideoEncoder for MockLtrCapEncoder {
+        fn config(&self) -> &unbezel_stream_hw::EncodeConfig {
+            &self.cfg
+        }
+        fn is_hardware_accelerated(&self) -> bool {
+            true
+        }
+        fn set_bitrate(&mut self, bitrate_bps: u32) -> unbezel_stream_hw::HwResult<()> {
+            self.cfg.bitrate_bps = bitrate_bps;
+            Ok(())
+        }
+        fn force_keyframe(&mut self) {
+            self.force_next_idr = true;
+        }
+        fn supports_native_ltr(&self) -> bool {
+            self.native_supported
+        }
+        fn max_ltr_slots(&self) -> usize {
+            if self.native_supported {
+                self.max_slots
+            } else {
+                0
+            }
+        }
+        fn encode_frame(
+            &mut self,
+            frame: &CapturedFrame,
+        ) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+            self.encode_frame_with_ltr(frame, None, None)
+        }
+        fn encode_frame_with_ltr(
+            &mut self,
+            frame: &CapturedFrame,
+            mark_ltr_slot: Option<u8>,
+            recover_ltr_slot: Option<u8>,
+        ) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+            self.frame_counter += 1;
+            if let Some(m) = mark_ltr_slot {
+                assert!(
+                    usize::from(m) < self.max_slots,
+                    "sender passed out-of-range mark_ltr_slot {m} for max_slots={}",
+                    self.max_slots
+                );
+                self.seen_marks.push(m);
+            }
+            if let Some(r) = recover_ltr_slot {
+                assert!(
+                    usize::from(r) < self.max_slots,
+                    "sender passed out-of-range recover_ltr_slot {r} for max_slots={}",
+                    self.max_slots
+                );
+                self.seen_recovers.push(r);
+            }
+            let is_idr = self.force_next_idr;
+            self.force_next_idr = false;
+
+            if recover_ltr_slot.is_some() && self.drop_native_on_next_recover {
+                self.drop_native_on_next_recover = false;
+                self.native_supported = false;
+                self.max_slots = 0;
+                // Simulate broken MFT output failing upper-16-bit use_ltr validation on a non-IDR.
+                return Ok(vec![unbezel_stream_hw::EncodedSlice {
+                    frame_id: frame.frame_id,
+                    slice_id: 0,
+                    slice_count: 1,
+                    codec: self.cfg.codec,
+                    format: unbezel_stream_hw::BitstreamFormat::AnnexB,
+                    is_keyframe: false,
+                    is_ltr: false,
+                    capture_ts_us: frame.capture_ts_us,
+                    encode_done_ts_us: frame.capture_ts_us,
+                    encode_latency_us: 10,
+                    payload: vec![0, 0, 0, 1, 0x41, 0xAA],
+                    parameter_sets: None,
+                }]);
+            }
+
+            if mark_ltr_slot.is_some() && self.drop_native_on_next_mark {
+                self.drop_native_on_next_mark = false;
+                self.native_supported = false;
+                self.max_slots = 0;
+                return Ok(vec![unbezel_stream_hw::EncodedSlice {
+                    frame_id: frame.frame_id,
+                    slice_id: 0,
+                    slice_count: 1,
+                    codec: self.cfg.codec,
+                    format: unbezel_stream_hw::BitstreamFormat::AnnexB,
+                    is_keyframe: is_idr,
+                    is_ltr: false,
+                    capture_ts_us: frame.capture_ts_us,
+                    encode_done_ts_us: frame.capture_ts_us,
+                    encode_latency_us: 10,
+                    payload: vec![0, 0, 0, 1, if is_idr { 0x65 } else { 0x41 }, 0xBB],
+                    parameter_sets: None,
+                }]);
+            }
+
+            let is_ltr = if mark_ltr_slot.is_some() && self.skip_mark_once {
+                self.skip_mark_once = false;
+                false
+            } else {
+                mark_ltr_slot.is_some()
+            };
+
+            Ok(vec![unbezel_stream_hw::EncodedSlice {
+                frame_id: frame.frame_id,
+                slice_id: 0,
+                slice_count: 1,
+                codec: self.cfg.codec,
+                format: unbezel_stream_hw::BitstreamFormat::AnnexB,
+                is_keyframe: is_idr,
+                is_ltr,
+                capture_ts_us: frame.capture_ts_us,
+                encode_done_ts_us: frame.capture_ts_us,
+                encode_latency_us: 10,
+                payload: vec![0, 0, 0, 1, if is_idr { 0x65 } else { 0x41 }, 0xCC],
+                parameter_sets: None,
+            }])
+        }
+        fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn dummy_video_captured_frame(id: u64) -> CapturedFrame {
+        let surface =
+            Arc::new(CpuFrameSurface::from_bgra(64, 64, vec![0x33u8; 64 * 64 * 4]).unwrap());
+        CapturedFrame {
+            frame_id: id,
+            capture_ts_us: id * 16_666,
+            width: 64,
+            height: 64,
+            pixel_format: HwPixelFormat::Bgra8,
+            dirty_rects: Vec::new(),
+            move_rects: Vec::new(),
+            surface,
+            is_idle: false,
+        }
+    }
+
+    #[test]
+    fn native_ltr_caps_slots_for_1slot_and_2slot_hardware_across_lost_promotions() {
+        for physical_slots in [1usize, 2usize] {
+            let (tx_backend, _rx_backend) = InMemoryQuicDatagramPair::connected(256, 1452);
+            let transport = Arc::new(QuicDatagramFallback::new(
+                tx_backend,
+                QuicDatagramConfig::default(),
+                None,
+            ));
+            let mut cfg = SenderConfig::new(64, 64, 60, StreamMode::UltraLowLatencyVideo);
+            cfg.ltr.slot_count = 4; // Larger logical default than hardware physical slots!
+            cfg.ltr.refresh_interval_frames = 2;
+            cfg.max_fec_parity_m = 0;
+
+            let mut sender = UspSender::with_transport(
+                cfg,
+                transport,
+                None,
+                Some(Box::new(MockLtrCapEncoder::new(physical_slots))),
+            )
+            .unwrap();
+            assert!(sender.ltr_native_recovery);
+            assert_eq!(
+                sender.ltr.slots().len(),
+                physical_slots,
+                "sender must constrain LtrController pool to encoder max_ltr_slots={physical_slots}"
+            );
+
+            // Frame 0: initial IDR marks slot 0; decoder confirms slot 0.
+            let r0 = sender
+                .send_captured_frame(&dummy_video_captured_frame(0))
+                .unwrap();
+            assert!(r0.is_keyframe);
+            let fid0 = r0.frame_id.unwrap();
+            sender.ltr.on_decoder_ack(fid0, Some(fid0), 10_000);
+            assert_eq!(sender.ltr.confirmed_count(), 1);
+
+            // Frame 1: for 1-slot HW, does NOT overwrite slot 0; for 2-slot HW, promotes into slot 1.
+            let r1 = sender
+                .send_captured_frame(&dummy_video_captured_frame(1))
+                .unwrap();
+            assert!(!r1.is_keyframe);
+            let fid1 = r1.frame_id.unwrap();
+
+            // Simulate losing frame 1 (the promotion frame on 2-slot HW)!
+            sender.ltr.on_unrecoverable_loss(fid1);
+
+            // Frame 2: MUST recover cleanly via non-IDR LTR referencing confirmed slot 0 (no aliasing!).
+            let r2 = sender
+                .send_captured_frame(&dummy_video_captured_frame(2))
+                .unwrap();
+            assert!(r2.is_ltr_recovery);
+            assert!(!r2.is_keyframe);
+            assert_eq!(sender.last_ltr_recovery(), Some((fid0, 0)));
+            assert_eq!(
+                sender.ltr.slots()[0].state,
+                unbezel_stream_core::LtrSlotState::Confirmed
+            );
+            if physical_slots == 2 {
+                assert_eq!(
+                    sender.ltr.slots()[1].state,
+                    unbezel_stream_core::LtrSlotState::PendingAck
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_ltr_dropout_and_unhonored_mark_invalidate_anchors_and_force_verified_idr() {
+        use unbezel_stream_transport::QuicDatagramBackend;
+
+        // Subtest A: transient unhonored mark + mid-encode native LTR dropout on `mark_ltr`.
+        {
+            let (tx_backend, rx_backend) = InMemoryQuicDatagramPair::connected(256, 1452);
+            let transport = Arc::new(QuicDatagramFallback::new(
+                tx_backend,
+                QuicDatagramConfig::default(),
+                None,
+            ));
+            let mut cfg = SenderConfig::new(64, 64, 60, StreamMode::UltraLowLatencyVideo);
+            cfg.ltr.slot_count = 4;
+            cfg.ltr.refresh_interval_frames = 1;
+            cfg.max_fec_parity_m = 0;
+
+            let mut enc = MockLtrCapEncoder::new(2);
+            enc.skip_mark_once = false;
+            let mut sender =
+                UspSender::with_transport(cfg, transport, None, Some(Box::new(enc))).unwrap();
+
+            // Confirm initial IDR slot 0.
+            let r0 = sender
+                .send_captured_frame(&dummy_video_captured_frame(0))
+                .unwrap();
+            assert!(r0.is_keyframe);
+            let fid0 = r0.frame_id.unwrap();
+            while rx_backend.try_recv_datagram().unwrap().is_some() {}
+            sender.ltr.on_decoder_ack(fid0, Some(fid0), 10_000);
+
+            // Force encoder to drop native LTR on the next mark_ltr (slot 1).
+            sender.video_encoder = Some(Box::new({
+                let mut e = MockLtrCapEncoder::new(2);
+                e.force_next_idr = false;
+                e.drop_native_on_next_mark = true;
+                e
+            }));
+            let r1 = sender
+                .send_captured_frame(&dummy_video_captured_frame(1))
+                .unwrap();
+            assert!(!r1.is_keyframe);
+            let pkt1 = rx_backend.try_recv_datagram().unwrap().unwrap();
+            let hdr1 = decode_header(&pkt1).unwrap();
+            assert!(
+                !hdr1.flags.contains(PacketFlags::LTR_CANDIDATE),
+                "unconfirmed mark on dropped native LTR must NOT advertise LTR_CANDIDATE"
+            );
+            assert!(!sender.ltr_native_recovery);
+            assert_eq!(sender.ltr.confirmed_count(), 0);
+            assert!(sender.has_pending_keyframe());
+
+            // Very next frame MUST force a verified IDR!
+            let r2 = sender
+                .send_captured_frame(&dummy_video_captured_frame(2))
+                .unwrap();
+            assert!(
+                r2.is_keyframe,
+                "native LTR dropout during mark_ltr must force a verified IDR on the next frame"
+            );
+        }
+
+        // Subtest B: mid-encode native LTR dropout during `recover_ltr` (non-IDR returned) MUST
+        // reject the unverified P-frame, invalidate anchors, disable native LTR, and force IDR!
+        {
+            let (tx_backend, _rx_backend) = InMemoryQuicDatagramPair::connected(256, 1452);
+            let transport = Arc::new(QuicDatagramFallback::new(
+                tx_backend,
+                QuicDatagramConfig::default(),
+                None,
+            ));
+            let mut cfg = SenderConfig::new(64, 64, 60, StreamMode::UltraLowLatencyVideo);
+            cfg.ltr.slot_count = 2;
+            cfg.max_fec_parity_m = 0;
+
+            let mut sender = UspSender::with_transport(
+                cfg,
+                transport,
+                None,
+                Some(Box::new(MockLtrCapEncoder::new(2))),
+            )
+            .unwrap();
+
+            let r0 = sender
+                .send_captured_frame(&dummy_video_captured_frame(0))
+                .unwrap();
+            let fid0 = r0.frame_id.unwrap();
+            sender.ltr.on_decoder_ack(fid0, Some(fid0), 10_000);
+            sender.ltr.on_unrecoverable_loss(fid0);
+
+            sender.video_encoder = Some(Box::new({
+                let mut e = MockLtrCapEncoder::new(2);
+                e.force_next_idr = false;
+                e.drop_native_on_next_recover = true;
+                e
+            }));
+            let r1 = sender
+                .send_captured_frame(&dummy_video_captured_frame(1))
+                .unwrap();
+            assert!(
+                r1.is_idle && r1.packets_sent == 0,
+                "unverified non-IDR recovery after native LTR dropout must be suppressed"
+            );
+            assert!(!sender.ltr_native_recovery);
+            assert_eq!(sender.ltr.confirmed_count(), 0);
+            assert!(sender.has_pending_keyframe());
+
+            let r2 = sender
+                .send_captured_frame(&dummy_video_captured_frame(2))
+                .unwrap();
+            assert!(
+                r2.is_keyframe && r2.packets_sent > 0,
+                "following frame after native LTR recovery dropout must emit a verified IDR"
+            );
+        }
     }
 }

@@ -268,7 +268,7 @@ impl Default for CaptureConfig {
             pixel_format: PixelFormat::Bgra8,
             show_cursor: false,
             capture_audio: false,
-            queue_depth: 3,
+            queue_depth: 2,
         }
     }
 }
@@ -326,7 +326,7 @@ impl EncodeConfig {
             slice_count: 1,
             intra_refresh: false,
             low_latency: true,
-            max_keyframe_interval: 120,
+            max_keyframe_interval: 0,
             chroma_format: ChromaFormat::Yuv420,
             bit_depth: BitDepth::Bit8,
             hdr: false,
@@ -548,6 +548,16 @@ pub trait FrameSurface: Send + Sync + fmt::Debug {
     /// performing color conversion from NV12/P010 when required.
     fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()>;
 
+    /// Updates only the clamped dirty rectangles inside an already-valid tightly-packed BGRA8
+    /// buffer `dst` (`width * height * 4` bytes).
+    ///
+    /// GPU/OS capture surfaces override this to read back only the dirty sub-rectangles instead of
+    /// the full frame. The default implementation falls back to [`Self::read_bgra_into`].
+    fn read_bgra_rects_into(&self, dst: &mut [u8], rects: &[DirtyRect]) -> HwResult<()> {
+        let _ = rects;
+        self.read_bgra_into(dst)
+    }
+
     /// Convenience helper allocating and returning a tightly-packed BGRA8 frame buffer.
     fn read_bgra(&self) -> HwResult<Vec<u8>> {
         let len = PixelFormat::bgra_byte_len(self.width(), self.height())?;
@@ -584,6 +594,28 @@ pub trait FrameSurface: Send + Sync + fmt::Debug {
         let mut buf = vec![0u8; len];
         self.read_rgba_into(&mut buf)?;
         Ok(buf)
+    }
+
+    /// Hardware-scales the surface to `(dst_w, dst_h)` and writes tightly-packed RGBA8 pixels
+    /// (`dst_w * dst_h * 4` bytes) into `dst`.
+    ///
+    /// Returns `Ok(true)` when handled in hardware (having populated `dst[..dst_w * dst_h * 4]`),
+    /// or `Ok(false)` when hardware scaling is unsupported so callers fall back to
+    /// [`Self::read_rgba_into`] plus CPU scaling.
+    fn read_rgba_scaled_into(&self, dst_w: u32, dst_h: u32, dst: &mut [u8]) -> HwResult<bool> {
+        if dst_w == 0 || dst_h == 0 {
+            return Err(HwError::InvalidInput(
+                "scaled destination dimensions must be non-zero".to_owned(),
+            ));
+        }
+        let expected = PixelFormat::bgra_byte_len(dst_w, dst_h)?;
+        if dst.len() < expected {
+            return Err(HwError::InvalidInput(format!(
+                "destination buffer too small: need {expected}, got {}",
+                dst.len()
+            )));
+        }
+        Ok(false)
     }
 
     /// Downcast hook enabling zero-copy backend interop (e.g. `MacSurface` -> `VTCompressionSession`).
@@ -662,6 +694,32 @@ impl FrameSurface for CpuFrameSurface {
             )));
         }
         dst[..self.bgra.len()].copy_from_slice(&self.bgra);
+        Ok(())
+    }
+
+    fn read_bgra_rects_into(&self, dst: &mut [u8], rects: &[DirtyRect]) -> HwResult<()> {
+        if dst.len() < self.bgra.len() {
+            return Err(HwError::InvalidInput(format!(
+                "destination buffer too small: need {}, got {}",
+                self.bgra.len(),
+                dst.len()
+            )));
+        }
+        let stride = (self.width as usize) * 4;
+        for rect in rects {
+            let Some(clamped) = rect.clamp_to(self.width, self.height) else {
+                continue;
+            };
+            let x_off = (clamped.x as usize) * 4;
+            let row_bytes = (clamped.width as usize) * 4;
+            let y_start = clamped.y as usize;
+            let y_end = y_start + (clamped.height as usize);
+            for y in y_start..y_end {
+                let row_off = y * stride + x_off;
+                dst[row_off..row_off + row_bytes]
+                    .copy_from_slice(&self.bgra[row_off..row_off + row_bytes]);
+            }
+        }
         Ok(())
     }
 

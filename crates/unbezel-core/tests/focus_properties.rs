@@ -143,6 +143,7 @@ impl World {
                     progress,
                     start_ratio,
                     end_ratio,
+                    monitor_index: _,
                 } => {
                     assert!(
                         (0.0..=1.0).contains(progress),
@@ -864,6 +865,7 @@ impl UnifiedWorld {
                     progress,
                     start_ratio,
                     end_ratio,
+                    monitor_index: _,
                 } => {
                     assert!((0.0..=1.0).contains(progress));
                     assert!(*start_ratio >= 0.0 && *end_ratio <= 1.0 && *end_ratio > *start_ratio);

@@ -69,7 +69,15 @@ pub struct EdgeResistanceTracker {
     config: EdgeResistanceConfig,
     pushing: Option<EdgePushState>,
     last_cross_at_ms: Option<u64>,
-    last_cross_edge: Option<Edge>,
+    /// Edge that receives [`EdgeResistanceConfig::reverse_reentry_cooldown_ms`] after the last
+    /// crossing (normally `cross_edge.opposite()`, or `cross_edge` itself after an
+    /// occupied-return-edge same-edge toggle-back).
+    long_cooldown_edge: Option<Edge>,
+    /// Optional local physical monitor scope for [`Self::long_cooldown_edge`]. `None` applies
+    /// globally (e.g. physical remote crossings); `Some(m)` restricts the extended 550 ms
+    /// cooldown to monitor `m` so sibling local monitors are never stalled by another monitor's
+    /// slide transition.
+    long_cooldown_monitor: Option<usize>,
 }
 
 impl EdgeResistanceTracker {
@@ -78,7 +86,8 @@ impl EdgeResistanceTracker {
             config,
             pushing: None,
             last_cross_at_ms: None,
-            last_cross_edge: None,
+            long_cooldown_edge: None,
+            long_cooldown_monitor: None,
         }
     }
 
@@ -116,7 +125,8 @@ impl EdgeResistanceTracker {
     pub fn record_manual_cross(&mut self, now_ms: u64) {
         self.pushing = None;
         self.last_cross_at_ms = Some(now_ms);
-        self.last_cross_edge = None;
+        self.long_cooldown_edge = None;
+        self.long_cooldown_monitor = None;
     }
 
     /// Records a directional crossing along `edge` so immediate reverse pushes along
@@ -124,7 +134,45 @@ impl EdgeResistanceTracker {
     pub fn record_manual_cross_edge(&mut self, edge: Edge, now_ms: u64) {
         self.pushing = None;
         self.last_cross_at_ms = Some(now_ms);
-        self.last_cross_edge = Some(edge);
+        self.long_cooldown_edge = Some(edge.opposite());
+        self.long_cooldown_monitor = None;
+    }
+
+    /// Monitor-scoped variant of [`Self::record_manual_cross_edge`] for local slide transitions.
+    pub fn record_manual_cross_edge_on(
+        &mut self,
+        monitor_index: usize,
+        edge: Edge,
+        now_ms: u64,
+    ) {
+        self.pushing = None;
+        self.last_cross_at_ms = Some(now_ms);
+        self.long_cooldown_edge = Some(edge.opposite());
+        self.long_cooldown_monitor = Some(monitor_index);
+    }
+
+    /// Records a same-edge toggle-back exit along `edge` so continuing to push `edge` receives
+    /// [`EdgeResistanceConfig::reverse_reentry_cooldown_ms`] (550 ms default), preventing
+    /// immediate bounce re-entry into the just-dismissed slide viewport.
+    pub fn record_manual_cross_same_edge(&mut self, edge: Edge, now_ms: u64) {
+        self.pushing = None;
+        self.last_cross_at_ms = Some(now_ms);
+        self.long_cooldown_edge = Some(edge);
+        self.long_cooldown_monitor = None;
+    }
+
+    /// Monitor-scoped variant of [`Self::record_manual_cross_same_edge`] so a toggle-back on
+    /// `monitor_index` blocks bounce re-entry on `monitor_index` without stalling sibling monitors.
+    pub fn record_manual_cross_same_edge_on(
+        &mut self,
+        monitor_index: usize,
+        edge: Edge,
+        now_ms: u64,
+    ) {
+        self.pushing = None;
+        self.last_cross_at_ms = Some(now_ms);
+        self.long_cooldown_edge = Some(edge);
+        self.long_cooldown_monitor = Some(monitor_index);
     }
 
     pub fn evaluate(
@@ -137,6 +185,8 @@ impl EdgeResistanceTracker {
     ) -> EdgeDecision {
         self.evaluate_with_thresholds(
             edge,
+            None,
+            None,
             push_mm,
             now_ms,
             fullscreen_active,
@@ -159,6 +209,39 @@ impl EdgeResistanceTracker {
         fullscreen_active: bool,
         bypass_held: bool,
     ) -> (EdgeDecision, f32) {
+        self.evaluate_slide_inner(edge, None, push_mm, now_ms, fullscreen_active, bypass_held)
+    }
+
+    /// Monitor-scoped variant of [`Self::evaluate_slide`] that scopes extended reverse/same-edge
+    /// cooldowns to `monitor_index` so sibling monitors stay independently crossable.
+    pub fn evaluate_slide_on(
+        &mut self,
+        monitor_index: usize,
+        edge: Edge,
+        push_mm: f32,
+        now_ms: u64,
+        fullscreen_active: bool,
+        bypass_held: bool,
+    ) -> (EdgeDecision, f32) {
+        self.evaluate_slide_inner(
+            edge,
+            Some(monitor_index),
+            push_mm,
+            now_ms,
+            fullscreen_active,
+            bypass_held,
+        )
+    }
+
+    fn evaluate_slide_inner(
+        &mut self,
+        edge: Edge,
+        monitor_scope: Option<usize>,
+        push_mm: f32,
+        now_ms: u64,
+        fullscreen_active: bool,
+        bypass_held: bool,
+    ) -> (EdgeDecision, f32) {
         let dwell_ms = self.config.dwell_ms.max(SLIDE_SCREEN_MIN_DWELL_MS);
         let push_through_mm = self
             .config
@@ -166,6 +249,8 @@ impl EdgeResistanceTracker {
             .max(SLIDE_SCREEN_MIN_PUSH_THROUGH_MM);
         let decision = self.evaluate_with_thresholds(
             edge,
+            monitor_scope,
+            monitor_scope,
             push_mm,
             now_ms,
             fullscreen_active,
@@ -206,6 +291,8 @@ impl EdgeResistanceTracker {
     fn evaluate_with_thresholds(
         &mut self,
         edge: Edge,
+        check_monitor: Option<usize>,
+        record_monitor: Option<usize>,
         push_mm: f32,
         now_ms: u64,
         fullscreen_active: bool,
@@ -214,7 +301,11 @@ impl EdgeResistanceTracker {
         push_through_mm: f32,
         min_push_duration_ms: u64,
     ) -> EdgeDecision {
-        let effective_cooldown = if self.last_cross_edge == Some(edge.opposite()) {
+        let monitor_matches = match (self.long_cooldown_monitor, check_monitor) {
+            (Some(recorded), Some(current)) => recorded == current,
+            _ => true,
+        };
+        let effective_cooldown = if self.long_cooldown_edge == Some(edge) && monitor_matches {
             self.config
                 .reentry_cooldown_ms
                 .max(self.config.reverse_reentry_cooldown_ms)
@@ -237,7 +328,8 @@ impl EdgeResistanceTracker {
         if bypass_held || dwell_ms == 0 {
             self.pushing = None;
             self.last_cross_at_ms = Some(now_ms);
-            self.last_cross_edge = Some(edge);
+            self.long_cooldown_edge = Some(edge.opposite());
+            self.long_cooldown_monitor = record_monitor;
             return EdgeDecision::Cross;
         }
 
@@ -260,7 +352,8 @@ impl EdgeResistanceTracker {
         if elapsed_ms >= dwell_ms || push_breakthrough {
             self.pushing = None;
             self.last_cross_at_ms = Some(now_ms);
-            self.last_cross_edge = Some(edge);
+            self.long_cooldown_edge = Some(edge.opposite());
+            self.long_cooldown_monitor = record_monitor;
             EdgeDecision::Cross
         } else {
             self.pushing = Some(state);
@@ -365,5 +458,35 @@ mod tests {
         let (d2, p2) = gentle.evaluate_slide(Edge::Right, 1.0, 2200, false, false);
         assert_eq!(d2, EdgeDecision::Cross);
         assert!((p2 - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn same_edge_toggle_back_cooldown_blocks_immediate_reentry_on_same_edge() {
+        let mut tracker = EdgeResistanceTracker::new(EdgeResistanceConfig::default());
+        tracker.record_manual_cross_same_edge(Edge::Right, 1_000);
+
+        // Continuing to push Edge::Right within 550ms stays in Cooldown (even past 200ms).
+        assert_eq!(
+            tracker.evaluate_slide(Edge::Right, 80.0, 1_100, false, false).0,
+            EdgeDecision::Cooldown
+        );
+        assert_eq!(
+            tracker.evaluate_slide(Edge::Right, 80.0, 1_450, false, false).0,
+            EdgeDecision::Cooldown
+        );
+
+        // Pushing a different edge (e.g. Left on another monitor) only waits the normal 200ms cooldown.
+        assert!(matches!(
+            tracker.evaluate_slide(Edge::Left, 4.0, 1_250, false, false).0,
+            EdgeDecision::Holding { .. }
+        ));
+
+        // Reset and test Edge::Right past 550ms: allowed to begin dwell cleanly!
+        let mut tracker2 = EdgeResistanceTracker::new(EdgeResistanceConfig::default());
+        tracker2.record_manual_cross_same_edge(Edge::Right, 1_000);
+        assert!(matches!(
+            tracker2.evaluate_slide(Edge::Right, 4.0, 1_550, false, false).0,
+            EdgeDecision::Holding { .. }
+        ));
     }
 }

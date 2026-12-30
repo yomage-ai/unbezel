@@ -15,6 +15,7 @@ use unbezel_proto::{
 };
 
 fn main() {
+    unbezel_runtime::install_panic_hook("unbezel-cli");
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("help" | "-h" | "--help") => print_root_help(),

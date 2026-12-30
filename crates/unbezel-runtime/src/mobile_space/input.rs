@@ -1,11 +1,9 @@
 //! Lock-free/low-contention USP frame slot and low-latency remote input controller for mobile.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, sync::Arc};
 
 use tokio::sync::mpsc;
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_platform::PlatformEvent;
 use unbezel_proto::{ButtonState, DeviceId, KeyCode, KeyState, MouseButton};
 
@@ -284,8 +282,8 @@ async fn run_ordered_input_worker(
 pub(crate) struct FastInputController {
     hub: DeskHubClient,
     op_tx: mpsc::UnboundedSender<OrderedInputOp>,
-    routes: Mutex<HashMap<String, FastRouteInfo>>,
-    state: Mutex<ActiveInputState>,
+    routes: OrderedMutex<HashMap<String, FastRouteInfo>>,
+    state: OrderedMutex<ActiveInputState>,
 }
 
 impl FastInputController {
@@ -302,8 +300,16 @@ impl FastInputController {
         Self {
             hub,
             op_tx,
-            routes: Mutex::new(HashMap::new()),
-            state: Mutex::new(ActiveInputState::default()),
+            routes: OrderedMutex::new(
+                HashMap::new(),
+                LockRank::INPUT_ROUTES,
+                "FastInputController::routes",
+            ),
+            state: OrderedMutex::new(
+                ActiveInputState::default(),
+                LockRank::INPUT_STATE,
+                "FastInputController::state",
+            ),
         }
     }
 

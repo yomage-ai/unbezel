@@ -20,7 +20,10 @@ use unbezel_proto::UnbezelLogEntry;
 use unbezel_transport::{run_network_doctor, storage};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use crate::telemetry::{DiagnosticsSnapshot, TraceSample, TraceStatus};
+use crate::{
+    crash::{CrashReport, load_recent_crash_reports},
+    telemetry::{DiagnosticsSnapshot, TraceSample, TraceStatus},
+};
 
 /// Connected (or queried) remote peer diagnostics payload included in an exported bundle.
 #[derive(Debug, Clone, Default)]
@@ -128,6 +131,21 @@ pub fn analyze_bundle_hints(input: &DiagnosticBundleInput) -> Vec<String> {
         ));
     }
 
+    if input.local_diagnostics.counters.ui_stall_events > 0 {
+        hints.push(format!(
+            "桌面端 UI 主线程检测到 {} 次卡顿（最长 {} ms）",
+            input.local_diagnostics.counters.ui_stall_events,
+            input.local_diagnostics.counters.ui_max_stall_ms
+        ));
+    }
+    if input.local_diagnostics.counters.hook_stall_events > 0 {
+        hints.push(format!(
+            "系统输入钩子回调检测到 {} 次超时停滞（最长 {} ms，可能导致系统卸载钩子）",
+            input.local_diagnostics.counters.hook_stall_events,
+            input.local_diagnostics.counters.hook_max_stall_ms
+        ));
+    }
+
     if hints.is_empty() {
         hints.push("未检测到明显配置异常；如仍体感卡顿请结合 trace_frames.jsonl 分析各段耗时".to_owned());
     }
@@ -200,8 +218,20 @@ fn inspect_stream_hints(
     }
 }
 
-/// Builds the complete diagnostic archive in memory as a deflated `.zip` byte vector.
+/// Builds the complete diagnostic archive in memory as a deflated `.zip` byte vector,
+/// automatically attaching up to 5 recent redacted crash reports from `default_crash_dir()`.
 pub fn build_diagnostic_zip_bytes(input: &DiagnosticBundleInput) -> Result<Vec<u8>, String> {
+    let crashes = load_recent_crash_reports(5);
+    build_diagnostic_zip_bytes_with_crashes(input, &crashes)
+}
+
+/// Builds the complete diagnostic archive in memory, embedding the supplied `crashes` under
+/// `crashes/` (used by deterministic tests and callers supplying explicit crash fixtures).
+#[allow(clippy::too_many_lines)]
+pub fn build_diagnostic_zip_bytes_with_crashes(
+    input: &DiagnosticBundleInput,
+    crashes: &[CrashReport],
+) -> Result<Vec<u8>, String> {
     let hints = analyze_bundle_hints(input);
     let peer_summaries: Vec<Value> = input
         .peers
@@ -251,6 +281,7 @@ pub fn build_diagnostic_zip_bytes(input: &DiagnosticBundleInput) -> Result<Vec<u
         "peers": peer_summaries,
         "trace_status": input.trace_status,
         "trace_sample_count": input.trace_samples.len(),
+        "recent_crashes_count": crashes.len(),
         "hints": hints,
     });
 
@@ -300,6 +331,15 @@ pub fn build_diagnostic_zip_bytes(input: &DiagnosticBundleInput) -> Result<Vec<u
 
         if !input.trace_samples.is_empty() {
             write_zip_jsonl(&mut zip, opts, "trace_frames.jsonl", &input.trace_samples)?;
+        }
+
+        for (idx, crash) in crashes.iter().enumerate() {
+            write_zip_json(
+                &mut zip,
+                opts,
+                &format!("crashes/crash_{idx}_{}.json", crash.ts_ms),
+                crash,
+            )?;
         }
 
         zip.finish()
@@ -524,5 +564,26 @@ mod tests {
         assert!(names.contains(&"peers/android_pixel_1_diagnostics.json".to_owned()));
         assert!(names.contains(&"peers/android_pixel_1_logs.jsonl".to_owned()));
         assert!(names.contains(&"trace_frames.jsonl".to_owned()));
+
+        let crash_fixture = crate::crash::build_crash_report(
+            "unbezel-app",
+            "main",
+            Some("src/main.rs:1:1".to_owned()),
+            "panic with Bearer secret-tok",
+            "bt",
+            Vec::new(),
+        );
+        let zip_with_crash =
+            build_diagnostic_zip_bytes_with_crashes(&input, &[crash_fixture]).expect("zip crash");
+        let mut crash_archive =
+            zip::ZipArchive::new(Cursor::new(zip_with_crash)).expect("open crash zip");
+        let crash_names: Vec<String> = (0..crash_archive.len())
+            .map(|i| crash_archive.by_index(i).unwrap().name().to_owned())
+            .collect();
+        assert!(
+            crash_names
+                .iter()
+                .any(|n| n.starts_with("crashes/crash_0_"))
+        );
     }
 }

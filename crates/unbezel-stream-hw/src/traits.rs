@@ -75,6 +75,17 @@ pub trait HardwareVideoEncoder: Send + fmt::Debug {
     /// Returns `true` when backed by dedicated silicon video encoding hardware.
     fn is_hardware_accelerated(&self) -> bool;
 
+    /// Returns the effective chroma subsampling format active on the underlying encoder session
+    /// (may reflect a fallback from `Yuv444` to `Yuv420` when hardware lacks 4:4:4 support).
+    fn effective_chroma_format(&self) -> crate::types::ChromaFormat {
+        self.config().chroma_format
+    }
+
+    /// Returns the effective component bit depth active on the underlying encoder session.
+    fn effective_bit_depth(&self) -> crate::types::BitDepth {
+        self.config().bit_depth
+    }
+
     /// Dynamically updates target average bitrate (and rate limits) without recreating the session.
     fn set_bitrate(&mut self, bitrate_bps: u32) -> HwResult<()>;
 
@@ -85,6 +96,18 @@ pub trait HardwareVideoEncoder: Send + fmt::Debug {
     /// in `encode_frame_with_ltr` without falling back to full IDR frames.
     fn supports_native_ltr(&self) -> bool {
         false
+    }
+
+    /// Returns the number of distinct physical Long-Term Reference (LTR) slots currently available
+    /// on this encoder (`0` when native hardware LTR is unavailable or has been disabled).
+    ///
+    /// Callers must constrain logical LTR slot indices strictly to `0..self.max_ltr_slots()` so
+    /// physical hardware slots are never aliased. If an encoder disables native LTR at runtime
+    /// (for example after an MFT fails to honor or confirm an LTR directive), both
+    /// [`Self::supports_native_ltr`] and [`Self::max_ltr_slots`] reflect the disabled state
+    /// (`false` and `0`).
+    fn max_ltr_slots(&self) -> usize {
+        0
     }
 
     /// Requests a gradual non-IDR intra-refresh recovery wave spanning `refresh_frames` frames

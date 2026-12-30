@@ -253,6 +253,11 @@ impl DeskHubRuntime {
                 .engine
                 .active_slide()
                 .map(|(id, edge)| (id.clone(), edge)),
+            active_slides: self
+                .engine
+                .active_slides()
+                .map(|(monitor_index, id, edge)| (monitor_index, (id.clone(), edge)))
+                .collect(),
             peers: self.build_peer_snapshots(),
             portal_slots,
         }

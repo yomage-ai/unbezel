@@ -124,11 +124,10 @@ impl fmt::Debug for TokenFile {
     }
 }
 
-/// Parses a token file with one credential per non-empty, non-`#` line:
+/// Parses a token file's UTF-8 contents with one credential per non-empty, non-`#` line:
 /// - `admin:<secret>` (optional operator provisioning/revocation credential)
 /// - `<account_id>:<secret>` (multi-tenant account rendezvous credential, `account_id >= 1`)
-pub fn load_token_file(path: &Path) -> io::Result<TokenFile> {
-    let raw = fs::read_to_string(path)?;
+pub fn parse_token_file_str(raw: &str) -> io::Result<TokenFile> {
     let mut parsed = TokenFile::default();
     for (line_no, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -173,6 +172,12 @@ pub fn load_token_file(path: &Path) -> io::Result<TokenFile> {
         return Err(io::Error::other("token file contains no credentials"));
     }
     Ok(parsed)
+}
+
+/// Loads and parses a token file from disk via [`parse_token_file_str`].
+pub fn load_token_file(path: &Path) -> io::Result<TokenFile> {
+    let raw = fs::read_to_string(path)?;
+    parse_token_file_str(&raw)
 }
 
 #[derive(Clone)]
@@ -1579,6 +1584,27 @@ fn dispatch_control_request(state: &ControlState, req: &HttpRequest) -> (u16, &'
     }
 }
 
+/// Parsed HTTP/1.1 request head returned by [`parse_http_request_head`].
+pub struct ParsedHttpHead {
+    pub method: String,
+    pub path: String,
+    pub query: Option<String>,
+    pub content_length: usize,
+    pub bearer_token: Option<String>,
+}
+
+impl fmt::Debug for ParsedHttpHead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedHttpHead")
+            .field("method", &self.method)
+            .field("path", &self.path)
+            .field("has_query", &self.query.is_some())
+            .field("content_length", &self.content_length)
+            .field("has_bearer_token", &self.bearer_token.is_some())
+            .finish()
+    }
+}
+
 struct HttpRequest {
     method: String,
     path: String,
@@ -1587,32 +1613,22 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+/// Extracts the value of `key` from a raw `k=v&...` HTTP query string.
+pub fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
     query?.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
         (k == key).then_some(v)
     })
 }
 
-async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<HttpRequest> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0_u8; 1024];
-    let header_end = loop {
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof before headers"));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
-        }
-        if buf.len() > MAX_HTTP_HEADER_BYTES {
-            return Err(io::Error::other("http headers too large"));
-        }
-    };
-
+/// Synchronously parses an HTTP/1.1 request header block (bytes preceding `\r\n\r\n`), enforcing
+/// `MAX_HTTP_HEADER_BYTES` and `MAX_HTTP_BODY_BYTES`.
+pub fn parse_http_request_head(header_bytes: &[u8]) -> io::Result<ParsedHttpHead> {
+    if header_bytes.len() > MAX_HTTP_HEADER_BYTES {
+        return Err(io::Error::other("http headers too large"));
+    }
     let header_text =
-        std::str::from_utf8(&buf[..header_end]).map_err(|_| io::Error::other("non-utf8 headers"))?;
+        std::str::from_utf8(header_bytes).map_err(|_| io::Error::other("non-utf8 headers"))?;
     let mut lines = header_text.split("\r\n");
     let request_line = lines.next().ok_or_else(|| io::Error::other("missing request line"))?;
     let mut parts = request_line.split_whitespace();
@@ -1648,6 +1664,38 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<H
         }
     }
 
+    Ok(ParsedHttpHead {
+        method,
+        path,
+        query,
+        content_length,
+        bearer_token,
+    })
+}
+
+async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<HttpRequest> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 1024];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "eof before headers",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() > MAX_HTTP_HEADER_BYTES {
+            return Err(io::Error::other("http headers too large"));
+        }
+    };
+
+    let head = parse_http_request_head(&buf[..header_end])?;
+    let content_length = head.content_length;
+
     let body_start = header_end + 4;
     let mut body = Vec::with_capacity(content_length);
     let already = buf.len().saturating_sub(body_start).min(content_length);
@@ -1663,10 +1711,10 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<H
     }
 
     Ok(HttpRequest {
-        method,
-        path,
-        query,
-        bearer_token,
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        bearer_token: head.bearer_token,
         body,
     })
 }

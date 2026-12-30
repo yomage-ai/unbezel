@@ -65,6 +65,18 @@ pub trait MediaDatagramTransport: Send + Sync + fmt::Debug {
         0
     }
 
+    /// Monotonic generation counter incremented whenever TX AEAD key-epoch rotation is requested
+    /// (`0` if this transport does not rotate TX key epochs).
+    #[inline]
+    fn tx_key_epoch_generation(&self) -> u64 {
+        0
+    }
+
+    /// Feeds receiver SACK telemetry `(stream_id, highest_packet_seq, sack_bitmap)` into the
+    /// transport's UDP GSO probe controller (no-op for non-GSO transports).
+    #[inline]
+    fn on_gso_sack_feedback(&self, _stream_id: u8, _highest_packet_seq: u16, _sack_bitmap: u64) {}
+
     /// Non-blocking receive of the next inbound packet.
     fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError>;
 
@@ -122,6 +134,16 @@ impl MediaDatagramTransport for UdpMediaTransport {
     #[inline]
     fn tx_queue_capacity(&self) -> usize {
         Self::tx_queue_capacity(self)
+    }
+
+    #[inline]
+    fn tx_key_epoch_generation(&self) -> u64 {
+        Self::tx_key_epoch_generation(self)
+    }
+
+    #[inline]
+    fn on_gso_sack_feedback(&self, stream_id: u8, highest_packet_seq: u16, sack_bitmap: u64) {
+        Self::on_gso_sack_feedback(self, stream_id, highest_packet_seq, sack_bitmap);
     }
 
     #[inline]

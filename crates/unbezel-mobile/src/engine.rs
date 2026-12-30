@@ -4,7 +4,7 @@
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -14,6 +14,7 @@ use std::{
 
 use serde_json::{Value, json};
 use tokio::runtime::{Handle, Runtime};
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::{DeviceInfo, DisplaySpec, RemoteCommandResult, UiTreeResponse};
 use unbezel_runtime::{
     mobile_space::{
@@ -76,8 +77,8 @@ enum HostDelivery {
 /// `snapshot_version` order without ever holding internal engine/UI locks during host callbacks.
 struct OrderedEventQueue {
     engine_id: u64,
-    tx: Mutex<Option<mpsc::Sender<HostDelivery>>>,
-    worker: Mutex<Option<(ThreadId, JoinHandle<()>)>>,
+    tx: OrderedMutex<Option<mpsc::Sender<HostDelivery>>>,
+    worker: OrderedMutex<Option<(ThreadId, JoinHandle<()>)>>,
 }
 
 impl OrderedEventQueue {
@@ -97,8 +98,12 @@ impl OrderedEventQueue {
         let tid = handle.thread().id();
         Arc::new(Self {
             engine_id,
-            tx: Mutex::new(Some(tx)),
-            worker: Mutex::new(Some((tid, handle))),
+            tx: OrderedMutex::new(Some(tx), LockRank::MOBILE_BRIDGE, "OrderedEventQueue::tx"),
+            worker: OrderedMutex::new(
+                Some((tid, handle)),
+                LockRank::MOBILE_BRIDGE,
+                "OrderedEventQueue::worker",
+            ),
         })
     }
 
@@ -163,7 +168,7 @@ pub struct MobileEngine {
     engine_id: u64,
     personal: MobileSpace,
     bridge: Arc<MobilePlatformBridge>,
-    ui: Arc<Mutex<MobileUiStore>>,
+    ui: Arc<OrderedMutex<MobileUiStore>>,
     events: Arc<OrderedEventQueue>,
     rt: Runtime,
 }
@@ -215,7 +220,11 @@ impl MobileEngine {
             id_path.with_file_name("table-ui-v1.json"),
             config.inbox_dir.clone(),
         );
-        let ui = Arc::new(Mutex::new(store));
+        let ui = Arc::new(OrderedMutex::new(
+            store,
+            LockRank::MOBILE_UI,
+            "MobileEngine::ui",
+        ));
 
         // Hook remote clipboard writes using a Weak bridge reference so dropping MobileEngine
         // never leaks a strong Arc cycle.
@@ -578,7 +587,7 @@ impl MobileEngine {
 
 fn spawn_shelf_watchdog(
     rt: &Handle,
-    ui: Arc<Mutex<MobileUiStore>>,
+    ui: Arc<OrderedMutex<MobileUiStore>>,
     events: Arc<OrderedEventQueue>,
     payload_id: u64,
     attempt: u64,
@@ -617,7 +626,7 @@ fn spawn_shelf_watchdog(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Weak;
+    use std::sync::{Mutex, Weak};
 
     use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceRole, DisplaySpec, Platform};
 
@@ -781,11 +790,11 @@ mod tests {
             .expect("build test rt");
         let sink = Arc::new(TestSink::default());
         let events = OrderedEventQueue::start(99, Arc::clone(&sink) as Arc<dyn MobileHostSink>);
-        let ui = Arc::new(Mutex::new(MobileUiStore::with_engine_id(
-            MobileUiConfig::ios(),
-            "SELF".into(),
-            99,
-        )));
+        let ui = Arc::new(OrderedMutex::new(
+            MobileUiStore::with_engine_id(MobileUiConfig::ios(), "SELF".into(), 99),
+            LockRank::MOBILE_UI,
+            "MobileEngine::test_ui",
+        ));
 
         let (pid, attempt, seq) = {
             let mut store = ui.lock().unwrap();

@@ -11,7 +11,7 @@
 use core::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Not};
 
 use crate::error::ProtoError;
-use crate::header::{FRAME_ID_MASK, MAX_KEY_EPOCH, mask_frame_id};
+use crate::header::{FRAME_ID_MASK, MAX_FEC_DATA_K, MAX_KEY_EPOCH, mask_frame_id};
 
 /// Fixed wire size of a single [`BlitOp`] record (bytes).
 pub const BLIT_OP_LEN: usize = 16;
@@ -981,6 +981,9 @@ pub enum ControlSyncKind {
     /// Announce a hybrid video ROI rectangle (mask = 1 for hardware video, mask = 0 for sharp 4:4:4
     /// `Compositor` layer) effective at `effective_frame_id`.
     VideoRegionRect = 8,
+    /// Selective negative acknowledgement (NACK) requesting retransmission of missing source
+    /// symbols for an incomplete hybrid desktop block (up to 64 symbols per 16-byte packet).
+    Nack = 9,
 }
 
 impl ControlSyncKind {
@@ -1003,6 +1006,7 @@ impl ControlSyncKind {
             6 => Ok(Self::KeyEpochRotate),
             7 => Ok(Self::ResolutionChange),
             8 => Ok(Self::VideoRegionRect),
+            9 => Ok(Self::Nack),
             other => Err(ProtoError::UnknownControlSyncKind(other)),
         }
     }
@@ -1113,9 +1117,54 @@ pub enum ControlSync {
         /// 24-bit `frame_id` of the hardware video frame to which this ROI mask applies.
         effective_frame_id: u32,
     },
+    /// Selective negative acknowledgement (NACK) requesting retransmission of missing source
+    /// symbols `base_sym_idx + bit_index` for `frame_id`.
+    ///
+    /// Wire layout (16 bytes):
+    /// - Byte `0`: `kind = 9` ([`ControlSyncKind::Nack`])
+    /// - Byte `1`: `base_sym_idx: u8` (`0..MAX_FEC_DATA_K`, typically `0` or `64`)
+    /// - Bytes `2..4`: reserved (`0`)
+    /// - Bytes `4..8`: `frame_id: u24` LE (masked to `0x00FF_FFFF`)
+    /// - Bytes `8..12`: `missing_mask_lo: u32` LE (low 32 bits of `missing_mask`)
+    /// - Bytes `12..16`: `missing_mask_hi: u32` LE (high 32 bits of `missing_mask`)
+    Nack {
+        /// 24-bit `frame_id` of the incomplete block (masked to `0x00FF_FFFF`).
+        frame_id: u32,
+        /// Starting source symbol index covered by bit 0 of the 64-bit mask (`0..MAX_FEC_DATA_K`).
+        base_sym_idx: u8,
+        /// Low 32 bits of the 64-bit missing-symbol mask (symbols `base_sym_idx + 0..32`).
+        missing_mask_lo: u32,
+        /// High 32 bits of the 64-bit missing-symbol mask (symbols `base_sym_idx + 32..64`).
+        missing_mask_hi: u32,
+    },
 }
 
 impl ControlSync {
+    /// Constructs a [`ControlSync::Nack`] from a 64-bit `missing_mask` while keeping
+    /// `ControlSync` 4-byte aligned (`size_of::<ControlSync>() <= 20`).
+    #[inline]
+    pub const fn nack(frame_id: u32, base_sym_idx: u8, missing_mask: u64) -> Self {
+        Self::Nack {
+            frame_id: mask_frame_id(frame_id),
+            base_sym_idx,
+            missing_mask_lo: missing_mask as u32,
+            missing_mask_hi: (missing_mask >> 32) as u32,
+        }
+    }
+
+    /// Reassembles the 64-bit `missing_mask` when `self` is [`ControlSync::Nack`].
+    #[inline]
+    pub const fn nack_missing_mask(&self) -> Option<u64> {
+        match *self {
+            Self::Nack {
+                missing_mask_lo,
+                missing_mask_hi,
+                ..
+            } => Some((missing_mask_lo as u64) | ((missing_mask_hi as u64) << 32)),
+            _ => None,
+        }
+    }
+
     /// Returns the discriminant tag for this control message.
     #[inline]
     pub const fn kind(&self) -> ControlSyncKind {
@@ -1129,6 +1178,7 @@ impl ControlSync {
             Self::KeyEpochRotate { .. } => ControlSyncKind::KeyEpochRotate,
             Self::ResolutionChange { .. } => ControlSyncKind::ResolutionChange,
             Self::VideoRegionRect { .. } => ControlSyncKind::VideoRegionRect,
+            Self::Nack { .. } => ControlSyncKind::Nack,
         }
     }
 
@@ -1294,6 +1344,28 @@ const fn control_sync_to_fields(
                 mask_frame_id(effective_frame_id),
             ))
         }
+        ControlSync::Nack {
+            frame_id,
+            base_sym_idx,
+            missing_mask_lo,
+            missing_mask_hi,
+        } => {
+            if base_sym_idx >= MAX_FEC_DATA_K {
+                return Err(ProtoError::FieldOutOfRange {
+                    field: "base_sym_idx",
+                    value: base_sym_idx as u32,
+                    max: (MAX_FEC_DATA_K - 1) as u32,
+                });
+            }
+            Ok((
+                ControlSyncKind::Nack.as_u8(),
+                base_sym_idx,
+                0,
+                mask_frame_id(frame_id),
+                missing_mask_lo,
+                missing_mask_hi,
+            ))
+        }
     }
 }
 
@@ -1448,6 +1520,21 @@ pub fn decode_control_sync(buf: &[u8]) -> Result<ControlSync, ProtoError> {
                 height: (p1 & 0xFFFF) as u16,
                 tile_size: (p1 >> 16) as u16,
                 effective_frame_id: mask_frame_id(p2),
+            })
+        }
+        ControlSyncKind::Nack => {
+            if subflag >= MAX_FEC_DATA_K {
+                return Err(ProtoError::FieldOutOfRange {
+                    field: "base_sym_idx",
+                    value: u32::from(subflag),
+                    max: u32::from(MAX_FEC_DATA_K - 1),
+                });
+            }
+            Ok(ControlSync::Nack {
+                frame_id: mask_frame_id(p0),
+                base_sym_idx: subflag,
+                missing_mask_lo: p1,
+                missing_mask_hi: p2,
             })
         }
     }

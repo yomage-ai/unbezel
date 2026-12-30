@@ -9,6 +9,7 @@
 pub mod agent_exec;
 pub mod audit;
 mod control_writer;
+pub mod crash;
 pub mod diag_bundle;
 mod drawer_gesture;
 pub mod hub;
@@ -29,13 +30,20 @@ pub use table_drop::{DropReply, StagedTableFiles, TableMeter};
 pub mod telemetry;
 pub mod usp_stream;
 pub mod wan_relay;
+pub mod watchdog;
 
 pub use agent_exec::execute_agent_action;
 pub use audit::{AuditAndCallerState, CallerRecord};
+pub use crash::{
+    CrashReport, MAX_CRASH_BREADCRUMBS, MAX_STORED_CRASH_REPORTS, build_crash_report,
+    default_crash_dir, install_panic_hook, load_recent_crash_reports,
+    load_recent_crash_reports_from, record_crash_breadcrumb, redact_crash_text,
+    snapshot_crash_breadcrumbs, write_crash_report_to_dir,
+};
 pub use diag_bundle::{
     DiagnosticBundleInput, DiagnosticBundleReport, PeerBundleSection, analyze_bundle_hints,
-    build_diagnostic_zip_bytes, collect_net_doctor_json, default_diag_bundle_filename,
-    default_diag_export_dir, write_diagnostic_bundle,
+    build_diagnostic_zip_bytes, build_diagnostic_zip_bytes_with_crashes, collect_net_doctor_json,
+    default_diag_bundle_filename, default_diag_export_dir, write_diagnostic_bundle,
 };
 pub use hub::{
     DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES,
@@ -67,9 +75,35 @@ pub use telemetry::{
     TraceSample, TraceStatus, USP_HISTORY_RING_CAPACITY, UspDiagnosticsRegistry, UspSecondSample,
     UspStartupTiming, UspStreamDiagnostics,
 };
+pub use unbezel_core::{
+    Alignment, CrossingMode, ExtractedOtp, MonitorEdgeKind, MonitorSlideEntry, PeerAvailability,
+    PlacedDevice, SEAM_EPSILON_MM, SpaceLayout, WorkspaceMode, classify_monitor_edge,
+    default_alignment_for_edge, extract_sms_otp, find_adjacent_monitor, monitor_edge_has_adjacent,
+    monitor_edge_to_desktop_px, screens_can_cross, select_entry_monitor_index,
+};
+pub use unbezel_proto::{
+    DisplayProfileAck, DisplayProfileRequest, EdgePortalSlot, PortalLayoutSync,
+    PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
+};
+#[cfg(target_os = "macos")]
+pub use unbezel_stream_hw::MacVideoLayerHost;
+pub use unbezel_stream_hw::{
+    CpuFrameSurface, FrameSurface, HwResult, NativeSurfaceHandle, PixelFormat,
+    local_display_refresh_hz,
+};
+pub use unbezel_stream_transport::{
+    RelayServerConfig, RelayServerStats, StunResponder, UdpRelayServer, discover_reflexive_addr,
+    punch_udp_hole,
+};
 pub use usp_stream::{
-    StreamTelemetrySnapshot, UspCaptureMode, UspCursorShapeRgba, UspCursorUpdate, UspDecodedFrame,
-    UspStreamMode, UspStreamRequest, derive_usp_exporter_secret, stream_mode_label,
+    RgbaScaleScratch, StreamTelemetrySnapshot, UspCaptureMode, UspCursorShapeRgba, UspCursorUpdate,
+    UspDecodedFrame, UspStreamMode, UspStreamRequest, UspViewerPresentation,
+    allocate_usp_viewer_presentation_owner, clear_usp_viewer_presentation_for_owner,
+    clear_usp_viewer_presentation_for_session, derive_usp_exporter_secret,
+    resolve_viewer_scale_target, scale_rgba_opaque_into, set_usp_prefer_gpu_surface,
+    set_usp_viewer_presentation_for_owner, set_usp_viewer_presentation_for_session,
+    set_usp_viewer_target_px, stream_mode_label, usp_viewer_presentation,
+    usp_viewer_presentation_for_session, usp_viewer_target_px,
 };
 pub use wan_relay::{
     WanPeerReachability, WanPeerStatus, WanRelayClient, WanRelayConfig, WanRelayConnectionState,
@@ -77,16 +111,9 @@ pub use wan_relay::{
     apply_relay_uri, build_relay_endpoint, build_relay_endpoint_for_probe, format_relay_error,
     format_relay_uri, parse_relay_uri, redact_relay_secret, relay_node_quic_config,
 };
-pub use unbezel_stream_transport::{
-    RelayServerConfig, RelayServerStats, StunResponder, UdpRelayServer, discover_reflexive_addr,
-    punch_udp_hole,
-};
-pub use unbezel_core::{
-    Alignment, CrossingMode, ExtractedOtp, PeerAvailability, SEAM_EPSILON_MM, WorkspaceMode,
-    default_alignment_for_edge, extract_sms_otp, find_adjacent_monitor, monitor_edge_to_desktop_px,
-    screens_can_cross, select_entry_monitor_index,
-};
-pub use unbezel_proto::{
-    DisplayProfileAck, DisplayProfileRequest, EdgePortalSlot, PortalLayoutSync,
-    PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
+
+pub use watchdog::{
+    DEFAULT_HOOK_STALL_THRESHOLD_MS, DEFAULT_UI_STALL_THRESHOLD_MS, MainThreadWatchdog,
+    WatchdogCounters, WatchdogFrameGuard, record_hook_stall_ms, record_ui_stall_ms,
+    watchdog_counters_snapshot,
 };

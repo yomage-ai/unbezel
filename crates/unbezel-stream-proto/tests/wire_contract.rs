@@ -16,17 +16,18 @@ use unbezel_stream_proto::{
     CursorFlags, CursorPacket, CursorPacketKind, CursorPixelFormat, CursorShapeHeader,
     DAMAGE_TILE_HEADER_LEN, DEFAULT_INITIAL_MTU, DEFAULT_PREFERRED_SLICES_PER_FRAME,
     DESKTOP_MAX_HEIGHT, DESKTOP_MAX_WIDTH, DamageTileHeader, FEC_SYMBOL_PREFIX_LEN,
-    FEEDBACK_ACK_LEN, FRAME_ID_MASK, FeedbackAck, FeedbackFlags, HEADER_LEN, MAX_FRAME_ID,
-    MAX_KEY_EPOCH, MAX_SLICE_ID, MAX_STREAM_ID, MEDIA_OVERHEAD_LEN, PacketFlags, PacketHeader,
-    PacketType, ProtoError, StreamAccept, StreamCapabilities, StreamMode, StreamOffer,
-    StreamRejectReason, TileEncoding, TileFlags, TransportMode, USP_VERSION, build_aead_nonce,
-    build_aead_nonce_from_wire, decode_audio_frame_header, decode_blit_op, decode_control_sync,
-    decode_cursor_packet, decode_cursor_shape_header, decode_damage_tile_header,
-    decode_fec_symbol_len, decode_feedback_ack, decode_header, encode_audio_frame_header_into,
-    encode_blit_op_into, encode_blit_ops_into, encode_control_sync_into, encode_cursor_packet_into,
-    encode_cursor_shape_header_into, encode_damage_tile_header_into, encode_fec_symbol_len_into,
-    encode_feedback_ack_into, encode_header_into, frame_id_cmp, frame_id_diff, frame_id_is_newer,
-    frame_id_wrapping_add, frame_id_wrapping_sub, mask_frame_id, seq_is_newer, seq_wrapping_diff,
+    FEEDBACK_ACK_LEN, FRAME_ID_MASK, FeedbackAck, FeedbackFlags, HEADER_LEN, MAX_FEC_DATA_K,
+    MAX_FRAME_ID, MAX_KEY_EPOCH, MAX_SLICE_ID, MAX_STREAM_ID, MEDIA_OVERHEAD_LEN, PacketFlags,
+    PacketHeader, PacketType, ProtoError, StreamAccept, StreamCapabilities, StreamMode,
+    StreamOffer, StreamRejectReason, TileEncoding, TileFlags, TransportMode, USP_VERSION,
+    build_aead_nonce, build_aead_nonce_from_wire, decode_audio_frame_header, decode_blit_op,
+    decode_control_sync, decode_cursor_packet, decode_cursor_shape_header,
+    decode_damage_tile_header, decode_fec_symbol_len, decode_feedback_ack, decode_header,
+    encode_audio_frame_header_into, encode_blit_op_into, encode_blit_ops_into,
+    encode_control_sync_into, encode_cursor_packet_into, encode_cursor_shape_header_into,
+    encode_damage_tile_header_into, encode_fec_symbol_len_into, encode_feedback_ack_into,
+    encode_header_into, frame_id_cmp, frame_id_diff, frame_id_is_newer, frame_id_wrapping_add,
+    frame_id_wrapping_sub, mask_frame_id, seq_is_newer, seq_wrapping_diff,
 };
 
 #[test]
@@ -494,6 +495,7 @@ fn golden_payload_codecs_cursor_control_and_fec_prefix() {
             tile_size: 64,
             effective_frame_id: 0x0012_3457,
         },
+        ControlSync::nack(0x00AB_CDEF, 64, 0x8000_0000_0000_0105),
     ];
     let mut ctrl_buf = [0u8; CONTROL_SYNC_LEN];
     for (idx, msg) in controls.iter().enumerate() {
@@ -501,6 +503,52 @@ fn golden_payload_codecs_cursor_control_and_fec_prefix() {
         assert_eq!(encode_control_sync_into(msg, &mut ctrl_buf), Ok(16));
         assert_eq!(decode_control_sync(&ctrl_buf), Ok(*msg));
     }
+
+    // Exact 16-byte golden layout & range validation for ControlSync::Nack (kind = 9)
+    let nack = ControlSync::Nack {
+        frame_id: 0xFF12_3456, // top 8 bits masked to 24-bit 0x0012_3456
+        base_sym_idx: 64,
+        missing_mask_lo: 0x0123_4567,
+        missing_mask_hi: 0x89AB_CDEF,
+    };
+    let mut nack_buf = [0xAAu8; CONTROL_SYNC_LEN];
+    assert_eq!(encode_control_sync_into(&nack, &mut nack_buf), Ok(16));
+    let expected_nack: [u8; 16] = [
+        0x09, // kind = Nack (9)
+        0x40, // base_sym_idx = 64
+        0x00, 0x00, // reserved = 0
+        0x56, 0x34, 0x12, 0x00, // frame_id = 0x0012_3456 LE
+        0x67, 0x45, 0x23, 0x01, // missing_mask low u32 LE
+        0xEF, 0xCD, 0xAB, 0x89, // missing_mask high u32 LE
+    ];
+    assert_eq!(nack_buf, expected_nack);
+    let decoded_nack = decode_control_sync(&nack_buf).expect("decode Nack");
+    assert_eq!(
+        decoded_nack,
+        ControlSync::nack(0x0012_3456, 64, 0x89AB_CDEF_0123_4567)
+    );
+    assert_eq!(
+        decoded_nack.nack_missing_mask(),
+        Some(0x89AB_CDEF_0123_4567)
+    );
+    assert_eq!(
+        encode_control_sync_into(&ControlSync::nack(1, MAX_FEC_DATA_K, 1), &mut nack_buf),
+        Err(ProtoError::FieldOutOfRange {
+            field: "base_sym_idx",
+            value: u32::from(MAX_FEC_DATA_K),
+            max: u32::from(MAX_FEC_DATA_K - 1),
+        })
+    );
+    let mut bad_nack_wire = expected_nack;
+    bad_nack_wire[1] = MAX_FEC_DATA_K;
+    assert_eq!(
+        decode_control_sync(&bad_nack_wire),
+        Err(ProtoError::FieldOutOfRange {
+            field: "base_sym_idx",
+            value: u32::from(MAX_FEC_DATA_K),
+            max: u32::from(MAX_FEC_DATA_K - 1),
+        })
+    );
 
     // ControlSync error checks
     ctrl_buf[0] = 99;
@@ -1262,6 +1310,11 @@ fn arb_control_sync() -> impl Strategy<Value = ControlSync> {
                     scale_factor_x100,
                     effective_frame_id,
                 }
+            },
+        ),
+        (0u32..=FRAME_ID_MASK, 0u8..MAX_FEC_DATA_K, any::<u64>()).prop_map(
+            |(frame_id, base_sym_idx, missing_mask)| {
+                ControlSync::nack(frame_id, base_sym_idx, missing_mask)
             },
         ),
     ]

@@ -2194,7 +2194,11 @@ fn e2e_four_slice_subframe_and_5pct_burst_loss_ltr_adaptive_fec_recovery() {
     // frame decodes 100% bit-exact (matching by `frame_id` so CPU contention during parallel test
     // runs cannot compare a newly sent frame against a queued older frame).
     chaos.set_config(ChaosDropConfig::default());
-    while receiver.poll_frame(Duration::from_millis(5)).unwrap().is_some() {}
+    while receiver
+        .poll_frame(Duration::from_millis(5))
+        .unwrap()
+        .is_some()
+    {}
     let _ = sender.poll_feedback();
     let mut final_exact = false;
     for _ in 0..8 {
@@ -2539,7 +2543,13 @@ fn e2e_usp_full_pipeline_over_wan_encrypted_relay() {
 
     // 2. 16-byte hardware cursor move over WAN encrypted relay.
     let _ = sender
-        .send_cursor_move(320, 180, true, 0x1122_3344_5566_7788, monotonic_now_us() as u32)
+        .send_cursor_move(
+            320,
+            180,
+            true,
+            0x1122_3344_5566_7788,
+            monotonic_now_us() as u32,
+        )
         .expect("send cursor move over relay");
     let cur_rx = receiver
         .poll_frame(Duration::from_secs(2))
@@ -2870,22 +2880,23 @@ fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() 
     }
     let desktop_arc = Arc::new(desktop_bgra);
 
-    let make_gpu_frame =
-        |fid: u64, dirty_rects: Vec<unbezel_stream_hw::DirtyRect>| unbezel_stream_hw::CapturedFrame {
-        frame_id: fid,
-        capture_ts_us: monotonic_now_us(),
-        width,
-        height,
-        pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
-        dirty_rects,
-        move_rects: Vec::new(),
-        surface: Arc::new(CountingMockGpuSurface {
+    let make_gpu_frame = |fid: u64, dirty_rects: Vec<unbezel_stream_hw::DirtyRect>| {
+        unbezel_stream_hw::CapturedFrame {
+            frame_id: fid,
+            capture_ts_us: monotonic_now_us(),
             width,
             height,
-            bgra: Arc::clone(&desktop_arc),
-            readbacks: Arc::clone(&sender_readbacks),
-        }),
-        is_idle: false,
+            pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+            dirty_rects,
+            move_rects: Vec::new(),
+            surface: Arc::new(CountingMockGpuSurface {
+                width,
+                height,
+                bgra: Arc::clone(&desktop_arc),
+                readbacks: Arc::clone(&sender_readbacks),
+            }),
+            is_idle: false,
+        }
     };
 
     // Frame 0 (initial 3440x1440 frame): must take zero-copy GPU fast path (0 readbacks!).
@@ -2894,7 +2905,10 @@ fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() 
         .send_captured_frame(&f0)
         .expect("initial 3440x1440 frame must succeed");
     assert!(rep0.is_keyframe);
-    assert_eq!(sender_readbacks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(
+        sender_readbacks.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
     let rx0 = receiver
         .poll_frame(Duration::from_secs(2))
         .expect("poll initial video frame")
@@ -2915,7 +2929,10 @@ fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() 
             .send_captured_frame(&f)
             .expect("window drag frame must never exhaust pool or fail");
         assert!(!rep.is_idle);
-        assert_eq!(rep.damage_tile_count, 0, "drag frame must route via GPU video");
+        assert_eq!(
+            rep.damage_tile_count, 0,
+            "drag frame must route via GPU video"
+        );
         let rx = receiver
             .poll_frame(Duration::from_secs(2))
             .expect("poll drag video frame")
@@ -2941,7 +2958,10 @@ fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() 
             .tick_pending_settle(&last_frame)
             .expect("debounce tick");
         assert!(opt.is_none(), "debounce tick {step} must emit 0 bytes");
-        assert_eq!(sender_readbacks.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            sender_readbacks.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     // Subsequent stationary ticks perform ONE single sender GPU readback, then progressively emit
@@ -3083,11 +3103,25 @@ fn opus_audio_red_recovers_single_packet_drop_in_zero_rtt_without_plc() {
         .expect("seq 3 decoded");
 
     assert!(
-        matches!(f2, ReceivedFrame::Audio { seq: 2, is_plc: false, .. }),
+        matches!(
+            f2,
+            ReceivedFrame::Audio {
+                seq: 2,
+                is_plc: false,
+                ..
+            }
+        ),
         "dropped seq 2 must recover cleanly via Audio RED without PLC, got {f2:?}"
     );
     assert!(
-        matches!(f3, ReceivedFrame::Audio { seq: 3, is_plc: false, .. }),
+        matches!(
+            f3,
+            ReceivedFrame::Audio {
+                seq: 3,
+                is_plc: false,
+                ..
+            }
+        ),
         "seq 3 must decode cleanly after RED recovery, got {f3:?}"
     );
     assert_eq!(receiver.audio_red_recovered(), 1);

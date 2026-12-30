@@ -501,6 +501,7 @@ pub struct SyntheticVideoEncoder {
     frames_since_keyframe: u32,
     prev_bgra: Option<Vec<u8>>,
     ltr_slots: [Option<Vec<u8>>; SYNTH_LTR_SLOTS],
+    native_ltr_slots: usize,
     scratch_bgra: Vec<u8>,
     scratch_delta: Vec<u8>,
     intra_refresh_requests: u64,
@@ -517,8 +518,13 @@ impl fmt::Debug for SyntheticVideoEncoder {
 }
 
 impl SyntheticVideoEncoder {
-    /// Creates a new synthetic encoder validated against `config`.
+    /// Creates a new synthetic encoder validated against `config` (native LTR disabled by default).
     pub fn new(config: EncodeConfig) -> HwResult<Self> {
+        Self::with_native_ltr_slots(config, 0)
+    }
+
+    /// Creates a new synthetic encoder advertising `max_slots` (`0..=8`) native LTR slots.
+    pub fn with_native_ltr_slots(config: EncodeConfig, max_slots: usize) -> HwResult<Self> {
         config.validate()?;
         let byte_len = PixelFormat::bgra_byte_len(config.width, config.height)?;
         Ok(Self {
@@ -527,6 +533,7 @@ impl SyntheticVideoEncoder {
             frames_since_keyframe: 0,
             prev_bgra: None,
             ltr_slots: std::array::from_fn(|_| None),
+            native_ltr_slots: max_slots.min(SYNTH_LTR_SLOTS),
             scratch_bgra: vec![0u8; byte_len],
             scratch_delta: Vec::new(),
             intra_refresh_requests: 0,
@@ -547,11 +554,16 @@ impl SyntheticVideoEncoder {
         let periodic_idr = self.config.max_keyframe_interval > 0
             && self.frames_since_keyframe >= self.config.max_keyframe_interval;
 
+        let slot_cap = if self.native_ltr_slots > 0 {
+            self.native_ltr_slots
+        } else {
+            SYNTH_LTR_SLOTS
+        };
         let mut ltr_recover_idx: Option<usize> = None;
         let mut force_idr_for_missing_ltr = false;
         if let Some(slot) = recover_ltr_slot {
-            let idx = usize::from(slot) % SYNTH_LTR_SLOTS;
-            if self.ltr_slots[idx].is_some() && !self.force_next_keyframe {
+            let idx = usize::from(slot);
+            if idx < slot_cap && self.ltr_slots[idx].is_some() && !self.force_next_keyframe {
                 ltr_recover_idx = Some(idx);
             } else {
                 force_idr_for_missing_ltr = true;
@@ -570,7 +582,7 @@ impl SyntheticVideoEncoder {
             self.frames_since_keyframe.saturating_add(1)
         };
 
-        let mark_slot_idx = mark_ltr_slot.map(|s| usize::from(s) % SYNTH_LTR_SLOTS);
+        let mark_slot_idx = mark_ltr_slot.map(usize::from).filter(|&idx| idx < slot_cap);
         let mut frame_flags = u8::from(is_keyframe) * SYNTH_FLAG_KEYFRAME;
         if let Some(m_idx) = mark_slot_idx {
             frame_flags |= SYNTH_FLAG_MARK_LTR | (((m_idx as u8) & 0x07) << 4);
@@ -608,7 +620,11 @@ impl SyntheticVideoEncoder {
         let (is_keyframe, frame_flags, delta_mode, mark_slot_idx) =
             self.plan_frame_mode(mark_ltr_slot, recover_ltr_slot);
 
-        let is_ltr = is_keyframe || mark_slot_idx.is_some();
+        let is_ltr = if self.native_ltr_slots > 0 {
+            mark_slot_idx.is_some()
+        } else {
+            is_keyframe || mark_slot_idx.is_some()
+        };
         let slice_count = self.config.slice_count;
         let stride = (self.config.width as usize) * 4;
         let rows_per_slice = (self.config.height / u32::from(slice_count)).max(1);
@@ -684,6 +700,9 @@ impl SyntheticVideoEncoder {
         } else {
             self.prev_bgra = Some(self.scratch_bgra.clone());
         }
+        if is_keyframe {
+            self.ltr_slots.fill(None);
+        }
         if let Some(m_idx) = mark_slot_idx {
             if let Some(slot_buf) = &mut self.ltr_slots[m_idx] {
                 slot_buf.copy_from_slice(&self.scratch_bgra);
@@ -735,6 +754,14 @@ impl HardwareVideoEncoder for SyntheticVideoEncoder {
 
     fn force_keyframe(&mut self) {
         self.force_next_keyframe = true;
+    }
+
+    fn supports_native_ltr(&self) -> bool {
+        self.native_ltr_slots > 0
+    }
+
+    fn max_ltr_slots(&self) -> usize {
+        self.native_ltr_slots
     }
 
     fn request_intra_refresh(&mut self, refresh_frames: u32) -> bool {

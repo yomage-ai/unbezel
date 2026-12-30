@@ -13,7 +13,11 @@
 use std::{
     fmt,
     ops::{Deref, DerefMut},
-    sync::{LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Condvar, LockResult, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard,
+        RwLockWriteGuard, TryLockError, TryLockResult, WaitTimeoutResult,
+    },
+    time::Duration,
 };
 
 /// Monotonic lock acquisition rank (`lower` must always be acquired before `higher`).
@@ -25,12 +29,48 @@ impl LockRank {
     pub const WORKSPACE_ORCHESTRATION: Self = Self(10);
     /// Persistent `PersonalSpace` serialized writer lock.
     pub const PERSONAL_SPACE_WRITER: Self = Self(20);
+    /// Shared table (`Tables`) serialized persistence writer lock.
+    pub const TABLE_WRITER: Self = Self(22);
+    /// Shared table preview rendering serialization lock.
+    pub const TABLE_RENDERING: Self = Self(24);
+    /// Shared table connected peers map lock (nested under `TABLE_RENDERING`).
+    pub const TABLE_PEERS: Self = Self(25);
+    /// Shared table route table lock (nested under `TABLE_PEERS`).
+    pub const TABLE_ROUTES: Self = Self(26);
+    /// Shared table leaf locks (`pending`, `downloads`, `inbox`).
+    pub const TABLE_LEAF: Self = Self(28);
     /// Caller authorization registry lock (`AuditAndCallerState::callers`).
     pub const AUDIT_CALLERS: Self = Self(30);
     /// Privacy-safe activity audit ring lock (`AuditAndCallerState::records`).
     pub const AUDIT_RECORDS: Self = Self(40);
     /// In-memory diagnostic log ring lock (`UnbezelLogStore::ring`).
     pub const LOG_STORE_RING: Self = Self(50);
+    /// Telemetry / stream trace / USP diagnostics registry locks.
+    pub const TELEMETRY: Self = Self(60);
+    /// Global crash breadcrumb ring lock (try-lock only on hot/panic paths).
+    pub const CRASH_BREADCRUMBS: Self = Self(65);
+    /// Session / hub shared tracking locks (`active_shelf_sends`, `active_cmd_cancels`, `shared_inbox_dir`).
+    pub const SESSION_STATE: Self = Self(70);
+    /// Authoritative mobile UI projection store lock.
+    pub const MOBILE_UI: Self = Self(75);
+    /// Mobile platform bridge & event delivery locks.
+    pub const MOBILE_BRIDGE: Self = Self(80);
+    /// Mobile platform display bounds lock (nested under `cursor` during clamping).
+    pub const MOBILE_BRIDGE_DISPLAY: Self = Self(81);
+    /// Background desktop job secret vault lock.
+    pub const TASK_VAULT: Self = Self(81);
+    /// Background desktop job registry lock.
+    pub const TASK_REGISTRY: Self = Self(82);
+    /// Individual desktop job state lock (nested under `TASK_REGISTRY`).
+    pub const TASK_JOB: Self = Self(84);
+    /// Mobile fast-input route table lock.
+    pub const INPUT_ROUTES: Self = Self(86);
+    /// Mobile fast-input active pointer/button state lock (nested under `INPUT_ROUTES`).
+    pub const INPUT_STATE: Self = Self(88);
+    /// USP media demux inbox / decoder cache / pending resize locks.
+    pub const MEDIA_INBOX: Self = Self(90);
+    /// USP sender revocation delivery fence lock.
+    pub const WORKER_STOP: Self = Self(95);
     /// Leaf state locks that must never acquire any other ordered lock while held.
     pub const LEAF: Self = Self(100);
 }
@@ -181,6 +221,17 @@ mod tracker {
         HeldToken { addr, name }
     }
 
+    pub(super) fn push_acquired_unchecked(
+        rank: LockRank,
+        name: &'static str,
+        addr: usize,
+    ) -> HeldToken {
+        HELD.with(|stack| {
+            stack.borrow_mut().push(HeldEntry { rank, name, addr });
+        });
+        HeldToken { addr, name }
+    }
+
     #[cfg(test)]
     pub(super) fn reset_graph_for_test() {
         let mut g = graph().lock().unwrap_or_else(PoisonError::into_inner);
@@ -267,6 +318,100 @@ impl<T> OrderedMutex<T> {
                 #[cfg(any(debug_assertions, test))]
                 _token: token,
             })),
+        }
+    }
+
+    /// Attempts to acquire the mutex without blocking (and without panicking if contended or
+    /// already held by the current thread, making it safe inside panic hooks and hot paths).
+    #[inline]
+    pub fn try_lock(&self) -> TryLockResult<OrderedMutexGuard<'_, T>> {
+        match self.inner.try_lock() {
+            Ok(guard) => Ok(OrderedMutexGuard {
+                guard,
+                #[cfg(any(debug_assertions, test))]
+                _token: tracker::push_acquired_unchecked(
+                    self.rank,
+                    self.name,
+                    std::ptr::from_ref(&self.inner) as usize,
+                ),
+            }),
+            Err(TryLockError::WouldBlock) => Err(TryLockError::WouldBlock),
+            Err(TryLockError::Poisoned(poisoned)) => Err(TryLockError::Poisoned(PoisonError::new(
+                OrderedMutexGuard {
+                    guard: poisoned.into_inner(),
+                    #[cfg(any(debug_assertions, test))]
+                    _token: tracker::push_acquired_unchecked(
+                        self.rank,
+                        self.name,
+                        std::ptr::from_ref(&self.inner) as usize,
+                    ),
+                },
+            ))),
+        }
+    }
+
+    /// Returns a mutable reference to the underlying data without locking (exclusive `&mut self`).
+    #[inline]
+    pub fn get_mut(&mut self) -> LockResult<&mut T> {
+        self.inner.get_mut()
+    }
+}
+
+impl<T> OrderedMutexGuard<'_, T> {
+    /// Atomically releases the underlying lock, waits on `condvar`, and re-acquires the lock while
+    /// preserving lock-order tracking across the wait.
+    pub fn wait_condvar(self, condvar: &Condvar) -> LockResult<Self> {
+        let OrderedMutexGuard {
+            guard,
+            #[cfg(any(debug_assertions, test))]
+                _token: token,
+        } = self;
+        match condvar.wait(guard) {
+            Ok(next) => Ok(OrderedMutexGuard {
+                guard: next,
+                #[cfg(any(debug_assertions, test))]
+                _token: token,
+            }),
+            Err(poisoned) => Err(PoisonError::new(OrderedMutexGuard {
+                guard: poisoned.into_inner(),
+                #[cfg(any(debug_assertions, test))]
+                _token: token,
+            })),
+        }
+    }
+
+    /// Atomically releases the underlying lock, waits on `condvar` for up to `dur`, and re-acquires
+    /// the lock while preserving lock-order tracking across the wait.
+    pub fn wait_condvar_timeout(
+        self,
+        condvar: &Condvar,
+        dur: Duration,
+    ) -> LockResult<(Self, WaitTimeoutResult)> {
+        let OrderedMutexGuard {
+            guard,
+            #[cfg(any(debug_assertions, test))]
+                _token: token,
+        } = self;
+        match condvar.wait_timeout(guard, dur) {
+            Ok((next, status)) => Ok((
+                OrderedMutexGuard {
+                    guard: next,
+                    #[cfg(any(debug_assertions, test))]
+                    _token: token,
+                },
+                status,
+            )),
+            Err(poisoned) => {
+                let (next, status) = poisoned.into_inner();
+                Err(PoisonError::new((
+                    OrderedMutexGuard {
+                        guard: next,
+                        #[cfg(any(debug_assertions, test))]
+                        _token: token,
+                    },
+                    status,
+                )))
+            }
         }
     }
 }

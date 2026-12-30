@@ -219,7 +219,10 @@ fn skip_dns_name(buf: &[u8], mut offset: usize) -> Option<usize> {
     }
 }
 
-fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> Vec<Ipv4Addr> {
+/// Parses a DNS `A` response packet matching `expected_tx_id`, returning unique public IPv4
+/// addresses while rejecting malformed labels, compression loops, truncated records, and
+/// private/Fake-IP addresses.
+pub fn parse_dns_a_response(buf: &[u8], expected_tx_id: u16) -> Vec<Ipv4Addr> {
     if buf.len() < 12 {
         return Vec::new();
     }

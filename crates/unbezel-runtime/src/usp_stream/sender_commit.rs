@@ -1,4 +1,6 @@
 //! Capture #2 is the final update. The compositor returns only timeouts afterwards.
+use std::sync::Mutex;
+
 use super::*;
 use unbezel_stream_proto::{PacketFlags, decode_header};
 use unbezel_stream_transport::{PacketBuf, PacketPool, ReceivedPacket, TelemetrySnapshot};

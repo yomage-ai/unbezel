@@ -112,6 +112,43 @@ impl FramePacketizer {
         payload: &[u8],
         requested_parity_m: u8,
     ) -> StreamResult<PacketizeSummary> {
+        self.packetize_and_send_block_observing(
+            transport,
+            stream_id,
+            packet_type,
+            codec_mode,
+            base_flags,
+            frame_id,
+            capture_ts_us,
+            seq_counter,
+            wire_slice_id,
+            is_end_of_slice,
+            payload,
+            requested_parity_m,
+            |_, _| {},
+        )
+    }
+
+    /// Same as [`Self::packetize_and_send_block`], invoking `on_source_symbol` with the exact
+    /// wire [`PacketHeader`] and plaintext symbol payload of every transmitted source symbol
+    /// (`0..data_k`) immediately after enqueueing it on `transport` (zero heap allocations).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn packetize_and_send_block_observing(
+        &mut self,
+        transport: &dyn MediaDatagramTransport,
+        stream_id: u8,
+        packet_type: PacketType,
+        codec_mode: CodecMode,
+        base_flags: PacketFlags,
+        frame_id: u32,
+        capture_ts_us: u32,
+        seq_counter: &mut u16,
+        wire_slice_id: u8,
+        is_end_of_slice: bool,
+        payload: &[u8],
+        requested_parity_m: u8,
+        mut on_source_symbol: impl FnMut(&PacketHeader, &[u8]),
+    ) -> StreamResult<PacketizeSummary> {
         if payload.is_empty() {
             return Ok(PacketizeSummary::default());
         }
@@ -151,6 +188,7 @@ impl FramePacketizer {
                 capture_ts_us,
             );
             send_usp_packet(transport, &hdr, payload)?;
+            on_source_symbol(&hdr, payload);
             return Ok(PacketizeSummary {
                 data_k: 1,
                 parity_m: 0,
@@ -191,6 +229,7 @@ impl FramePacketizer {
             fec_sym_len,
             clamped_slice_id,
             is_end_of_slice,
+            on_source_symbol,
         )
     }
 
@@ -211,6 +250,38 @@ impl FramePacketizer {
         slices: &[&[u8]],
         requested_parity_m: u8,
     ) -> StreamResult<PacketizeSummary> {
+        self.packetize_and_send_observing(
+            transport,
+            stream_id,
+            packet_type,
+            codec_mode,
+            base_flags,
+            frame_id,
+            capture_ts_us,
+            seq_counter,
+            slices,
+            requested_parity_m,
+            |_, _| {},
+        )
+    }
+
+    /// Same as [`Self::packetize_and_send`], invoking `on_source_symbol` with each transmitted
+    /// plaintext source symbol (`0..data_k`) for zero-allocation plaintext retransmit caching.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn packetize_and_send_observing(
+        &mut self,
+        transport: &dyn MediaDatagramTransport,
+        stream_id: u8,
+        packet_type: PacketType,
+        codec_mode: CodecMode,
+        base_flags: PacketFlags,
+        frame_id: u32,
+        capture_ts_us: u32,
+        seq_counter: &mut u16,
+        slices: &[&[u8]],
+        requested_parity_m: u8,
+        on_source_symbol: impl FnMut(&PacketHeader, &[u8]),
+    ) -> StreamResult<PacketizeSummary> {
         // Empty encoder outputs have no wire symbol. Decide framing from
         // the slices actually transmitted, just as the receiver does.
         let mut nonempty = slices.iter().copied().filter(|s| !s.is_empty());
@@ -218,7 +289,7 @@ impl FramePacketizer {
             return Ok(PacketizeSummary::default());
         };
         if nonempty.next().is_none() {
-            return self.packetize_and_send_block(
+            return self.packetize_and_send_block_observing(
                 transport,
                 stream_id,
                 packet_type,
@@ -231,6 +302,7 @@ impl FramePacketizer {
                 true,
                 first,
                 requested_parity_m,
+                on_source_symbol,
             );
         }
 
@@ -273,6 +345,7 @@ impl FramePacketizer {
             fec_sym_len,
             first_slice_id,
             true,
+            on_source_symbol,
         )
     }
 
@@ -404,6 +477,7 @@ impl FramePacketizer {
         fec_sym_len: usize,
         parity_slice_id: u8,
         parity_end_of_slice: bool,
+        mut on_source_symbol: impl FnMut(&PacketHeader, &[u8]),
     ) -> StreamResult<PacketizeSummary> {
         let k_u8 = data_k as u8;
         let m_u8 = parity_m as u8;
@@ -438,7 +512,9 @@ impl FramePacketizer {
                 capture_ts_us,
             );
             let sym_off = idx * self.stride;
-            send_usp_packet(transport, &hdr, &self.fec_buf[sym_off..sym_off + wire_len])?;
+            let sym_payload = &self.fec_buf[sym_off..sym_off + wire_len];
+            send_usp_packet(transport, &hdr, sym_payload)?;
+            on_source_symbol(&hdr, sym_payload);
             payload_bytes += wire_len;
             wire_bytes += wire_len + MEDIA_OVERHEAD_LEN;
         }
@@ -694,14 +770,17 @@ pub fn decode_and_apply_hybrid_tiles(
 }
 
 /// Allocates a pooled buffer, writes the 16-byte USP header + `payload`, and enqueues it on
-/// `transport` with bounded backpressure retries on transient pool/queue saturation.
-pub fn send_usp_packet(
+/// `transport` with bounded backpressure retries up to `deadline`.
+///
+/// When `deadline` has already elapsed, performs a single non-blocking `try_acquire` +
+/// `send_packet` attempt and immediately returns `PoolExhausted` / `QueueFull` on pressure.
+pub fn send_usp_packet_until(
     transport: &dyn MediaDatagramTransport,
     header: &PacketHeader,
     payload: &[u8],
+    deadline: Instant,
 ) -> StreamResult<()> {
     let plain_len = HEADER_LEN + payload.len();
-    let deadline = Instant::now() + TX_BACKPRESSURE_TIMEOUT;
     loop {
         let mut buf = alloc_with_backpressure(transport, deadline)?;
         if plain_len + unbezel_stream_proto::AEAD_TAG_LEN > buf.capacity() {
@@ -724,6 +803,21 @@ pub fn send_usp_packet(
             Err(err) => return Err(StreamError::Transport(err)),
         }
     }
+}
+
+/// Allocates a pooled buffer, writes the 16-byte USP header + `payload`, and enqueues it on
+/// `transport` with bounded backpressure retries on transient pool/queue saturation.
+pub fn send_usp_packet(
+    transport: &dyn MediaDatagramTransport,
+    header: &PacketHeader,
+    payload: &[u8],
+) -> StreamResult<()> {
+    send_usp_packet_until(
+        transport,
+        header,
+        payload,
+        Instant::now() + TX_BACKPRESSURE_TIMEOUT,
+    )
 }
 
 #[inline]

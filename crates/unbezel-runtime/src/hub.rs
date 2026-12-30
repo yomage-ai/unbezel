@@ -9,10 +9,10 @@ mod mobile;
 mod workspace;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -25,8 +25,9 @@ use tokio::{
     time::{self, MissedTickBehavior},
 };
 use unbezel_core::{
-    Alignment, CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput,
-    PeerAvailability, PlacedDevice, SpaceLayout, WorkspaceMode, default_alignment_for_edge,
+    Alignment, CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, LockRank,
+    OrderedMutex, PeerAvailability, PlacedDevice, SpaceLayout, WorkspaceMode,
+    default_alignment_for_edge,
 };
 use unbezel_platform::{
     ClipboardBackend, DisplayProfileGuard, EdgeCatcher, InputCapture, InputInjector,
@@ -116,10 +117,86 @@ const SPACE_SYNC_CAP_PROBE: &str = "__unbezel_cap_space_v1__";
 const LAYOUT_SYNC_CAP_PROBE: &str = "__unbezel_cap_layout_v1__";
 /// Peers without this capability would drop the connection on `ScreenActive`.
 const SCREEN_STATE_CAP_PROBE: &str = "__unbezel_cap_screen_v1__";
-/// Reserved non-zero USP `request_id` used by hub-initiated 0-RTT pre-warming and slide-in
-/// streams so UI state can deterministically adopt frames without colliding with monotonic
-/// UI-initiated request IDs (`1..`) or wildcard `0` stop notices.
+/// Legacy sentinel USP `request_id` in the hub pre-warm high-bit namespace (`bit 63 == 1`).
+///
+/// Live hub-initiated pre-warm and slide-in streams allocate unique monotonic IDs via
+/// [`allocate_usp_prewarm_request_id`] in `(USP_PREWARM_REQUEST_ID_BIT + 1)..u64::MAX` so
+/// delayed stop notifications from an earlier pre-warm attempt can never clear a newer attempt
+/// while it is still `Starting` (`session_id == None`).
 pub const USP_PREWARM_REQUEST_ID: u64 = u64::MAX;
+
+/// High-bit tag reserving `[1 << 63 ..= u64::MAX]` for hub-initiated pre-warm/slide USP requests
+/// (strictly disjoint from monotonic UI-initiated request IDs `1..` and wildcard `0`).
+const USP_PREWARM_REQUEST_ID_BIT: u64 = 1u64 << 63;
+
+static NEXT_USP_PREWARM_REQUEST_ID: AtomicU64 = AtomicU64::new(USP_PREWARM_REQUEST_ID_BIT | 1);
+static LATEST_HUB_PREWARM_REQUEST_IDS: OnceLock<OrderedMutex<HashMap<String, u64>>> =
+    OnceLock::new();
+
+fn latest_hub_prewarm_request_ids() -> &'static OrderedMutex<HashMap<String, u64>> {
+    LATEST_HUB_PREWARM_REQUEST_IDS.get_or_init(|| {
+        OrderedMutex::new(
+            HashMap::new(),
+            LockRank::LEAF,
+            "hub_latest_usp_prewarm_request_ids",
+        )
+    })
+}
+
+/// Returns `true` when `request_id` belongs to the hub-initiated pre-warm/slide namespace.
+#[must_use]
+pub const fn is_usp_prewarm_request_id(request_id: u64) -> bool {
+    (request_id & USP_PREWARM_REQUEST_ID_BIT) != 0
+}
+
+/// Returns the next monotonic pre-warm request ID that will be allocated without consuming it.
+#[must_use]
+pub fn peek_next_usp_prewarm_request_id() -> u64 {
+    NEXT_USP_PREWARM_REQUEST_ID.load(Ordering::Acquire)
+}
+
+/// Allocates a globally unique, strictly monotonic request ID in the hub pre-warm namespace
+/// (never returning `0` or the legacy sentinel [`USP_PREWARM_REQUEST_ID`]).
+#[must_use]
+pub fn allocate_usp_prewarm_request_id() -> u64 {
+    loop {
+        let cur = NEXT_USP_PREWARM_REQUEST_ID.load(Ordering::Acquire);
+        let next = if cur >= USP_PREWARM_REQUEST_ID - 1 {
+            USP_PREWARM_REQUEST_ID_BIT | 1
+        } else {
+            cur + 1
+        };
+        if NEXT_USP_PREWARM_REQUEST_ID
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return cur;
+        }
+    }
+}
+
+/// Records the latest hub-allocated pre-warm `request_id` for `peer_id` so UI slide attachments
+/// bind to the exact attempt ID and reject delayed stops from prior attempts.
+pub fn record_usp_prewarm_request_id(peer_id: &str, request_id: u64) {
+    if peer_id.is_empty() || !is_usp_prewarm_request_id(request_id) {
+        return;
+    }
+    if let Ok(mut map) = latest_hub_prewarm_request_ids().lock() {
+        if map.len() >= 64 && !map.contains_key(peer_id) {
+            map.clear();
+        }
+        map.insert(peer_id.to_owned(), request_id);
+    }
+}
+
+/// Returns the latest hub-allocated pre-warm `request_id` recorded for `peer_id`, if any.
+#[must_use]
+pub fn latest_usp_prewarm_request_id_for_peer(peer_id: &str) -> Option<u64> {
+    latest_hub_prewarm_request_ids()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(peer_id).copied())
+}
 
 /// Peers without this capability would drop the connection on `StreamOffer` / `StreamAccept`.
 const USP_STREAM_CAP_PROBE: &str = "__unbezel_cap_usp_v1__";
@@ -228,6 +305,8 @@ pub struct HubSnapshot {
     pub active_focus: DeviceId,
     #[serde(default)]
     pub active_slide: Option<(DeviceId, Edge)>,
+    #[serde(default)]
+    pub active_slides: BTreeMap<usize, (DeviceId, Edge)>,
     #[serde(default)]
     pub peers: Vec<HubPeerSnapshot>,
     #[serde(default)]
@@ -618,15 +697,35 @@ pub enum HubCommand {
         request: UspStreamRequest,
         reply: oneshot::Sender<Result<u64, String>>,
     },
-    /// Stops an active or pending USP live screen stream (`session_id: None` stops any active viewer stream).
+    /// Stops an active or pending USP live screen stream (`session_id: None` stops ALL active and
+    /// pending viewer streams across every peer).
     StopUspStream {
         session_id: Option<u64>,
         reason: Option<String>,
     },
-    /// Instantly mutes or unmutes audio playback on the active USP receiver stream (0 ms, no restart).
+    /// Stops active/pending USP viewer stream(s) and cancels in-flight capability/relay/prewarm
+    /// setup scoped strictly to `target`:
+    /// - `Some(peer_id)` affects ONLY `peer_id` without disturbing any sibling peer/monitor stream.
+    /// - `None` stops ONLY local loopback viewer stream(s).
+    StopUspStreamForPeer {
+        target: Option<DeviceId>,
+        reason: Option<String>,
+    },
+    /// Instantly mutes or unmutes audio playback on the targeted USP receiver stream (`None` = all
+    /// active viewer streams; 0 ms, no restart).
     SetUspAudioMuted {
         session_id: Option<u64>,
         muted: bool,
+    },
+    /// Arms a per-session keep-warm idle timer so a parked viewer stream (e.g. collapsed Phone
+    /// Drawer on Monitor A) stays warm for `timeout_ms` without affecting other monitors' streams.
+    ParkUspStreamKeepWarm {
+        session_id: u64,
+        timeout_ms: u64,
+    },
+    /// Cancels a per-session keep-warm idle timer (`None` cancels all parked keep-warm timers).
+    CancelUspStreamKeepWarm {
+        session_id: Option<u64>,
     },
     /// Host-side emergency one-click disconnect: stops outbound screen/audio streaming and revokes
     /// active remote control input lease for `peer_id` (or all active remote controllers if `None`).
@@ -676,12 +775,19 @@ pub enum HubCommand {
         modifiers: Vec<KeyCode>,
         key: KeyCode,
     },
-    /// Triggers an outer-edge crossing from the active `SlideScreen` viewport (stepping back to
-    /// a chained parent / local host, or chaining into an adjacent `SlideScreen` peer).
+    /// Triggers an outer-edge crossing from the active `SlideScreen` viewport on `monitor_index`
+    /// (stepping back to a chained parent / local host, chaining into an adjacent `SlideScreen`
+    /// peer, or occupied-return-edge toggle-back when `return_edge` is `OsInternal`).
     SlideCrossOuterEdge {
+        monitor_index: usize,
         edge: Edge,
         display_index: u32,
         cursor_frac: f32,
+    },
+    /// Explicitly exits the `SlideScreen` stack hosted on `monitor_index` without disturbing
+    /// sibling monitors' active slide slots or streams.
+    ExitSlideMonitor {
+        monitor_index: usize,
     },
     /// Warps the local OS cursor to `entry_edge` of `monitor_index` at `cursor_frac` (`0.0..=1.0`)
     /// after seamlessly crossing an internal remote monitor seam inside `SlideScreen`.
@@ -732,10 +838,12 @@ pub enum HubCommand {
     DemoteTargetToPhysical {
         device_id: DeviceId,
     },
-    /// Synchronizes the engine's slide stack with a peer presented in the Slide Viewport (e.g.
-    /// after Standalone Viewer -> Slide Viewport handoff "切为滑入") without dropping its lease.
+    /// Synchronizes the engine's slide stack on `monitor_index` with a peer presented in the Slide
+    /// Viewport (e.g. after Standalone Viewer -> Slide Viewport handoff "切为滑入") without
+    /// dropping its lease.
     SyncSlideViewportTarget {
         device_id: DeviceId,
+        monitor_index: usize,
         edge: Option<Edge>,
     },
     /// Binds or clears a proportional edge portal slot (`[start_ratio, end_ratio]`) for `device_id`,
@@ -831,6 +939,9 @@ pub enum HubNotification {
         /// `true` when stepping back via `edge.opposite()` returns to a chained parent peer.
         has_chained_parent: bool,
         monitor_index: usize,
+        /// `true` when `edge.opposite()` (the return edge) touches an adjacent local OS monitor
+        /// (`MonitorEdgeKind::OsInternal`), enabling occupied-return-edge toggle-back UX.
+        return_edge_occupied: bool,
         /// Cursor position fraction (`0.0..=1.0`) along the docked edge on the active monitor so
         /// a Phone Drawer slides out right where the pointer pushed instead of far away.
         cursor_anchor_frac: Option<f32>,
@@ -838,10 +949,11 @@ pub enum HubNotification {
         /// a live session before streaming frames.
         needs_connect: bool,
     },
-    /// Emitted alongside [`Self::FocusChanged`] when focus exits a `SlideScreen` peer.
+    /// Emitted alongside [`Self::FocusChanged`] when focus exits a `SlideScreen` peer on `monitor_index`.
     SlideFocusExited {
         device_id: DeviceId,
         edge: Edge,
+        monitor_index: usize,
     },
     /// Emitted when an active control session transitions in-place between `Physical` and
     /// `SlideScreen` without dropping the remote control lease.
@@ -1181,8 +1293,27 @@ impl DeskHubClient {
         self.send(HubCommand::StopUspStream { session_id, reason })
     }
 
+    pub fn stop_usp_stream_for_peer(
+        &self,
+        target: Option<DeviceId>,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        self.send(HubCommand::StopUspStreamForPeer { target, reason })
+    }
+
     pub fn set_usp_audio_muted(&self, session_id: Option<u64>, muted: bool) -> Result<(), String> {
         self.send(HubCommand::SetUspAudioMuted { session_id, muted })
+    }
+
+    pub fn park_usp_stream_keep_warm(&self, session_id: u64, timeout_ms: u64) -> Result<(), String> {
+        self.send(HubCommand::ParkUspStreamKeepWarm {
+            session_id,
+            timeout_ms,
+        })
+    }
+
+    pub fn cancel_usp_stream_keep_warm(&self, session_id: Option<u64>) -> Result<(), String> {
+        self.send(HubCommand::CancelUspStreamKeepWarm { session_id })
     }
 
     pub fn disconnect_remote_controller(&self, peer_id: Option<DeviceId>) -> Result<(), String> {
@@ -1217,15 +1348,21 @@ impl DeskHubClient {
 
     pub fn slide_cross_outer_edge(
         &self,
+        monitor_index: usize,
         edge: Edge,
         display_index: u32,
         cursor_frac: f32,
     ) -> Result<(), String> {
         self.send(HubCommand::SlideCrossOuterEdge {
+            monitor_index,
             edge,
             display_index,
             cursor_frac,
         })
+    }
+
+    pub fn exit_slide_monitor(&self, monitor_index: usize) -> Result<(), String> {
+        self.send(HubCommand::ExitSlideMonitor { monitor_index })
     }
 
     pub fn warp_local_slide_monitor_cursor(
@@ -1782,9 +1919,14 @@ impl DeskHubClient {
     pub fn sync_slide_viewport_target(
         &self,
         device_id: DeviceId,
+        monitor_index: usize,
         edge: Option<Edge>,
     ) -> Result<(), String> {
-        self.send(HubCommand::SyncSlideViewportTarget { device_id, edge })
+        self.send(HubCommand::SyncSlideViewportTarget {
+            device_id,
+            monitor_index,
+            edge,
+        })
     }
 
     pub fn set_peer_portal_slot(
@@ -2112,6 +2254,12 @@ struct PendingDragProbe {
     deadline: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveUspViewerEntry {
+    session_id: u64,
+    display_index: u32,
+}
+
 struct PendingUspCapStart {
     peer_id: DeviceId,
     conn_gen: u64,
@@ -2143,7 +2291,7 @@ pub struct DeskHubRuntime {
     edge_catcher: Arc<dyn EdgeCatcher>,
     screen_capture: Arc<dyn ScreenCapture>,
     config: HubConfig,
-    shared_inbox_dir: Arc<Mutex<PathBuf>>,
+    shared_inbox_dir: Arc<OrderedMutex<PathBuf>>,
     origin: Instant,
     datagram_seq: u32,
     last_clipboard_seq: u64,
@@ -2157,7 +2305,7 @@ pub struct DeskHubRuntime {
     pending_legacy_otp_acks: HashMap<(DeviceId, u64, PayloadId), (Instant, oneshot::Sender<bool>)>,
     shelf_count: usize,
     staged_files: HashMap<PayloadId, StagedOffer>,
-    active_shelf_sends: Arc<Mutex<HashSet<(DeviceId, PayloadId)>>>,
+    active_shelf_sends: Arc<OrderedMutex<HashSet<(DeviceId, PayloadId)>>>,
     mobile: mobile::Gateway,
     next_table_payload_id: u64,
     local_table_items: HashMap<PayloadId, StagedTableEntry>,
@@ -2197,22 +2345,21 @@ pub struct DeskHubRuntime {
     pending_file_pushes: HashMap<u64, PendingPeerRpc<FileOpResponse>>,
     pending_file_pulls: HashMap<u64, PendingHubPull>,
     pending_diagnostics: HashMap<u64, PendingDiagRpc>,
-    active_cmd_cancels: Arc<Mutex<HashMap<u64, watch::Sender<bool>>>>,
+    active_cmd_cancels: Arc<OrderedMutex<HashMap<u64, watch::Sender<bool>>>>,
     agent_lease_until: Option<Instant>,
     flight: FlightRecorder,
     log_store: Arc<UnbezelLogStore>,
     perf_state: PerfLogState,
     usp_streams: UspStreamManager,
     last_local_cursor_px: Option<(f32, f32)>,
-    active_usp_viewer: Option<(DeviceId, u64)>,
-    active_usp_viewer_display_index: u32,
+    active_usp_viewers: HashMap<DeviceId, ActiveUspViewerEntry>,
     relayed_offer_nonce: u64,
-    in_flight_relayed_offer: Option<(DeviceId, u64)>,
-    usp_prewarm_pending_nonce: Option<(DeviceId, u64)>,
-    usp_prewarm_session: Option<(DeviceId, u64)>,
-    usp_prewarm_retreat_deadline: Option<(DeviceId, u64, Instant)>,
-    pending_usp_cap_start: Option<PendingUspCapStart>,
-    active_drag_edge_approach: Option<(DeviceId, Edge, f32, f32)>,
+    in_flight_relayed_offers: HashMap<DeviceId, (u64, u32)>,
+    usp_prewarm_pending_nonces: HashMap<DeviceId, u64>,
+    usp_prewarm_sessions: HashMap<DeviceId, u64>,
+    usp_prewarm_retreat_deadlines: HashMap<DeviceId, (u64, Instant)>,
+    pending_usp_cap_starts: HashMap<DeviceId, PendingUspCapStart>,
+    active_drag_edge_approach: Option<(DeviceId, Edge, f32, f32, usize)>,
     last_host_control_status: Option<HostControlStatus>,
     dormant_peers: HashMap<DeviceId, workspace::DormantPeer>,
     remembered_portal_slots: HashMap<DeviceId, EdgePortalSlot>,
@@ -2234,7 +2381,7 @@ pub struct DeskHubRuntime {
     #[cfg(test)]
     test_lock_screen_calls: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
-    test_display_profile_restore_calls: Arc<Mutex<Vec<Option<DeviceId>>>>,
+    test_display_profile_restore_calls: Arc<OrderedMutex<Vec<Option<DeviceId>>>>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
 }
 
@@ -2382,7 +2529,11 @@ impl DeskHubRuntime {
             clipboard: services.clipboard,
             edge_catcher: services.edge_catcher,
             screen_capture: services.screen_capture,
-            shared_inbox_dir: Arc::new(Mutex::new(config.inbox_dir.clone())),
+            shared_inbox_dir: Arc::new(OrderedMutex::new(
+                config.inbox_dir.clone(),
+                LockRank::SESSION_STATE,
+                "DeskHubRuntime::shared_inbox_dir",
+            )),
             config,
             origin: now,
             datagram_seq: 0,
@@ -2397,7 +2548,11 @@ impl DeskHubRuntime {
             pending_legacy_otp_acks: HashMap::new(),
             shelf_count: 0,
             staged_files: HashMap::new(),
-            active_shelf_sends: Arc::new(Mutex::new(HashSet::new())),
+            active_shelf_sends: Arc::new(OrderedMutex::new(
+                HashSet::new(),
+                LockRank::SESSION_STATE,
+                "DeskHubRuntime::active_shelf_sends",
+            )),
             mobile: mobile::Gateway::default(),
             next_table_payload_id: 2_000_000,
             local_table_items: HashMap::new(),
@@ -2432,7 +2587,11 @@ impl DeskHubRuntime {
             pending_file_pushes: HashMap::new(),
             pending_file_pulls: HashMap::new(),
             pending_diagnostics: HashMap::new(),
-            active_cmd_cancels: Arc::new(Mutex::new(HashMap::new())),
+            active_cmd_cancels: Arc::new(OrderedMutex::new(
+                HashMap::new(),
+                LockRank::SESSION_STATE,
+                "DeskHubRuntime::active_cmd_cancels",
+            )),
             agent_lease_until: None,
             flight: FlightRecorder::with_default_capacity(),
             log_store: Arc::clone(&log_store),
@@ -2445,14 +2604,13 @@ impl DeskHubRuntime {
                 mgr
             },
             last_local_cursor_px: None,
-            active_usp_viewer: None,
-            active_usp_viewer_display_index: 0,
+            active_usp_viewers: HashMap::new(),
             relayed_offer_nonce: 0,
-            in_flight_relayed_offer: None,
-            usp_prewarm_pending_nonce: None,
-            usp_prewarm_session: None,
-            usp_prewarm_retreat_deadline: None,
-            pending_usp_cap_start: None,
+            in_flight_relayed_offers: HashMap::new(),
+            usp_prewarm_pending_nonces: HashMap::new(),
+            usp_prewarm_sessions: HashMap::new(),
+            usp_prewarm_retreat_deadlines: HashMap::new(),
+            pending_usp_cap_starts: HashMap::new(),
             active_drag_edge_approach: None,
             last_host_control_status: None,
             dormant_peers: HashMap::new(),
@@ -2475,7 +2633,11 @@ impl DeskHubRuntime {
             #[cfg(test)]
             test_lock_screen_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
-            test_display_profile_restore_calls: Arc::new(Mutex::new(Vec::new())),
+            test_display_profile_restore_calls: Arc::new(OrderedMutex::new(
+                Vec::new(),
+                LockRank::LEAF,
+                "DeskHubRuntime::test_display_profile_restore_calls",
+            )),
             notify_tx,
         };
         Ok((runtime, client, cmd_rx, wire_rx, notify_rx))
@@ -2598,18 +2760,25 @@ impl DeskHubRuntime {
                     self.handle_pending_drag_probe(true);
                 }
                 () = async {
-                    if let Some((_, _, deadline)) = self.usp_prewarm_retreat_deadline {
+                    if let Some(deadline) = self.next_prewarm_retreat_deadline() {
                         time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                     }
-                }, if self.usp_prewarm_retreat_deadline.is_some() => {
-                    self.flush_prewarm_retreat_deadline();
+                }, if !self.usp_prewarm_retreat_deadlines.is_empty() => {
+                    self.flush_prewarm_retreat_deadlines();
                 }
                 () = async {
-                    if let Some(ref pending) = self.pending_usp_cap_start {
-                        time::sleep_until(tokio::time::Instant::from_std(pending.deadline)).await;
+                    if let Some(deadline) = self.next_pending_usp_cap_start_deadline() {
+                        time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
                     }
-                }, if self.pending_usp_cap_start.is_some() => {
-                    self.flush_pending_usp_cap_start();
+                }, if !self.pending_usp_cap_starts.is_empty() => {
+                    self.flush_pending_usp_cap_starts();
+                }
+                () = async {
+                    if let Some(deadline) = self.usp_streams.next_keep_warm_deadline() {
+                        time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                    }
+                }, if self.usp_streams.next_keep_warm_deadline().is_some() => {
+                    self.flush_expired_keep_warms();
                 }
                 () = async {
                     if let Some(deadline) = self.next_pending_wake_deadline() {
@@ -2760,9 +2929,7 @@ impl DeskHubRuntime {
         {
             curtain.conn_gen = conn_gen;
         }
-        if let Some(ref mut pending) = self.pending_usp_cap_start
-            && pending.peer_id == peer_id
-        {
+        if let Some(pending) = self.pending_usp_cap_starts.get_mut(&peer_id) {
             pending.conn_gen = conn_gen;
         }
         self.on_peer_connected_for_pending_wake(&peer_id, now);
@@ -3273,14 +3440,8 @@ impl DeskHubRuntime {
         } else {
             return;
         }
-        if self
-            .in_flight_relayed_offer
-            .as_ref()
-            .is_some_and(|(id, _)| id == peer_id)
-        {
-            self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
-            self.in_flight_relayed_offer = None;
-            self.usp_prewarm_pending_nonce = None;
+        if self.in_flight_relayed_offers.remove(peer_id).is_some() {
+            self.usp_prewarm_pending_nonces.remove(peer_id);
         }
 
         // A bystander disconnect must not release another peer's held keys.
@@ -5004,9 +5165,9 @@ impl DeskHubRuntime {
                 // A stop addressed to an older viewer must not cancel either one.
                 if session_id.is_none() {
                     self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
-                    self.in_flight_relayed_offer = None;
-                    self.usp_prewarm_pending_nonce = None;
-                    if let Some(pending) = self.pending_usp_cap_start.take() {
+                    self.in_flight_relayed_offers.clear();
+                    self.usp_prewarm_pending_nonces.clear();
+                    for (_, pending) in self.pending_usp_cap_starts.drain() {
                         let _ = pending.reply.send(Err(msg.clone()));
                         let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                             request_id: pending.request.request_id,
@@ -5018,19 +5179,62 @@ impl DeskHubRuntime {
                     }
                 }
                 self.clear_usp_viewer_matching(None, session_id);
-                if let Some((peer_id, sid)) = self.usp_streams.stop_viewer_stream(session_id, &msg)
-                {
+                for (peer_id, sid) in self.usp_streams.stop_viewer_stream(session_id, &msg) {
                     let _ = self.enqueue_control(
                         &peer_id,
                         ControlMessage::StreamStop {
                             session_id: sid,
-                            reason: Some(msg),
+                            reason: Some(msg.clone()),
                         },
                     );
                 }
             }
+            HubCommand::StopUspStreamForPeer { target, reason } => {
+                let msg = reason.unwrap_or_else(|| "viewer stopped stream".to_owned());
+                if let Some(peer_id) = target {
+                    if let Some(pending) = self.pending_usp_cap_starts.remove(&peer_id) {
+                        let _ = pending.reply.send(Err(msg.clone()));
+                        let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                            request_id: pending.request.request_id,
+                            session_id: 0,
+                            target: Some(pending.peer_id),
+                            reason: msg.clone(),
+                            is_error: false,
+                        });
+                    }
+                    self.clear_usp_viewer_for_peer(&peer_id);
+                    for (stopped_peer, sid) in self
+                        .usp_streams
+                        .stop_viewer_stream_for_target(Some(&peer_id), &msg)
+                    {
+                        let _ = self.enqueue_control(
+                            &stopped_peer,
+                            ControlMessage::StreamStop {
+                                session_id: sid,
+                                reason: Some(msg.clone()),
+                            },
+                        );
+                    }
+                } else {
+                    let _ = self.usp_streams.stop_viewer_stream_for_target(None, &msg);
+                }
+            }
             HubCommand::SetUspAudioMuted { session_id, muted } => {
                 let _ = self.usp_streams.set_viewer_audio_muted(session_id, muted);
+            }
+            HubCommand::ParkUspStreamKeepWarm {
+                session_id,
+                timeout_ms,
+            } => {
+                let clamped = timeout_ms.clamp(1, 60_000);
+                let _ = self.usp_streams.park_viewer_stream_keep_warm(
+                    session_id,
+                    clamped,
+                    Instant::now(),
+                );
+            }
+            HubCommand::CancelUspStreamKeepWarm { session_id } => {
+                let _ = self.usp_streams.cancel_viewer_keep_warm(session_id);
             }
             HubCommand::DisconnectRemoteController { peer_id } => {
                 let stopped = self.usp_streams.stop_outgoing_senders(peer_id.as_ref());
@@ -5150,15 +5354,24 @@ impl DeskHubRuntime {
                 }
             }
             HubCommand::SlideCrossOuterEdge {
+                monitor_index,
                 edge,
                 display_index,
                 cursor_frac,
             } => {
                 let now_ms = self.now_ms();
                 self.dispatch_engine(EngineInput::SlideCrossOuterEdge {
+                    monitor_index,
                     edge,
                     display_index,
                     cursor_frac,
+                    now_ms,
+                });
+            }
+            HubCommand::ExitSlideMonitor { monitor_index } => {
+                let now_ms = self.now_ms();
+                self.dispatch_engine(EngineInput::ExitSlideMonitor {
+                    monitor_index,
                     now_ms,
                 });
             }
@@ -5235,9 +5448,14 @@ impl DeskHubRuntime {
                     now_ms,
                 });
             }
-            HubCommand::SyncSlideViewportTarget { device_id, edge } => {
+            HubCommand::SyncSlideViewportTarget {
+                device_id,
+                monitor_index,
+                edge,
+            } => {
                 self.dispatch_engine(EngineInput::SyncSlideViewportTarget {
                     target: device_id,
+                    monitor_index,
                     edge,
                     now_ms,
                 });
@@ -5844,20 +6062,20 @@ impl DeskHubRuntime {
                     });
                     if let Some(conn_gen) = conn_gen
                         && self
-                            .pending_usp_cap_start
-                            .as_ref()
-                            .is_some_and(|p| p.peer_id == *peer_id && p.conn_gen == conn_gen)
+                            .pending_usp_cap_starts
+                            .get(peer_id)
+                            .is_some_and(|p| p.conn_gen == conn_gen)
                     {
-                        let pending = self.pending_usp_cap_start.take().expect("checked pending");
+                        let pending = self
+                            .pending_usp_cap_starts
+                            .remove(peer_id)
+                            .expect("checked pending");
                         self.handle_start_usp_stream(
                             Some(pending.peer_id),
                             pending.request,
                             pending.reply,
                         );
-                    } else if self
-                        .engine
-                        .active_slide()
-                        .is_some_and(|(id, _)| id == peer_id)
+                    } else if self.is_peer_in_active_slide(peer_id)
                         && let Some(display_idx) = self.pending_dormant_slide_display.remove(peer_id)
                     {
                         self.maybe_prewarm_usp_stream(peer_id, false, display_idx);
@@ -6540,18 +6758,7 @@ impl DeskHubRuntime {
         request: UspStreamRequest,
         reply: oneshot::Sender<Result<u64, String>>,
     ) {
-        if let Some(prev) = self.pending_usp_cap_start.take() {
-            let _ = prev.reply.send(Err("stream request superseded".to_owned()));
-        }
-        self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
-        let offer_nonce = self.relayed_offer_nonce;
-        self.in_flight_relayed_offer = None;
-        self.usp_prewarm_pending_nonce = None;
-        self.active_usp_viewer_display_index = request.display_index;
         let Some(peer_id) = target else {
-            self.active_usp_viewer = None;
-            self.usp_prewarm_session = None;
-            self.usp_prewarm_retreat_deadline = None;
             let local_monitors = self
                 .engine
                 .layout()
@@ -6595,6 +6802,16 @@ impl DeskHubRuntime {
             return;
         };
 
+        // Supersede ONLY any prior pending capability wait / async relay prep for THIS peer,
+        // never clobbering another peer's concurrent stream negotiation or playback.
+        if let Some(prev) = self.pending_usp_cap_starts.remove(&peer_id) {
+            let _ = prev.reply.send(Err("stream request superseded".to_owned()));
+        }
+        self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1).max(1);
+        let offer_nonce = self.relayed_offer_nonce;
+        self.in_flight_relayed_offers.remove(&peer_id);
+        self.usp_prewarm_pending_nonces.remove(&peer_id);
+
         let Some(peer) = self.peers.get(&peer_id) else {
             let err = format!("peer `{peer_id}` is not connected");
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
@@ -6610,13 +6827,16 @@ impl DeskHubRuntime {
         if !peer.supports_usp_stream {
             let remaining = USP_CAP_PROBE_WAIT_TIMEOUT.saturating_sub(peer.connected_at.elapsed());
             if !remaining.is_zero() {
-                self.pending_usp_cap_start = Some(PendingUspCapStart {
-                    peer_id,
-                    conn_gen: peer.conn_gen,
-                    request,
-                    reply,
-                    deadline: Instant::now() + remaining,
-                });
+                self.pending_usp_cap_starts.insert(
+                    peer_id.clone(),
+                    PendingUspCapStart {
+                        peer_id,
+                        conn_gen: peer.conn_gen,
+                        request,
+                        reply,
+                        deadline: Instant::now() + remaining,
+                    },
+                );
                 return;
             }
             let err = format!(
@@ -6647,8 +6867,9 @@ impl DeskHubRuntime {
             let remote_cert_fp = peer.session.remote_fingerprint();
             let local_fp = self.local_full_fingerprint();
             let wan_relay_control = self.config.wan_relay_control.clone();
+            self.in_flight_relayed_offers
+                .insert(peer_id.clone(), (offer_nonce, request.display_index));
             if let (Some(endpoint), Some(local_fp)) = (wan_relay_control, local_fp) {
-                self.in_flight_relayed_offer = Some((peer_id.clone(), offer_nonce));
                 let wire_tx = self.wire_tx.clone();
                 let peer_id_task = peer_id.clone();
                 tokio::spawn(async move {
@@ -6702,6 +6923,7 @@ impl DeskHubRuntime {
         let remote_cert_fp = peer.session.remote_fingerprint();
         let initial_rtt_us = u64::try_from(peer.session.rtt().as_micros()).unwrap_or(1_000);
         let request_id = request.request_id;
+        let display_index = request.display_index;
         let is_p2p_wan = peer.session.connection_path().is_p2p_wan();
         let p2p_quic_transport = is_p2p_wan
             .then(|| build_peer_quic_fallback(peer.session.clone(), peer.quic_media_inbox.clone()));
@@ -6765,18 +6987,25 @@ impl DeskHubRuntime {
                         offer_bytes,
                     },
                 ) {
-                    self.active_usp_viewer = None;
-                    self.usp_prewarm_session = None;
-                    self.usp_prewarm_retreat_deadline = None;
+                    self.active_usp_viewers.remove(&peer_id);
+                    self.usp_prewarm_sessions.remove(&peer_id);
+                    self.usp_prewarm_retreat_deadlines.remove(&peer_id);
                     self.usp_streams
                         .abort_pending_offer(session_id, format!("send stream offer failed: {e}"));
                 } else {
-                    self.active_usp_viewer = Some((peer_id, session_id));
-                    self.usp_prewarm_session = None;
-                    self.usp_prewarm_retreat_deadline = None;
+                    self.active_usp_viewers.insert(
+                        peer_id.clone(),
+                        ActiveUspViewerEntry {
+                            session_id,
+                            display_index,
+                        },
+                    );
+                    self.usp_prewarm_sessions.remove(&peer_id);
+                    self.usp_prewarm_retreat_deadlines.remove(&peer_id);
                 }
             }
             Err(err) => {
+                self.active_usp_viewers.remove(&peer_id);
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                     request_id,
                     session_id: 0,
@@ -6799,21 +7028,21 @@ impl DeskHubRuntime {
         prebound_ubr3: Option<PreboundUbr3Relay>,
         ubr3_error: Option<String>,
     ) {
-        if self
-            .in_flight_relayed_offer
-            .as_ref()
-            .is_some_and(|(_, n)| *n == nonce)
-        {
-            self.in_flight_relayed_offer = None;
+        let valid_nonce = self
+            .in_flight_relayed_offers
+            .get(&peer_id)
+            .is_some_and(|&(expected, _)| expected == nonce);
+        if valid_nonce {
+            self.in_flight_relayed_offers.remove(&peer_id);
         }
         let was_prewarm = self
-            .usp_prewarm_pending_nonce
-            .as_ref()
-            .is_some_and(|(_, n)| *n == nonce);
+            .usp_prewarm_pending_nonces
+            .get(&peer_id)
+            .is_some_and(|&n| n == nonce);
         if was_prewarm {
-            self.usp_prewarm_pending_nonce = None;
+            self.usp_prewarm_pending_nonces.remove(&peer_id);
         }
-        if nonce != self.relayed_offer_nonce {
+        if !valid_nonce {
             let _ = reply.send(Err("stream request superseded".to_owned()));
             return;
         }
@@ -6858,6 +7087,7 @@ impl DeskHubRuntime {
         let quic_backup =
             build_peer_quic_fallback(peer.session.clone(), peer.quic_media_inbox.clone());
         let request_id = request.request_id;
+        let display_index = request.display_index;
 
         match self.usp_streams.start_remote_offer_for_relayed_peer(
             RemoteOfferParams {
@@ -6902,34 +7132,37 @@ impl DeskHubRuntime {
                         ControlMessage::StreamOffer { session_id, udp_port, offer_bytes },
                     )
                 }) {
-                    self.active_usp_viewer = None;
-                    self.usp_prewarm_session = None;
-                    self.usp_prewarm_retreat_deadline = None;
+                    self.active_usp_viewers.remove(&peer_id);
+                    self.usp_prewarm_sessions.remove(&peer_id);
+                    self.usp_prewarm_retreat_deadlines.remove(&peer_id);
                     self.usp_streams
                         .abort_pending_offer(session_id, format!("send stream offer failed: {e}"));
                 } else {
-                    self.active_usp_viewer = Some((peer_id.clone(), session_id));
+                    self.active_usp_viewers.insert(
+                        peer_id.clone(),
+                        ActiveUspViewerEntry {
+                            session_id,
+                            display_index,
+                        },
+                    );
                     let still_prewarm = was_prewarm
                         && self.engine.focus().active_device != peer_id
-                        && self
-                            .engine
-                            .active_slide()
-                            .is_none_or(|(id, _)| id != &peer_id);
+                        && !self.is_peer_in_active_slide(&peer_id);
                     if still_prewarm {
-                        self.usp_prewarm_session = Some((peer_id.clone(), session_id));
-                        if let Some((ref id, ref mut sid, _)) = self.usp_prewarm_retreat_deadline
-                            && *id == peer_id
+                        self.usp_prewarm_sessions.insert(peer_id.clone(), session_id);
+                        if let Some((sid, _)) = self.usp_prewarm_retreat_deadlines.get_mut(&peer_id)
                             && *sid == 0
                         {
                             *sid = session_id;
                         }
                     } else {
-                        self.usp_prewarm_session = None;
-                        self.usp_prewarm_retreat_deadline = None;
+                        self.usp_prewarm_sessions.remove(&peer_id);
+                        self.usp_prewarm_retreat_deadlines.remove(&peer_id);
                     }
                 }
             }
             Err(err) => {
+                self.active_usp_viewers.remove(&peer_id);
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                     request_id,
                     session_id: 0,
@@ -7376,22 +7609,20 @@ impl DeskHubRuntime {
         }
         let sweep = now.saturating_duration_since(self.last_table_sweep_at) >= TABLE_SWEEP_INTERVAL;
         let active_focus = self.engine.focus().active_device.clone();
-        let active_slide_peer = self.engine.active_slide().map(|(id, _)| id.clone());
+        let active_slide_peers: HashSet<DeviceId> = self
+            .engine
+            .active_slides()
+            .map(|(_, id, _)| id.clone())
+            .collect();
         let remote_window_peer = self.engine.remote_window_target().cloned();
         let mut relayed_timeouts: Vec<(DeviceId, u64)> = Vec::new();
         for (peer_id, peer) in &mut self.peers {
             let input = active_focus == *peer_id
                 || self.controlling_peer.as_ref() == Some(peer_id)
-                || active_slide_peer.as_ref() == Some(peer_id)
+                || active_slide_peers.contains(peer_id)
                 || remote_window_peer.as_ref() == Some(peer_id)
-                || self
-                    .active_usp_viewer
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == peer_id)
-                || self
-                    .in_flight_relayed_offer
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == peer_id);
+                || self.active_usp_viewers.contains_key(peer_id)
+                || self.in_flight_relayed_offers.contains_key(peer_id);
             if peer.heartbeat.due(now, peer.is_outbound, input, || {
                 peer.session.bulk_stream_frames()
             }) {
@@ -7427,6 +7658,12 @@ impl DeskHubRuntime {
                     reason: Some("stream negotiation timed out".to_owned()),
                 },
             );
+        }
+        let pruned_viewers = self.usp_streams.prune_finished_viewers();
+        for (target, sid) in pruned_viewers {
+            if let Some(peer_id) = target {
+                self.clear_usp_viewer_matching(Some(&peer_id), Some(sid));
+            }
         }
         let pruned_senders = self.usp_streams.prune_finished_senders();
         if !pruned_senders.is_empty() {
@@ -8610,17 +8847,19 @@ impl DeskHubRuntime {
             self.clear_drag_edge_approach();
             return;
         };
-        if let Some((ref prev_target, prev_edge, prev_start, prev_end)) =
+        let monitor_index = self.local_monitor_index_at(union_x, union_y);
+        if let Some((ref prev_target, prev_edge, prev_start, prev_end, prev_monitor)) =
             self.active_drag_edge_approach
             && (prev_target != &target
                 || prev_edge != edge
                 || (prev_start - start_ratio).abs() > f32::EPSILON
-                || (prev_end - end_ratio).abs() > f32::EPSILON)
+                || (prev_end - end_ratio).abs() > f32::EPSILON
+                || prev_monitor != monitor_index)
         {
             self.clear_drag_edge_approach();
         }
-        self.active_drag_edge_approach = Some((target.clone(), edge, start_ratio, end_ratio));
-        let monitor_index = self.local_monitor_index();
+        self.active_drag_edge_approach =
+            Some((target.clone(), edge, start_ratio, end_ratio, monitor_index));
         let device_name = self.peer_display_name(&target);
         let needs_connect = self.engine.is_peer_dormant(&target);
         let _ = self.notify_tx.send(HubNotification::EdgeApproach {
@@ -8638,9 +8877,9 @@ impl DeskHubRuntime {
     }
 
     fn clear_drag_edge_approach(&mut self) {
-        if let Some((target, edge, start_ratio, end_ratio)) = self.active_drag_edge_approach.take()
+        if let Some((target, edge, start_ratio, end_ratio, monitor_index)) =
+            self.active_drag_edge_approach.take()
         {
-            let monitor_index = self.local_monitor_index();
             let device_name = self.peer_display_name(&target);
             let needs_connect = self.engine.is_peer_dormant(&target);
             let target_asleep = self.engine.layout().is_asleep(&target);
@@ -9305,14 +9544,14 @@ impl DeskHubRuntime {
                 progress,
                 start_ratio,
                 end_ratio,
+                monitor_index,
             } => {
                 let is_connected = self.peers.contains_key(&target);
                 if progress >= 0.25 && is_connected {
-                    self.usp_prewarm_retreat_deadline = None;
+                    self.usp_prewarm_retreat_deadlines.remove(&target);
                     let (cx, cy) = self.engine.cursor_px();
-                    let mon_idx = self.local_monitor_index();
                     let frac = self
-                        .local_cursor_edge_anchor_frac(mon_idx, edge, cx, cy)
+                        .local_cursor_edge_anchor_frac(monitor_index, edge, cx, cy)
                         .unwrap_or(0.5);
                     let entry_display_index =
                         self.engine.layout().get(&target).map_or(0, |placed| {
@@ -9321,37 +9560,30 @@ impl DeskHubRuntime {
                     self.maybe_prewarm_usp_stream(&target, true, entry_display_index);
                 } else if progress == 0.0
                     && self.engine.focus().active_device != target
-                    && self
-                        .engine
-                        .active_slide()
-                        .is_none_or(|(id, _)| id != &target)
+                    && !self.is_peer_in_active_slide(&target)
                 {
                     let prewarm_sid = self
-                        .usp_prewarm_session
-                        .as_ref()
-                        .filter(|(id, _)| *id == target)
-                        .map(|(_, sid)| *sid)
+                        .usp_prewarm_sessions
+                        .get(&target)
+                        .copied()
                         .or_else(|| {
-                            self.usp_prewarm_pending_nonce
-                                .as_ref()
-                                .filter(|(id, _)| *id == target)
-                                .map(|_| 0_u64)
+                            self.usp_prewarm_pending_nonces
+                                .contains_key(&target)
+                                .then_some(0_u64)
                         });
                     if let Some(prewarm_sid) = prewarm_sid {
                         let already_armed = self
-                            .usp_prewarm_retreat_deadline
-                            .as_ref()
-                            .is_some_and(|(id, sid, _)| id == &target && *sid == prewarm_sid);
+                            .usp_prewarm_retreat_deadlines
+                            .get(&target)
+                            .is_some_and(|&(sid, _)| sid == prewarm_sid);
                         if !already_armed {
-                            self.usp_prewarm_retreat_deadline = Some((
+                            self.usp_prewarm_retreat_deadlines.insert(
                                 target.clone(),
-                                prewarm_sid,
-                                Instant::now() + USP_PREWARM_RETREAT_GRACE,
-                            ));
+                                (prewarm_sid, Instant::now() + USP_PREWARM_RETREAT_GRACE),
+                            );
                         }
                     }
                 }
-                let monitor_index = self.local_monitor_index();
                 let device_name = self.peer_display_name(&target);
                 let needs_connect = self.engine.is_peer_dormant(&target);
                 let target_asleep = self.engine.layout().is_asleep(&target);
@@ -9374,24 +9606,15 @@ impl DeskHubRuntime {
                 travel_edge,
                 entry_display_index,
                 has_chained_parent,
+                monitor_index,
+                return_edge_occupied,
                 needs_connect,
             } => {
                 self.clear_transient_slide_override();
-                self.usp_prewarm_retreat_deadline = None;
-                if self
-                    .usp_prewarm_session
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == &target)
-                {
-                    self.usp_prewarm_session = None;
-                }
-                if self
-                    .usp_prewarm_pending_nonce
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == &target)
-                {
-                    self.usp_prewarm_pending_nonce = None;
-                }
+                self.usp_prewarm_retreat_deadlines.remove(&target);
+                self.usp_prewarm_sessions.remove(&target);
+                self.usp_prewarm_pending_nonces.remove(&target);
+                self.usp_streams.cancel_viewer_keep_warm_for_peer(&target);
                 if needs_connect {
                     self.pending_dormant_slide_display
                         .insert(target.clone(), entry_display_index);
@@ -9406,13 +9629,11 @@ impl DeskHubRuntime {
                     self.maybe_prewarm_usp_stream(&target, false, entry_display_index);
                 }
                 let (wx, wy) = self.engine.cursor_px();
-                let monitor_index = self.local_monitor_index();
                 let cursor_anchor_frac =
                     self.local_cursor_edge_anchor_frac(monitor_index, travel_edge, wx, wy);
                 let device_name = self.peer_display_name(&target);
-                let _ = self
-                    .injector
-                    .warp_absolute(wx - self.primary_offset.0, wy - self.primary_offset.1);
+                self.last_local_cursor_px = Some((wx, wy));
+                self.warp_desktop(wx, wy);
                 let _ = self.notify_tx.send(HubNotification::SlideFocusEntered {
                     device_id: target,
                     device_name,
@@ -9421,6 +9642,7 @@ impl DeskHubRuntime {
                     entry_display_index,
                     has_chained_parent,
                     monitor_index,
+                    return_edge_occupied,
                     cursor_anchor_frac,
                     needs_connect,
                 });
@@ -9428,18 +9650,20 @@ impl DeskHubRuntime {
             EngineEffect::SlideFocusExited {
                 target,
                 edge,
+                monitor_index,
                 warp_px,
             } => {
-                self.pending_dormant_slide_display.remove(&target);
+                if !self.is_peer_in_active_slide(&target) {
+                    self.pending_dormant_slide_display.remove(&target);
+                }
                 if let Some((wx, wy)) = warp_px {
-                    let _ = self.injector.warp_absolute(
-                        wx - self.primary_offset.0,
-                        wy - self.primary_offset.1,
-                    );
+                    self.last_local_cursor_px = Some((wx, wy));
+                    self.warp_desktop(wx, wy);
                 }
                 let _ = self.notify_tx.send(HubNotification::SlideFocusExited {
                     device_id: target,
                     edge,
+                    monitor_index,
                 });
             }
             EngineEffect::ViewModeHandoff { target, from, to } => {
@@ -9519,32 +9743,26 @@ impl DeskHubRuntime {
         }
     }
 
+    fn is_peer_in_active_slide(&self, peer_id: &DeviceId) -> bool {
+        self.engine.monitor_hosting_slide_peer(peer_id).is_some()
+    }
+
+    #[cfg(test)]
     fn local_monitor_index(&self) -> usize {
-        let Some(placed) = self.engine.layout().get(&self.local_device.id) else {
-            return 0;
-        };
-        let monitors = placed.monitors();
-        if monitors.is_empty() {
-            return 0;
-        }
         let (x, y) = self
             .last_local_cursor_px
             .unwrap_or_else(|| self.engine.cursor_px());
-        if let Some(idx) = monitors.iter().position(|m| m.contains(x, y)) {
-            return idx;
+        self.local_monitor_index_at(x, y)
+    }
+
+    fn local_monitor_index_at(&self, x: f32, y: f32) -> usize {
+        let Some(placed) = self.engine.layout().get(&self.local_device.id) else {
+            return 0;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return 0;
         }
-        monitors
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                let dist = |m: &unbezel_proto::MonitorRect| {
-                    let cx = x.clamp(m.x as f32, (m.x + m.width.saturating_sub(1)) as f32);
-                    let cy = y.clamp(m.y as f32, (m.y + m.height.saturating_sub(1)) as f32);
-                    (x - cx).hypot(y - cy)
-                };
-                dist(a).total_cmp(&dist(b))
-            })
-            .map_or(0, |(idx, _)| idx)
+        placed.monitor_index_at(x, y)
     }
 
     fn local_cursor_edge_anchor_frac(
@@ -9576,119 +9794,96 @@ impl DeskHubRuntime {
         frac.is_finite().then(|| frac.clamp(0.0, 1.0))
     }
 
-    fn flush_prewarm_retreat_deadline(&mut self) {
-        let Some((target, sid, _)) = self.usp_prewarm_retreat_deadline.take() else {
-            return;
-        };
-        if self.engine.focus().active_device == target
-            || self.engine.active_slide().is_some_and(|(id, _)| id == &target)
-        {
-            return;
-        }
-        if sid == 0 {
-            if let Some((_, pending_nonce)) = self
-                .usp_prewarm_pending_nonce
-                .as_ref()
-                .filter(|(id, _)| id == &target)
-                .cloned()
+    fn next_prewarm_retreat_deadline(&self) -> Option<Instant> {
+        self.usp_prewarm_retreat_deadlines
+            .values()
+            .map(|&(_, deadline)| deadline)
+            .min()
+    }
+
+    fn flush_prewarm_retreat_deadlines(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<DeviceId> = self
+            .usp_prewarm_retreat_deadlines
+            .iter()
+            .filter(|&(_, &(_, deadline))| deadline <= now)
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect();
+        for target in expired {
+            let Some((sid, _)) = self.usp_prewarm_retreat_deadlines.remove(&target) else {
+                continue;
+            };
+            if self.engine.focus().active_device == target || self.is_peer_in_active_slide(&target)
             {
-                self.usp_prewarm_pending_nonce = None;
-                if self
-                    .in_flight_relayed_offer
-                    .as_ref()
-                    .is_some_and(|(id, n)| id == &target && *n == pending_nonce)
-                {
-                    self.in_flight_relayed_offer = None;
-                    self.relayed_offer_nonce = self.relayed_offer_nonce.wrapping_add(1);
-                }
+                continue;
             }
-            return;
+            if sid == 0 {
+                if let Some(pending_nonce) = self.usp_prewarm_pending_nonces.remove(&target)
+                    && self
+                        .in_flight_relayed_offers
+                        .get(&target)
+                        .is_some_and(|&(n, _)| n == pending_nonce)
+                {
+                    self.in_flight_relayed_offers.remove(&target);
+                }
+                continue;
+            }
+            if self.usp_prewarm_sessions.get(&target).copied() != Some(sid) {
+                continue;
+            }
+            self.usp_prewarm_sessions.remove(&target);
+            self.clear_usp_viewer_matching(Some(&target), Some(sid));
+            for (peer_id, stopped_sid) in self
+                .usp_streams
+                .stop_viewer_stream(Some(sid), "edge approach retreated")
+            {
+                let _ = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::StreamStop {
+                        session_id: stopped_sid,
+                        reason: Some("edge approach retreated".to_owned()),
+                    },
+                );
+            }
         }
-        let still_prewarm = self
-            .usp_prewarm_session
-            .as_ref()
-            .is_some_and(|(id, s)| id == &target && *s == sid);
-        if !still_prewarm {
-            return;
-        }
-        self.usp_prewarm_session = None;
-        self.clear_usp_viewer_matching(Some(&target), Some(sid));
-        if let Some((peer_id, stopped_sid)) = self
-            .usp_streams
-            .stop_viewer_stream(Some(sid), "edge approach retreated")
-        {
+    }
+
+    fn flush_expired_keep_warms(&mut self) {
+        let expired = self.usp_streams.sweep_expired_keep_warms(Instant::now());
+        for (peer_id, sid) in expired {
+            self.clear_usp_viewer_matching(Some(&peer_id), Some(sid));
             let _ = self.enqueue_control(
                 &peer_id,
                 ControlMessage::StreamStop {
-                    session_id: stopped_sid,
-                    reason: Some("edge approach retreated".to_owned()),
+                    session_id: sid,
+                    reason: Some("keep-warm idle expired".to_owned()),
                 },
             );
         }
     }
 
     fn clear_usp_viewer_for_peer(&mut self, peer_id: &DeviceId) {
-        if self
-            .active_usp_viewer
-            .as_ref()
-            .is_some_and(|(id, _)| id == peer_id)
-        {
-            self.active_usp_viewer = None;
-        }
-        if self
-            .usp_prewarm_session
-            .as_ref()
-            .is_some_and(|(id, _)| id == peer_id)
-        {
-            self.usp_prewarm_session = None;
-        }
-        if self
-            .usp_prewarm_retreat_deadline
-            .as_ref()
-            .is_some_and(|(id, _, _)| id == peer_id)
-        {
-            self.usp_prewarm_retreat_deadline = None;
-        }
-        if self
-            .in_flight_relayed_offer
-            .as_ref()
-            .is_some_and(|(id, _)| id == peer_id)
-        {
-            self.in_flight_relayed_offer = None;
-        }
-        if self
-            .usp_prewarm_pending_nonce
-            .as_ref()
-            .is_some_and(|(id, _)| id == peer_id)
-        {
-            self.usp_prewarm_pending_nonce = None;
-        }
+        self.active_usp_viewers.remove(peer_id);
+        self.usp_prewarm_sessions.remove(peer_id);
+        self.usp_prewarm_retreat_deadlines.remove(peer_id);
+        self.in_flight_relayed_offers.remove(peer_id);
+        self.usp_prewarm_pending_nonces.remove(peer_id);
     }
 
     fn clear_usp_viewer_matching(&mut self, peer_id: Option<&DeviceId>, session_id: Option<u64>) {
-        if self.active_usp_viewer.as_ref().is_some_and(|(id, sid)| {
-            peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == *sid)
-        }) {
-            self.active_usp_viewer = None;
-        }
-        if self.usp_prewarm_session.as_ref().is_some_and(|(id, sid)| {
-            peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == *sid)
-        }) {
-            self.usp_prewarm_session = None;
-        }
-        if self
-            .usp_prewarm_retreat_deadline
-            .as_ref()
-            .is_some_and(|(id, sid, _)| {
-                peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == *sid)
-            })
-        {
-            self.usp_prewarm_retreat_deadline = None;
-        }
+        self.active_usp_viewers.retain(|id, entry| {
+            !(peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == entry.session_id))
+        });
+        self.usp_prewarm_sessions.retain(|id, sid| {
+            !(peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == *sid))
+        });
+        self.usp_prewarm_retreat_deadlines.retain(|id, (sid, _)| {
+            !(peer_id.is_none_or(|p| p == id) && session_id.is_none_or(|s| s == *sid))
+        });
     }
 
     fn warp_local_slide_monitor_cursor(
-        &self,
+        &mut self,
         monitor_index: usize,
         entry_edge: Edge,
         cursor_frac: f32,
@@ -9697,14 +9892,16 @@ impl DeskHubRuntime {
             return;
         };
         let display = local.info.display;
-        let (mx, my, mw, mh) = local
-            .monitors()
-            .get(monitor_index)
-            .or_else(|| local.monitors().first())
-            .map_or(
-                (0.0, 0.0, display.pixel_width as f32, display.pixel_height as f32),
-                |m| (m.x as f32, m.y as f32, m.width as f32, m.height as f32),
-            );
+        let monitors = local.monitors();
+        let resolved_idx = if monitor_index < monitors.len() {
+            monitor_index
+        } else {
+            0
+        };
+        let (mx, my, mw, mh) = monitors.get(resolved_idx).map_or(
+            (0.0, 0.0, display.pixel_width as f32, display.pixel_height as f32),
+            |m| (m.x as f32, m.y as f32, m.width as f32, m.height as f32),
+        );
         if mw <= 1.0 || mh <= 1.0 {
             return;
         }
@@ -9713,7 +9910,18 @@ impl DeskHubRuntime {
         } else {
             0.5
         };
-        let inset = 16.0_f32.min(mw * 0.25).min(mh * 0.25);
+        // Widen inset when `entry_edge` borders an adjacent local OS monitor so wrapping across
+        // an internal remote monitor seam does not immediately slip onto the neighboring OS display.
+        let base_inset = if !monitors.is_empty()
+            && matches!(
+                unbezel_core::classify_monitor_edge(monitors, resolved_idx, entry_edge, frac),
+                unbezel_core::MonitorEdgeKind::OsInternal { .. }
+            ) {
+            56.0_f32
+        } else {
+            16.0_f32
+        };
+        let inset = base_inset.min(mw * 0.25).min(mh * 0.25);
         let max_x = (mx + mw - 1.0).max(mx);
         let max_y = (my + mh - 1.0).max(my);
         let desired_x = (mx + frac * (mw - 1.0)).clamp(mx + inset, (max_x - inset).max(mx));
@@ -9724,6 +9932,7 @@ impl DeskHubRuntime {
             Edge::Top => (desired_x, (my + inset).min(max_y)),
             Edge::Bottom => (desired_x, (max_y - inset).max(my)),
         };
+        self.last_local_cursor_px = Some((wx, wy));
         self.warp_desktop(wx, wy);
     }
 
@@ -9733,28 +9942,29 @@ impl DeskHubRuntime {
         is_prewarm: bool,
         display_index: u32,
     ) {
-        if self.active_usp_viewer_display_index == display_index
-            && (self
-                .active_usp_viewer
-                .as_ref()
-                .is_some_and(|(id, _)| id == target)
-                || self
-                    .in_flight_relayed_offer
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == target))
+        if self
+            .active_usp_viewers
+            .get(target)
+            .is_some_and(|e| e.display_index == display_index)
+            || self
+                .in_flight_relayed_offers
+                .get(target)
+                .is_some_and(|&(_, idx)| idx == display_index)
         {
             return;
         }
         let Some(peer) = self.peers.get(target) else {
             return;
         };
+        let prewarm_request_id = allocate_usp_prewarm_request_id();
+        record_usp_prewarm_request_id(target.as_str(), prewarm_request_id);
         if !peer.supports_usp_stream {
             if is_prewarm {
                 return;
             }
             if peer.connected_at.elapsed() >= USP_CAP_PROBE_WAIT_TIMEOUT {
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
-                    request_id: USP_PREWARM_REQUEST_ID,
+                    request_id: prewarm_request_id,
                     session_id: 0,
                     target: Some(target.clone()),
                     reason: format!(
@@ -9772,7 +9982,7 @@ impl DeskHubRuntime {
         let is_relayed = peer.session.via_relay();
         let (reply_tx, _reply_rx) = oneshot::channel();
         let req = UspStreamRequest {
-            request_id: USP_PREWARM_REQUEST_ID,
+            request_id: prewarm_request_id,
             display_index,
             max_width: if is_phone {
                 PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE
@@ -9785,59 +9995,64 @@ impl DeskHubRuntime {
         };
         self.handle_start_usp_stream(Some(target.clone()), req, reply_tx);
         if is_prewarm {
-            if let Some((ref active_id, sid)) = self.active_usp_viewer
-                && active_id == target
-            {
-                self.usp_prewarm_session = Some((target.clone(), sid));
-            } else if let Some((ref pending_id, nonce)) = self.in_flight_relayed_offer
-                && pending_id == target
-            {
-                self.usp_prewarm_pending_nonce = Some((target.clone(), nonce));
+            if let Some(entry) = self.active_usp_viewers.get(target) {
+                self.usp_prewarm_sessions
+                    .insert(target.clone(), entry.session_id);
+            } else if let Some(&(nonce, _)) = self.in_flight_relayed_offers.get(target) {
+                self.usp_prewarm_pending_nonces
+                    .insert(target.clone(), nonce);
             }
         }
     }
 
-    fn flush_pending_usp_cap_start(&mut self) {
-        let Some(pending) = self.pending_usp_cap_start.as_ref() else {
-            return;
-        };
-        if Instant::now() < pending.deadline {
-            return;
+    fn next_pending_usp_cap_start_deadline(&self) -> Option<Instant> {
+        self.pending_usp_cap_starts
+            .values()
+            .map(|p| p.deadline)
+            .min()
+    }
+
+    fn flush_pending_usp_cap_starts(&mut self) {
+        let now = Instant::now();
+        let due_peers: Vec<DeviceId> = self
+            .pending_usp_cap_starts
+            .iter()
+            .filter(|&(_, p)| now >= p.deadline)
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect();
+        for peer_id in due_peers {
+            let Some(pending) = self.pending_usp_cap_starts.remove(&peer_id) else {
+                continue;
+            };
+            if self
+                .peers
+                .get(&pending.peer_id)
+                .is_some_and(|p| p.conn_gen == pending.conn_gen && p.supports_usp_stream)
+            {
+                self.handle_start_usp_stream(Some(pending.peer_id), pending.request, pending.reply);
+                continue;
+            }
+            let err = if self.peers.contains_key(&pending.peer_id) {
+                format!(
+                    "platform_unsupported: peer `{}` does not support USP live streaming",
+                    pending.peer_id
+                )
+            } else {
+                format!("peer `{}` is not connected", pending.peer_id)
+            };
+            let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: pending.request.request_id,
+                session_id: 0,
+                target: Some(pending.peer_id),
+                reason: err.clone(),
+                is_error: true,
+            });
+            let _ = pending.reply.send(Err(err));
         }
-        let pending = self.pending_usp_cap_start.take().expect("checked pending");
-        if self
-            .peers
-            .get(&pending.peer_id)
-            .is_some_and(|p| p.conn_gen == pending.conn_gen && p.supports_usp_stream)
-        {
-            self.handle_start_usp_stream(Some(pending.peer_id), pending.request, pending.reply);
-            return;
-        }
-        let err = if self.peers.contains_key(&pending.peer_id) {
-            format!(
-                "platform_unsupported: peer `{}` does not support USP live streaming",
-                pending.peer_id
-            )
-        } else {
-            format!("peer `{}` is not connected", pending.peer_id)
-        };
-        let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
-            request_id: pending.request.request_id,
-            session_id: 0,
-            target: Some(pending.peer_id),
-            reason: err.clone(),
-            is_error: true,
-        });
-        let _ = pending.reply.send(Err(err));
     }
 
     fn fail_pending_usp_cap_start_for_peer(&mut self, peer_id: &DeviceId, reason: &str) {
-        if self
-            .pending_usp_cap_start
-            .as_ref()
-            .is_some_and(|p| p.peer_id == *peer_id)
-            && let Some(pending) = self.pending_usp_cap_start.take()
-        {
+        if let Some(pending) = self.pending_usp_cap_starts.remove(peer_id) {
             let err = format!("peer `{peer_id}` disconnected: {reason}");
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                 request_id: pending.request.request_id,
@@ -9851,12 +10066,12 @@ impl DeskHubRuntime {
     }
 
     fn shutdown_all_peers(&mut self) {
-        self.active_usp_viewer = None;
-        self.in_flight_relayed_offer = None;
-        self.usp_prewarm_pending_nonce = None;
-        self.usp_prewarm_session = None;
-        self.usp_prewarm_retreat_deadline = None;
-        if let Some(pending) = self.pending_usp_cap_start.take() {
+        self.active_usp_viewers.clear();
+        self.in_flight_relayed_offers.clear();
+        self.usp_prewarm_pending_nonces.clear();
+        self.usp_prewarm_sessions.clear();
+        self.usp_prewarm_retreat_deadlines.clear();
+        for (_, pending) in self.pending_usp_cap_starts.drain() {
             let _ = pending.reply.send(Err("hub shut down".to_owned()));
         }
         self.active_drag_edge_approach = None;
@@ -10148,7 +10363,7 @@ fn spawn_peer_readers(
     peer_id: DeviceId,
     conn_gen: u64,
     session: PeerSession,
-    inbox_dir: Arc<Mutex<PathBuf>>,
+    inbox_dir: Arc<OrderedMutex<PathBuf>>,
     table_drops: TableDrops,
     quic_media_inbox: PeerQuicMediaInbox,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
@@ -10242,7 +10457,7 @@ fn spawn_peer_bulk_reader(
     peer_id: DeviceId,
     conn_gen: u64,
     session: PeerSession,
-    inbox_dir: Arc<Mutex<PathBuf>>,
+    inbox_dir: Arc<OrderedMutex<PathBuf>>,
     table_drops: TableDrops,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
 ) -> JoinHandle<()> {
@@ -10386,36 +10601,52 @@ mod tests {
         let (mut hub, _client, _cmd, _wire, _notify) =
             DeskHubRuntime::build(device, services, cfg).unwrap();
         let peer = DeviceId::new("sender");
-        hub.active_usp_viewer = Some((peer.clone(), 1));
+        hub.active_usp_viewers.insert(
+            peer.clone(),
+            ActiveUspViewerEntry {
+                session_id: 1,
+                display_index: 0,
+            },
+        );
         hub.handle_incoming_control(
             &peer,
             1,
             ControlMessage::StreamRejected { session_id: 1, reason: "late".into() },
         ).await;
-        assert_eq!(hub.active_usp_viewer, Some((peer.clone(), 1)));
+        assert_eq!(
+            hub.active_usp_viewers.get(&peer),
+            Some(&ActiveUspViewerEntry {
+                session_id: 1,
+                display_index: 0,
+            })
+        );
 
         let (reply, mut response) = oneshot::channel();
-        hub.pending_usp_cap_start = Some(PendingUspCapStart {
-            peer_id: peer.clone(),
-            conn_gen: 1,
-            request: UspStreamRequest::default(),
-            reply,
-            deadline: Instant::now() + Duration::from_secs(1),
-        });
+        hub.pending_usp_cap_starts.insert(
+            peer.clone(),
+            PendingUspCapStart {
+                peer_id: peer.clone(),
+                conn_gen: 1,
+                request: UspStreamRequest::default(),
+                reply,
+                deadline: Instant::now() + Duration::from_secs(1),
+            },
+        );
         let stop = |session_id| HubCommand::StopUspStream { session_id, reason: None };
         hub.handle_command(stop(Some(1))).await;
-        assert!(hub.active_usp_viewer.is_none());
+        assert!(!hub.active_usp_viewers.contains_key(&peer));
         assert_eq!(response.try_recv(), Err(oneshot::error::TryRecvError::Empty));
         hub.handle_command(stop(None)).await;
         assert!(response.try_recv().unwrap().is_err());
 
         let nonce = hub.relayed_offer_nonce;
-        hub.in_flight_relayed_offer = Some((peer.clone(), nonce));
+        hub.in_flight_relayed_offers
+            .insert(peer.clone(), (nonce, 0));
         hub.handle_command(stop(Some(1))).await;
-        assert_eq!(hub.in_flight_relayed_offer, Some((peer, nonce)));
+        assert_eq!(hub.in_flight_relayed_offers.get(&peer), Some(&(nonce, 0)));
         assert_eq!(hub.relayed_offer_nonce, nonce);
         hub.handle_command(stop(None)).await;
-        assert!(hub.in_flight_relayed_offer.is_none());
+        assert!(hub.in_flight_relayed_offers.is_empty());
         assert_ne!(hub.relayed_offer_nonce, nonce);
     }
 
@@ -12870,16 +13101,20 @@ mod tests {
             "USP pre-warm + SlideFocusEntered must start stream exactly once without duplicates"
         );
 
-        // 3. FocusLocal emits SlideFocusExited { edge: Right }.
+        // 3. FocusLocal emits SlideFocusExited { edge: Right, monitor_index: 1 }.
         client_a.send(HubCommand::FocusLocal).unwrap();
         let mut saw_slide_exit = false;
         let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while tokio::time::Instant::now() < exit_deadline && !saw_slide_exit {
-            if let Ok(Some(HubNotification::SlideFocusExited { device_id, edge })) =
-                tokio::time::timeout(Duration::from_millis(200), hub_a.notifications.recv()).await
+            if let Ok(Some(HubNotification::SlideFocusExited {
+                device_id,
+                edge,
+                monitor_index,
+            })) = tokio::time::timeout(Duration::from_millis(200), hub_a.notifications.recv()).await
             {
                 assert_eq!(device_id, dev_b.id);
                 assert_eq!(edge, Edge::Right);
+                assert_eq!(monitor_index, 1);
                 saw_slide_exit = true;
             }
         }
@@ -13689,5 +13924,748 @@ mod tests {
         sb.unwrap().close("done");
         node_a.close("done");
         node_legacy.close("done");
+    }
+
+    #[test]
+    fn usp_prewarm_request_ids_are_monotonic_unique_and_tracked_per_peer() {
+        let peek_before = peek_next_usp_prewarm_request_id();
+        let req_a = allocate_usp_prewarm_request_id();
+        let req_b = allocate_usp_prewarm_request_id();
+        let peek_after = peek_next_usp_prewarm_request_id();
+
+        assert!(is_usp_prewarm_request_id(req_a));
+        assert!(is_usp_prewarm_request_id(req_b));
+        assert!(is_usp_prewarm_request_id(USP_PREWARM_REQUEST_ID));
+        assert!(!is_usp_prewarm_request_id(0));
+        assert!(!is_usp_prewarm_request_id(1));
+        assert!(req_a >= peek_before);
+        assert!(req_b > req_a);
+        assert!(peek_after > req_b);
+        assert_ne!(req_a, USP_PREWARM_REQUEST_ID);
+        assert_ne!(req_b, USP_PREWARM_REQUEST_ID);
+
+        record_usp_prewarm_request_id("hub-prewarm-test-peer", req_a);
+        assert_eq!(
+            latest_usp_prewarm_request_id_for_peer("hub-prewarm-test-peer"),
+            Some(req_a)
+        );
+        record_usp_prewarm_request_id("hub-prewarm-test-peer", req_b);
+        assert_eq!(
+            latest_usp_prewarm_request_id_for_peer("hub-prewarm-test-peer"),
+            Some(req_b)
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dual_monitor_hub_concurrent_slide_slots_streams_and_toggle_back() {
+        let dev_host = make_device("win-dual", Platform::Windows, 3840, 1080, 32.0);
+        let dev_c = make_device("mac-c", Platform::MacOs, 640, 360, 14.0);
+        let dev_d = make_device("linux-d", Platform::Linux, 640, 360, 14.0);
+
+        let id_host = NodeIdentity::generate("win-dual").unwrap();
+        let id_c = NodeIdentity::generate("mac-c").unwrap();
+        let id_d = NodeIdentity::generate("linux-d").unwrap();
+
+        let node_host = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_host.clone(),
+            id_host.clone(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let node_c = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_c.clone(),
+            id_c.clone(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let node_d = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_d.clone(),
+            id_d.clone(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let ((hc_sess, ch_sess), (hd_sess, dh_sess)) = tokio::join!(
+            async {
+                let (a, b) = tokio::join!(
+                    node_host.connect(node_c.local_addr().unwrap()),
+                    node_c.accept()
+                );
+                (a.unwrap(), b.unwrap().unwrap())
+            },
+            async {
+                let (a, b) = tokio::join!(
+                    node_host.connect(node_d.local_addr().unwrap()),
+                    node_d.accept()
+                );
+                (a.unwrap(), b.unwrap().unwrap())
+            }
+        );
+
+        let (mock_host, bundle_host) = MockPlatform::create();
+        let (_mock_c, bundle_c) = MockPlatform::create();
+        let (_mock_d, bundle_d) = MockPlatform::create();
+        let (svcs_host, rx_host) = split_platform_bundle(bundle_host).unwrap();
+        let (svcs_c, rx_c) = split_platform_bundle(bundle_c).unwrap();
+        let (svcs_d, rx_d) = split_platform_bundle(bundle_d).unwrap();
+
+        let dir_host = tempfile::tempdir().unwrap();
+        let dir_c = tempfile::tempdir().unwrap();
+        let dir_d = tempfile::tempdir().unwrap();
+
+        let mut cfg_host = HubConfig::new(Edge::Right, dir_host.path().to_owned());
+        cfg_host.poll_local_clipboard = false;
+        cfg_host.local_fingerprint = id_host.fingerprint().short_code();
+        cfg_host.usp_capture_mode = UspCaptureMode::Synthetic;
+
+        let make_peer_cfg = |edge, path, fp| {
+            let mut cfg = HubConfig::new(edge, path);
+            cfg.poll_local_clipboard = false;
+            cfg.allow_agent = true;
+            cfg.permission_policy.screenshot = true;
+            cfg.local_fingerprint = fp;
+            cfg.usp_capture_mode = UspCaptureMode::Synthetic;
+            cfg
+        };
+
+        let mut hub_host =
+            DeskHubRuntime::spawn(dev_host.clone(), svcs_host, rx_host, cfg_host).unwrap();
+        let hub_c = DeskHubRuntime::spawn(
+            dev_c.clone(),
+            svcs_c,
+            rx_c,
+            make_peer_cfg(Edge::Left, dir_c.path().to_owned(), id_c.fingerprint().short_code()),
+        )
+        .unwrap();
+        let hub_d = DeskHubRuntime::spawn(
+            dev_d.clone(),
+            svcs_d,
+            rx_d,
+            make_peer_cfg(Edge::Right, dir_d.path().to_owned(), id_d.fingerprint().short_code()),
+        )
+        .unwrap();
+
+        // Configure dual-monitor local desktop [A (0..1920) | B (1920..3840)].
+        hub_host
+            .send(HubCommand::UpdateDesktop(unbezel_platform::DesktopGeometry {
+                display: dev_host.display,
+                monitors: vec![
+                    unbezel_proto::MonitorRect {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    unbezel_proto::MonitorRect {
+                        x: 1920,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                ],
+            }))
+            .unwrap();
+
+        hub_host
+            .send(HubCommand::AddPeer {
+                session: hc_sess,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_host
+            .send(HubCommand::AddPeer {
+                session: hd_sess,
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_c
+            .send(HubCommand::AddPeer {
+                session: ch_sess,
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .unwrap();
+        hub_d
+            .send(HubCommand::AddPeer {
+                session: dh_sess,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(140)).await;
+
+        let client = hub_host.client();
+        client
+            .set_peer_crossing_mode(dev_c.id.clone(), CrossingMode::SlideScreen)
+            .unwrap();
+        client
+            .set_peer_crossing_mode(dev_d.id.clone(), CrossingMode::SlideScreen)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        while hub_host.notifications.try_recv().is_ok() {}
+
+        // 1. Push Monitor 1 (B) right outer edge -> SlideFocusEntered(C, monitor 1, return_edge_occupied=true).
+        for &(now_ms, dx) in &[(1_000, 4.0), (1_070, 4.0), (1_130, 4.0), (1_220, 4.0)] {
+            mock_host.emit_event(PlatformEvent::PointerMove {
+                x_px: 3839.0,
+                y_px: 540.0,
+                dx_px: dx,
+                dy_px: 0.0,
+                now_ms,
+            });
+        }
+
+        let mut sid_c = None;
+        let mut saw_c_enter = false;
+        let mut saw_c_frame = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline && !(saw_c_enter && saw_c_frame) {
+            if let Ok(Some(note)) =
+                tokio::time::timeout(Duration::from_millis(200), hub_host.notifications.recv())
+                    .await
+            {
+                match note {
+                    HubNotification::SlideFocusEntered {
+                        device_id,
+                        edge,
+                        monitor_index,
+                        return_edge_occupied,
+                        ..
+                    } if device_id == dev_c.id => {
+                        assert_eq!(edge, Edge::Right);
+                        assert_eq!(monitor_index, 1);
+                        assert!(
+                            return_edge_occupied,
+                            "Monitor 1's Left edge borders Monitor 0 so return_edge_occupied must be true"
+                        );
+                        saw_c_enter = true;
+                    }
+                    HubNotification::UspStreamStarted {
+                        session_id,
+                        target,
+                        ..
+                    } if target.as_ref() == Some(&dev_c.id) => {
+                        sid_c = Some(session_id);
+                    }
+                    HubNotification::UspStreamFrame(frame)
+                        if frame.source.as_ref() == Some(&dev_c.id) =>
+                    {
+                        sid_c.get_or_insert(frame.session_id);
+                        saw_c_frame = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_c_enter, "expected SlideFocusEntered for Peer C on monitor 1");
+        assert!(saw_c_frame, "expected live USP frame for Peer C");
+        let sid_c = sid_c.expect("Peer C session_id");
+
+        // 2. Move across OS-internal seam (A | B) onto Monitor 0 (A) and push A's left outer edge ->
+        //    enters Peer D on monitor 0 concurrently WITHOUT stopping Peer C on monitor 1!
+        for &(x_px, dx, now_ms) in &[
+            (1920.0, -8.0, 2_000),
+            (1919.0, -8.0, 2_020),
+            (960.0, -8.0, 2_040),
+            (0.0, -4.0, 2_100),
+            (0.0, -4.0, 2_170),
+            (0.0, -4.0, 2_230),
+            (0.0, -4.0, 2_330),
+        ] {
+            mock_host.emit_event(PlatformEvent::PointerMove {
+                x_px,
+                y_px: 540.0,
+                dx_px: dx,
+                dy_px: 0.0,
+                now_ms,
+            });
+        }
+
+        let mut sid_d = None;
+        let mut saw_d_enter = false;
+        let mut saw_c_concurrent_frame = false;
+        let mut saw_d_concurrent_frame = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < deadline
+            && !(saw_d_enter && saw_c_concurrent_frame && saw_d_concurrent_frame)
+        {
+            if let Ok(Some(note)) =
+                tokio::time::timeout(Duration::from_millis(200), hub_host.notifications.recv())
+                    .await
+            {
+                match note {
+                    HubNotification::SlideFocusEntered {
+                        device_id,
+                        edge,
+                        monitor_index,
+                        return_edge_occupied,
+                        ..
+                    } if device_id == dev_d.id => {
+                        assert_eq!(edge, Edge::Left);
+                        assert_eq!(monitor_index, 0);
+                        assert!(
+                            return_edge_occupied,
+                            "Monitor 0's Right edge borders Monitor 1 so return_edge_occupied must be true"
+                        );
+                        saw_d_enter = true;
+                    }
+                    HubNotification::SlideFocusExited { device_id, .. } => {
+                        panic!("entering Peer D on Monitor 0 must NOT exit {device_id}");
+                    }
+                    HubNotification::UspStreamStopped { target, reason, .. } => {
+                        panic!("entering Peer D on Monitor 0 must NOT stop {target:?} ({reason})");
+                    }
+                    HubNotification::UspStreamStarted {
+                        session_id,
+                        target,
+                        ..
+                    } if target.as_ref() == Some(&dev_d.id) => {
+                        sid_d = Some(session_id);
+                    }
+                    HubNotification::UspStreamFrame(frame) => {
+                        if frame.source.as_ref() == Some(&dev_d.id) {
+                            sid_d.get_or_insert(frame.session_id);
+                            saw_d_concurrent_frame = true;
+                        } else if frame.source.as_ref() == Some(&dev_c.id) && saw_d_enter {
+                            saw_c_concurrent_frame = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_d_enter, "expected SlideFocusEntered for Peer D on monitor 0");
+        assert!(saw_d_concurrent_frame, "expected live USP frames from Peer D");
+        assert!(
+            saw_c_concurrent_frame,
+            "Peer C stream must remain live concurrently after Monitor 0 enters Peer D"
+        );
+        let sid_d = sid_d.expect("Peer D session_id");
+        assert_ne!(sid_c, sid_d);
+
+        let snap_both = client.snapshot().await.unwrap();
+        assert_eq!(
+            snap_both.active_slides.get(&0),
+            Some(&(dev_d.id.clone(), Edge::Left))
+        );
+        assert_eq!(
+            snap_both.active_slides.get(&1),
+            Some(&(dev_c.id.clone(), Edge::Right))
+        );
+        assert_eq!(client.usp_active_workers().await.unwrap(), 2);
+
+        // 3. Occupied-return-edge toggle-back on Monitor 1 (push Edge::Right on monitor 1)
+        //    restores Monitor 1 WITHOUT affecting Monitor 0's slide slot or Peer D's USP stream!
+        client
+            .slide_cross_outer_edge(1, Edge::Right, 0, 0.5)
+            .unwrap();
+        let mut saw_c_toggle_exit = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && !saw_c_toggle_exit {
+            if let Ok(Some(HubNotification::SlideFocusExited {
+                device_id,
+                edge,
+                monitor_index,
+            })) = tokio::time::timeout(Duration::from_millis(200), hub_host.notifications.recv())
+                .await
+            {
+                assert_eq!(device_id, dev_c.id);
+                assert_eq!(edge, Edge::Right);
+                assert_eq!(monitor_index, 1);
+                saw_c_toggle_exit = true;
+            }
+        }
+        assert!(
+            saw_c_toggle_exit,
+            "occupied-return-edge toggle-back on Monitor 1 must emit SlideFocusExited for monitor 1"
+        );
+
+        let snap_after_toggle = client.snapshot().await.unwrap();
+        assert!(
+            !snap_after_toggle.active_slides.contains_key(&1),
+            "Monitor 1 must be restored to LocalNative"
+        );
+        assert_eq!(
+            snap_after_toggle.active_slides.get(&0),
+            Some(&(dev_d.id.clone(), Edge::Left)),
+            "Monitor 0 must remain hosting Peer D after Monitor 1 toggles back"
+        );
+
+        // Stopping Peer C's stream explicitly leaves Peer D's stream delivering frames!
+        client
+            .stop_usp_stream(Some(sid_c), Some("monitor 1 restored".to_owned()))
+            .unwrap();
+        let mut saw_d_still_live = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !saw_d_still_live {
+            if let Ok(Some(HubNotification::UspStreamFrame(frame))) =
+                tokio::time::timeout(Duration::from_millis(200), hub_host.notifications.recv())
+                    .await
+                && frame.session_id == sid_d
+            {
+                saw_d_still_live = true;
+            }
+        }
+        assert!(saw_d_still_live, "Peer D stream must survive Monitor 1 teardown");
+
+        // 4. Disconnecting Peer D cleanly tears down Monitor 0's slide slot and stream.
+        hub_host
+            .send(HubCommand::RemovePeer {
+                device_id: dev_d.id.clone(),
+            })
+            .unwrap();
+        let mut saw_d_exit = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline && !saw_d_exit {
+            if let Ok(Some(HubNotification::SlideFocusExited {
+                device_id,
+                monitor_index,
+                ..
+            })) = tokio::time::timeout(Duration::from_millis(200), hub_host.notifications.recv())
+                .await
+                && device_id == dev_d.id
+            {
+                assert_eq!(monitor_index, 0);
+                saw_d_exit = true;
+            }
+        }
+        assert!(saw_d_exit, "disconnecting Peer D must exit Monitor 0 slide slot");
+        assert!(client.snapshot().await.unwrap().active_slides.is_empty());
+
+        node_host.close("done");
+        node_c.close("done");
+        node_d.close("done");
+        let _ = hub_host.shutdown().await;
+        let _ = hub_c.shutdown().await;
+        let _ = hub_d.shutdown().await;
+    }
+
+    #[test]
+    fn local_monitor_index_and_warp_handle_staggered_and_negative_origin_monitors() {
+        // macOS dual-monitor where secondary display is to the LEFT and vertically staggered:
+        // Native coords: primary = (0, 0, 1920, 1080), left secondary = (-1920, 300, 1920, 1080).
+        // Normalized union space:
+        //   monitor 0 (primary):   x=1920, y=0,   w=1920, h=1080  (primary_offset = (1920, 0))
+        //   monitor 1 (secondary): x=0,    y=300, w=1920, h=1080
+        let display = DisplaySpec::from_diagonal_inches(3840, 1380, 34.0, 2.0);
+        let device = DeviceInfo::new(
+            DeviceId::new("mac-stagger"),
+            "Mac Stagger",
+            Platform::MacOs,
+            DeviceRole::Control,
+            display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let (mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HubConfig::new(Edge::Right, dir.path().to_owned());
+        let (mut hub, _client, _cmd, _wire, _notify) =
+            DeskHubRuntime::build(device, services, cfg).unwrap();
+
+        hub.update_desktop(
+            unbezel_platform::DesktopGeometry {
+                display,
+                monitors: vec![
+                    unbezel_proto::MonitorRect {
+                        x: 1920,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    unbezel_proto::MonitorRect {
+                        x: 0,
+                        y: 300,
+                        width: 1920,
+                        height: 1080,
+                    },
+                ],
+            },
+            100,
+        );
+        assert_eq!(hub.primary_offset, (1920.0, 0.0));
+
+        // Monitor detection handles staggered rects and L-shaped dead corner cleanly.
+        assert_eq!(hub.local_monitor_index_at(2000.0, 100.0), 0);
+        assert_eq!(hub.local_monitor_index_at(500.0, 600.0), 1);
+        assert_eq!(hub.local_monitor_index_at(1910.0, 50.0), 0); // dead corner closer to monitor 0
+
+        // Warp onto Monitor 0's Left edge at frac=0.5 (y=540, which borders Monitor 1 -> OsInternal):
+        // must use 56 px safe inset in union space and subtract primary_offset (1920, 0)!
+        hub.warp_local_slide_monitor_cursor(0, Edge::Left, 0.5);
+        assert_eq!(hub.last_local_cursor_px, Some((1920.0 + 56.0, 539.5)));
+        assert_eq!(mock.cursor_position(), (56.0, 539.5));
+        assert_eq!(hub.local_monitor_index(), 0);
+
+        // Warp onto Monitor 1's Left edge at frac=0.5 (OsOuter):
+        // must use 16 px inset in union space -> native X = 16 - 1920 = -1904!
+        hub.warp_local_slide_monitor_cursor(1, Edge::Left, 0.5);
+        assert_eq!(hub.last_local_cursor_px, Some((16.0, 300.0 + 539.5)));
+        assert_eq!(mock.cursor_position(), (-1904.0, 839.5));
+        assert_eq!(hub.local_monitor_index(), 1);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn stop_usp_stream_for_peer_cancels_only_target_and_preserves_sibling_peers() {
+        let device = make_device("viewer", Platform::Windows, 3840, 1080, 32.0);
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HubConfig::new(Edge::Right, dir.path().to_owned());
+        let (mut hub, _client, _cmd, _wire, mut notify_rx) =
+            DeskHubRuntime::build(device, services, cfg).unwrap();
+
+        let peer_c = DeviceId::new("peer-c");
+        let peer_d = DeviceId::new("peer-d");
+        let now = Instant::now();
+
+        hub.active_usp_viewers.insert(
+            peer_c.clone(),
+            ActiveUspViewerEntry {
+                session_id: 101,
+                display_index: 0,
+            },
+        );
+        hub.usp_prewarm_sessions.insert(peer_c.clone(), 101);
+        hub.usp_prewarm_retreat_deadlines
+            .insert(peer_c.clone(), (101, now + Duration::from_secs(5)));
+        hub.in_flight_relayed_offers.insert(peer_c.clone(), (11, 0));
+        hub.usp_prewarm_pending_nonces.insert(peer_c.clone(), 11);
+        let (reply_c, mut rx_c) = oneshot::channel();
+        hub.pending_usp_cap_starts.insert(
+            peer_c.clone(),
+            PendingUspCapStart {
+                peer_id: peer_c.clone(),
+                conn_gen: 1,
+                request: UspStreamRequest {
+                    request_id: 701,
+                    ..Default::default()
+                },
+                reply: reply_c,
+                deadline: now + Duration::from_secs(5),
+            },
+        );
+
+        hub.active_usp_viewers.insert(
+            peer_d.clone(),
+            ActiveUspViewerEntry {
+                session_id: 202,
+                display_index: 1,
+            },
+        );
+        hub.usp_prewarm_sessions.insert(peer_d.clone(), 202);
+        hub.usp_prewarm_retreat_deadlines
+            .insert(peer_d.clone(), (202, now + Duration::from_secs(5)));
+        hub.in_flight_relayed_offers.insert(peer_d.clone(), (22, 1));
+        hub.usp_prewarm_pending_nonces.insert(peer_d.clone(), 22);
+        let (reply_d, mut rx_d) = oneshot::channel();
+        hub.pending_usp_cap_starts.insert(
+            peer_d.clone(),
+            PendingUspCapStart {
+                peer_id: peer_d.clone(),
+                conn_gen: 2,
+                request: UspStreamRequest {
+                    request_id: 702,
+                    ..Default::default()
+                },
+                reply: reply_d,
+                deadline: now + Duration::from_secs(5),
+            },
+        );
+
+        // Cancel ONLY Peer D (as when Monitor 0 closes before session_id is assigned).
+        hub.handle_command(HubCommand::StopUspStreamForPeer {
+            target: Some(peer_d.clone()),
+            reason: Some("cancel peer d".to_owned()),
+        })
+        .await;
+
+        assert!(rx_d.try_recv().unwrap().is_err());
+        assert!(!hub.active_usp_viewers.contains_key(&peer_d));
+        assert!(!hub.usp_prewarm_sessions.contains_key(&peer_d));
+        assert!(!hub.usp_prewarm_retreat_deadlines.contains_key(&peer_d));
+        assert!(!hub.in_flight_relayed_offers.contains_key(&peer_d));
+        assert!(!hub.usp_prewarm_pending_nonces.contains_key(&peer_d));
+        assert!(!hub.pending_usp_cap_starts.contains_key(&peer_d));
+
+        let mut saw_d_stopped = false;
+        while let Ok(note) = notify_rx.try_recv() {
+            if let HubNotification::UspStreamStopped {
+                request_id,
+                target,
+                ..
+            } = note
+            {
+                assert_eq!(target.as_ref(), Some(&peer_d));
+                assert_eq!(request_id, 702);
+                saw_d_stopped = true;
+            }
+        }
+        assert!(saw_d_stopped);
+
+        // Every Peer C entry must remain 100% untouched!
+        assert_eq!(rx_c.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(
+            hub.active_usp_viewers.get(&peer_c),
+            Some(&ActiveUspViewerEntry {
+                session_id: 101,
+                display_index: 0,
+            })
+        );
+        assert_eq!(hub.usp_prewarm_sessions.get(&peer_c), Some(&101));
+        assert!(hub.usp_prewarm_retreat_deadlines.contains_key(&peer_c));
+        assert_eq!(hub.in_flight_relayed_offers.get(&peer_c), Some(&(11, 0)));
+        assert_eq!(hub.usp_prewarm_pending_nonces.get(&peer_c), Some(&11));
+        assert!(hub.pending_usp_cap_starts.contains_key(&peer_c));
+
+        // Stopping target=None (local loopback only) must ALSO preserve Peer C!
+        hub.handle_command(HubCommand::StopUspStreamForPeer {
+            target: None,
+            reason: None,
+        })
+        .await;
+        assert_eq!(rx_c.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert!(hub.active_usp_viewers.contains_key(&peer_c));
+        assert!(hub.in_flight_relayed_offers.contains_key(&peer_c));
+        assert!(hub.pending_usp_cap_starts.contains_key(&peer_c));
+
+        hub.shutdown_all_peers();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn drag_edge_approach_tracks_monitor_index_and_clears_old_monitor_on_cross_or_release() {
+        let display = DisplaySpec::from_diagonal_inches(3840, 1080, 32.0, 1.0);
+        let device = DeviceInfo::new(
+            DeviceId::new("win-drag-dual"),
+            "Win Drag Dual",
+            Platform::Windows,
+            DeviceRole::Control,
+            display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HubConfig::new(Edge::Right, dir.path().to_owned());
+        let (mut hub, _client, _cmd, _wire, mut notify_rx) =
+            DeskHubRuntime::build(device, services, cfg).unwrap();
+
+        hub.update_desktop(
+            unbezel_platform::DesktopGeometry {
+                display,
+                monitors: vec![
+                    unbezel_proto::MonitorRect {
+                        x: 0,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    unbezel_proto::MonitorRect {
+                        x: 1920,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                ],
+            },
+            100,
+        );
+
+        let peer_c = make_device("peer-c", Platform::MacOs, 1920, 1080, 14.0);
+        let peer_d = make_device("peer-d", Platform::Linux, 1920, 1080, 14.0);
+        hub.engine
+            .place_or_move_peer_relative(
+                peer_c.clone(),
+                Edge::Right,
+                default_alignment_for_edge(Edge::Right),
+                200,
+            )
+            .unwrap();
+        hub.engine
+            .place_or_move_peer_relative(
+                peer_d.clone(),
+                Edge::Left,
+                default_alignment_for_edge(Edge::Left),
+                200,
+            )
+            .unwrap();
+        while notify_rx.try_recv().is_ok() {}
+
+        // 1. Drag against Monitor 1's right outer edge -> active on monitor 1.
+        hub.last_local_cursor_px = Some((3839.0, 540.0));
+        hub.update_drag_edge_approach(3839.0, 540.0, 4.0, 0.0);
+        let mut events = Vec::new();
+        while let Ok(HubNotification::EdgeApproach {
+            device_id,
+            edge,
+            progress,
+            monitor_index,
+            file_drag,
+            ..
+        }) = notify_rx.try_recv()
+        {
+            events.push((device_id, edge, progress, monitor_index, file_drag));
+        }
+        assert_eq!(
+            events,
+            vec![(peer_c.id.clone(), Edge::Right, 0.5, 1, true)]
+        );
+
+        // 2. Drag moves onto Monitor 0's left outer edge -> MUST clear Monitor 1 first, then light up Monitor 0!
+        hub.last_local_cursor_px = Some((0.0, 540.0));
+        hub.update_drag_edge_approach(0.0, 540.0, -4.0, 0.0);
+        events.clear();
+        while let Ok(HubNotification::EdgeApproach {
+            device_id,
+            edge,
+            progress,
+            monitor_index,
+            file_drag,
+            ..
+        }) = notify_rx.try_recv()
+        {
+            events.push((device_id, edge, progress, monitor_index, file_drag));
+        }
+        assert_eq!(
+            events,
+            vec![
+                (peer_c.id.clone(), Edge::Right, 0.0, 1, false),
+                (peer_d.id.clone(), Edge::Left, 0.5, 0, true),
+            ],
+            "switching drag target across monitors must clear old monitor_index before lighting new monitor_index"
+        );
+
+        // 3. Cursor moves back onto Monitor 1 before drag release -> clear MUST still clear stored Monitor 0!
+        hub.last_local_cursor_px = Some((3000.0, 540.0));
+        hub.clear_drag_edge_approach();
+        events.clear();
+        while let Ok(HubNotification::EdgeApproach {
+            device_id,
+            edge,
+            progress,
+            monitor_index,
+            file_drag,
+            ..
+        }) = notify_rx.try_recv()
+        {
+            events.push((device_id, edge, progress, monitor_index, file_drag));
+        }
+        assert_eq!(
+            events,
+            vec![(peer_d.id.clone(), Edge::Left, 0.0, 0, false)],
+            "clear_drag_edge_approach must use stored monitor_index, not current cursor monitor"
+        );
     }
 }

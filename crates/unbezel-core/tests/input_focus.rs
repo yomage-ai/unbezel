@@ -60,6 +60,7 @@ fn event(op: u32, now_ms: u64, engine: &DeskEngine) -> EngineInput {
         },
         8 => EngineInput::SyncSlideViewportTarget {
             target,
+            monitor_index: 0,
             edge: Some(Edge::Right),
             now_ms,
         },

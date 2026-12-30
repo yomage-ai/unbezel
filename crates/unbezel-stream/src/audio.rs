@@ -1597,7 +1597,9 @@ mod tests {
                 pcm[i * 2] = l as i16;
                 pcm[i * 2 + 1] = r as i16;
             }
-            let n_opus = opus.encode_into(&pcm, 2, &mut encoded).expect("opus encode");
+            let n_opus = opus
+                .encode_into(&pcm, 2, &mut encoded)
+                .expect("opus encode");
             opus_bytes_total += n_opus;
             let n_dec = opus
                 .decode_into(&encoded[..n_opus], 2, frames, &mut decoded)
@@ -1621,6 +1623,9 @@ mod tests {
             .sum::<f64>()
             / (decoded.len() as f64))
             .sqrt();
-        assert!(rms > 2_000.0, "Opus decoded sine must have strong energy, got rms={rms:.1}");
+        assert!(
+            rms > 2_000.0,
+            "Opus decoded sine must have strong energy, got rms={rms:.1}"
+        );
     }
 }

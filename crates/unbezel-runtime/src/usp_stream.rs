@@ -15,7 +15,7 @@ use std::{
     io::Cursor,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::JoinHandle,
@@ -26,6 +26,7 @@ use bytes::Bytes;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
+use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_platform::{
     EncodedVideoCodec, EncodedVideoStreamConfig, EncodedVideoStreamHandle, ScreenCapture,
 };
@@ -37,8 +38,9 @@ use unbezel_stream::{
     AudioConfig, BitDepth, ChromaFormat, CodecMode, CursorShape, LinkProfile,
     MediaDatagramTransport, PollMode, ReceivedFrame, ReceiverConfig, SenderConfig,
     SessionCredentials, StreamAccept, StreamCapabilities, StreamError, StreamMode, StreamOffer,
-    TransportMode, UspReceiver, UspSender, VideoCodec, build_stream_offer, negotiate_stream_accept,
-    video_codec_to_wire, wire_to_bit_depth, wire_to_chroma, wire_to_video_codec,
+    TransportMode, UspReceiver, UspSender, VideoCodec, VsyncPllConfig, build_stream_offer,
+    negotiate_stream_accept, video_codec_to_wire, wire_to_bit_depth, wire_to_chroma,
+    wire_to_video_codec,
 };
 use unbezel_stream_hw::{
     AudioCaptureSource, AudioRenderSink, CaptureConfig, CapturedFrame, CpuFrameSurface,
@@ -46,8 +48,9 @@ use unbezel_stream_hw::{
     HardwareVideoEncoder, HwError, HwResult, NullAudioRenderSink, PixelFormat,
     SyntheticAudioCaptureSource, SyntheticCaptureSource, SyntheticCursorSource, VideoCaptureSource,
     create_hardware_audio_capture, create_hardware_audio_renderer, create_hardware_capture,
-    create_hardware_cursor_capture, create_hardware_decoder, create_hardware_encoder,
-    has_hardware_video_decoder, monotonic_now_us,
+    create_hardware_cursor_capture, create_hardware_decoder, create_hardware_encoder_with_ltr,
+    has_hardware_hevc_444_decoder, has_hardware_hevc_444_encoder, has_hardware_video_decoder,
+    monotonic_now_us,
 };
 use unbezel_stream_proto::StreamRejectReason;
 use unbezel_stream_transport::{
@@ -104,6 +107,302 @@ fn transport_kind_label(kind: TransportKind) -> &'static str {
 /// `unbezel-stream-proto` imports.
 pub use unbezel_stream::StreamMode as UspStreamMode;
 
+/// Process-level opt-in for zero-copy GPU surface delivery (`UspDecodedFrame::gpu_surface`) on
+/// macOS desktop viewers, skipping GPU->CPU RGBA8 readback (`getBytes`) on `VideoToolbox -> Metal -> CALayer`.
+static PREFER_GPU_SURFACE: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables zero-copy GPU surface handoff on the USP receiver worker.
+///
+/// Defaults to `false` so headless tests, CLI callers, and non-macOS consumers continue receiving
+/// populated CPU `rgba` buffers without change.
+pub fn set_usp_prefer_gpu_surface(enabled: bool) {
+    PREFER_GPU_SURFACE.store(enabled, Ordering::Release);
+}
+
+#[cfg(target_os = "macos")]
+fn prefer_gpu_surface() -> bool {
+    PREFER_GPU_SURFACE.load(Ordering::Acquire)
+}
+
+/// Presentation mode requested by the active desktop viewer for the USP receiver worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UspViewerPresentation {
+    /// Deliver zero-copy GPU surfaces directly to the native OS compositor (`MacVideoLayerHost`
+    /// `CALayer`) with zero GPU->CPU readback.
+    NativeGpuLayer,
+    /// Deliver pre-scaled opaque CPU RGBA8 bitmaps matched 1:1 to `(width, height)` physical draw
+    /// pixels off the UI thread (using `FrameSurface::read_rgba_scaled_into` when supported or the
+    /// persistent-pool fast fixed-point CPU scaler otherwise).
+    CpuScaled { width: u32, height: u32 },
+}
+
+/// Minimum and maximum physical pixel dimensions accepted for off-UI-thread viewer pre-scaling.
+const MIN_VIEWER_TARGET_DIM: u32 = 16;
+const MAX_VIEWER_TARGET_DIM: u32 = 7680;
+const MAX_VIEWER_TARGET_PIXELS: u64 = 7680 * 4320;
+/// High-bit tag in `USP_VIEWER_PRESENTATION` selecting zero-copy native GPU layer presentation.
+const VIEWER_PRESENTATION_NATIVE_GPU_BIT: u64 = 1u64 << 63;
+/// Pixel threshold above which background CPU scaling parallelizes across persistent workers.
+const PARALLEL_SCALE_MIN_PIXELS: usize = 512 * 1024;
+
+/// Packed viewer presentation mode read lock-free by the USP receiver worker:
+/// - `0` = unset / legacy default (respects `PREFER_GPU_SURFACE` and passes through source dims)
+/// - `VIEWER_PRESENTATION_NATIVE_GPU_BIT` = explicit `NativeGpuLayer`
+/// - `(w << 32) | h` (bit 63 clear, `w, h > 0`) = explicit `CpuScaled { width: w, height: h }`
+static USP_VIEWER_PRESENTATION: AtomicU64 = AtomicU64::new(0);
+static NEXT_VIEWER_PRESENTATION_OWNER: AtomicU64 = AtomicU64::new(1);
+static VIEWER_PRESENTATION_OWNER: OnceLock<OrderedMutex<u64>> = OnceLock::new();
+static SESSION_VIEWER_PRESENTATIONS: OnceLock<OrderedMutex<HashMap<u64, Arc<AtomicU64>>>> =
+    OnceLock::new();
+
+fn viewer_presentation_owner_lock() -> &'static OrderedMutex<u64> {
+    VIEWER_PRESENTATION_OWNER
+        .get_or_init(|| OrderedMutex::new(0, LockRank::LEAF, "usp_viewer_presentation_owner"))
+}
+
+fn session_viewer_presentations_lock() -> &'static OrderedMutex<HashMap<u64, Arc<AtomicU64>>> {
+    SESSION_VIEWER_PRESENTATIONS.get_or_init(|| {
+        OrderedMutex::new(
+            HashMap::new(),
+            LockRank::LEAF,
+            "usp_session_viewer_presentations",
+        )
+    })
+}
+
+fn get_or_create_session_presentation_slot(session_id: u64) -> Arc<AtomicU64> {
+    if session_id == 0 {
+        return Arc::new(AtomicU64::new(0));
+    }
+    if let Ok(mut map) = session_viewer_presentations_lock().lock() {
+        return Arc::clone(
+            map.entry(session_id)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+        );
+    }
+    Arc::new(AtomicU64::new(0))
+}
+
+/// Publishes an explicit receiver presentation mode (`NativeGpuLayer` or `CpuScaled`) scoped to
+/// a single active USP `session_id` so multiple concurrent slide viewports on heterogeneous
+/// monitors never clobber each other's off-UI-thread pre-scaling target.
+pub fn set_usp_viewer_presentation_for_session(
+    session_id: u64,
+    presentation: UspViewerPresentation,
+) {
+    if session_id == 0 {
+        return;
+    }
+    let packed = pack_viewer_presentation(Some(presentation));
+    let slot = get_or_create_session_presentation_slot(session_id);
+    slot.store(packed, Ordering::Release);
+}
+
+/// Clears the per-session viewer presentation override for `session_id` (zeroing the live
+/// atomic slot so the receiver worker falls back immediately without detaching its shared `Arc`,
+/// allowing subsequent `set_usp_viewer_presentation_for_session` updates during keep-warm reopen
+/// or Slide<->Window handoff to take effect live on the running worker).
+pub fn clear_usp_viewer_presentation_for_session(session_id: u64) {
+    if session_id == 0 {
+        return;
+    }
+    if let Ok(map) = session_viewer_presentations_lock().lock()
+        && let Some(slot) = map.get(&session_id)
+    {
+        slot.store(0, Ordering::Release);
+    }
+}
+
+/// Removes and zeroes the per-session presentation slot for `session_id` once the session has
+/// permanently ended (stop/fail/prune/shutdown/worker-exit) so map entries never leak.
+pub(crate) fn remove_usp_viewer_presentation_slot(session_id: u64) {
+    if session_id == 0 {
+        return;
+    }
+    if let Ok(mut map) = session_viewer_presentations_lock().lock()
+        && let Some(slot) = map.remove(&session_id)
+    {
+        slot.store(0, Ordering::Release);
+    }
+}
+
+/// Returns the per-session presentation override configured for `session_id`, if any.
+pub fn usp_viewer_presentation_for_session(session_id: u64) -> Option<UspViewerPresentation> {
+    if session_id == 0 {
+        return None;
+    }
+    let packed = session_viewer_presentations_lock()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&session_id).map(|slot| slot.load(Ordering::Acquire)))
+        .unwrap_or(0);
+    unpack_viewer_presentation(packed)
+}
+
+/// Packs an optional `(width, height)` physical pixel target into a lock-free `u64`
+/// (`0` = unset / disabled), clamping dimensions to sane display bounds (bit 63 always `0`).
+fn pack_viewer_target_px(target: Option<(u32, u32)>) -> u64 {
+    let Some((raw_w, raw_h)) = target else {
+        return 0;
+    };
+    if raw_w == 0 || raw_h == 0 {
+        return 0;
+    }
+    let mut w = raw_w.clamp(MIN_VIEWER_TARGET_DIM, MAX_VIEWER_TARGET_DIM);
+    let mut h = raw_h.clamp(MIN_VIEWER_TARGET_DIM, MAX_VIEWER_TARGET_DIM);
+    let px = u64::from(w) * u64::from(h);
+    if px > MAX_VIEWER_TARGET_PIXELS {
+        let scale = (MAX_VIEWER_TARGET_PIXELS as f64 / px as f64).sqrt();
+        w = ((f64::from(w) * scale).floor() as u32)
+            .clamp(MIN_VIEWER_TARGET_DIM, MAX_VIEWER_TARGET_DIM);
+        h = ((f64::from(h) * scale).floor() as u32)
+            .clamp(MIN_VIEWER_TARGET_DIM, MAX_VIEWER_TARGET_DIM);
+    }
+    (u64::from(w) << 32) | u64::from(h)
+}
+
+/// Unpacks a packed `u64` CPU target into `Option<(width, height)>`.
+const fn unpack_viewer_target_px(packed: u64) -> Option<(u32, u32)> {
+    if packed == 0 || (packed & VIEWER_PRESENTATION_NATIVE_GPU_BIT) != 0 {
+        return None;
+    }
+    let w = (packed >> 32) as u32;
+    let h = packed as u32;
+    if w == 0 || h == 0 { None } else { Some((w, h)) }
+}
+
+fn pack_viewer_presentation(presentation: Option<UspViewerPresentation>) -> u64 {
+    match presentation {
+        None => 0,
+        Some(UspViewerPresentation::NativeGpuLayer) => VIEWER_PRESENTATION_NATIVE_GPU_BIT,
+        Some(UspViewerPresentation::CpuScaled { width, height }) => {
+            pack_viewer_target_px(Some((width, height)))
+        }
+    }
+}
+
+const fn unpack_viewer_presentation(packed: u64) -> Option<UspViewerPresentation> {
+    if packed == 0 {
+        return None;
+    }
+    if (packed & VIEWER_PRESENTATION_NATIVE_GPU_BIT) != 0 {
+        return Some(UspViewerPresentation::NativeGpuLayer);
+    }
+    match unpack_viewer_target_px(packed) {
+        Some((width, height)) => Some(UspViewerPresentation::CpuScaled { width, height }),
+        None => None,
+    }
+}
+
+/// Allocates a globally unique non-zero ownership token for a desktop viewer stream attempt so
+/// stale stop notifications from an earlier session can never clear a newer session's scaling state.
+pub fn allocate_usp_viewer_presentation_owner() -> u64 {
+    let mut id = NEXT_VIEWER_PRESENTATION_OWNER.fetch_add(1, Ordering::Relaxed);
+    if id == 0 {
+        id = NEXT_VIEWER_PRESENTATION_OWNER
+            .fetch_add(1, Ordering::Relaxed)
+            .max(1);
+    }
+    id
+}
+
+/// Atomically publishes `presentation` for `owner_id`, updating the lock-free receiver atomic.
+pub fn set_usp_viewer_presentation_for_owner(owner_id: u64, presentation: UspViewerPresentation) {
+    if owner_id == 0 {
+        return;
+    }
+    let packed = pack_viewer_presentation(Some(presentation));
+    if let Ok(mut owner) = viewer_presentation_owner_lock().lock() {
+        *owner = owner_id;
+        USP_VIEWER_PRESENTATION.store(packed, Ordering::Release);
+    }
+}
+
+/// Clears the active viewer presentation state **only** if `owner_id` still owns it (no-op if a
+/// newer viewer session has already claimed ownership).
+pub fn clear_usp_viewer_presentation_for_owner(owner_id: u64) {
+    if owner_id == 0 {
+        return;
+    }
+    if let Ok(mut owner) = viewer_presentation_owner_lock().lock()
+        && *owner == owner_id
+    {
+        *owner = 0;
+        USP_VIEWER_PRESENTATION.store(0, Ordering::Release);
+    }
+}
+
+/// Returns the currently configured viewer presentation mode (lock-free).
+pub fn usp_viewer_presentation() -> Option<UspViewerPresentation> {
+    unpack_viewer_presentation(USP_VIEWER_PRESENTATION.load(Ordering::Acquire))
+}
+
+/// Sets (or clears with `None`) the active viewer's exact physical pixel draw size for CPU RGBA
+/// presentation so the USP receiver worker pre-scales frames off the UI thread to match 1:1.
+pub fn set_usp_viewer_target_px(target: Option<(u32, u32)>) {
+    let packed = pack_viewer_target_px(target);
+    if let Ok(mut owner) = viewer_presentation_owner_lock().lock() {
+        *owner = 0;
+        USP_VIEWER_PRESENTATION.store(packed, Ordering::Release);
+    }
+}
+
+/// Returns the currently configured CPU viewer target physical pixel size, if any.
+pub fn usp_viewer_target_px() -> Option<(u32, u32)> {
+    unpack_viewer_target_px(USP_VIEWER_PRESENTATION.load(Ordering::Acquire))
+}
+
+/// Resolves receiver-side GPU-surface eligibility and CPU scaling target from the explicit viewer
+/// presentation state and process-level `default_prefer_gpu` fallback.
+fn resolve_receiver_presentation(
+    presentation: Option<UspViewerPresentation>,
+    default_prefer_gpu: bool,
+    src_w: u32,
+    src_h: u32,
+) -> (bool, Option<(u32, u32)>) {
+    match presentation {
+        Some(UspViewerPresentation::CpuScaled { width, height }) => (
+            false,
+            resolve_viewer_scale_target(src_w, src_h, Some((width, height))),
+        ),
+        Some(UspViewerPresentation::NativeGpuLayer) | None => (default_prefer_gpu, None),
+    }
+}
+
+/// Resolves whether a `(src_w, src_h)` frame should be pre-scaled for `target`, returning
+/// `Some((dst_w, dst_h))` when scaling is needed or `None` for 1:1 passthrough.
+///
+/// When `target` matches the source aspect ratio within rounding tolerance (`<= 4%` or `<= 2.5 px`),
+/// it is returned verbatim so `cpui` hits its exact 1:1 blit path. When `target` carries a stale
+/// orientation/aspect from an earlier stream, the source is aspect-fitted inside `target` so the
+/// frame is never stretched.
+pub fn resolve_viewer_scale_target(
+    src_w: u32,
+    src_h: u32,
+    target: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    let (dst_w, dst_h) = target?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let expected_h = (f64::from(dst_w) * f64::from(src_h)) / f64::from(src_w);
+    let diff_h = (expected_h - f64::from(dst_h)).abs();
+    let tol_h = (expected_h * 0.04).max(2.5);
+    let (eff_w, eff_h) = if diff_h <= tol_h {
+        (dst_w, dst_h)
+    } else {
+        let scale = (f64::from(dst_w) / f64::from(src_w)).min(f64::from(dst_h) / f64::from(src_h));
+        let fitted_w = ((f64::from(src_w) * scale).round() as u32).max(1);
+        let fitted_h = ((f64::from(src_h) * scale).round() as u32).max(1);
+        (fitted_w, fitted_h)
+    };
+    if eff_w == src_w && eff_h == src_h {
+        None
+    } else {
+        Some((eff_w, eff_h))
+    }
+}
+
 /// Maximum serialized control-plane payload size accepted in `StreamOffer` / `StreamAccept`.
 const MAX_NEGOTIATION_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Default max stream width when auto-negotiating over a WAN relay circuit (preserves crisp
@@ -112,10 +411,13 @@ pub(crate) const WAN_RELAY_DEFAULT_MAX_WIDTH: u32 = 2560;
 /// RTT threshold above which WAN relay streams default to 30 fps to prevent proxy/NAT queue bloat.
 const WAN_RELAY_HIGH_RTT_THRESHOLD_US: u64 = 80_000;
 const WAN_RELAY_HIGH_RTT_MAX_FPS: u32 = 30;
-/// WAN relay congestion-control envelope tuned for sharp 2K desktop text without UDP burst cliffs.
-const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 6_000_000;
+/// WAN relay congestion-control envelope tuned for sharp 2K/4K desktop text without UDP burst cliffs.
+const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 8_000_000;
 const WAN_RELAY_MIN_BITRATE_BPS: u64 = 2_000_000;
-const WAN_RELAY_MAX_BITRATE_BPS: u64 = 12_000_000;
+const WAN_RELAY_MAX_BITRATE_BPS: u64 = 24_000_000;
+/// Microsecond pacer burst allowance on LAN/Wi-Fi (`2 ms`) so VBR/keyframe bursts smooth across
+/// Wi-Fi AP buffers without ever throttling high-bitrate LAN streams.
+const PRODUCTION_LAN_PACER_BURST_US: u64 = 2_000;
 /// Microsecond pacer burst allowance on WAN relay (`20 ms`) so coarse Windows OS timer ticks
 /// (`15.6 ms`) never discard earned pacing credits or throttle throughput to 1 packet per tick.
 const WAN_RELAY_PACER_BURST_US: u64 = 20_000;
@@ -163,8 +465,6 @@ const MAX_STREAM_WIDTH: u32 = 3840;
 const MAX_STREAM_HEIGHT: u32 = 2160;
 /// Minimum negotiated even dimension in pixels.
 const MIN_STREAM_DIM: u32 = 64;
-/// Pixel threshold (`>= 1440p`) above which CPU BGRA8->RGBA8 conversion uses parallel stripes.
-const PARALLEL_RGBA_MIN_PIXELS: usize = 2560 * 1440;
 /// How long a flushed receiver hardware decoder is cached warm for instant reuse across reopen cycles.
 const RECEIVER_DECODER_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Conservative QUIC datagram MTU ceiling when falling back from raw UDP.
@@ -301,7 +601,7 @@ impl PeerQuicInboxState {
 /// so `QuicDatagramFallback` shares a relayed [`PeerSession`] without contending with KVM input.
 #[derive(Debug, Clone)]
 pub(crate) struct PeerQuicMediaInbox {
-    state: Arc<Mutex<PeerQuicInboxState>>,
+    state: Arc<OrderedMutex<PeerQuicInboxState>>,
     not_empty: Arc<Condvar>,
 }
 
@@ -314,12 +614,16 @@ impl Default for PeerQuicMediaInbox {
 impl PeerQuicMediaInbox {
     pub(crate) fn new() -> Self {
         Self {
-            state: Arc::new(Mutex::new(PeerQuicInboxState {
-                queue: VecDeque::with_capacity(64),
-                epoch: 0,
-                active: false,
-                closed_permanently: false,
-            })),
+            state: Arc::new(OrderedMutex::new(
+                PeerQuicInboxState {
+                    queue: VecDeque::with_capacity(64),
+                    epoch: 0,
+                    active: false,
+                    closed_permanently: false,
+                },
+                LockRank::MEDIA_INBOX,
+                "PeerQuicMediaInbox::state",
+            )),
             not_empty: Arc::new(Condvar::new()),
         }
     }
@@ -393,7 +697,7 @@ impl PeerQuicMediaInbox {
             if remaining.is_zero() {
                 return Ok(None);
             }
-            let Ok((next_guard, _)) = self.not_empty.wait_timeout(guard, remaining) else {
+            let Ok((next_guard, _)) = guard.wait_condvar_timeout(&self.not_empty, remaining) else {
                 return Err(TransportError::Closed);
             };
             guard = next_guard;
@@ -597,6 +901,14 @@ pub struct StreamTelemetrySnapshot {
     /// Startup latency: `StreamOffer` sent -> first decoded visual frame ready (ms).
     #[serde(default)]
     pub startup_first_frame_ms: u64,
+    /// Delivered CPU RGBA bitmap pixel width when pre-scaled off the UI thread (`0` = same as
+    /// source `width` or presented directly via a native GPU layer).
+    #[serde(default)]
+    pub presented_width: u32,
+    /// Delivered CPU RGBA bitmap pixel height when pre-scaled off the UI thread (`0` = same as
+    /// source `height` or presented directly via a native GPU layer).
+    #[serde(default)]
+    pub presented_height: u32,
 }
 
 /// Pre-converted alpha-preserving RGBA8 hardware cursor bitmap ready for zero-copy CPUI `Bitmap`.
@@ -650,6 +962,12 @@ pub struct UspDecodedFrame {
     pub frame_id: u32,
     pub width: u32,
     pub height: u32,
+    /// Pixel width of `rgba` (equals `width` when unscaled, the viewer's physical draw width when
+    /// pre-scaled off the UI thread, or `0` when `rgba` is empty for zero-copy GPU layers).
+    pub rgba_width: u32,
+    /// Pixel height of `rgba` (equals `height` when unscaled, the viewer's physical draw height
+    /// when pre-scaled off the UI thread, or `0` when `rgba` is empty for zero-copy GPU layers).
+    pub rgba_height: u32,
     pub logical_width: u32,
     pub logical_height: u32,
     /// Zero-based display index streamed (`0` = primary).
@@ -659,11 +977,16 @@ pub struct UspDecodedFrame {
     /// Virtual desktop logical Y origin of the streamed display (`0.0` for primary/single display).
     pub logical_origin_y: f32,
     /// Tightly packed opaque RGBA8 pixel data (`width * height * 4` bytes) ready for zero-copy
-    /// handoff into `cpui::Bitmap::from_rgba`.
+    /// handoff into `cpui::Bitmap::from_rgba`. Empty when `gpu_surface` carries a zero-copy GPU
+    /// `IOSurface` directly to the native compositor.
     pub rgba: Arc<[u8]>,
     /// Backward-compatible alias sharing the exact same `Arc<[u8]>` pixel buffer (0 extra bytes /
     /// 0 extra copies) for legacy callers/tests checking `frame.bgra`.
     pub bgra: Arc<[u8]>,
+    /// Optional zero-copy GPU display surface (e.g. sRGB BGRA8 `IOSurface`-backed `MacSurface`
+    /// output by `MacMetalSurfacePresenter::compose_hybrid_cas_to_surface`), eliminating GPU->CPU
+    /// readback and CPU bitmap downscaling when presented through a native `CALayer`.
+    pub gpu_surface: Option<Arc<dyn unbezel_stream_hw::FrameSurface>>,
     pub telemetry: StreamTelemetrySnapshot,
 }
 
@@ -779,6 +1102,8 @@ pub(crate) struct PreparedRemoteOffer {
 struct LoopbackCodecs {
     mode: StreamMode,
     codec: CodecMode,
+    chroma: ChromaFormat,
+    initial_bitrate_bps: u64,
     encoder: Option<Box<dyn HardwareVideoEncoder>>,
     decoder: Option<Box<dyn HardwareVideoDecoder>>,
 }
@@ -814,7 +1139,11 @@ struct CachedReceiverDecoder {
     cached_at: Instant,
 }
 
-type ReceiverDecoderCache = Arc<Mutex<Option<CachedReceiverDecoder>>>;
+/// Maximum flushed receiver hardware decoders retained warm for instant reopen across concurrent
+/// heterogeneous monitors (e.g. Phone Drawer on Monitor A + `FullDisplay` on Monitor B).
+const MAX_CACHED_RECEIVER_DECODERS: usize = 4;
+
+type ReceiverDecoderCache = Arc<OrderedMutex<Vec<CachedReceiverDecoder>>>;
 
 struct PrebuiltReceiverDecoder {
     key: DecoderCacheKey,
@@ -908,10 +1237,11 @@ struct ActiveViewerStream {
     target: Option<DeviceId>,
     rtt_us: Arc<AtomicU64>,
     audio_muted: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     worker: WorkerHandle,
 }
 
-type PendingSenderResize = Arc<Mutex<Option<(u32, u32, Option<f32>)>>>;
+type PendingSenderResize = Arc<OrderedMutex<Option<(u32, u32, Option<f32>)>>>;
 
 struct ActiveSenderStream {
     session_id: u64,
@@ -925,8 +1255,14 @@ struct ActiveSenderStream {
 /// Tracks active and pending USP live streams inside [`crate::DeskHubRuntime`].
 pub(crate) struct UspStreamManager {
     next_session_id: u64,
-    pending_viewer: Option<PendingViewerStream>,
-    active_viewer: Option<ActiveViewerStream>,
+    /// Outbound offers awaiting `StreamAccept` keyed by target peer ID (at most one pending offer
+    /// per distinct peer, while multiple distinct peers can negotiate concurrently).
+    pending_viewers: HashMap<DeviceId, PendingViewerStream>,
+    /// Live incoming viewer sessions keyed by `session_id` (symmetrical with multi-sender).
+    active_viewers: HashMap<u64, ActiveViewerStream>,
+    /// Per-session keep-warm deadlines for parked viewer streams (e.g. collapsed Phone Drawer on
+    /// Monitor A while Monitor B keeps streaming another peer).
+    keep_warm_deadlines: HashMap<u64, Instant>,
     active_senders: HashMap<DeviceId, ActiveSenderStream>,
     /// Peers for which direct UDP recently failed binding or reachability, prompting immediate
     /// fallback preference until TTL expires or peer reconnects.
@@ -947,8 +1283,9 @@ impl std::fmt::Debug for UspStreamManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UspStreamManager")
             .field("next_session_id", &self.next_session_id)
-            .field("has_pending_viewer", &self.pending_viewer.is_some())
-            .field("has_active_viewer", &self.active_viewer.is_some())
+            .field("pending_viewers", &self.pending_viewers.len())
+            .field("active_viewers", &self.active_viewers.len())
+            .field("keep_warm_deadlines", &self.keep_warm_deadlines.len())
             .field("active_senders", &self.active_senders.len())
             .field("active_workers", &self.active_worker_count())
             .finish_non_exhaustive()
@@ -978,15 +1315,20 @@ impl UspStreamManager {
     pub(crate) fn new(notify_tx: mpsc::UnboundedSender<HubNotification>) -> Self {
         Self {
             next_session_id: random_session_id_start(),
-            pending_viewer: None,
-            active_viewer: None,
+            pending_viewers: HashMap::new(),
+            active_viewers: HashMap::new(),
+            keep_warm_deadlines: HashMap::new(),
             active_senders: HashMap::new(),
             udp_fallback_peers: HashMap::new(),
             wan_stun_server: None,
             wan_relay_server: None,
             use_null_audio_sink: false,
             active_workers: Arc::new(AtomicUsize::new(0)),
-            decoder_cache: Arc::new(Mutex::new(None)),
+            decoder_cache: Arc::new(OrderedMutex::new(
+                Vec::with_capacity(MAX_CACHED_RECEIVER_DECODERS),
+                LockRank::MEDIA_INBOX,
+                "UspStreamManager::decoder_cache",
+            )),
             diag: Arc::new(UspDiagnosticsRegistry::new()),
             log_store: None,
             notify_tx,
@@ -1040,15 +1382,119 @@ impl UspStreamManager {
         self.active_workers.load(Ordering::Acquire)
     }
 
-    /// Toggles instant output muting on the active USP receiver audio sink without restarting the stream.
+    /// Toggles instant output muting on the targeted USP receiver audio sink (or all active
+    /// viewers when `session_id` is `None`) without restarting any stream.
     pub(crate) fn set_viewer_audio_muted(&self, session_id: Option<u64>, muted: bool) -> bool {
-        if let Some(ref active) = self.active_viewer
-            && session_id.is_none_or(|id| active.session_id == id)
-        {
-            active.audio_muted.store(muted, Ordering::Release);
-            return true;
+        if let Some(id) = session_id {
+            if let Some(active) = self.active_viewers.get(&id) {
+                active.audio_muted.store(muted, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        } else {
+            if self.active_viewers.is_empty() {
+                return false;
+            }
+            for active in self.active_viewers.values() {
+                active.audio_muted.store(muted, Ordering::Release);
+            }
+            true
         }
-        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn viewer_audio_muted(&self, session_id: u64) -> Option<bool> {
+        self.active_viewers
+            .get(&session_id)
+            .map(|active| active.audio_muted.load(Ordering::Acquire))
+    }
+
+    /// Arms or updates a per-session keep-warm expiration timer for `session_id` (e.g. a
+    /// collapsed Phone Drawer on Monitor A while Monitor B keeps streaming another peer).
+    pub(crate) fn park_viewer_stream_keep_warm(
+        &mut self,
+        session_id: u64,
+        timeout_ms: u64,
+        now: Instant,
+    ) -> bool {
+        let known = self.active_viewers.contains_key(&session_id)
+            || self
+                .pending_viewers
+                .values()
+                .any(|pending| pending.session_id == session_id);
+        if !known {
+            return false;
+        }
+        self.keep_warm_deadlines
+            .insert(session_id, now + Duration::from_millis(timeout_ms));
+        true
+    }
+
+    /// Cancels keep-warm expiration for `session_id` (or all parked sessions when `None`).
+    pub(crate) fn cancel_viewer_keep_warm(&mut self, session_id: Option<u64>) -> bool {
+        if let Some(sid) = session_id {
+            self.keep_warm_deadlines.remove(&sid).is_some()
+        } else {
+            let had = !self.keep_warm_deadlines.is_empty();
+            self.keep_warm_deadlines.clear();
+            had
+        }
+    }
+
+    /// Cancels any keep-warm expiration timer belonging to `peer_id`.
+    pub(crate) fn cancel_viewer_keep_warm_for_peer(&mut self, peer_id: &DeviceId) {
+        if let Some(pending) = self.pending_viewers.get(peer_id) {
+            self.keep_warm_deadlines.remove(&pending.session_id);
+        }
+        let sids: Vec<u64> = self
+            .active_viewers
+            .iter()
+            .filter_map(|(&sid, active)| (active.target.as_ref() == Some(peer_id)).then_some(sid))
+            .collect();
+        for sid in sids {
+            self.keep_warm_deadlines.remove(&sid);
+        }
+    }
+
+    /// Returns the earliest pending keep-warm expiration deadline, if any.
+    pub(crate) fn next_keep_warm_deadline(&self) -> Option<Instant> {
+        self.keep_warm_deadlines.values().copied().min()
+    }
+
+    /// Stops ONLY viewer sessions whose keep-warm deadline has elapsed (`<= now`), leaving all
+    /// other active/pending viewer streams running uninterrupted.
+    pub(crate) fn sweep_expired_keep_warms(&mut self, now: Instant) -> Vec<(DeviceId, u64)> {
+        let expired_sids: Vec<u64> = self
+            .keep_warm_deadlines
+            .iter()
+            .filter_map(|(&sid, &deadline)| (deadline <= now).then_some(sid))
+            .collect();
+        let mut remote_stops = Vec::new();
+        for sid in expired_sids {
+            self.keep_warm_deadlines.remove(&sid);
+            remote_stops.extend(self.stop_viewer_stream(Some(sid), "keep-warm idle expired"));
+        }
+        remote_stops
+    }
+
+    /// Removes any active viewer entries whose receiver worker thread has already exited.
+    pub(crate) fn prune_finished_viewers(&mut self) -> Vec<(Option<DeviceId>, u64)> {
+        let finished_sids: Vec<u64> = self
+            .active_viewers
+            .iter()
+            .filter(|(_, v)| v.finished.load(Ordering::Acquire))
+            .map(|(&sid, _)| sid)
+            .collect();
+        let mut pruned = Vec::with_capacity(finished_sids.len());
+        for sid in finished_sids {
+            self.keep_warm_deadlines.remove(&sid);
+            remove_usp_viewer_presentation_slot(sid);
+            if let Some(active) = self.active_viewers.remove(&sid) {
+                pruned.push((active.target, sid));
+            }
+        }
+        pruned
     }
 
     /// Removes any outbound sender entries whose worker threads have already exited.
@@ -1130,15 +1576,13 @@ impl UspStreamManager {
 
     /// Updates live QUIC RTT estimates for active/pending remote viewer streams.
     pub(crate) fn observe_peer_rtt(&self, peer_id: &DeviceId, rtt_us: u64) {
-        if let Some(ref pending) = self.pending_viewer
-            && pending.peer_id == *peer_id
-        {
+        if let Some(pending) = self.pending_viewers.get(peer_id) {
             pending.rtt_us.store(rtt_us, Ordering::Relaxed);
         }
-        if let Some(ref active) = self.active_viewer
-            && active.target.as_ref() == Some(peer_id)
-        {
-            active.rtt_us.store(rtt_us, Ordering::Relaxed);
+        for active in self.active_viewers.values() {
+            if active.target.as_ref() == Some(peer_id) {
+                active.rtt_us.store(rtt_us, Ordering::Relaxed);
+            }
         }
     }
 
@@ -1162,14 +1606,16 @@ impl UspStreamManager {
         screen_capture: Arc<dyn ScreenCapture>,
         request: UspStreamRequest,
     ) -> Result<StartedLocalStream, String> {
-        let prev_remote_stop =
-            self.stop_viewer_stream_internal(None, "replaced by local stream", false);
+        // Replacing a local loopback self-test stops ONLY prior local loopback streams, leaving
+        // any concurrent remote peer viewer streams uninterrupted.
+        self.stop_local_loopback_viewers("replaced by local stream", false);
+        let prev_remote_stop = None;
         let session_id = self.alloc_session_id();
         let (eff_display_index, selected_display, logical_origin_x, logical_origin_y) =
             resolve_display_selection(local_display, local_monitors, request.display_index);
         let (width, height, logical_width, logical_height) =
             compute_stream_dimensions(selected_display, request.max_width);
-        let fps = request.target_fps.clamp(1, 120);
+        let fps = request.target_fps.clamp(1, 240);
 
         let cursor_cfg = CursorCaptureConfig {
             display_origin_x: logical_origin_x,
@@ -1215,6 +1661,8 @@ impl UspStreamManager {
         let LoopbackCodecs {
             mode: effective_mode,
             codec: selected_codec,
+            chroma: loopback_chroma,
+            initial_bitrate_bps: loopback_initial_bps,
             encoder: video_encoder,
             decoder: video_decoder,
         } = build_loopback_codecs(request.mode, width, height, fps);
@@ -1231,9 +1679,10 @@ impl UspStreamManager {
         let mut sender_cfg = SenderConfig::new(width, height, fps, effective_mode);
         sender_cfg.initial_mtu = SAFE_ETHERNET_MTU;
         sender_cfg.poll_mode = PollMode::Blocking {
-            poll_timeout: Duration::from_millis(5),
+            poll_timeout: Duration::from_millis(2),
         };
         configure_production_sender(&mut sender_cfg);
+        sender_cfg.cc.initial_bitrate_bps = loopback_initial_bps;
         if let Some(codec) = wire_to_video_codec(selected_codec) {
             sender_cfg.video_codec = codec;
         }
@@ -1256,8 +1705,11 @@ impl UspStreamManager {
         rx_udp.set_peer_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, tx_port)));
 
         let mut rx_cfg = ReceiverConfig::new(width, height, fps, effective_mode);
+        rx_cfg.vsync_pll = VsyncPllConfig::for_refresh_hz(f64::from(
+            unbezel_stream_hw::local_display_refresh_hz(),
+        ));
         rx_cfg.poll_mode = PollMode::Blocking {
-            poll_timeout: Duration::from_millis(5),
+            poll_timeout: Duration::from_millis(2),
         };
         rx_cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
         rx_cfg.reassembler_slots = PRODUCTION_REASSEMBLER_SLOTS;
@@ -1313,12 +1765,14 @@ impl UspStreamManager {
             height,
             ..UspStreamDiagnostics::default()
         });
+        let finished = Arc::new(AtomicBool::new(false));
         let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
             request_id: request.request_id,
             session_id,
             target: None,
             mode: effective_mode,
             codec_label: loopback_codec,
+            chroma: loopback_chroma,
             transport_kind: TransportKind::RawUdp,
             logical_width,
             logical_height,
@@ -1336,6 +1790,8 @@ impl UspStreamManager {
             offer_to_accept_ms: 0,
             receiver_decoder_setup_ms: 0,
             decoder_cache_slot: None,
+            target_px_override: None,
+            finished: Arc::clone(&finished),
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
             stop: Arc::clone(&stop),
@@ -1346,6 +1802,7 @@ impl UspStreamManager {
             Err(err) => {
                 stop.cancel();
                 let _ = tx_thread.join();
+                remove_usp_viewer_presentation_slot(session_id);
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                     request_id: request.request_id,
                     session_id,
@@ -1357,17 +1814,21 @@ impl UspStreamManager {
             }
         };
 
-        self.active_viewer = Some(ActiveViewerStream {
-            request_id: request.request_id,
+        self.active_viewers.insert(
             session_id,
-            target: None,
-            rtt_us,
-            audio_muted,
-            worker: WorkerHandle {
-                stop,
-                threads: vec![tx_thread, rx_thread],
+            ActiveViewerStream {
+                request_id: request.request_id,
+                session_id,
+                target: None,
+                rtt_us,
+                audio_muted,
+                finished,
+                worker: WorkerHandle {
+                    stop,
+                    threads: vec![tx_thread, rx_thread],
+                },
             },
-        });
+        );
 
         Ok(StartedLocalStream {
             session_id,
@@ -1432,8 +1893,7 @@ impl UspStreamManager {
         peer_id: &DeviceId,
         session_id: u64,
     ) {
-        if let Some(ref mut pending) = self.pending_viewer
-            && pending.peer_id == *peer_id
+        if let Some(pending) = self.pending_viewers.get_mut(peer_id)
             && pending.session_id == session_id
             && let Some(backup) = pending.quic_backup.take()
             && let Some(unused_ubr3) = pending.quic_fallback.replace(backup)
@@ -1463,8 +1923,10 @@ impl UspStreamManager {
             request,
             reply,
         } = params;
+        // Multi-stream concurrent viewer: replacing/restarting Peer C stops ONLY Peer C's
+        // previous pending/active stream, leaving every other peer's stream untouched.
         let prev_remote_stop =
-            self.stop_viewer_stream_internal(None, "replaced by new stream", false);
+            self.stop_viewer_stream_for_peer(&target_peer, "replaced by new stream", false);
         let session_id = self.alloc_session_id();
         let (eff_display_index, selected_display, logical_origin_x, logical_origin_y) =
             resolve_display_selection(target_display, &target_monitors, request.display_index);
@@ -1503,7 +1965,7 @@ impl UspStreamManager {
         };
         let (width, height, _, _) =
             compute_stream_dimensions(selected_display, effective_max_width);
-        let mut fps = request.target_fps.clamp(1, 120);
+        let mut fps = request.target_fps.clamp(1, 240);
         if is_relayed_offer && initial_rtt_us >= WAN_RELAY_HIGH_RTT_THRESHOLD_US {
             fps = fps.min(WAN_RELAY_HIGH_RTT_MAX_FPS);
         }
@@ -1556,6 +2018,7 @@ impl UspStreamManager {
                     &creds,
                     SessionRole::Responder,
                     relay_addr,
+                    None,
                 )?)
             } else {
                 let fb = quic_fallback.take();
@@ -1587,9 +2050,13 @@ impl UspStreamManager {
                         && wan_relay_server.is_some() =>
                 {
                     let relay_addr = wan_relay_server.expect("checked wan_relay_server");
-                    let relay =
-                        connect_usp_relay_transport(&creds, SessionRole::Responder, relay_addr)
-                            .map_err(|re| format!("{udp_err}; {re}"))?;
+                    let relay = connect_usp_relay_transport(
+                        &creds,
+                        SessionRole::Responder,
+                        relay_addr,
+                        None,
+                    )
+                    .map_err(|re| format!("{udp_err}; {re}"))?;
                     let mtu = relay
                         .active_mtu()
                         .clamp(512, QUIC_FALLBACK_DEFAULT_MTU.min(SAFE_ETHERNET_MTU));
@@ -1629,6 +2096,9 @@ impl UspStreamManager {
                         );
                         format!("failed to build USP StreamOffer: {e}")
                     })?;
+            // Single-slice framing maximizes HEVC/H.264 coding efficiency until sub-frame slice
+            // decoding is enabled on the receiver pipeline.
+            offer.preferred_slices_per_frame = 1;
             offer.capabilities = caps;
 
             let wire_payload = WireStreamOfferPayload {
@@ -1692,24 +2162,27 @@ impl UspStreamManager {
             .and_then(spawn_decoder_prebuild)
         };
 
-        self.pending_viewer = Some(PendingViewerStream {
-            request_id: request.request_id,
-            session_id,
-            peer_id: target_peer,
-            remote_ip,
-            display_index: eff_display_index,
-            logical_origin_x,
-            logical_origin_y,
-            creds,
-            udp,
-            quic_fallback,
-            quic_backup,
-            prebuild_decoder,
-            rtt_us: Arc::new(AtomicU64::new(initial_rtt_us)),
-            offer_started_at: Instant::now(),
-            deadline: Instant::now() + OFFER_NEGOTIATION_TTL,
-            reply: Some(reply),
-        });
+        self.pending_viewers.insert(
+            target_peer.clone(),
+            PendingViewerStream {
+                request_id: request.request_id,
+                session_id,
+                peer_id: target_peer,
+                remote_ip,
+                display_index: eff_display_index,
+                logical_origin_x,
+                logical_origin_y,
+                creds,
+                udp,
+                quic_fallback,
+                quic_backup,
+                prebuild_decoder,
+                rtt_us: Arc::new(AtomicU64::new(initial_rtt_us)),
+                offer_started_at: Instant::now(),
+                deadline: Instant::now() + OFFER_NEGOTIATION_TTL,
+                reply: Some(reply),
+            },
+        );
 
         Ok(PreparedRemoteOffer {
             session_id,
@@ -1722,12 +2195,15 @@ impl UspStreamManager {
 
     /// Cancels a pending offer if sending `ControlMessage::StreamOffer` itself failed.
     pub(crate) fn abort_pending_offer(&mut self, session_id: u64, err: String) {
-        if self
-            .pending_viewer
-            .as_ref()
-            .is_some_and(|p| p.session_id == session_id)
-            && let Some(mut pending) = self.pending_viewer.take()
+        let target_peer = self
+            .pending_viewers
+            .iter()
+            .find_map(|(peer_id, p)| (p.session_id == session_id).then(|| peer_id.clone()));
+        if let Some(peer_id) = target_peer
+            && let Some(mut pending) = self.pending_viewers.remove(&peer_id)
         {
+            self.keep_warm_deadlines.remove(&session_id);
+            remove_usp_viewer_presentation_slot(session_id);
             pending.shutdown_transports_in_background();
             if let Some(prebuilt) = pending.prebuild_decoder.take() {
                 recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
@@ -1841,7 +2317,11 @@ impl UspStreamManager {
         let stop_for_thread = Arc::clone(&stop);
         let finished = Arc::new(AtomicBool::new(false));
         let finished_for_thread = Arc::clone(&finished);
-        let pending_resize: PendingSenderResize = Arc::new(Mutex::new(None));
+        let pending_resize: PendingSenderResize = Arc::new(OrderedMutex::new(
+            None,
+            LockRank::LEAF,
+            "UspStreamManager::pending_resize",
+        ));
         let pending_resize_for_thread = Arc::clone(&pending_resize);
         let display_index = u32::from(payload.offer.stream_id).min(15);
         let audio_enabled = payload.offer.audio.is_some();
@@ -1928,17 +2408,18 @@ impl UspStreamManager {
         accept_bytes: &[u8],
     ) -> Result<bool, String> {
         let matches_pending = self
-            .pending_viewer
-            .as_ref()
-            .is_some_and(|p| p.session_id == session_id && p.peer_id == *peer_id);
+            .pending_viewers
+            .get(peer_id)
+            .is_some_and(|p| p.session_id == session_id);
         if !matches_pending {
             // The hub sends StreamStop for Ok(false). A repeated accept for the
             // live viewer must neither stop it nor start a second worker.
-            return Ok(self.active_viewer.as_ref().is_some_and(|v| {
-                v.session_id == session_id && v.target.as_ref() == Some(peer_id)
-            }));
+            return Ok(self
+                .active_viewers
+                .get(&session_id)
+                .is_some_and(|v| v.target.as_ref() == Some(peer_id)));
         }
-        let mut pending = self.pending_viewer.take().expect("checked pending");
+        let mut pending = self.pending_viewers.remove(peer_id).expect("checked pending");
 
         if accept_bytes.len() > MAX_NEGOTIATION_PAYLOAD_BYTES {
             let err = "invalid_accept: accept payload exceeds limit".to_owned();
@@ -2002,7 +2483,7 @@ impl UspStreamManager {
             self.fail_pending_viewer(pending, err.clone());
             return Err(err);
         }
-        let fps = u32::from(wire.accept.negotiated_fps).clamp(1, 120);
+        let fps = u32::from(wire.accept.negotiated_fps).clamp(1, 240);
         let mode = wire.accept.selected_mode;
         let logical_width = wire.logical_width.max(1);
         let logical_height = wire.logical_height.max(1);
@@ -2073,9 +2554,12 @@ impl UspStreamManager {
         };
 
         let mut rx_cfg = ReceiverConfig::new(width, height, fps, mode);
+        rx_cfg.vsync_pll = VsyncPllConfig::for_refresh_hz(f64::from(
+            unbezel_stream_hw::local_display_refresh_hz(),
+        ));
         rx_cfg.stream_id = pending.creds.stream_id;
         rx_cfg.poll_mode = PollMode::Blocking {
-            poll_timeout: Duration::from_millis(5),
+            poll_timeout: Duration::from_millis(2),
         };
         rx_cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
         rx_cfg.reassembler_slots = PRODUCTION_REASSEMBLER_SLOTS;
@@ -2160,12 +2644,14 @@ impl UspStreamManager {
         } else {
             None
         };
+        let finished = Arc::new(AtomicBool::new(false));
         let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
             request_id,
             session_id,
             target: Some(peer_id.clone()),
             mode,
             codec_label,
+            chroma: wire.accept.selected_chroma,
             transport_kind: rx_transport_kind,
             logical_width,
             logical_height,
@@ -2183,6 +2669,8 @@ impl UspStreamManager {
             offer_to_accept_ms,
             receiver_decoder_setup_ms,
             decoder_cache_slot,
+            target_px_override: None,
+            finished: Arc::clone(&finished),
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
             stop: Arc::clone(&stop),
@@ -2191,6 +2679,8 @@ impl UspStreamManager {
         }) {
             Ok(t) => t,
             Err(e) => {
+                self.keep_warm_deadlines.remove(&session_id);
+                remove_usp_viewer_presentation_slot(session_id);
                 shutdown_transport_in_background(rx_transport);
                 if let Some(reply) = pending.reply.take() {
                     let _ = reply.send(Err(e.clone()));
@@ -2206,17 +2696,21 @@ impl UspStreamManager {
             }
         };
 
-        self.active_viewer = Some(ActiveViewerStream {
-            request_id,
+        self.active_viewers.insert(
             session_id,
-            target: Some(peer_id.clone()),
-            rtt_us: pending.rtt_us,
-            audio_muted,
-            worker: WorkerHandle {
-                stop,
-                threads: vec![rx_thread],
+            ActiveViewerStream {
+                request_id,
+                session_id,
+                target: Some(peer_id.clone()),
+                rtt_us: pending.rtt_us,
+                audio_muted,
+                finished,
+                worker: WorkerHandle {
+                    stop,
+                    threads: vec![rx_thread],
+                },
             },
-        });
+        );
 
         if let Some(reply) = pending.reply.take() {
             let _ = reply.send(Ok(session_id));
@@ -2225,7 +2719,9 @@ impl UspStreamManager {
         Ok(true)
     }
 
-    fn fail_pending_viewer(&self, mut pending: PendingViewerStream, err: String) {
+    fn fail_pending_viewer(&mut self, mut pending: PendingViewerStream, err: String) {
+        self.keep_warm_deadlines.remove(&pending.session_id);
+        remove_usp_viewer_presentation_slot(pending.session_id);
         pending.shutdown_transports_in_background();
         if let Some(prebuilt) = pending.prebuild_decoder.take() {
             recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
@@ -2250,10 +2746,10 @@ impl UspStreamManager {
         reason: String,
     ) -> bool {
         if self
-            .pending_viewer
-            .as_ref()
-            .is_some_and(|p| p.session_id == session_id && p.peer_id == *peer_id)
-            && let Some(pending) = self.pending_viewer.take()
+            .pending_viewers
+            .get(peer_id)
+            .is_some_and(|p| p.session_id == session_id)
+            && let Some(pending) = self.pending_viewers.remove(peer_id)
         {
             self.fail_pending_viewer(pending, reason);
             return true;
@@ -2280,15 +2776,17 @@ impl UspStreamManager {
 
         // 2. Check if we are the viewer with a pending offer to `peer_id`.
         if self
-            .pending_viewer
-            .as_ref()
-            .is_some_and(|p| p.session_id == session_id && p.peer_id == *peer_id)
-            && let Some(mut pending) = self.pending_viewer.take()
+            .pending_viewers
+            .get(peer_id)
+            .is_some_and(|p| p.session_id == session_id)
+            && let Some(mut pending) = self.pending_viewers.remove(peer_id)
         {
             let msg = reason
                 .clone()
                 .unwrap_or_else(|| "remote peer stopped stream".to_owned());
             let is_error = is_error_stop_reason(&msg);
+            self.keep_warm_deadlines.remove(&session_id);
+            remove_usp_viewer_presentation_slot(session_id);
             pending.shutdown_transports_in_background();
             if let Some(prebuilt) = pending.prebuild_decoder.take() {
                 recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
@@ -2307,13 +2805,15 @@ impl UspStreamManager {
 
         // 3. Check if we are the viewer actively receiving from `peer_id`.
         if self
-            .active_viewer
-            .as_ref()
-            .is_some_and(|v| v.session_id == session_id && v.target.as_ref() == Some(peer_id))
-            && let Some(active) = self.active_viewer.take()
+            .active_viewers
+            .get(&session_id)
+            .is_some_and(|v| v.target.as_ref() == Some(peer_id))
+            && let Some(active) = self.active_viewers.remove(&session_id)
         {
             let msg = reason.unwrap_or_else(|| "remote peer stopped stream".to_owned());
             let is_error = is_error_stop_reason(&msg);
+            self.keep_warm_deadlines.remove(&session_id);
+            remove_usp_viewer_presentation_slot(session_id);
             active.worker.stop_in_background();
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                 request_id: active.request_id,
@@ -2325,13 +2825,17 @@ impl UspStreamManager {
         }
     }
 
-    /// Stops the local viewer stream (pending or active). Returns `(peer_id, session_id)` if
-    /// `ControlMessage::StreamStop` should be sent to the remote peer.
+    /// Stops local viewer stream(s) (pending or active).
+    ///
+    /// - `Some(sid)` stops ONLY session `sid`, leaving all other concurrent peer streams running.
+    /// - `None` stops ALL active and pending viewer streams cleanly.
+    ///
+    /// Returns every remote `(peer_id, session_id)` pair that should receive `ControlMessage::StreamStop`.
     pub(crate) fn stop_viewer_stream(
         &mut self,
         session_id: Option<u64>,
         reason: &str,
-    ) -> Option<(DeviceId, u64)> {
+    ) -> Vec<(DeviceId, u64)> {
         self.stop_viewer_stream_internal(session_id, reason, true)
     }
 
@@ -2340,75 +2844,195 @@ impl UspStreamManager {
         session_id: Option<u64>,
         reason: &str,
         emit_stopped: bool,
-    ) -> Option<(DeviceId, u64)> {
-        let mut remote_to_notify = None;
+    ) -> Vec<(DeviceId, u64)> {
+        let mut remote_to_notify = Vec::new();
 
-        if self
-            .pending_viewer
-            .as_ref()
-            .is_some_and(|p| session_id.is_none_or(|id| p.session_id == id))
-            && let Some(mut pending) = self.pending_viewer.take()
-        {
-            let sid = pending.session_id;
-            let peer = pending.peer_id.clone();
-            pending.shutdown_transports_in_background();
-            if let Some(prebuilt) = pending.prebuild_decoder.take() {
-                recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
+        if let Some(sid) = session_id {
+            self.keep_warm_deadlines.remove(&sid);
+            remove_usp_viewer_presentation_slot(sid);
+            let pending_peer = self
+                .pending_viewers
+                .iter()
+                .find_map(|(peer_id, p)| (p.session_id == sid).then(|| peer_id.clone()));
+            if let Some(peer_id) = pending_peer
+                && let Some(pending) = self.pending_viewers.remove(&peer_id)
+            {
+                remote_to_notify.push(self.finish_stopped_pending_viewer(
+                    pending,
+                    reason,
+                    emit_stopped,
+                ));
             }
-            if let Some(reply) = pending.reply.take() {
-                let _ = reply.send(Err(reason.to_owned()));
+            if let Some(active) = self.active_viewers.remove(&sid)
+                && let Some(remote) =
+                    self.finish_stopped_active_viewer(active, reason, emit_stopped)
+            {
+                remote_to_notify.push(remote);
             }
-            if emit_stopped {
-                let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
-                    request_id: pending.request_id,
-                    session_id: sid,
-                    target: Some(peer.clone()),
-                    reason: reason.to_owned(),
-                    is_error: false,
-                });
+        } else {
+            self.keep_warm_deadlines.clear();
+            let pending_list: Vec<PendingViewerStream> =
+                self.pending_viewers.drain().map(|(_, p)| p).collect();
+            for pending in pending_list {
+                remove_usp_viewer_presentation_slot(pending.session_id);
+                remote_to_notify.push(self.finish_stopped_pending_viewer(
+                    pending,
+                    reason,
+                    emit_stopped,
+                ));
             }
-            remote_to_notify = Some((peer, sid));
-        }
-
-        if self
-            .active_viewer
-            .as_ref()
-            .is_some_and(|v| session_id.is_none_or(|id| v.session_id == id))
-            && let Some(active) = self.active_viewer.take()
-        {
-            let sid = active.session_id;
-            let target = active.target.clone();
-            active.worker.stop_in_background();
-            if emit_stopped {
-                let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
-                    request_id: active.request_id,
-                    session_id: sid,
-                    target: target.clone(),
-                    reason: reason.to_owned(),
-                    is_error: false,
-                });
-            }
-            if let Some(peer) = target {
-                remote_to_notify = Some((peer, sid));
+            let active_list: Vec<ActiveViewerStream> =
+                self.active_viewers.drain().map(|(_, a)| a).collect();
+            for active in active_list {
+                remove_usp_viewer_presentation_slot(active.session_id);
+                if let Some(remote) =
+                    self.finish_stopped_active_viewer(active, reason, emit_stopped)
+                {
+                    remote_to_notify.push(remote);
+                }
             }
         }
 
         remote_to_notify
     }
 
-    /// Stops every USP sender & viewer session associated with `peer_id` on disconnect.
+    /// Stops local viewer stream(s) (pending or active) scoped strictly to `target`:
+    ///
+    /// - `Some(peer_id)` stops ONLY `peer_id`'s pending/active viewer stream(s) and returns all
+    ///   `(peer_id, session_id)` pairs that should receive `ControlMessage::StreamStop`.
+    /// - `None` stops ONLY local loopback viewer stream(s) (`target == None`), leaving every
+    ///   remote peer's stream untouched.
+    pub(crate) fn stop_viewer_stream_for_target(
+        &mut self,
+        target: Option<&DeviceId>,
+        reason: &str,
+    ) -> Vec<(DeviceId, u64)> {
+        if let Some(peer_id) = target {
+            self.stop_viewer_streams_for_peer(peer_id, reason, true)
+        } else {
+            self.stop_local_loopback_viewers(reason, true);
+            Vec::new()
+        }
+    }
+
+    fn stop_viewer_stream_for_peer(
+        &mut self,
+        peer_id: &DeviceId,
+        reason: &str,
+        emit_stopped: bool,
+    ) -> Option<(DeviceId, u64)> {
+        self.stop_viewer_streams_for_peer(peer_id, reason, emit_stopped)
+            .pop()
+    }
+
+    fn stop_viewer_streams_for_peer(
+        &mut self,
+        peer_id: &DeviceId,
+        reason: &str,
+        emit_stopped: bool,
+    ) -> Vec<(DeviceId, u64)> {
+        let mut remote_to_notify = Vec::new();
+        if let Some(pending) = self.pending_viewers.remove(peer_id) {
+            self.keep_warm_deadlines.remove(&pending.session_id);
+            remove_usp_viewer_presentation_slot(pending.session_id);
+            remote_to_notify.push(self.finish_stopped_pending_viewer(
+                pending,
+                reason,
+                emit_stopped,
+            ));
+        }
+        let active_sids: Vec<u64> = self
+            .active_viewers
+            .iter()
+            .filter_map(|(&sid, v)| (v.target.as_ref() == Some(peer_id)).then_some(sid))
+            .collect();
+        for sid in active_sids {
+            self.keep_warm_deadlines.remove(&sid);
+            remove_usp_viewer_presentation_slot(sid);
+            if let Some(active) = self.active_viewers.remove(&sid)
+                && let Some(remote) =
+                    self.finish_stopped_active_viewer(active, reason, emit_stopped)
+            {
+                remote_to_notify.push(remote);
+            }
+        }
+        remote_to_notify
+    }
+
+    fn stop_local_loopback_viewers(&mut self, reason: &str, emit_stopped: bool) {
+        let local_sids: Vec<u64> = self
+            .active_viewers
+            .iter()
+            .filter_map(|(&sid, v)| v.target.is_none().then_some(sid))
+            .collect();
+        for sid in local_sids {
+            self.keep_warm_deadlines.remove(&sid);
+            remove_usp_viewer_presentation_slot(sid);
+            if let Some(active) = self.active_viewers.remove(&sid) {
+                let _ = self.finish_stopped_active_viewer(active, reason, emit_stopped);
+            }
+        }
+    }
+
+    fn finish_stopped_pending_viewer(
+        &self,
+        mut pending: PendingViewerStream,
+        reason: &str,
+        emit_stopped: bool,
+    ) -> (DeviceId, u64) {
+        let sid = pending.session_id;
+        let peer = pending.peer_id.clone();
+        pending.shutdown_transports_in_background();
+        if let Some(prebuilt) = pending.prebuild_decoder.take() {
+            recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
+        }
+        if let Some(reply) = pending.reply.take() {
+            let _ = reply.send(Err(reason.to_owned()));
+        }
+        if emit_stopped {
+            let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: pending.request_id,
+                session_id: sid,
+                target: Some(peer.clone()),
+                reason: reason.to_owned(),
+                is_error: false,
+            });
+        }
+        (peer, sid)
+    }
+
+    fn finish_stopped_active_viewer(
+        &self,
+        active: ActiveViewerStream,
+        reason: &str,
+        emit_stopped: bool,
+    ) -> Option<(DeviceId, u64)> {
+        let sid = active.session_id;
+        let target = active.target.clone();
+        active.worker.stop_in_background();
+        if emit_stopped {
+            let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                request_id: active.request_id,
+                session_id: sid,
+                target: target.clone(),
+                reason: reason.to_owned(),
+                is_error: false,
+            });
+        }
+        target.map(|peer| (peer, sid))
+    }
+
+    /// Stops every USP sender & viewer session associated with `peer_id` on disconnect,
+    /// leaving all other peers' concurrent viewer & sender streams running uninterrupted.
     pub(crate) fn stop_all_for_peer(&mut self, peer_id: &DeviceId, reason: &str) {
         self.udp_fallback_peers.remove(peer_id);
         if let Some(sender) = self.active_senders.remove(peer_id) {
             sender.worker.stop_in_background();
         }
-        if self
-            .pending_viewer
-            .as_ref()
-            .is_some_and(|p| p.peer_id == *peer_id)
-            && let Some(mut pending) = self.pending_viewer.take()
-        {
+        if let Some(mut pending) = self.pending_viewers.remove(peer_id) {
             let sid = pending.session_id;
+            self.keep_warm_deadlines.remove(&sid);
+            remove_usp_viewer_presentation_slot(sid);
             pending.shutdown_transports_in_background();
             if let Some(prebuilt) = pending.prebuild_decoder.take() {
                 recycle_prebuilt_in_background(prebuilt, Arc::clone(&self.decoder_cache));
@@ -2424,21 +3048,24 @@ impl UspStreamManager {
                 is_error: true,
             });
         }
-        if self
-            .active_viewer
-            .as_ref()
-            .is_some_and(|v| v.target.as_ref() == Some(peer_id))
-            && let Some(active) = self.active_viewer.take()
-        {
-            let sid = active.session_id;
-            active.worker.stop_in_background();
-            let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
-                request_id: active.request_id,
-                session_id: sid,
-                target: Some(peer_id.clone()),
-                reason: format!("peer disconnected: {reason}"),
-                is_error: true,
-            });
+        let active_sids: Vec<u64> = self
+            .active_viewers
+            .iter()
+            .filter_map(|(&sid, v)| (v.target.as_ref() == Some(peer_id)).then_some(sid))
+            .collect();
+        for sid in active_sids {
+            self.keep_warm_deadlines.remove(&sid);
+            remove_usp_viewer_presentation_slot(sid);
+            if let Some(active) = self.active_viewers.remove(&sid) {
+                active.worker.stop_in_background();
+                let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id: active.request_id,
+                    session_id: sid,
+                    target: Some(peer_id.clone()),
+                    reason: format!("peer disconnected: {reason}"),
+                    is_error: true,
+                });
+            }
         }
     }
 
@@ -2471,25 +3098,30 @@ impl UspStreamManager {
 
     /// Expires unanswered outbound `StreamOffer`s past their negotiation deadline.
     pub(crate) fn sweep_expired_offers(&mut self, now: Instant) -> Vec<(DeviceId, u64)> {
-        let mut expired = Vec::new();
-        if self
-            .pending_viewer
-            .as_ref()
-            .is_some_and(|p| now >= p.deadline)
-            && let Some(pending) = self.pending_viewer.take()
-        {
-            expired.push((pending.peer_id.clone(), pending.session_id));
-            self.fail_pending_viewer(
-                pending,
-                "stream negotiation timed out waiting for peer".to_owned(),
-            );
+        let expired_peers: Vec<DeviceId> = self
+            .pending_viewers
+            .iter()
+            .filter(|&(_, p)| now >= p.deadline)
+            .map(|(peer_id, _)| peer_id.clone())
+            .collect();
+        let mut expired = Vec::with_capacity(expired_peers.len());
+        for peer_id in expired_peers {
+            if let Some(pending) = self.pending_viewers.remove(&peer_id) {
+                expired.push((pending.peer_id.clone(), pending.session_id));
+                self.fail_pending_viewer(
+                    pending,
+                    "stream negotiation timed out waiting for peer".to_owned(),
+                );
+            }
         }
         expired
     }
 
     /// Synchronously tears down and joins every USP worker thread and UDP socket on hub shutdown.
     pub(crate) fn shutdown_all(&mut self) {
-        if let Some(mut pending) = self.pending_viewer.take() {
+        self.keep_warm_deadlines.clear();
+        for (_, mut pending) in self.pending_viewers.drain() {
+            remove_usp_viewer_presentation_slot(pending.session_id);
             pending.shutdown_transports_sync();
             if let Some(prebuilt) = pending.prebuild_decoder.take() {
                 let _ = prebuilt.handle.join();
@@ -2500,22 +3132,27 @@ impl UspStreamManager {
         }
 
         // Signal all stop flags first so threads shut down in parallel before joining.
-        if let Some(ref active) = self.active_viewer {
+        for active in self.active_viewers.values() {
             active.worker.signal_stop();
         }
         for sender in self.active_senders.values() {
             sender.worker.signal_stop();
         }
 
-        if let Some(active) = self.active_viewer.take() {
+        for (sid, active) in self.active_viewers.drain() {
+            remove_usp_viewer_presentation_slot(sid);
             active.worker.stop_and_join();
         }
         for (_, sender) in self.active_senders.drain() {
             sender.worker.stop_and_join();
         }
-        if let Ok(mut guard) = self.decoder_cache.lock() {
-            *guard = None;
-        }
+        // Drain cached decoders under lock, then drop OS/HW decoder handles OUTSIDE the lock.
+        let cached = if let Ok(mut guard) = self.decoder_cache.lock() {
+            std::mem::take(&mut *guard)
+        } else {
+            Vec::new()
+        };
+        drop(cached);
     }
 }
 
@@ -2582,7 +3219,7 @@ fn bind_usp_udp_transport(
         .map_err(|e| format!("failed to derive 0-RTT USP media cipher: {e}"))?;
     let mut cfg = UdpTransportConfig::new(bind_addr, peer_addr);
     cfg.poll_mode = PollMode::Blocking {
-        poll_timeout: Duration::from_millis(5),
+        poll_timeout: Duration::from_millis(2),
     };
     cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
     cfg.tx_queue_capacity = cfg.tx_queue_capacity.max(cfg.pool_capacity);
@@ -2602,6 +3239,7 @@ fn connect_usp_relay_transport(
     creds: &SessionCredentials,
     role: SessionRole,
     relay_addr: SocketAddr,
+    pacer: Option<Arc<dyn PacerHook>>,
 ) -> Result<Arc<dyn MediaDatagramTransport>, String> {
     let cipher = creds
         .derive_cipher(role)
@@ -2609,6 +3247,9 @@ fn connect_usp_relay_transport(
     let relay_id = derive_relay_session_id(&creds.exporter_secret, &creds.session_id);
     let mut cfg = RelayTransportConfig::new(relay_addr, relay_id, role);
     cfg.local_bind = bind_addr_for_peer_ip(relay_addr.ip());
+    if let Some(pacer) = pacer {
+        cfg = cfg.with_pacer(pacer);
+    }
     RelayMediaTransport::connect(cfg, cipher)
         .map(|t| Arc::new(t) as Arc<dyn MediaDatagramTransport>)
         .map_err(|e| format!("failed to connect USP encrypted relay {relay_addr}: {e}"))
@@ -2982,11 +3623,44 @@ fn negotiate_sender_stream_accept(
     negotiate_stream_accept(&sharp_offer, local_caps, provisional_port)
 }
 
+fn recommended_lan_initial_bitrate_bps(
+    width: u32,
+    height: u32,
+    fps: u32,
+    chroma: ChromaFormat,
+) -> u64 {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let mut bps = if pixels <= 1920 * 1080 {
+        24_000_000u64
+    } else if pixels <= 2560 * 1600 {
+        36_000_000u64
+    } else {
+        50_000_000u64
+    };
+    if chroma == ChromaFormat::Yuv444 {
+        bps = (bps * 4) / 3;
+    }
+    if fps > 60 {
+        bps = (bps * 5) / 4;
+    }
+    bps.clamp(20_000_000, 100_000_000)
+}
+
 fn local_usp_capabilities() -> StreamCapabilities {
     let mut caps = StreamCapabilities::desktop_default();
     caps.max_mtu = SAFE_ETHERNET_MTU as u16;
     caps.supports_jumbo_mtu = false;
     caps.supports_audio_opus = true;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        caps.supported_chroma_formats = if caps.supported_codecs.contains(&CodecMode::Hevc)
+            && has_hardware_hevc_444_encoder()
+        {
+            vec![ChromaFormat::Yuv444, ChromaFormat::Yuv420]
+        } else {
+            vec![ChromaFormat::Yuv420]
+        };
+    }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         caps.supported_codecs = vec![CodecMode::YCoCgRLossless, CodecMode::BlitOps];
@@ -3001,11 +3675,18 @@ fn local_usp_capabilities() -> StreamCapabilities {
 /// Capabilities advertised by the local viewer when initiating a `StreamOffer`.
 ///
 /// Filters hardware video codecs against real host decoder availability so Windows hosts without
-/// optional codec extensions (e.g. Microsoft HEVC Video Extensions) cleanly negotiate H.264.
+/// optional codec extensions (e.g. Microsoft HEVC Video Extensions) cleanly negotiate H.264, and
+/// prioritizes full-resolution 4:4:4 chroma only when hardware HEVC 4:4:4 decode is verified.
 fn local_viewer_usp_capabilities() -> StreamCapabilities {
     let mut caps = local_usp_capabilities();
     caps.supported_codecs =
         filter_supported_video_codecs(caps.supported_codecs, has_hardware_video_decoder);
+    caps.supported_chroma_formats =
+        if caps.supported_codecs.contains(&CodecMode::Hevc) && has_hardware_hevc_444_decoder() {
+            vec![ChromaFormat::Yuv444, ChromaFormat::Yuv420]
+        } else {
+            vec![ChromaFormat::Yuv420]
+        };
     caps
 }
 
@@ -3094,6 +3775,20 @@ fn select_encoder_candidates(preferred: CodecMode, offered: &[CodecMode]) -> Vec
         .collect()
 }
 
+fn hw_chroma_to_wire(chroma: unbezel_stream_hw::ChromaFormat) -> ChromaFormat {
+    match chroma {
+        unbezel_stream_hw::ChromaFormat::Yuv420 => ChromaFormat::Yuv420,
+        unbezel_stream_hw::ChromaFormat::Yuv444 => ChromaFormat::Yuv444,
+    }
+}
+
+fn hw_bit_depth_to_wire(bit_depth: unbezel_stream_hw::BitDepth) -> BitDepth {
+    match bit_depth {
+        unbezel_stream_hw::BitDepth::Bit8 => BitDepth::Bit8,
+        unbezel_stream_hw::BitDepth::Bit10 => BitDepth::Bit10,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_create_hw_encoder(
     preferred: CodecMode,
@@ -3106,19 +3801,44 @@ fn try_create_hw_encoder(
     bit_depth: BitDepth,
     hdr: bool,
     initial_bitrate_bps: Option<u32>,
-) -> Option<(CodecMode, Box<dyn HardwareVideoEncoder>)> {
+    enable_ltr: bool,
+) -> Option<(
+    CodecMode,
+    ChromaFormat,
+    BitDepth,
+    Box<dyn HardwareVideoEncoder>,
+)> {
     for codec in select_encoder_candidates(preferred, offered_codecs) {
-        let mut cfg = EncodeConfig::low_latency(width, height, fps, codec);
-        cfg.slice_count = slice_count.clamp(1, 16);
-        cfg.chroma_format = wire_to_chroma(chroma);
-        cfg.bit_depth = wire_to_bit_depth(bit_depth);
-        cfg.hdr = hdr;
-        cfg.intra_refresh = true;
-        if let Some(bps) = initial_bitrate_bps {
-            cfg.bitrate_bps = bps.max(300_000);
-        }
-        if let Ok(enc) = create_hardware_encoder(cfg) {
-            return Some((video_codec_to_wire(codec), enc));
+        let want_chroma = if codec == VideoCodec::Hevc {
+            chroma
+        } else {
+            ChromaFormat::Yuv420
+        };
+        let chroma_attempts: &[ChromaFormat] = if want_chroma == ChromaFormat::Yuv444 {
+            &[ChromaFormat::Yuv444, ChromaFormat::Yuv420]
+        } else {
+            &[ChromaFormat::Yuv420]
+        };
+        for &attempt_chroma in chroma_attempts {
+            let mut cfg = EncodeConfig::low_latency(width, height, fps, codec);
+            cfg.slice_count = slice_count.clamp(1, 16);
+            cfg.chroma_format = wire_to_chroma(attempt_chroma);
+            cfg.bit_depth = wire_to_bit_depth(bit_depth);
+            cfg.hdr = hdr;
+            cfg.intra_refresh = true;
+            if let Some(bps) = initial_bitrate_bps {
+                cfg.bitrate_bps = bps.max(300_000);
+            }
+            if let Ok(enc) = create_hardware_encoder_with_ltr(cfg, enable_ltr) {
+                let effective_chroma = hw_chroma_to_wire(enc.effective_chroma_format());
+                let effective_bit_depth = hw_bit_depth_to_wire(enc.effective_bit_depth());
+                return Some((
+                    video_codec_to_wire(codec),
+                    effective_chroma,
+                    effective_bit_depth,
+                    enc,
+                ));
+            }
         }
     }
     None
@@ -3190,16 +3910,26 @@ fn predict_receiver_decoder_key(
             hdr: false,
         });
     }
-    let preferred_codec = local_viewer_usp_capabilities()
+    let viewer_caps = local_viewer_usp_capabilities();
+    let preferred_codec = viewer_caps
         .supported_codecs
         .into_iter()
         .find(|c| wire_to_video_codec(*c).is_some())?;
+    let predicted_chroma = if preferred_codec == CodecMode::Hevc {
+        viewer_caps
+            .supported_chroma_formats
+            .first()
+            .copied()
+            .unwrap_or(ChromaFormat::Yuv420)
+    } else {
+        ChromaFormat::Yuv420
+    };
     Some(DecoderCacheKey {
         mode,
         codec: preferred_codec,
         width: offered_w,
         height: offered_h,
-        chroma: ChromaFormat::Yuv420,
+        chroma: predicted_chroma,
         bit_depth: BitDepth::Bit8,
         hdr: false,
     })
@@ -3209,7 +3939,7 @@ fn has_cached_decoder(cache: &ReceiverDecoderCache, key: DecoderCacheKey) -> boo
     let Ok(guard) = cache.lock() else {
         return false;
     };
-    guard.as_ref().is_some_and(|entry| {
+    guard.iter().any(|entry| {
         entry.key == key && entry.cached_at.elapsed() < RECEIVER_DECODER_CACHE_TTL
     })
 }
@@ -3218,21 +3948,25 @@ fn take_cached_decoder(
     cache: &ReceiverDecoderCache,
     key: DecoderCacheKey,
 ) -> Option<Box<dyn HardwareVideoDecoder>> {
-    let mut guard = cache.lock().ok()?;
-    let matches = guard.as_ref().is_some_and(|entry| {
-        entry.key == key && entry.cached_at.elapsed() < RECEIVER_DECODER_CACHE_TTL
-    });
-    if matches {
-        guard.take().map(|entry| entry.decoder)
-    } else {
-        if guard
-            .as_ref()
-            .is_some_and(|entry| entry.cached_at.elapsed() >= RECEIVER_DECODER_CACHE_TTL)
-        {
-            *guard = None;
+    let mut expired = Vec::new();
+    let found = {
+        let mut guard = cache.lock().ok()?;
+        let mut idx = 0;
+        while idx < guard.len() {
+            if guard[idx].cached_at.elapsed() >= RECEIVER_DECODER_CACHE_TTL {
+                expired.push(guard.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
         }
-        None
-    }
+        guard
+            .iter()
+            .position(|entry| entry.key == key)
+            .map(|pos| guard.remove(pos).decoder)
+    };
+    // Drop expired OS/HW decoders outside the mutex guard.
+    drop(expired);
+    found
 }
 
 fn store_cached_decoder(
@@ -3240,13 +3974,29 @@ fn store_cached_decoder(
     key: DecoderCacheKey,
     decoder: Box<dyn HardwareVideoDecoder>,
 ) {
+    let mut evicted = Vec::new();
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some(CachedReceiverDecoder {
+        let mut idx = 0;
+        while idx < guard.len() {
+            if guard[idx].cached_at.elapsed() >= RECEIVER_DECODER_CACHE_TTL
+                || guard[idx].key == key
+            {
+                evicted.push(guard.swap_remove(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        while guard.len() >= MAX_CACHED_RECEIVER_DECODERS {
+            evicted.push(guard.remove(0));
+        }
+        guard.push(CachedReceiverDecoder {
             key,
             decoder,
             cached_at: Instant::now(),
         });
     }
+    // Drop evicted/expired OS/HW decoders outside the mutex guard.
+    drop(evicted);
 }
 
 fn spawn_decoder_prebuild(key: DecoderCacheKey) -> Option<PrebuiltReceiverDecoder> {
@@ -3329,39 +4079,66 @@ fn build_loopback_codecs(
         return LoopbackCodecs {
             mode: StreamMode::SharpDesktop,
             codec: CodecMode::YCoCgRLossless,
+            chroma: ChromaFormat::Yuv420,
+            initial_bitrate_bps: recommended_lan_initial_bitrate_bps(
+                width,
+                height,
+                fps,
+                ChromaFormat::Yuv420,
+            ),
             encoder: None,
             decoder: None,
         };
     }
-    let viewer_codecs = local_viewer_usp_capabilities().supported_codecs;
+    let viewer_caps = local_viewer_usp_capabilities();
+    let viewer_codecs = viewer_caps.supported_codecs;
     let preferred_loopback = viewer_codecs
         .iter()
         .copied()
         .find(|c| wire_to_video_codec(*c).is_some())
         .unwrap_or(CodecMode::Hevc);
-    if let Some((wire_codec, enc)) = try_create_hw_encoder(
+    let loopback_chroma = if preferred_loopback == CodecMode::Hevc
+        && has_hardware_hevc_444_encoder()
+        && has_hardware_hevc_444_decoder()
+    {
+        ChromaFormat::Yuv444
+    } else {
+        ChromaFormat::Yuv420
+    };
+    let loopback_bps = u32::try_from(recommended_lan_initial_bitrate_bps(
+        width,
+        height,
+        fps,
+        loopback_chroma,
+    ))
+    .unwrap_or(u32::MAX);
+    if let Some((wire_codec, eff_chroma, eff_bit_depth, enc)) = try_create_hw_encoder(
         preferred_loopback,
         &viewer_codecs,
         width,
         height,
         fps,
         1,
-        ChromaFormat::Yuv420,
+        loopback_chroma,
         BitDepth::Bit8,
         false,
-        None,
+        Some(loopback_bps),
+        true,
     ) && let Ok(Some(dec)) = build_receiver_decoder(
         requested_mode,
         wire_codec,
         width,
         height,
-        ChromaFormat::Yuv420,
-        BitDepth::Bit8,
+        eff_chroma,
+        eff_bit_depth,
         false,
     ) {
+        let effective_initial_bps = u64::from(enc.config().bitrate_bps);
         return LoopbackCodecs {
             mode: requested_mode,
             codec: wire_codec,
+            chroma: eff_chroma,
+            initial_bitrate_bps: effective_initial_bps,
             encoder: Some(enc),
             decoder: Some(dec),
         };
@@ -3375,6 +4152,13 @@ fn build_loopback_codecs(
     LoopbackCodecs {
         mode: fallback_mode,
         codec: CodecMode::YCoCgRLossless,
+        chroma: ChromaFormat::Yuv420,
+        initial_bitrate_bps: recommended_lan_initial_bitrate_bps(
+            width,
+            height,
+            fps,
+            ChromaFormat::Yuv420,
+        ),
         encoder: None,
         decoder: None,
     }
@@ -3648,7 +4432,7 @@ fn build_and_start_capture(
         pixel_format: PixelFormat::Bgra8,
         show_cursor,
         capture_audio,
-        queue_depth: 3,
+        queue_depth: 2,
     };
 
     match mode {
@@ -3798,7 +4582,7 @@ fn run_remote_sender_lifecycle<F>(
     // Enforce even dimensions matching local display aspect ratio.
     let width = (u32::from(accept.negotiated_width) & !1).max(MIN_STREAM_DIM);
     let height = (u32::from(accept.negotiated_height) & !1).max(MIN_STREAM_DIM);
-    let fps = u32::from(accept.negotiated_fps).clamp(1, 120);
+    let fps = u32::from(accept.negotiated_fps).clamp(1, 240);
     accept.negotiated_width = width as u16;
     accept.negotiated_height = height as u16;
     accept.negotiated_fps = fps as u16;
@@ -3865,46 +4649,61 @@ fn run_remote_sender_lifecycle<F>(
     }
     let audio_capture = build_and_start_audio_capture(stop, params.capture_mode, audio_enabled);
 
+    if accept.selected_video_codec != CodecMode::Hevc {
+        accept.selected_chroma = ChromaFormat::Yuv420;
+    }
+
     let is_relayed_tx = bind_policy != UdpBindPolicy::PreferRawUdp
         || params.prebound_ubr3.is_some()
         || accept.selected_transport == TransportMode::QuicDatagramFallback;
-    let initial_encoder_bitrate_bps = is_relayed_tx.then(|| {
+    let initial_target_bitrate_bps = if is_relayed_tx {
         let offered_bps = u64::from(payload.offer.initial_bitrate_kbps).saturating_mul(1_000);
-        let target = if offered_bps > 0 {
+        if offered_bps > 0 {
             offered_bps.clamp(WAN_RELAY_MIN_BITRATE_BPS, WAN_RELAY_MAX_BITRATE_BPS)
         } else {
             WAN_RELAY_INITIAL_BITRATE_BPS
-        };
-        u32::try_from(target).unwrap_or(u32::MAX)
-    });
-
-    let (video_encoder, hardware_accelerated) = if accept.selected_mode == StreamMode::SharpDesktop
-    {
-        accept.selected_video_codec = CodecMode::YCoCgRLossless;
-        (None, false)
-    } else if let Some((wire_codec, enc)) = try_create_hw_encoder(
-        accept.selected_video_codec,
-        &payload.offer.capabilities.supported_codecs,
-        width,
-        height,
-        fps,
-        accept.negotiated_slices_per_frame,
-        accept.selected_chroma,
-        accept.selected_bit_depth,
-        accept.hdr_enabled,
-        initial_encoder_bitrate_bps,
-    ) {
-        let hw = enc.is_hardware_accelerated();
-        accept.selected_video_codec = wire_codec;
-        (Some(enc), hw)
-    } else {
-        // Headless/VM fallback: stay on lossless 4:4:4 hybrid tiles so both sides match cleanly.
-        if accept.selected_mode == StreamMode::UltraLowLatencyVideo {
-            accept.selected_mode = StreamMode::HybridAdaptive;
         }
-        accept.selected_video_codec = CodecMode::YCoCgRLossless;
-        (None, false)
+    } else {
+        recommended_lan_initial_bitrate_bps(width, height, fps, accept.selected_chroma)
     };
+    let initial_encoder_bitrate_bps =
+        Some(u32::try_from(initial_target_bitrate_bps).unwrap_or(u32::MAX));
+
+    let (mut video_encoder, hardware_accelerated) =
+        if accept.selected_mode == StreamMode::SharpDesktop {
+            accept.selected_video_codec = CodecMode::YCoCgRLossless;
+            (None, false)
+        } else if let Some((wire_codec, effective_chroma, effective_bit_depth, enc)) =
+            try_create_hw_encoder(
+                accept.selected_video_codec,
+                &payload.offer.capabilities.supported_codecs,
+                width,
+                height,
+                fps,
+                accept.negotiated_slices_per_frame,
+                accept.selected_chroma,
+                accept.selected_bit_depth,
+                accept.hdr_enabled,
+                initial_encoder_bitrate_bps,
+                accept.ltr_enabled,
+            )
+        {
+            let hw = enc.is_hardware_accelerated();
+            accept.selected_video_codec = wire_codec;
+            accept.selected_chroma = effective_chroma;
+            accept.selected_bit_depth = effective_bit_depth;
+            if effective_bit_depth != BitDepth::Bit10 {
+                accept.hdr_enabled = false;
+            }
+            (Some(enc), hw)
+        } else {
+            // Headless/VM fallback: stay on lossless 4:4:4 hybrid tiles so both sides match cleanly.
+            if accept.selected_mode == StreamMode::UltraLowLatencyVideo {
+                accept.selected_mode = StreamMode::HybridAdaptive;
+            }
+            accept.selected_video_codec = CodecMode::YCoCgRLossless;
+            (None, false)
+        };
 
     let sender_encoder_setup_ms =
         u64::try_from(offer_rx_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -3939,7 +4738,7 @@ fn run_remote_sender_lifecycle<F>(
     sender_cfg.stream_id = payload.offer.stream_id;
     sender_cfg.initial_mtu = usize::from(accept.negotiated_mtu).clamp(512, SAFE_ETHERNET_MTU);
     sender_cfg.poll_mode = PollMode::Blocking {
-        poll_timeout: Duration::from_millis(5),
+        poll_timeout: Duration::from_millis(2),
     };
     configure_production_sender(&mut sender_cfg);
     if is_relayed_tx {
@@ -3948,6 +4747,8 @@ fn run_remote_sender_lifecycle<F>(
             0,
             Some(payload.offer.initial_bitrate_kbps),
         );
+    } else {
+        sender_cfg.cc.initial_bitrate_bps = initial_target_bitrate_bps;
     }
     if let Some(codec) = wire_to_video_codec(accept.selected_video_codec) {
         sender_cfg.video_codec = codec;
@@ -3996,8 +4797,24 @@ fn run_remote_sender_lifecycle<F>(
             reject("wan_relay_unavailable: EncryptedRelayOnly requested without wan_relay_server".to_owned());
             return;
         };
-        match connect_usp_relay_transport(&creds, SessionRole::Initiator, relay_addr) {
-            Ok(relay) => Some(relay),
+        let relay_pacer = {
+            let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 125) / 100;
+            Arc::new(MicrosecondPacer::new(
+                initial_pace,
+                WAN_RELAY_PACER_BURST_US,
+            ))
+        };
+        let pacer_hook = Arc::clone(&relay_pacer) as Arc<dyn PacerHook>;
+        match connect_usp_relay_transport(
+            &creds,
+            SessionRole::Initiator,
+            relay_addr,
+            Some(pacer_hook),
+        ) {
+            Ok(relay) => {
+                fallback_pacer = Some(relay_pacer);
+                Some(relay)
+            }
             Err(reason) => {
                 let _ = capture.stop();
                 reject(reason);
@@ -4016,8 +4833,11 @@ fn run_remote_sender_lifecycle<F>(
                 .map_err(|e| format!("failed to derive 0-RTT USP media cipher: {e}"))?;
             let (pacer_opt, pacer_hook): (Option<Arc<MicrosecondPacer>>, Arc<dyn PacerHook>) =
                 if sender_cfg.enable_pacer {
-                    let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 115) / 100;
-                    let p = Arc::new(MicrosecondPacer::new(initial_pace, 250));
+                    let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 135) / 100;
+                    let p = Arc::new(MicrosecondPacer::new(
+                        initial_pace,
+                        PRODUCTION_LAN_PACER_BURST_US,
+                    ));
                     let hook: Arc<dyn PacerHook> = Arc::clone(&p) as Arc<dyn PacerHook>;
                     (Some(p), hook)
                 } else {
@@ -4046,15 +4866,34 @@ fn run_remote_sender_lifecycle<F>(
         Err(reason)
             if bind_policy == UdpBindPolicy::PreferRawUdp && params.wan_relay_server.is_some() =>
         {
+            configure_wan_relay_sender(
+                &mut sender_cfg,
+                0,
+                Some(payload.offer.initial_bitrate_kbps),
+            );
+            if let Some(ref mut enc) = video_encoder {
+                let wan_bps = u32::try_from(sender_cfg.cc.initial_bitrate_bps).unwrap_or(u32::MAX);
+                let _ = enc.set_bitrate(wan_bps);
+            }
+            let relay_pacer = Arc::new(MicrosecondPacer::new(
+                (sender_cfg.cc.initial_bitrate_bps * 125) / 100,
+                WAN_RELAY_PACER_BURST_US,
+            ));
+            let pacer_hook = Arc::clone(&relay_pacer) as Arc<dyn PacerHook>;
             let relay_addr = params.wan_relay_server.expect("checked wan_relay_server");
-            match connect_usp_relay_transport(&creds, SessionRole::Initiator, relay_addr) {
+            match connect_usp_relay_transport(
+                &creds,
+                SessionRole::Initiator,
+                relay_addr,
+                Some(pacer_hook),
+            ) {
                 Ok(relay) => {
                     let mtu = usize::from(accept.negotiated_mtu)
                         .min(relay.active_mtu())
                         .clamp(512, SAFE_ETHERNET_MTU);
                     ResolvedSenderTransport {
                         transport: relay,
-                        pacer: None,
+                        pacer: Some(relay_pacer),
                         sender_udp_port: 0,
                         selected_transport: TransportMode::QuicDatagramFallback,
                         effective_mtu: mtu,
@@ -4096,7 +4935,11 @@ fn run_remote_sender_lifecycle<F>(
             return;
         }
     };
-    sender.set_ltr_native_recovery(accept.ltr_enabled);
+    // `UspSender::with_transport` already detects whether the live hardware encoder supports
+    // native LTR recovery; only disable it if negotiation turned LTR off.
+    if !accept.ltr_enabled {
+        sender.set_ltr_native_recovery(false);
+    }
 
     let accept_bytes = match encode_frame(&WireStreamAcceptPayload {
         accept,
@@ -4307,6 +5150,7 @@ fn drain_and_send_audio(
 fn configure_production_sender(cfg: &mut SenderConfig) {
     cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
     cfg.enable_audio_red = true;
+    cfg.preferred_slices_per_frame = 1;
     if cfg.mode == StreamMode::HybridAdaptive {
         cfg.hybrid.classifier.settle_delay_frames = PRODUCTION_SETTLE_DELAY_FRAMES;
         cfg.hybrid.classifier.max_settle_tiles_per_frame = PRODUCTION_MAX_SETTLE_TILES_PER_FRAME;
@@ -4321,6 +5165,7 @@ fn configure_wan_relay_sender(
     initial_rtt_us: u64,
     offered_initial_kbps: Option<u32>,
 ) {
+    cfg.enable_pacer = true;
     cfg.cc.profile = LinkProfile::WanRelay;
     cfg.cc.min_bitrate_bps = WAN_RELAY_MIN_BITRATE_BPS;
     cfg.cc.max_bitrate_bps = WAN_RELAY_MAX_BITRATE_BPS;
@@ -4338,7 +5183,7 @@ fn configure_wan_relay_sender(
         250_000
     };
     cfg.cc.overuse_beta = 0.88;
-    cfg.cc.probe_gain_per_sec = 0.25;
+    cfg.cc.probe_gain_per_sec = 0.35;
     cfg.cc.loss_tracker.reorder_window = WAN_RELAY_REORDER_WINDOW;
     cfg.cc.loss_tracker.max_overhead_ratio = WAN_RELAY_FEC_MAX_OVERHEAD_RATIO;
     cfg.cc.loss_tracker.max_parity_m = WAN_RELAY_FEC_MAX_PARITY_M;
@@ -4396,6 +5241,61 @@ fn compute_resized_stream_dims(raw_w: u32, raw_h: u32, max_width: u32) -> (u32, 
     ((w & !1).max(MIN_STREAM_DIM), (h & !1).max(MIN_STREAM_DIM))
 }
 
+/// Merges an earlier skipped/coalesced capture's damage rects (and DXGI move destinations) into
+/// a fresher capture so rate-capping a high-refresh display (e.g. 120 Hz -> 60 fps) never drops
+/// dirty regions, moved pixel destinations, or turns a real frame update into an idle frame.
+fn merge_coalesced_frame(prev: CapturedFrame, mut newer: CapturedFrame) -> CapturedFrame {
+    let merged_idle = prev.is_idle && newer.is_idle;
+    if prev.width != newer.width || prev.height != newer.height {
+        // Dimensions changed -> treat newer frame as non-idle full-frame damage.
+        newer.dirty_rects.clear();
+        newer.move_rects.clear();
+        newer.is_idle = false;
+        return newer;
+    }
+    // A non-idle capture with neither dirty_rects nor move_rects denotes full-frame damage;
+    // preserve that conservative full-frame scan whenever either coalesced frame requests it.
+    let prev_full_damage =
+        !prev.is_idle && prev.dirty_rects.is_empty() && prev.move_rects.is_empty();
+    let newer_full_damage =
+        !newer.is_idle && newer.dirty_rects.is_empty() && newer.move_rects.is_empty();
+    if prev_full_damage || newer_full_damage {
+        newer.dirty_rects.clear();
+        newer.move_rects.clear();
+        newer.is_idle = false;
+        return newer;
+    }
+    let mut push_rect = |rect: unbezel_stream_hw::DirtyRect| {
+        if let Some(clamped) = rect.clamp_to(newer.width, newer.height)
+            && !newer.dirty_rects.contains(&clamped)
+        {
+            newer.dirty_rects.push(clamped);
+        }
+    };
+    // Move rects are relative to the immediate predecessor frame only; fold every moved
+    // destination rect into `dirty_rects` before clearing `move_rects` so partial readback &
+    // partial tile hashing never skip moved pixels outside the explicit dirty list.
+    for mv in std::mem::take(&mut newer.move_rects) {
+        if !mv.is_empty() {
+            push_rect(unbezel_stream_hw::DirtyRect::new(
+                mv.dst_x, mv.dst_y, mv.width, mv.height,
+            ));
+        }
+    }
+    for mv in prev.move_rects {
+        if !mv.is_empty() {
+            push_rect(unbezel_stream_hw::DirtyRect::new(
+                mv.dst_x, mv.dst_y, mv.width, mv.height,
+            ));
+        }
+    }
+    for rect in prev.dirty_rects {
+        push_rect(rect);
+    }
+    newer.is_idle = merged_idle;
+    newer
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_sender_loop(
     mut target_width: u32,
@@ -4410,11 +5310,15 @@ fn run_sender_loop(
     pending_resize: Option<&PendingSenderResize>,
     on_fatal_error: Option<&(dyn Fn(String) + Send)>,
 ) {
-    let frame_interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
-    let capture_timeout = Duration::from_millis(8);
+    let nominal_interval_us = 1_000_000.0 / f64::from(fps.max(1));
+    let capture_timeout = Duration::from_millis(4);
     let mut consecutive_errors = 0u32;
     let mut consecutive_send_errors = 0u32;
     let mut last_captured_frame: Option<(CapturedFrame, Instant)> = None;
+    let mut pending_coalesced: Option<CapturedFrame> = None;
+    let mut next_submit_deadline: Option<Instant> = None;
+    let mut synthetic_fast_source = false;
+    let mut last_settle_tick_at = Instant::now();
     let mut last_idle_retry: Option<Instant> = None;
     let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
     let mut last_cursor_source_shape_id = 0u64;
@@ -4424,7 +5328,13 @@ fn run_sender_loop(
     let mut frames_since_feedback = 0u32;
 
     while !stop.load(Ordering::Acquire) {
-        let iter_start = Instant::now();
+        let pll_us = sender.vsync_capture_interval_us();
+        let target_interval_us = if pll_us.is_finite() && pll_us > 0.0 {
+            pll_us.clamp(nominal_interval_us * 0.85, nominal_interval_us * 1.15)
+        } else {
+            nominal_interval_us
+        };
+        let frame_interval = Duration::from_micros(target_interval_us.round().max(1_000.0) as u64);
         if let Some((req_w, req_h, req_scale)) = pending_resize
             .and_then(|slot| slot.lock().ok().and_then(|mut guard| guard.take()))
         {
@@ -4436,6 +5346,7 @@ fn run_sender_loop(
                 target_width = new_w;
                 target_height = new_h;
                 last_captured_frame = None;
+                pending_coalesced = None;
             }
         }
         if let Ok(fb) = sender.poll_feedback()
@@ -4472,166 +5383,284 @@ fn run_sender_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        match capture.next_frame(capture_timeout) {
-            Ok(raw_frame) => {
-                consecutive_errors = 0;
-                if stop.load(Ordering::Acquire) {
+        // For immediate/synthetic capture sources (`cap_wait < 1 ms`), wait to the absolute
+        // next-submission deadline before requesting the next frame, recomputing remaining time
+        // after servicing cursor/audio/feedback so auxiliary work never stretches frame cadence.
+        if synthetic_fast_source
+            && pending_coalesced.is_none()
+            && let Some(deadline) = next_submit_deadline
+        {
+            while !stop.load(Ordering::Acquire) {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
-                }
-                match normalize_captured_frame(raw_frame, target_width, target_height) {
-                    Ok(frame) => {
-                        if sender.should_skip_frame_for_decode_backpressure() {
-                            last_captured_frame = Some((frame, Instant::now()));
-                            continue;
-                        }
-                        match sender.send_captured_frame(&frame) {
-                        Ok(report) => {
-                            consecutive_send_errors = 0;
-                            if !report.is_idle {
-                                frames_since_feedback = frames_since_feedback.saturating_add(1);
-                                if unacked_since.is_none() {
-                                    unacked_since = Some(Instant::now());
-                                }
-                            }
-                            last_captured_frame = Some((frame, Instant::now()));
-                        }
-                        Err(e) => {
-                            if stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            if is_fatal_stream_error(&e) {
-                                if let Some(cb) = on_fatal_error {
-                                    cb(format!("stream_send_error: {e}"));
-                                }
-                                break;
-                            }
-                            consecutive_send_errors = consecutive_send_errors.saturating_add(1);
-                            if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
-                                if let Some(cb) = on_fatal_error {
-                                    cb(format!("stream_send_error: {e}"));
-                                }
-                                break;
-                            }
-                            // A static compositor may never produce another frame.
-                            // Keep the failed capture so a timeout can retry it in full.
-                            sender.request_keyframe();
-                            last_captured_frame = Some((frame, Instant::now()));
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
+                };
+                std::thread::sleep(remaining.min(Duration::from_millis(2)));
+                if !stop.load(Ordering::Acquire) {
+                    if let Ok(fb) = sender.poll_feedback()
+                        && fb > 0
+                    {
+                        unacked_since = None;
+                        frames_since_feedback = 0;
                     }
-                    }
-                    Err(e) => {
-                        consecutive_errors = consecutive_errors.saturating_add(1);
-                        if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
-                            if let Some(cb) = on_fatal_error {
-                                cb(format!("stream_capture_error: {e}"));
-                            }
-                            break;
-                        }
-                    }
+                    poll_and_send_cursor(
+                        &mut cursor_source,
+                        &mut sender,
+                        &mut last_cursor,
+                        &mut last_cursor_source_shape_id,
+                        &mut last_cursor_wire_shape_id,
+                    );
+                    drain_and_send_audio(
+                        capture.as_mut(),
+                        &mut audio_capture,
+                        &mut audio_pending,
+                        &mut sender,
+                    );
                 }
             }
-            Err(HwError::Timeout(_)) => {
-                // Static screen / no new OS compositor frame:
-                // 1. Retry the latest deferred capture or service a pending keyframe.
-                //    Keep that capture through cooldown, ahead of any refinement.
-                // 2. Otherwise drive progressive budgeted `SettleRefine` chunks while unrefined
-                //    post-video tiles remain.
-                // 3. After `STATIC_IDLE_KEYFRAME_HOLD` of pure idle, drop the cached frame so
-                //    zero GPU textures stay pinned long-term.
-                consecutive_errors = 0;
-                let retry = sender.has_pending_keyframe() || sender.has_deferred_capture();
-                if retry
-                    && last_idle_retry
-                        .is_none_or(|t| t.elapsed() >= STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN)
-                    && let Some((ref cached_frame, _)) = last_captured_frame
-                {
-                    match sender.send_captured_frame(cached_frame) {
-                        Ok(report) => {
-                            consecutive_send_errors = 0;
-                            last_idle_retry = Some(Instant::now());
-                            if report.packets_sent > 0 {
-                                frames_since_feedback = frames_since_feedback.saturating_add(1);
-                                unacked_since.get_or_insert_with(Instant::now);
-                            }
-                        }
-                        Err(e) => {
-                            if stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            if is_fatal_stream_error(&e) {
-                                if let Some(cb) = on_fatal_error {
-                                    cb(format!("stream_send_error: {e}"));
-                                }
-                                break;
-                            }
-                            consecutive_send_errors = consecutive_send_errors.saturating_add(1);
-                            if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
-                                if let Some(cb) = on_fatal_error {
-                                    cb(format!("stream_send_error: {e}"));
-                                }
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                    }
-                } else if !retry
-                    && sender.has_pending_settle()
-                    && let Some((ref settled_frame, _)) = last_captured_frame
-                {
-                    match sender.tick_pending_settle(settled_frame) {
-                        Ok(_) => {
-                            consecutive_send_errors = 0;
-                        }
-                        Err(e) => {
-                            if stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            if is_fatal_stream_error(&e) {
-                                if let Some(cb) = on_fatal_error {
-                                    cb(format!("stream_send_error: {e}"));
-                                }
-                                break;
-                            }
-                            consecutive_send_errors = consecutive_send_errors.saturating_add(1);
-                            if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
-                                if let Some(cb) = on_fatal_error {
-                                    cb(format!("stream_send_error: {e}"));
-                                }
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                    }
-                } else if !retry
-                    && !sender.has_pending_settle()
-                    && last_captured_frame
-                        .as_ref()
-                        .is_some_and(|(_, ts)| ts.elapsed() >= STATIC_IDLE_KEYFRAME_HOLD)
-                {
-                    last_captured_frame = None;
-                }
-            }
-            Err(HwError::PermissionDenied(msg)) => {
-                if let Some(cb) = on_fatal_error {
-                    cb(format!(
-                        "missing_os_permission: 屏幕录制权限已失效（{msg}）"
-                    ));
-                }
+            if stop.load(Ordering::Acquire) {
                 break;
             }
-            Err(e) => {
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+        }
+
+        // If an earlier high-Hz capture was coalesced and its submission deadline has arrived,
+        // submit it immediately without waiting for another capture timeout.
+        let mut frame_to_submit: Option<CapturedFrame> = None;
+        if pending_coalesced.is_some() && next_submit_deadline.is_none_or(|d| Instant::now() >= d) {
+            frame_to_submit = pending_coalesced.take();
+        } else {
+            let poll_wait = if pending_coalesced.is_some()
+                && let Some(deadline) = next_submit_deadline
+            {
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .unwrap_or(Duration::ZERO)
+                    .min(capture_timeout)
+            } else {
+                capture_timeout
+            };
+            let cap_start = Instant::now();
+            match capture.next_frame(poll_wait) {
+                Ok(raw_frame) => {
+                    let cap_wait = cap_start.elapsed();
+                    let captured_at = Instant::now();
+                    synthetic_fast_source = cap_wait < Duration::from_millis(1);
+                    consecutive_errors = 0;
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Allow minor compositor VSync jitter (`<= 12%` of interval, min 1.5 ms) on
+                    // blocking hardware captures so a native 60 Hz display never adds wait latency,
+                    // while genuinely faster displays (e.g. 120 Hz capped to 60 fps) coalesce early
+                    // captures with damage preservation until the absolute submission deadline.
+                    let early_tolerance = frame_interval
+                        .mul_f64(0.12)
+                        .max(Duration::from_micros(1_500));
+                    let is_early_for_deadline = next_submit_deadline.is_some_and(|deadline| {
+                        deadline
+                            .checked_duration_since(captured_at)
+                            .is_some_and(|early_by| {
+                                pending_coalesced.is_some()
+                                    || synthetic_fast_source
+                                    || early_by > early_tolerance
+                            })
+                    });
+                    if is_early_for_deadline {
+                        pending_coalesced = Some(match pending_coalesced.take() {
+                            Some(prev) => merge_coalesced_frame(prev, raw_frame),
+                            None => raw_frame,
+                        });
+                        if next_submit_deadline.is_none_or(|d| Instant::now() >= d) {
+                            frame_to_submit = pending_coalesced.take();
+                        }
+                    } else {
+                        frame_to_submit = Some(match pending_coalesced.take() {
+                            Some(prev) => merge_coalesced_frame(prev, raw_frame),
+                            None => raw_frame,
+                        });
+                    }
+                }
+                Err(HwError::Timeout(_)) => {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if pending_coalesced.is_some() {
+                        if next_submit_deadline.is_none_or(|d| Instant::now() >= d) {
+                            frame_to_submit = pending_coalesced.take();
+                        }
+                    } else {
+                        // Static screen / no new OS compositor frame:
+                        // 1. Retry the latest deferred capture or service a pending keyframe.
+                        //    Keep that capture through cooldown, ahead of any refinement.
+                        // 2. Otherwise drive progressive budgeted `SettleRefine` chunks at the
+                        //    negotiated frame-interval cadence (decoupled from 4 ms poll wakeups).
+                        // 3. After `STATIC_IDLE_KEYFRAME_HOLD` of pure idle, drop the cached frame
+                        //    so zero GPU textures stay pinned long-term.
+                        consecutive_errors = 0;
+                        let retry = sender.has_pending_keyframe() || sender.has_deferred_capture();
+                        if retry
+                            && last_idle_retry
+                                .is_none_or(|t| t.elapsed() >= STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN)
+                            && let Some((ref cached_frame, _)) = last_captured_frame
+                        {
+                            match sender.send_captured_frame(cached_frame) {
+                                Ok(report) => {
+                                    consecutive_send_errors = 0;
+                                    last_idle_retry = Some(Instant::now());
+                                    if report.packets_sent > 0 {
+                                        frames_since_feedback =
+                                            frames_since_feedback.saturating_add(1);
+                                        unacked_since.get_or_insert_with(Instant::now);
+                                    }
+                                }
+                                Err(e) => {
+                                    if stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    if is_fatal_stream_error(&e) {
+                                        if let Some(cb) = on_fatal_error {
+                                            cb(format!("stream_send_error: {e}"));
+                                        }
+                                        break;
+                                    }
+                                    consecutive_send_errors =
+                                        consecutive_send_errors.saturating_add(1);
+                                    if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                                        if let Some(cb) = on_fatal_error {
+                                            cb(format!("stream_send_error: {e}"));
+                                        }
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                            }
+                        } else if !retry
+                            && sender.has_pending_settle()
+                            && last_settle_tick_at.elapsed() >= frame_interval
+                            && let Some((ref settled_frame, _)) = last_captured_frame
+                        {
+                            last_settle_tick_at = Instant::now();
+                            match sender.tick_pending_settle(settled_frame) {
+                                Ok(_) => {
+                                    consecutive_send_errors = 0;
+                                }
+                                Err(e) => {
+                                    if stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    if is_fatal_stream_error(&e) {
+                                        if let Some(cb) = on_fatal_error {
+                                            cb(format!("stream_send_error: {e}"));
+                                        }
+                                        break;
+                                    }
+                                    consecutive_send_errors =
+                                        consecutive_send_errors.saturating_add(1);
+                                    if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                                        if let Some(cb) = on_fatal_error {
+                                            cb(format!("stream_send_error: {e}"));
+                                        }
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(5));
+                                }
+                            }
+                        } else if !retry
+                            && !sender.has_pending_settle()
+                            && last_captured_frame
+                                .as_ref()
+                                .is_some_and(|(_, ts)| ts.elapsed() >= STATIC_IDLE_KEYFRAME_HOLD)
+                        {
+                            last_captured_frame = None;
+                        }
+                    }
+                }
+                Err(HwError::PermissionDenied(msg)) => {
                     if let Some(cb) = on_fatal_error {
-                        cb(format!("stream_capture_error: {e}"));
+                        cb(format!(
+                            "missing_os_permission: 屏幕录制权限已失效（{msg}）"
+                        ));
                     }
                     break;
+                }
+                Err(e) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                        if let Some(cb) = on_fatal_error {
+                            cb(format!("stream_capture_error: {e}"));
+                        }
+                        break;
+                    }
                 }
             }
         }
 
-        // Flush fresh audio & cursor updates again before pacing sleep so audio stays <= 5 ms.
+        if let Some(raw_frame) = frame_to_submit {
+            let submit_start = Instant::now();
+            last_settle_tick_at = submit_start;
+            // Advance absolute submission deadline from the scheduled slot (or `submit_start` if
+            // waking from idle) so encode/audio/cursor overhead never slows cadence below target FPS.
+            next_submit_deadline = Some(match next_submit_deadline {
+                Some(prev) if prev + frame_interval > submit_start => prev + frame_interval,
+                _ => submit_start + frame_interval,
+            });
+            match normalize_captured_frame(raw_frame, target_width, target_height) {
+                Ok(frame) => {
+                    if sender.should_skip_frame_for_decode_backpressure() {
+                        if !frame.is_idle {
+                            sender.on_capture_skipped();
+                        }
+                        last_captured_frame = Some((frame, Instant::now()));
+                    } else {
+                        match sender.send_captured_frame(&frame) {
+                            Ok(report) => {
+                                consecutive_send_errors = 0;
+                                if !report.is_idle {
+                                    frames_since_feedback = frames_since_feedback.saturating_add(1);
+                                    if unacked_since.is_none() {
+                                        unacked_since = Some(Instant::now());
+                                    }
+                                }
+                                last_captured_frame = Some((frame, Instant::now()));
+                            }
+                            Err(e) => {
+                                if stop.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if is_fatal_stream_error(&e) {
+                                    if let Some(cb) = on_fatal_error {
+                                        cb(format!("stream_send_error: {e}"));
+                                    }
+                                    break;
+                                }
+                                consecutive_send_errors = consecutive_send_errors.saturating_add(1);
+                                if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                                    if let Some(cb) = on_fatal_error {
+                                        cb(format!("stream_send_error: {e}"));
+                                    }
+                                    break;
+                                }
+                                // A static compositor may never produce another frame.
+                                // Keep the failed capture so a timeout can retry it in full.
+                                sender.request_keyframe();
+                                last_captured_frame = Some((frame, Instant::now()));
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                        if let Some(cb) = on_fatal_error {
+                            cb(format!("stream_capture_error: {e}"));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Flush fresh audio & cursor updates again at loop tail so audio stays <= 5 ms.
         if stop.load(Ordering::Acquire) {
             break;
         }
@@ -4648,24 +5677,6 @@ fn run_sender_loop(
             &mut audio_pending,
             &mut sender,
         );
-
-        // Pace cleanly to target FPS while keeping audio/cursor cadence <= 4 ms.
-        let elapsed = iter_start.elapsed();
-        if let Some(mut remaining) = frame_interval.checked_sub(elapsed) {
-            while !remaining.is_zero() && !stop.load(Ordering::Acquire) {
-                let slice = remaining.min(Duration::from_millis(4));
-                std::thread::sleep(slice);
-                remaining = remaining.saturating_sub(slice);
-                if !remaining.is_zero() && !stop.load(Ordering::Acquire) {
-                    drain_and_send_audio(
-                        capture.as_mut(),
-                        &mut audio_capture,
-                        &mut audio_pending,
-                        &mut sender,
-                    );
-                }
-            }
-        }
     }
 
     if let Some(mut src) = audio_capture {
@@ -4808,7 +5819,7 @@ fn run_external_encoded_sender_lifecycle(
     sender_cfg.stream_id = payload.offer.stream_id;
     sender_cfg.initial_mtu = usize::from(accept.negotiated_mtu).clamp(512, SAFE_ETHERNET_MTU);
     sender_cfg.poll_mode = PollMode::Blocking {
-        poll_timeout: Duration::from_millis(5),
+        poll_timeout: Duration::from_millis(2),
     };
     sender_cfg.video_codec = encoded_codec_to_hw(negotiated_codec);
     sender_cfg.external_video_encoder = true;
@@ -4870,8 +5881,21 @@ fn run_external_encoded_sender_lifecycle(
             reject("wan_relay_unavailable: EncryptedRelayOnly requested without wan_relay_server".to_owned());
             return;
         };
-        match connect_usp_relay_transport(&creds, SessionRole::Initiator, relay_addr) {
-            Ok(relay) => Some(relay),
+        let relay_pacer = Arc::new(MicrosecondPacer::new(
+            (sender_cfg.cc.initial_bitrate_bps * 125) / 100,
+            WAN_RELAY_PACER_BURST_US,
+        ));
+        let pacer_hook = Arc::clone(&relay_pacer) as Arc<dyn PacerHook>;
+        match connect_usp_relay_transport(
+            &creds,
+            SessionRole::Initiator,
+            relay_addr,
+            Some(pacer_hook),
+        ) {
+            Ok(relay) => {
+                fallback_pacer = Some(relay_pacer);
+                Some(relay)
+            }
             Err(reason) => {
                 stream_handle.stop();
                 reject(reason);
@@ -4891,8 +5915,11 @@ fn run_external_encoded_sender_lifecycle(
                 .map_err(|e| format!("failed to derive 0-RTT USP media cipher: {e}"))?;
             let (pacer_opt, pacer_hook): (Option<Arc<MicrosecondPacer>>, Arc<dyn PacerHook>) =
                 if sender_cfg.enable_pacer {
-                    let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 115) / 100;
-                    let p = Arc::new(MicrosecondPacer::new(initial_pace, 250));
+                    let initial_pace = (sender_cfg.cc.initial_bitrate_bps * 135) / 100;
+                    let p = Arc::new(MicrosecondPacer::new(
+                        initial_pace,
+                        PRODUCTION_LAN_PACER_BURST_US,
+                    ));
                     let hook: Arc<dyn PacerHook> = Arc::clone(&p) as Arc<dyn PacerHook>;
                     (Some(p), hook)
                 } else {
@@ -5275,15 +6302,6 @@ fn run_external_encoded_sender_loop(
     sender.shutdown();
 }
 
-fn parallel_stripe_threads(pixel_count: usize) -> usize {
-    if pixel_count < PARALLEL_RGBA_MIN_PIXELS {
-        return 1;
-    }
-    let avail = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
-    let cap = if pixel_count >= 2560 * 1440 { 6 } else { 4 };
-    avail.clamp(1, cap)
-}
-
 #[inline]
 fn bgra_to_rgba_opaque_chunk(src: &[u8], dst: &mut [u8]) {
     let (src_px, _) = src.as_chunks::<4>();
@@ -5302,8 +6320,10 @@ fn bgra_to_rgba_opaque_chunk(src: &[u8], dst: &mut [u8]) {
 fn bgra_to_rgba_opaque_in_place_chunk(buf: &mut [u8]) {
     let (pxs, _) = buf.as_chunks_mut::<4>();
     for px in pxs {
-        px.swap(0, 2);
-        px[3] = 0xFF;
+        let v = u32::from_le_bytes(*px);
+        let rgba =
+            (v & 0x0000_FF00) | ((v & 0x00FF_0000) >> 16) | ((v & 0x0000_00FF) << 16) | 0xFF00_0000;
+        *px = rgba.to_le_bytes();
     }
 }
 
@@ -5353,61 +6373,1078 @@ fn overlay_sharp_tiles_into_rgba(
     }
 }
 
-/// Converts tightly packed BGRA8 pixels into opaque RGBA8 directly into `dst` in a single pass.
-///
-/// Frames with `>= 720p` (`921,600` pixels) are split into horizontal stripes and converted in
-/// parallel using `std::thread::scope` (with the calling thread processing the final stripe).
+/// Converts tightly packed BGRA8 pixels into opaque RGBA8 directly into `dst` in a single
+/// auto-vectorizable pass without spawning per-frame OS threads.
 pub fn bgra_to_rgba_opaque_into(src: &[u8], dst: &mut [u8]) {
     let usable_bytes = src.len().min(dst.len()) & !3;
-    let total_px = usable_bytes / 4;
-    if total_px == 0 {
+    if usable_bytes == 0 {
         return;
     }
-    let src = &src[..usable_bytes];
-    let dst = &mut dst[..usable_bytes];
-    let threads = parallel_stripe_threads(total_px);
-    if threads <= 1 {
-        bgra_to_rgba_opaque_chunk(src, dst);
-        return;
-    }
-    let stripe_bytes = total_px.div_ceil(threads) * 4;
-    std::thread::scope(|scope| {
-        let mut pairs = src.chunks(stripe_bytes).zip(dst.chunks_mut(stripe_bytes));
-        let first = pairs.next();
-        for (sc, dc) in pairs {
-            scope.spawn(move || bgra_to_rgba_opaque_chunk(sc, dc));
-        }
-        if let Some((sc, dc)) = first {
-            bgra_to_rgba_opaque_chunk(sc, dc);
-        }
-    });
+    bgra_to_rgba_opaque_chunk(&src[..usable_bytes], &mut dst[..usable_bytes]);
 }
 
-/// Converts tightly packed BGRA8 pixels to opaque RGBA8 in-place inside `buf`, parallelizing
-/// across stripes with `std::thread::scope` for frames `>= 720p`.
+/// Converts tightly packed BGRA8 pixels to opaque RGBA8 in-place inside `buf` in a single
+/// auto-vectorizable pass without spawning per-frame OS threads.
 pub fn bgra_to_rgba_opaque_in_place(buf: &mut [u8]) {
     let usable_bytes = buf.len() & !3;
-    let total_px = usable_bytes / 4;
-    if total_px == 0 {
+    if usable_bytes == 0 {
         return;
     }
-    let buf = &mut buf[..usable_bytes];
-    let threads = parallel_stripe_threads(total_px);
-    if threads <= 1 {
-        bgra_to_rgba_opaque_in_place_chunk(buf);
-        return;
+    bgra_to_rgba_opaque_in_place_chunk(&mut buf[..usable_bytes]);
+}
+
+#[inline]
+fn force_rgba_opaque_in_place(buf: &mut [u8]) {
+    let (pxs, _) = buf.as_chunks_mut::<4>();
+    for px in pxs {
+        px[3] = 0xFF;
     }
-    let stripe_bytes = total_px.div_ceil(threads) * 4;
-    std::thread::scope(|scope| {
-        let mut chunks = buf.chunks_mut(stripe_bytes);
-        let first = chunks.next();
-        for chunk in chunks {
-            scope.spawn(move || bgra_to_rgba_opaque_in_place_chunk(chunk));
+}
+
+fn scale_stripe_threads(work_pixels: usize, dst_rows: usize) -> usize {
+    if work_pixels < PARALLEL_SCALE_MIN_PIXELS || dst_rows < 64 {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let cap = if work_pixels >= 2560 * 1440 { 6 } else { 4 };
+    avail.clamp(1, cap).min(dst_rows / 32).max(1)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BilinearTap {
+    i0: usize,
+    i1: usize,
+    /// Fixed-point weight for `i1` in `0..=256` (`w0 = 256 - w1`).
+    w1: u16,
+}
+
+fn build_bilinear_taps(src_len: u32, dst_len: u32, out: &mut Vec<BilinearTap>) {
+    out.clear();
+    out.reserve(dst_len as usize);
+    let src_u64 = u64::from(src_len);
+    let dst_u64 = u64::from(dst_len);
+    let max_fp = u64::from(src_len - 1) << 16;
+    let denom = 2 * dst_u64;
+    for d in 0..dst_u64 {
+        let center = ((2 * d + 1) * src_u64 * 65_536) / denom;
+        let sx_fp = center.saturating_sub(32_768).min(max_fp);
+        let i0 = (sx_fp >> 16) as usize;
+        let i1 = (i0 + 1).min((src_len - 1) as usize);
+        let frac16 = (sx_fp & 0xFFFF) as u32;
+        let w1 = ((frac16 + 128) >> 8) as u16;
+        out.push(BilinearTap { i0, i1, w1 });
+    }
+}
+
+fn box_downscale_2x2_stripe(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_stripe: &mut [u8],
+    y_start: usize,
+) {
+    let dst_w = src_w / 2;
+    let dst_h = src_h / 2;
+    let odd_w = (src_w & 1) == 1;
+    let odd_h = (src_h & 1) == 1;
+    let even_cols = if odd_w { dst_w - 1 } else { dst_w };
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+
+    for (local_y, dst_row) in dst_stripe.chunks_exact_mut(dst_stride).enumerate() {
+        let dy = y_start + local_y;
+        let sy = dy * 2;
+        let last_odd_row = odd_h && dy + 1 == dst_h;
+        let row0 = &src[sy * src_stride..(sy + 1) * src_stride];
+        let row1 = &src[(sy + 1) * src_stride..(sy + 2) * src_stride];
+
+        if last_odd_row {
+            let row2 = &src[(sy + 2) * src_stride..(sy + 3) * src_stride];
+            let (r0_pairs, _) = row0[..even_cols * 8].as_chunks::<8>();
+            let (r1_pairs, _) = row1[..even_cols * 8].as_chunks::<8>();
+            let (r2_pairs, _) = row2[..even_cols * 8].as_chunks::<8>();
+            let (out_px, _) = dst_row[..even_cols * 4].as_chunks_mut::<4>();
+            for (((a, b), c), d) in r0_pairs
+                .iter()
+                .zip(r1_pairs.iter())
+                .zip(r2_pairs.iter())
+                .zip(out_px.iter_mut())
+            {
+                for ch in 0..3 {
+                    let sum = u16::from(a[ch])
+                        + u16::from(a[4 + ch])
+                        + u16::from(b[ch])
+                        + u16::from(b[4 + ch])
+                        + u16::from(c[ch])
+                        + u16::from(c[4 + ch]);
+                    d[ch] = ((sum + 3) / 6) as u8;
+                }
+                d[3] = 0xFF;
+            }
+            if odd_w {
+                let sx = even_cols * 8;
+                let d = &mut dst_row[even_cols * 4..even_cols * 4 + 4];
+                for ch in 0..3 {
+                    let sum = u16::from(row0[sx + ch])
+                        + u16::from(row0[sx + 4 + ch])
+                        + u16::from(row0[sx + 8 + ch])
+                        + u16::from(row1[sx + ch])
+                        + u16::from(row1[sx + 4 + ch])
+                        + u16::from(row1[sx + 8 + ch])
+                        + u16::from(row2[sx + ch])
+                        + u16::from(row2[sx + 4 + ch])
+                        + u16::from(row2[sx + 8 + ch]);
+                    d[ch] = ((sum + 4) / 9) as u8;
+                }
+                d[3] = 0xFF;
+            }
+        } else {
+            let (r0_pairs, _) = row0[..even_cols * 8].as_chunks::<8>();
+            let (r1_pairs, _) = row1[..even_cols * 8].as_chunks::<8>();
+            let (out_px, _) = dst_row[..even_cols * 4].as_chunks_mut::<4>();
+            for ((a, b), d) in r0_pairs.iter().zip(r1_pairs.iter()).zip(out_px.iter_mut()) {
+                d[0] = ((u16::from(a[0]) + u16::from(a[4]) + u16::from(b[0]) + u16::from(b[4]) + 2)
+                    >> 2) as u8;
+                d[1] = ((u16::from(a[1]) + u16::from(a[5]) + u16::from(b[1]) + u16::from(b[5]) + 2)
+                    >> 2) as u8;
+                d[2] = ((u16::from(a[2]) + u16::from(a[6]) + u16::from(b[2]) + u16::from(b[6]) + 2)
+                    >> 2) as u8;
+                d[3] = 0xFF;
+            }
+            if odd_w {
+                let sx = even_cols * 8;
+                let d = &mut dst_row[even_cols * 4..even_cols * 4 + 4];
+                for ch in 0..3 {
+                    let sum = u16::from(row0[sx + ch])
+                        + u16::from(row0[sx + 4 + ch])
+                        + u16::from(row0[sx + 8 + ch])
+                        + u16::from(row1[sx + ch])
+                        + u16::from(row1[sx + 4 + ch])
+                        + u16::from(row1[sx + 8 + ch]);
+                    d[ch] = ((sum + 3) / 6) as u8;
+                }
+                d[3] = 0xFF;
+            }
         }
-        if let Some(chunk) = first {
-            bgra_to_rgba_opaque_in_place_chunk(chunk);
+    }
+}
+
+fn box_downscale_2x2_rgba_single(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8]) {
+    let src_w_us = src_w as usize;
+    let src_h_us = src_h as usize;
+    let dst_w_us = src_w_us / 2;
+    let dst_h_us = src_h_us / 2;
+    let dst_len = dst_h_us * dst_w_us * 4;
+    box_downscale_2x2_stripe(src, src_w_us, src_h_us, &mut dst[..dst_len], 0);
+}
+
+fn box_downscale_2x1_rgba(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8]) {
+    let src_w_us = src_w as usize;
+    let src_h_us = src_h as usize;
+    let dst_w_us = src_w_us / 2;
+    let odd_w = (src_w_us & 1) == 1;
+    let even_cols = if odd_w { dst_w_us - 1 } else { dst_w_us };
+    let src_stride = src_w_us * 4;
+    let dst_stride = dst_w_us * 4;
+    let dst = &mut dst[..src_h_us * dst_stride];
+
+    for (src_row, dst_row) in src
+        .chunks_exact(src_stride)
+        .zip(dst.chunks_exact_mut(dst_stride))
+    {
+        let (pairs, _) = src_row[..even_cols * 8].as_chunks::<8>();
+        let (out_px, _) = dst_row[..even_cols * 4].as_chunks_mut::<4>();
+        for (pair, d) in pairs.iter().zip(out_px.iter_mut()) {
+            d[0] = ((u16::from(pair[0]) + u16::from(pair[4]) + 1) >> 1) as u8;
+            d[1] = ((u16::from(pair[1]) + u16::from(pair[5]) + 1) >> 1) as u8;
+            d[2] = ((u16::from(pair[2]) + u16::from(pair[6]) + 1) >> 1) as u8;
+            d[3] = 0xFF;
         }
-    });
+        if odd_w {
+            let sx = even_cols * 8;
+            let d = &mut dst_row[even_cols * 4..even_cols * 4 + 4];
+            for ch in 0..3 {
+                let sum = u16::from(src_row[sx + ch])
+                    + u16::from(src_row[sx + 4 + ch])
+                    + u16::from(src_row[sx + 8 + ch]);
+                d[ch] = ((sum + 1) / 3) as u8;
+            }
+            d[3] = 0xFF;
+        }
+    }
+}
+
+fn box_downscale_1x2_rgba(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8]) {
+    let src_w_us = src_w as usize;
+    let src_h_us = src_h as usize;
+    let dst_h_us = src_h_us / 2;
+    let odd_h = (src_h_us & 1) == 1;
+    let stride = src_w_us * 4;
+    let dst = &mut dst[..dst_h_us * stride];
+
+    for (dy, dst_row) in dst.chunks_exact_mut(stride).enumerate() {
+        let sy = dy * 2;
+        let row0 = &src[sy * stride..(sy + 1) * stride];
+        let row1 = &src[(sy + 1) * stride..(sy + 2) * stride];
+        let (r0_px, _) = row0.as_chunks::<4>();
+        let (r1_px, _) = row1.as_chunks::<4>();
+        let (out_px, _) = dst_row.as_chunks_mut::<4>();
+        if odd_h && dy + 1 == dst_h_us {
+            let row2 = &src[(sy + 2) * stride..(sy + 3) * stride];
+            let (r2_px, _) = row2.as_chunks::<4>();
+            for (((a, b), c), d) in r0_px
+                .iter()
+                .zip(r1_px.iter())
+                .zip(r2_px.iter())
+                .zip(out_px.iter_mut())
+            {
+                for ch in 0..3 {
+                    let sum = u16::from(a[ch]) + u16::from(b[ch]) + u16::from(c[ch]);
+                    d[ch] = ((sum + 1) / 3) as u8;
+                }
+                d[3] = 0xFF;
+            }
+        } else {
+            for ((a, b), d) in r0_px.iter().zip(r1_px.iter()).zip(out_px.iter_mut()) {
+                d[0] = ((u16::from(a[0]) + u16::from(b[0]) + 1) >> 1) as u8;
+                d[1] = ((u16::from(a[1]) + u16::from(b[1]) + 1) >> 1) as u8;
+                d[2] = ((u16::from(a[2]) + u16::from(b[2]) + 1) >> 1) as u8;
+                d[3] = 0xFF;
+            }
+        }
+    }
+}
+
+#[inline]
+fn horiz_interp_row(src_row: &[u8], x_taps: &[BilinearTap], out: &mut [u16]) {
+    let (src_px, _) = src_row.as_chunks::<4>();
+    let (out_rgb, _) = out.as_chunks_mut::<3>();
+    for (tap, d) in x_taps.iter().zip(out_rgb.iter_mut()) {
+        let p0 = src_px[tap.i0];
+        let p1 = src_px[tap.i1];
+        let w1 = tap.w1;
+        let w0 = 256 - w1;
+        d[0] = u16::from(p0[0]) * w0 + u16::from(p1[0]) * w1;
+        d[1] = u16::from(p0[1]) * w0 + u16::from(p1[1]) * w1;
+        d[2] = u16::from(p0[2]) * w0 + u16::from(p1[2]) * w1;
+    }
+}
+
+fn bilinear_scale_rgba_stripe(
+    src: &[u8],
+    src_w: usize,
+    x_taps: &[BilinearTap],
+    y_taps: &[BilinearTap],
+    dst_stripe: &mut [u8],
+    row_bufs: &mut [u16],
+) {
+    let dst_w = x_taps.len();
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    let (buf0, buf1) = row_bufs.split_at_mut(dst_w * 3);
+    let mut cached_y0 = usize::MAX;
+    let mut cached_y1 = usize::MAX;
+    let mut swapped = false;
+
+    for (ytap, dst_row) in y_taps.iter().zip(dst_stripe.chunks_exact_mut(dst_stride)) {
+        if ytap.i0 == cached_y1 && ytap.i0 != cached_y0 {
+            std::mem::swap(&mut cached_y0, &mut cached_y1);
+            swapped = !swapped;
+        }
+        let (cur0, cur1): (&mut [u16], &mut [u16]) = if swapped {
+            (&mut *buf1, &mut *buf0)
+        } else {
+            (&mut *buf0, &mut *buf1)
+        };
+        if cached_y0 != ytap.i0 {
+            horiz_interp_row(
+                &src[ytap.i0 * src_stride..(ytap.i0 + 1) * src_stride],
+                x_taps,
+                cur0,
+            );
+            cached_y0 = ytap.i0;
+        }
+        if ytap.i1 == ytap.i0 || ytap.w1 == 0 {
+            let (r0_rgb, _) = cur0.as_chunks::<3>();
+            let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+            for (s, d) in r0_rgb.iter().zip(dst_px.iter_mut()) {
+                d[0] = ((u32::from(s[0]) + 128) >> 8) as u8;
+                d[1] = ((u32::from(s[1]) + 128) >> 8) as u8;
+                d[2] = ((u32::from(s[2]) + 128) >> 8) as u8;
+                d[3] = 0xFF;
+            }
+        } else {
+            if cached_y1 != ytap.i1 {
+                horiz_interp_row(
+                    &src[ytap.i1 * src_stride..(ytap.i1 + 1) * src_stride],
+                    x_taps,
+                    cur1,
+                );
+                cached_y1 = ytap.i1;
+            }
+            let wy1 = u32::from(ytap.w1);
+            let wy0 = 256 - wy1;
+            let (r0_rgb, _) = cur0.as_chunks::<3>();
+            let (r1_rgb, _) = cur1.as_chunks::<3>();
+            let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+            for ((a, b), d) in r0_rgb.iter().zip(r1_rgb.iter()).zip(dst_px.iter_mut()) {
+                d[0] = ((u32::from(a[0]) * wy0 + u32::from(b[0]) * wy1 + 32_768) >> 16) as u8;
+                d[1] = ((u32::from(a[1]) * wy0 + u32::from(b[1]) * wy1 + 32_768) >> 16) as u8;
+                d[2] = ((u32::from(a[2]) * wy0 + u32::from(b[2]) * wy1 + 32_768) >> 16) as u8;
+                d[3] = 0xFF;
+            }
+        }
+    }
+}
+
+/// Maximum background worker threads spawned by [`RgbaScaleScratch`]'s persistent pool
+/// (`cap = 6` total threads minus the calling thread).
+const MAX_SCALE_WORKERS: usize = 5;
+
+enum ScaleStripeTask {
+    Box2x2 {
+        src: Arc<Vec<u8>>,
+        src_w: usize,
+        src_h: usize,
+        y_start: usize,
+        y_count: usize,
+    },
+    Bilinear {
+        src: Arc<Vec<u8>>,
+        src_w: usize,
+        x_taps: Arc<Vec<BilinearTap>>,
+        y_taps: Arc<Vec<BilinearTap>>,
+        y_start: usize,
+        y_count: usize,
+    },
+}
+
+struct ScaleWorkerSlot {
+    generation: u64,
+    task: Option<ScaleStripeTask>,
+    /// Reusable per-worker output stripe buffer retained across frames (zero steady-state allocs).
+    output: Vec<u8>,
+}
+
+struct ScalePoolState {
+    shutdown: bool,
+    slots: Vec<ScaleWorkerSlot>,
+    pending: usize,
+}
+
+struct ScalePoolShared {
+    state: OrderedMutex<ScalePoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+struct ScaleWorkerPool {
+    shared: Arc<ScalePoolShared>,
+    workers: Vec<JoinHandle<()>>,
+    spawn_count: usize,
+}
+
+impl std::fmt::Debug for ScaleWorkerPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScaleWorkerPool")
+            .field("workers", &self.workers.len())
+            .field("spawn_count", &self.spawn_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScaleWorkerPool {
+    fn new(worker_count: usize) -> Self {
+        let slots = (0..worker_count)
+            .map(|_| ScaleWorkerSlot {
+                generation: 0,
+                task: None,
+                output: Vec::new(),
+            })
+            .collect();
+        let shared = Arc::new(ScalePoolShared {
+            state: OrderedMutex::new(
+                ScalePoolState {
+                    shutdown: false,
+                    slots,
+                    pending: 0,
+                },
+                LockRank::LEAF,
+                "RgbaScaleWorkerPool::state",
+            ),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let shared_ref = Arc::clone(&shared);
+            let spawned = std::thread::Builder::new()
+                .name(format!("unbezel-rgba-scale-{idx}"))
+                .spawn(move || Self::worker_loop(idx, &shared_ref));
+            match spawned {
+                Ok(handle) => workers.push(handle),
+                Err(_) => break,
+            }
+        }
+        let spawn_count = workers.len();
+        Self {
+            shared,
+            workers,
+            spawn_count,
+        }
+    }
+
+    fn worker_loop(idx: usize, shared: &ScalePoolShared) {
+        let mut row_buf: Vec<u16> = Vec::new();
+        let mut last_gen = 0u64;
+        loop {
+            let (task, mut out_buf) = {
+                let Ok(mut state) = shared.state.lock() else {
+                    return;
+                };
+                while !state.shutdown
+                    && (state.slots[idx].generation == last_gen || state.slots[idx].task.is_none())
+                {
+                    match state.wait_condvar(&shared.work_cv) {
+                        Ok(next) => state = next,
+                        Err(_) => return,
+                    }
+                }
+                if state.shutdown {
+                    return;
+                }
+                last_gen = state.slots[idx].generation;
+                let Some(task) = state.slots[idx].task.take() else {
+                    continue;
+                };
+                let out_buf = std::mem::take(&mut state.slots[idx].output);
+                (task, out_buf)
+            };
+
+            match &task {
+                ScaleStripeTask::Box2x2 {
+                    src,
+                    src_w,
+                    src_h,
+                    y_start,
+                    y_count,
+                } => {
+                    let needed = (*y_count) * (*src_w / 2) * 4;
+                    if out_buf.len() != needed {
+                        out_buf.resize(needed, 0);
+                    }
+                    box_downscale_2x2_stripe(src, *src_w, *src_h, &mut out_buf, *y_start);
+                }
+                ScaleStripeTask::Bilinear {
+                    src,
+                    src_w,
+                    x_taps,
+                    y_taps,
+                    y_start,
+                    y_count,
+                } => {
+                    let dst_w = x_taps.len();
+                    let needed = (*y_count) * dst_w * 4;
+                    if out_buf.len() != needed {
+                        out_buf.resize(needed, 0);
+                    }
+                    let row_needed = dst_w * 6;
+                    if row_buf.len() < row_needed {
+                        row_buf.resize(row_needed, 0);
+                    }
+                    bilinear_scale_rgba_stripe(
+                        src,
+                        *src_w,
+                        x_taps,
+                        &y_taps[*y_start..(*y_start + *y_count)],
+                        &mut out_buf,
+                        &mut row_buf[..row_needed],
+                    );
+                }
+            }
+            // Drop `Arc` clones BEFORE signaling completion so the caller regains unique
+            // ownership (`Arc::get_mut`) immediately upon waking.
+            drop(task);
+
+            let Ok(mut state) = shared.state.lock() else {
+                return;
+            };
+            state.slots[idx].output = out_buf;
+            state.pending = state.pending.saturating_sub(1);
+            let done = state.pending == 0;
+            drop(state);
+            if done {
+                shared.done_cv.notify_one();
+            }
+        }
+    }
+
+    fn run_batch(
+        &self,
+        worker_tasks: &mut [Option<(usize, usize, ScaleStripeTask)>; MAX_SCALE_WORKERS],
+        active: usize,
+        dst: &mut [u8],
+        run_local: impl FnOnce(&mut [u8]),
+    ) {
+        if active == 0 {
+            run_local(dst);
+            return;
+        }
+        let mut ranges = [(0usize, 0usize); MAX_SCALE_WORKERS];
+        let mut queued = 0usize;
+        {
+            let Ok(mut state) = self.shared.state.lock() else {
+                for slot in worker_tasks.iter_mut().take(active) {
+                    let _ = slot.take();
+                }
+                run_local(dst);
+                return;
+            };
+            for slot in worker_tasks.iter_mut().take(active) {
+                if let Some((byte_start, byte_len, task)) = slot.take() {
+                    ranges[queued] = (byte_start, byte_len);
+                    state.slots[queued].task = Some(task);
+                    state.slots[queued].generation = state.slots[queued].generation.wrapping_add(1);
+                    queued += 1;
+                }
+            }
+            state.pending = queued;
+            drop(state);
+            if queued > 0 {
+                self.shared.work_cv.notify_all();
+            }
+        }
+
+        // Execute stripe 0 directly on the calling thread while workers execute stripes 1..queued.
+        run_local(dst);
+        if queued == 0 {
+            return;
+        }
+
+        let Ok(mut state) = self.shared.state.lock() else {
+            return;
+        };
+        while state.pending > 0 && !state.shutdown {
+            match state.wait_condvar(&self.shared.done_cv) {
+                Ok(next) => state = next,
+                Err(_) => return,
+            }
+        }
+        for (idx, &(byte_start, byte_len)) in ranges.iter().take(queued).enumerate() {
+            let out = &state.slots[idx].output;
+            if out.len() >= byte_len && byte_start + byte_len <= dst.len() {
+                dst[byte_start..byte_start + byte_len].copy_from_slice(&out[..byte_len]);
+            }
+        }
+    }
+}
+
+impl Drop for ScaleWorkerPool {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.shutdown = true;
+            drop(state);
+            self.shared.work_cv.notify_all();
+            self.shared.done_cv.notify_all();
+        }
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Reusable scratch buffers and persistent worker pool for zero-steady-state-allocation RGBA8
+/// scaling on the USP receiver worker thread (or lazy CPU fallback).
+#[derive(Debug)]
+pub struct RgbaScaleScratch {
+    src_scratch: Arc<Vec<u8>>,
+    half_a: Arc<Vec<u8>>,
+    half_b: Arc<Vec<u8>>,
+    x_taps: Arc<Vec<BilinearTap>>,
+    y_taps: Arc<Vec<BilinearTap>>,
+    cached_dims: (u32, u32, u32, u32),
+    row_scratch: Vec<u16>,
+    pool: Option<ScaleWorkerPool>,
+    use_worker_pool: bool,
+}
+
+impl Default for RgbaScaleScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RgbaScaleScratch {
+    /// Creates reusable scaler scratch with a lazily initialized persistent worker pool.
+    pub fn new() -> Self {
+        Self {
+            src_scratch: Arc::new(Vec::new()),
+            half_a: Arc::new(Vec::new()),
+            half_b: Arc::new(Vec::new()),
+            x_taps: Arc::new(Vec::new()),
+            y_taps: Arc::new(Vec::new()),
+            cached_dims: (0, 0, 0, 0),
+            row_scratch: Vec::new(),
+            pool: None,
+            use_worker_pool: true,
+        }
+    }
+
+    /// Creates a single-threaded scratch instance (used by one-off convenience scaling so
+    /// transient thumbnail/fallback calls never spawn or tear down OS worker threads).
+    fn single_threaded() -> Self {
+        Self {
+            use_worker_pool: false,
+            ..Self::new()
+        }
+    }
+
+    #[cfg(test)]
+    fn worker_spawn_count(&self) -> usize {
+        self.pool.as_ref().map_or(0, |p| p.spawn_count)
+    }
+
+    #[cfg(test)]
+    fn scratch_buffer_fingerprint(&self) -> Vec<(usize, usize)> {
+        let mut out = vec![
+            (self.half_a.as_ptr() as usize, self.half_a.capacity()),
+            (self.half_b.as_ptr() as usize, self.half_b.capacity()),
+            (self.x_taps.as_ptr() as usize, self.x_taps.capacity()),
+            (self.y_taps.as_ptr() as usize, self.y_taps.capacity()),
+            (
+                self.row_scratch.as_ptr() as usize,
+                self.row_scratch.capacity(),
+            ),
+        ];
+        if let Some(ref pool) = self.pool
+            && let Ok(state) = pool.shared.state.lock()
+        {
+            for slot in &state.slots {
+                out.push((slot.output.as_ptr() as usize, slot.output.capacity()));
+            }
+        }
+        out
+    }
+
+    fn ensure_pool_threads(&mut self, desired_threads: usize) -> usize {
+        if !self.use_worker_pool || desired_threads <= 1 {
+            return 1;
+        }
+        let max_workers = std::thread::available_parallelism()
+            .map_or(2, std::num::NonZeroUsize::get)
+            .clamp(1, MAX_SCALE_WORKERS + 1)
+            .saturating_sub(1);
+        if max_workers == 0 {
+            return 1;
+        }
+        let pool = self
+            .pool
+            .get_or_insert_with(|| ScaleWorkerPool::new(max_workers));
+        (pool.workers.len() + 1).min(desired_threads)
+    }
+
+    fn run_box_2x2_arc(&mut self, src: &Arc<Vec<u8>>, src_w: u32, src_h: u32, dst: &mut [u8]) {
+        let src_w_us = src_w as usize;
+        let src_h_us = src_h as usize;
+        let dst_w_us = src_w_us / 2;
+        let dst_h_us = src_h_us / 2;
+        let dst_stride = dst_w_us * 4;
+        let dst_len = dst_h_us * dst_stride;
+        let dst = &mut dst[..dst_len];
+        let desired = scale_stripe_threads(src_w_us * src_h_us, dst_h_us);
+        let threads = self.ensure_pool_threads(desired);
+        if threads <= 1 {
+            box_downscale_2x2_rgba_single(src, src_w, src_h, dst);
+            return;
+        }
+        let Some(ref pool) = self.pool else {
+            box_downscale_2x2_rgba_single(src, src_w, src_h, dst);
+            return;
+        };
+        let rows_per_stripe = dst_h_us.div_ceil(threads);
+        let first_rows = rows_per_stripe.min(dst_h_us);
+        let max_tasks = pool.workers.len().min(MAX_SCALE_WORKERS);
+        let mut tasks: [Option<(usize, usize, ScaleStripeTask)>; MAX_SCALE_WORKERS] =
+            [const { None }; MAX_SCALE_WORKERS];
+        let mut task_count = 0usize;
+        let mut y_start = first_rows;
+        while y_start < dst_h_us && task_count < max_tasks {
+            let y_count = (dst_h_us - y_start).min(rows_per_stripe);
+            let byte_start = y_start * dst_stride;
+            let byte_len = y_count * dst_stride;
+            tasks[task_count] = Some((
+                byte_start,
+                byte_len,
+                ScaleStripeTask::Box2x2 {
+                    src: Arc::clone(src),
+                    src_w: src_w_us,
+                    src_h: src_h_us,
+                    y_start,
+                    y_count,
+                },
+            ));
+            task_count += 1;
+            y_start += y_count;
+        }
+        let first_bytes = first_rows * dst_stride;
+        pool.run_batch(&mut tasks, task_count, dst, |dst_all| {
+            box_downscale_2x2_stripe(src, src_w_us, src_h_us, &mut dst_all[..first_bytes], 0);
+        });
+    }
+
+    /// Applies iterated 2x box halving along any axis downscaling by `> 2x` into internal
+    /// `Arc<Vec<u8>>` ping-pong scratch buffers and returns `(cur_w, cur_h, active_buf)`
+    /// (`0 = src`, `1 = half_a`, `2 = half_b`).
+    fn box_prefilter_rgba_arc(
+        &mut self,
+        src: &Arc<Vec<u8>>,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> (u32, u32, u8) {
+        let mut cur_w = src_w;
+        let mut cur_h = src_h;
+        let mut active_buf: u8 = 0;
+
+        while cur_w > dst_w.saturating_mul(2) || cur_h > dst_h.saturating_mul(2) {
+            let halve_w = cur_w > dst_w.saturating_mul(2);
+            let halve_h = cur_h > dst_h.saturating_mul(2);
+            let next_w = if halve_w { cur_w / 2 } else { cur_w };
+            let next_h = if halve_h { cur_h / 2 } else { cur_h };
+            let next_len = (next_w as usize) * (next_h as usize) * 4;
+            let src_len_cur = (cur_w as usize) * (cur_h as usize) * 4;
+
+            let next_buf = if active_buf == 1 { 2u8 } else { 1u8 };
+            if halve_w && halve_h {
+                let src_arc = match active_buf {
+                    0 => Arc::clone(src),
+                    1 => Arc::clone(&self.half_a),
+                    _ => Arc::clone(&self.half_b),
+                };
+                let mut dst_vec = if next_buf == 1 {
+                    std::mem::take(Arc::make_mut(&mut self.half_a))
+                } else {
+                    std::mem::take(Arc::make_mut(&mut self.half_b))
+                };
+                if dst_vec.len() < next_len {
+                    dst_vec.resize(next_len, 0);
+                }
+                self.run_box_2x2_arc(&src_arc, cur_w, cur_h, &mut dst_vec[..next_len]);
+                drop(src_arc);
+                if next_buf == 1 {
+                    *Arc::make_mut(&mut self.half_a) = dst_vec;
+                } else {
+                    *Arc::make_mut(&mut self.half_b) = dst_vec;
+                }
+            } else {
+                let (src_slice, dst_slice): (&[u8], &mut [u8]) = match active_buf {
+                    0 => {
+                        let a = Arc::make_mut(&mut self.half_a);
+                        if a.len() < next_len {
+                            a.resize(next_len, 0);
+                        }
+                        (&src[..src_len_cur], &mut a[..next_len])
+                    }
+                    1 => {
+                        let b = Arc::make_mut(&mut self.half_b);
+                        if b.len() < next_len {
+                            b.resize(next_len, 0);
+                        }
+                        (&self.half_a[..src_len_cur], &mut b[..next_len])
+                    }
+                    _ => {
+                        let a = Arc::make_mut(&mut self.half_a);
+                        if a.len() < next_len {
+                            a.resize(next_len, 0);
+                        }
+                        (&self.half_b[..src_len_cur], &mut a[..next_len])
+                    }
+                };
+                if halve_w {
+                    box_downscale_2x1_rgba(src_slice, cur_w, cur_h, dst_slice);
+                } else {
+                    box_downscale_1x2_rgba(src_slice, cur_w, cur_h, dst_slice);
+                }
+            }
+            cur_w = next_w;
+            cur_h = next_h;
+            active_buf = next_buf;
+        }
+        (cur_w, cur_h, active_buf)
+    }
+
+    /// Scales tightly packed RGBA8 pixels stored in an `Arc<Vec<u8>>` into `dst` at `(dst_w, dst_h)`
+    /// with opaque alpha (`0xFF`), zero source-buffer copies on parallel stripes, and zero
+    /// steady-state heap allocations or OS thread creation.
+    #[allow(clippy::too_many_lines)]
+    pub fn scale_rgba_opaque_arc_into(
+        &mut self,
+        src: &Arc<Vec<u8>>,
+        src_w: u32,
+        src_h: u32,
+        dst: &mut [u8],
+        dst_w: u32,
+        dst_h: u32,
+    ) {
+        let Some(src_len) = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|p| p.checked_mul(4))
+        else {
+            return;
+        };
+        let Some(dst_len) = (dst_w as usize)
+            .checked_mul(dst_h as usize)
+            .and_then(|p| p.checked_mul(4))
+        else {
+            return;
+        };
+        if src_len == 0 || dst_len == 0 || src.len() < src_len || dst.len() < dst_len {
+            return;
+        }
+        let dst = &mut dst[..dst_len];
+
+        if src_w == dst_w && src_h == dst_h {
+            dst.copy_from_slice(&src[..src_len]);
+            force_rgba_opaque_in_place(dst);
+            return;
+        }
+        if src_w == dst_w.saturating_mul(2) && src_h == dst_h.saturating_mul(2) {
+            self.run_box_2x2_arc(src, src_w, src_h, dst);
+            return;
+        }
+
+        let (cur_w, cur_h, active_buf) =
+            self.box_prefilter_rgba_arc(src, src_w, src_h, dst_w, dst_h);
+        let cur_len = (cur_w as usize) * (cur_h as usize) * 4;
+        let cur_arc = match active_buf {
+            0 => Arc::clone(src),
+            1 => Arc::clone(&self.half_a),
+            _ => Arc::clone(&self.half_b),
+        };
+
+        if cur_w == dst_w && cur_h == dst_h {
+            dst.copy_from_slice(&cur_arc[..cur_len]);
+            force_rgba_opaque_in_place(dst);
+            return;
+        }
+        if cur_w == dst_w.saturating_mul(2) && cur_h == dst_h.saturating_mul(2) {
+            self.run_box_2x2_arc(&cur_arc, cur_w, cur_h, dst);
+            return;
+        }
+
+        if self.cached_dims != (cur_w, cur_h, dst_w, dst_h) {
+            build_bilinear_taps(cur_w, dst_w, Arc::make_mut(&mut self.x_taps));
+            build_bilinear_taps(cur_h, dst_h, Arc::make_mut(&mut self.y_taps));
+            self.cached_dims = (cur_w, cur_h, dst_w, dst_h);
+        }
+
+        let dst_w_us = dst_w as usize;
+        let dst_h_us = dst_h as usize;
+        let cur_w_us = cur_w as usize;
+        let work_pixels = (cur_w_us * cur_h as usize).max(dst_w_us * dst_h_us);
+        let desired = scale_stripe_threads(work_pixels, dst_h_us);
+        let threads = self.ensure_pool_threads(desired);
+        let row_buf_len = dst_w_us * 6;
+        if self.row_scratch.len() < row_buf_len {
+            self.row_scratch.resize(row_buf_len, 0);
+        }
+
+        if threads <= 1 {
+            bilinear_scale_rgba_stripe(
+                &cur_arc[..cur_len],
+                cur_w_us,
+                &self.x_taps,
+                &self.y_taps,
+                dst,
+                &mut self.row_scratch[..row_buf_len],
+            );
+            return;
+        }
+
+        let Some(ref pool) = self.pool else {
+            bilinear_scale_rgba_stripe(
+                &cur_arc[..cur_len],
+                cur_w_us,
+                &self.x_taps,
+                &self.y_taps,
+                dst,
+                &mut self.row_scratch[..row_buf_len],
+            );
+            return;
+        };
+
+        let dst_stride = dst_w_us * 4;
+        let rows_per_stripe = dst_h_us.div_ceil(threads);
+        let first_rows = rows_per_stripe.min(dst_h_us);
+        let max_tasks = pool.workers.len().min(MAX_SCALE_WORKERS);
+        let mut tasks: [Option<(usize, usize, ScaleStripeTask)>; MAX_SCALE_WORKERS] =
+            [const { None }; MAX_SCALE_WORKERS];
+        let mut task_count = 0usize;
+        let mut y_start = first_rows;
+        while y_start < dst_h_us && task_count < max_tasks {
+            let y_count = (dst_h_us - y_start).min(rows_per_stripe);
+            tasks[task_count] = Some((
+                y_start * dst_stride,
+                y_count * dst_stride,
+                ScaleStripeTask::Bilinear {
+                    src: Arc::clone(&cur_arc),
+                    src_w: cur_w_us,
+                    x_taps: Arc::clone(&self.x_taps),
+                    y_taps: Arc::clone(&self.y_taps),
+                    y_start,
+                    y_count,
+                },
+            ));
+            task_count += 1;
+            y_start += y_count;
+        }
+        let first_bytes = first_rows * dst_stride;
+        let x_taps = &self.x_taps;
+        let y_taps = &self.y_taps;
+        let local_row_buf = &mut self.row_scratch[..row_buf_len];
+        pool.run_batch(&mut tasks, task_count, dst, |dst_all| {
+            bilinear_scale_rgba_stripe(
+                &cur_arc[..cur_len],
+                cur_w_us,
+                x_taps,
+                &y_taps[..first_rows],
+                &mut dst_all[..first_bytes],
+                local_row_buf,
+            );
+        });
+    }
+
+    /// Scales tightly packed RGBA8 pixels from `(src_w, src_h)` into `dst` at `(dst_w, dst_h)`
+    /// with opaque alpha (`0xFF`), using iterated 2x box halving for `>2x` downscales and
+    /// row-cached 16-bit fixed-point separable bilinear filtering for mild downscales & upscales.
+    pub fn scale_rgba_opaque_into(
+        &mut self,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst: &mut [u8],
+        dst_w: u32,
+        dst_h: u32,
+    ) {
+        let Some(src_len) = (src_w as usize)
+            .checked_mul(src_h as usize)
+            .and_then(|p| p.checked_mul(4))
+        else {
+            return;
+        };
+        let Some(dst_len) = (dst_w as usize)
+            .checked_mul(dst_h as usize)
+            .and_then(|p| p.checked_mul(4))
+        else {
+            return;
+        };
+        if src_len == 0 || dst_len == 0 || src.len() < src_len || dst.len() < dst_len {
+            return;
+        }
+        if src_w == dst_w && src_h == dst_h {
+            let dst = &mut dst[..dst_len];
+            dst.copy_from_slice(&src[..src_len]);
+            force_rgba_opaque_in_place(dst);
+            return;
+        }
+        let buf = Arc::make_mut(&mut self.src_scratch);
+        if buf.len() != src_len {
+            buf.resize(src_len, 0);
+        }
+        buf.copy_from_slice(&src[..src_len]);
+        let src_arc = Arc::clone(&self.src_scratch);
+        self.scale_rgba_opaque_arc_into(&src_arc, src_w, src_h, dst, dst_w, dst_h);
+    }
+}
+
+/// Convenience wrapper scaling RGBA8 pixels from `(src_w, src_h)` into opaque RGBA8 `dst` at
+/// `(dst_w, dst_h)` without persisting a scratch struct across calls.
+pub fn scale_rgba_opaque_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+) {
+    let mut scratch = RgbaScaleScratch::single_threaded();
+    scratch.scale_rgba_opaque_into(src, src_w, src_h, dst, dst_w, dst_h);
+}
+
+/// Reads `surface` into an `rgba_pool` RGBA8 buffer sized for `scale_target` (or source dims),
+/// trying hardware GPU scaling (`FrameSurface::read_rgba_scaled_into`) first whenever no
+/// source-resolution hybrid ROI tile overlay is active, and otherwise falling back to full-res
+/// readback + fast fixed-point CPU scaling off the UI thread.
+#[allow(clippy::too_many_arguments)]
+fn read_surface_rgba_for_viewer(
+    surface: &dyn unbezel_stream_hw::FrameSurface,
+    src_w: u32,
+    src_h: u32,
+    scale_target: Option<(u32, u32)>,
+    sharp_overlay: Option<&[u8]>,
+    roi_mask_info: Option<(&[u8], u32, u32, u32)>,
+    rgba_pool: &mut RgbaFramePool,
+    src_scratch: &mut Arc<Vec<u8>>,
+    scale_scratch: &mut RgbaScaleScratch,
+) -> (Option<Arc<[u8]>>, u32, u32) {
+    let src_expected = (src_w as usize)
+        .saturating_mul(src_h as usize)
+        .saturating_mul(4);
+    if src_expected == 0 {
+        return (None, 0, 0);
+    }
+    if let Some((dst_w, dst_h)) = scale_target {
+        let dst_len = (dst_w as usize)
+            .saturating_mul(dst_h as usize)
+            .saturating_mul(4);
+        if dst_len > 0 {
+            let buf = rgba_pool
+                .fill_frame(dst_len, |dst| -> HwResult<()> {
+                    if roi_mask_info.is_none()
+                        && matches!(surface.read_rgba_scaled_into(dst_w, dst_h, dst), Ok(true))
+                    {
+                        force_rgba_opaque_in_place(dst);
+                        return Ok(());
+                    }
+                    {
+                        let scratch = Arc::make_mut(src_scratch);
+                        if scratch.len() != src_expected {
+                            scratch.resize(src_expected, 0);
+                        }
+                        surface.read_rgba_into(scratch)?;
+                        if let (Some(sharp), Some((mask, cols, rows, ts))) =
+                            (sharp_overlay, roi_mask_info)
+                        {
+                            overlay_sharp_tiles_into_rgba(
+                                scratch, sharp, src_w, src_h, mask, cols, rows, ts,
+                            );
+                        }
+                    }
+                    scale_scratch.scale_rgba_opaque_arc_into(
+                        src_scratch,
+                        src_w,
+                        src_h,
+                        dst,
+                        dst_w,
+                        dst_h,
+                    );
+                    Ok(())
+                })
+                .ok();
+            return (buf, dst_w, dst_h);
+        }
+    }
+    let buf = rgba_pool
+        .fill_frame(src_expected, |dst| -> HwResult<()> {
+            surface.read_rgba_into(dst)?;
+            if let (Some(sharp), Some((mask, cols, rows, ts))) = (sharp_overlay, roi_mask_info) {
+                overlay_sharp_tiles_into_rgba(dst, sharp, src_w, src_h, mask, cols, rows, ts);
+            }
+            Ok(())
+        })
+        .ok();
+    (buf, src_w, src_h)
 }
 
 /// Allocates a single `Arc<[u8]>` (no intermediate `Vec<u8>` copy) and converts BGRA8 into
@@ -5479,13 +7516,37 @@ impl RgbaFramePool {
     }
 }
 
-/// Retain only the shared pixel buffer and its identity for idle DPI changes.
+/// Output produced by preparing a single video/desktop surface for viewer presentation.
+struct SurfacePresentOutput {
+    rgba: Option<Arc<[u8]>>,
+    gpu_surface: Option<Arc<dyn unbezel_stream_hw::FrameSurface>>,
+    rgba_width: u32,
+    rgba_height: u32,
+    used_cas: bool,
+}
+
+struct PreparedVisualFrame {
+    frame_id: u32,
+    width: u32,
+    height: u32,
+    rgba_width: u32,
+    rgba_height: u32,
+    decode_us: u64,
+    rgba: Option<Arc<[u8]>>,
+    gpu_surface: Option<Arc<dyn unbezel_stream_hw::FrameSurface>>,
+}
+
+/// Retain only the shared pixel buffer / GPU surface and its identity for idle DPI/resize changes.
 struct PresentedPixels {
     revision: u64,
     frame_id: u32,
     width: u32,
     height: u32,
+    rgba_width: u32,
+    rgba_height: u32,
     rgba: Arc<[u8]>,
+    gpu_surface: Option<Arc<dyn unbezel_stream_hw::FrameSurface>>,
+    from_desktop_compositor: bool,
 }
 
 struct ReceiverWorkerArgs {
@@ -5494,6 +7555,7 @@ struct ReceiverWorkerArgs {
     target: Option<DeviceId>,
     mode: StreamMode,
     codec_label: String,
+    chroma: ChromaFormat,
     transport_kind: TransportKind,
     logical_width: u32,
     logical_height: u32,
@@ -5511,6 +7573,11 @@ struct ReceiverWorkerArgs {
     offer_to_accept_ms: u64,
     receiver_decoder_setup_ms: u64,
     decoder_cache_slot: Option<(DecoderCacheKey, ReceiverDecoderCache)>,
+    /// Optional per-worker packed viewer target pixel override (used in isolated unit tests;
+    /// `None` reads the per-session slot first and falls back to the process-level
+    /// `USP_VIEWER_PRESENTATION` atomic).
+    target_px_override: Option<Arc<AtomicU64>>,
+    finished: Arc<AtomicBool>,
     diag: Arc<UspDiagnosticsRegistry>,
     log_store: Option<Arc<UnbezelLogStore>>,
     stop: Arc<WorkerStop>,
@@ -5523,10 +7590,12 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
     args.active_workers.fetch_add(1, Ordering::AcqRel);
     let active_workers = Arc::clone(&args.active_workers);
     let session_id = args.session_id;
+    let session_presentation = get_or_create_session_presentation_slot(session_id);
     std::thread::Builder::new()
         .name(format!("unbezel-usp-rx-{session_id}"))
         .spawn(move || {
             let _guard = WorkerCountGuard(active_workers);
+            let _done = FinishFlagGuard(args.finished);
             let mut receiver = args.receiver;
             let mut audio_sink = args.audio_sink;
             let mode_label = stream_mode_label(args.mode).to_owned();
@@ -5544,6 +7613,12 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut metal_presenter: Option<unbezel_stream_hw::MacMetalSurfacePresenter> = None;
             #[cfg(target_os = "macos")]
             let mut metal_init_attempted = false;
+            #[cfg(target_os = "macos")]
+            let display_link_vblank = if relay_active {
+                None
+            } else {
+                unbezel_stream_hw::MacDisplayLinkVblank::new().ok()
+            };
             let mut window_start = Instant::now();
             let mut window_frames = 0u32;
             let mut last_rx_bytes = 0u64;
@@ -5615,13 +7690,38 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     codec_label: codec_label.clone(),
                     startup_offer_to_accept_ms: args.offer_to_accept_ms,
                     startup_first_frame_ms: first_frame_ms,
+                    presented_width: 0,
+                    presented_height: 0,
                 }
             };
 
-            let mut last_pixels = None;
-            let mut compositor_rgba_scratch: Vec<u8> = Vec::new();
+            let mut last_pixels: Option<PresentedPixels> = None;
+            let mut compositor_rgba_scratch: Arc<Vec<u8>> = Arc::new(Vec::new());
             let mut compositor_rgba_dims: (u32, u32) = (0, 0);
-            let present = |rx: &UspReceiver, pixels: &PresentedPixels, telemetry| {
+            let mut video_src_rgba_scratch: Arc<Vec<u8>> = Arc::new(Vec::new());
+            let mut scale_scratch = RgbaScaleScratch::new();
+            let target_px_override = args.target_px_override;
+            let current_presentation = || -> Option<UspViewerPresentation> {
+                if let Some(atom) = target_px_override.as_ref() {
+                    return unpack_viewer_presentation(atom.load(Ordering::Acquire));
+                }
+                let session_packed = session_presentation.load(Ordering::Acquire);
+                if session_packed != 0 {
+                    return unpack_viewer_presentation(session_packed);
+                }
+                usp_viewer_presentation()
+            };
+            let current_target_px = || -> Option<(u32, u32)> {
+                match current_presentation() {
+                    Some(UspViewerPresentation::CpuScaled { width, height }) => {
+                        Some((width, height))
+                    }
+                    Some(UspViewerPresentation::NativeGpuLayer) | None => None,
+                }
+            };
+            let present = |rx: &UspReceiver,
+                           pixels: &PresentedPixels,
+                           mut telemetry: StreamTelemetrySnapshot| {
                 let (logical_width, logical_height) = if rx.resolution_changes_applied() > 0 {
                     let scale = rx.source_scale_factor().max(0.5);
                     (
@@ -5631,6 +7731,13 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                 } else {
                     (args.logical_width, args.logical_height)
                 };
+                if pixels.rgba.is_empty() {
+                    telemetry.presented_width = 0;
+                    telemetry.presented_height = 0;
+                } else {
+                    telemetry.presented_width = pixels.rgba_width;
+                    telemetry.presented_height = pixels.rgba_height;
+                }
                 args.notify_tx
                     .send(HubNotification::UspStreamFrame(UspDecodedFrame {
                         request_id: args.request_id,
@@ -5639,6 +7746,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         frame_id: pixels.frame_id,
                         width: pixels.width,
                         height: pixels.height,
+                        rgba_width: pixels.rgba_width,
+                        rgba_height: pixels.rgba_height,
                         logical_width,
                         logical_height,
                         display_index: args.display_index,
@@ -5646,6 +7755,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         logical_origin_y: args.logical_origin_y,
                         rgba: Arc::clone(&pixels.rgba),
                         bgra: Arc::clone(&pixels.rgba),
+                        gpu_surface: pixels.gpu_surface.clone(),
                         telemetry,
                     }))
                     .is_ok()
@@ -5659,30 +7769,70 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                             break;
                         }
                         let prep_start = Instant::now();
+                        let mut visual_from_desktop = false;
                         let visual_frame = match received {
                             ReceivedFrame::Desktop { frame_id, .. } => {
+                                visual_from_desktop = true;
                                 let (cur_w, cur_h) = receiver.resolution();
-                                let rgba = receiver.compositor().and_then(|c| {
-                                    let fb = c.framebuffer();
-                                    let expected = (cur_w as usize)
-                                        .saturating_mul(cur_h as usize)
-                                        .saturating_mul(4);
-                                    if fb.len() != expected || expected == 0 {
-                                        return None;
-                                    }
-                                    if compositor_rgba_scratch.len() != expected {
-                                        compositor_rgba_scratch.resize(expected, 0);
-                                    }
-                                    bgra_to_rgba_opaque_into(fb, &mut compositor_rgba_scratch);
-                                    compositor_rgba_dims = (cur_w, cur_h);
-                                    rgba_pool
-                                        .fill_frame(expected, |dst| -> Result<(), ()> {
-                                            dst.copy_from_slice(&compositor_rgba_scratch);
-                                            Ok(())
-                                        })
-                                        .ok()
-                                });
-                                Some((frame_id, cur_w, cur_h, 0u64, rgba))
+                                let scale_target =
+                                    resolve_viewer_scale_target(cur_w, cur_h, current_target_px());
+                                let (rgba, rgba_w, rgba_h) = receiver
+                                    .compositor()
+                                    .and_then(|c| {
+                                        let fb = c.framebuffer();
+                                        let expected = (cur_w as usize)
+                                            .saturating_mul(cur_h as usize)
+                                            .saturating_mul(4);
+                                        if fb.len() != expected || expected == 0 {
+                                            return None;
+                                        }
+                                        {
+                                            let scratch = Arc::make_mut(&mut compositor_rgba_scratch);
+                                            if scratch.len() != expected {
+                                                scratch.resize(expected, 0);
+                                            }
+                                            bgra_to_rgba_opaque_into(fb, scratch);
+                                        }
+                                        compositor_rgba_dims = (cur_w, cur_h);
+                                        if let Some((dst_w, dst_h)) = scale_target {
+                                            let dst_len = (dst_w as usize)
+                                                .saturating_mul(dst_h as usize)
+                                                .saturating_mul(4);
+                                            let buf = rgba_pool
+                                                .fill_frame(dst_len, |dst| -> Result<(), ()> {
+                                                    scale_scratch.scale_rgba_opaque_arc_into(
+                                                        &compositor_rgba_scratch,
+                                                        cur_w,
+                                                        cur_h,
+                                                        dst,
+                                                        dst_w,
+                                                        dst_h,
+                                                    );
+                                                    Ok(())
+                                                })
+                                                .ok()?;
+                                            Some((Some(buf), dst_w, dst_h))
+                                        } else {
+                                            let buf = rgba_pool
+                                                .fill_frame(expected, |dst| -> Result<(), ()> {
+                                                    dst.copy_from_slice(&compositor_rgba_scratch);
+                                                    Ok(())
+                                                })
+                                                .ok()?;
+                                            Some((Some(buf), cur_w, cur_h))
+                                        }
+                                    })
+                                    .unwrap_or((None, cur_w, cur_h));
+                                Some(PreparedVisualFrame {
+                                    frame_id,
+                                    width: cur_w,
+                                    height: cur_h,
+                                    rgba_width: rgba_w,
+                                    rgba_height: rgba_h,
+                                    decode_us: 0,
+                                    rgba,
+                                    gpu_surface: None,
+                                })
                             }
                             ReceivedFrame::Video {
                                 frame_id, decoded, ..
@@ -5690,8 +7840,24 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                 let w = decoded.width;
                                 let h = decoded.height;
                                 let decode_latency_us = decoded.decode_latency_us;
+                                let decode_done_ts_us = if decoded.decode_done_ts_us > 0 {
+                                    decoded.decode_done_ts_us
+                                } else {
+                                    monotonic_now_us()
+                                };
                                 let expected =
                                     (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                                let viewer_pres = current_presentation();
+                                #[cfg(target_os = "macos")]
+                                let (want_gpu_surface, scale_target) = resolve_receiver_presentation(
+                                    viewer_pres,
+                                    prefer_gpu_surface(),
+                                    w,
+                                    h,
+                                );
+                                #[cfg(not(target_os = "macos"))]
+                                let (_, scale_target) =
+                                    resolve_receiver_presentation(viewer_pres, false, w, h);
                                 // Prepare sharp 4:4:4 RGBA layer + R8UI tile mask when the sender
                                 // announced partial video ROI regions alongside static UI.
                                 let roi_mask_info = receiver.hybrid_roi_mask().filter(|_| {
@@ -5704,119 +7870,75 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     && compositor_rgba_dims != (w, h)
                                     && let Some(c) = receiver.compositor()
                                 {
-                                    if compositor_rgba_scratch.len() != expected {
-                                        compositor_rgba_scratch.resize(expected, 0);
+                                    let scratch = Arc::make_mut(&mut compositor_rgba_scratch);
+                                    if scratch.len() != expected {
+                                        scratch.resize(expected, 0);
                                     }
-                                    bgra_to_rgba_opaque_into(
-                                        c.framebuffer(),
-                                        &mut compositor_rgba_scratch,
-                                    );
+                                    bgra_to_rgba_opaque_into(c.framebuffer(), scratch);
                                     compositor_rgba_dims = (w, h);
                                 }
                                 let sharp_overlay = roi_mask_info
                                     .is_some()
                                     .then_some(compositor_rgba_scratch.as_slice());
 
-                                let rgba = if expected == 0 {
-                                    None
+                                let out = if expected == 0 {
+                                    SurfacePresentOutput {
+                                        rgba: None,
+                                        gpu_surface: None,
+                                        rgba_width: 0,
+                                        rgba_height: 0,
+                                        used_cas: false,
+                                    }
                                 } else if let Some(cpu) =
                                     decoded.surface.as_any().downcast_ref::<CpuFrameSurface>()
                                 {
                                     let src = cpu.bgra_pixels();
                                     if src.len() == expected {
-                                        rgba_pool
-                                            .fill_frame(expected, |dst| -> Result<(), ()> {
-                                                bgra_to_rgba_opaque_into(src, dst);
-                                                if let (Some(sharp), Some((mask, cols, rows, ts))) =
-                                                    (sharp_overlay, roi_mask_info)
+                                        if let Some((dst_w, dst_h)) = scale_target {
+                                            {
+                                                let scratch =
+                                                    Arc::make_mut(&mut video_src_rgba_scratch);
+                                                if scratch.len() != expected {
+                                                    scratch.resize(expected, 0);
+                                                }
+                                                bgra_to_rgba_opaque_into(src, scratch);
+                                                if let (
+                                                    Some(sharp),
+                                                    Some((mask, cols, rows, ts)),
+                                                ) = (sharp_overlay, roi_mask_info)
                                                 {
                                                     overlay_sharp_tiles_into_rgba(
-                                                        dst, sharp, w, h, mask, cols, rows, ts,
+                                                        scratch, sharp, w, h, mask, cols, rows, ts,
                                                     );
                                                 }
-                                                Ok(())
-                                            })
-                                            .ok()
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    // Hardware surface (macOS VideoToolbox IOSurface / Windows D3D11):
-                                    // On macOS, run single-pass zero-copy Metal YUV->RGBA + FidelityFX
-                                    // CAS (+ R8UI hybrid ROI mask when active) directly into the
-                                    // pooled `Arc<[u8]>` slot, falling back to CPU readback + tile
-                                    // overlay if Metal is unavailable.
-                                    let is_gpu = decoded.surface.is_zero_copy_gpu();
-                                    last_gpu_zero_copy = is_gpu;
-                                    let (filled, used_cas) = {
-                                        #[cfg(target_os = "macos")]
-                                        {
-                                            let mut cas = false;
-                                            if is_gpu && !metal_init_attempted {
-                                                metal_init_attempted = true;
-                                                metal_presenter =
-                                                    unbezel_stream_hw::MacMetalSurfacePresenter::new().ok();
                                             }
-                                            let buf_opt = if is_gpu
-                                                && let Some(ref presenter) = metal_presenter
-                                            {
-                                                let gpu_res = rgba_pool.fill_frame(expected, |dst| {
-                                                    presenter
-                                                        .compose_hybrid_cas(
-                                                            &*decoded.surface,
-                                                            sharp_overlay,
-                                                            roi_mask_info,
-                                                            0.28,
-                                                            Some(dst),
-                                                        )
-                                                        .map(|timing| {
-                                                            cas = timing.cas_applied;
-                                                        })
-                                                });
-                                                match gpu_res {
-                                                    Ok(buf) => Some(buf),
-                                                    Err(_) => rgba_pool
-                                                        .fill_frame(expected, |dst| {
-                                                            decoded.surface.read_rgba_into(dst)?;
-                                                            if let (
-                                                                Some(sharp),
-                                                                Some((mask, cols, rows, ts)),
-                                                            ) = (sharp_overlay, roi_mask_info)
-                                                            {
-                                                                overlay_sharp_tiles_into_rgba(
-                                                                    dst, sharp, w, h, mask, cols,
-                                                                    rows, ts,
-                                                                );
-                                                            }
-                                                            Ok::<(), unbezel_stream_hw::HwError>(())
-                                                        })
-                                                        .ok(),
-                                                }
-                                            } else {
-                                                rgba_pool
-                                                    .fill_frame(expected, |dst| {
-                                                        decoded.surface.read_rgba_into(dst)?;
-                                                        if let (
-                                                            Some(sharp),
-                                                            Some((mask, cols, rows, ts)),
-                                                        ) = (sharp_overlay, roi_mask_info)
-                                                        {
-                                                            overlay_sharp_tiles_into_rgba(
-                                                                dst, sharp, w, h, mask, cols, rows,
-                                                                ts,
-                                                            );
-                                                        }
-                                                        Ok::<(), unbezel_stream_hw::HwError>(())
-                                                    })
-                                                    .ok()
-                                            };
-                                            (buf_opt, cas)
-                                        }
-                                        #[cfg(not(target_os = "macos"))]
-                                        {
-                                            let buf_opt = rgba_pool
-                                                .fill_frame(expected, |dst| {
-                                                    decoded.surface.read_rgba_into(dst)?;
+                                            let dst_len = (dst_w as usize)
+                                                .saturating_mul(dst_h as usize)
+                                                .saturating_mul(4);
+                                            let buf = rgba_pool
+                                                .fill_frame(dst_len, |dst| -> Result<(), ()> {
+                                                    scale_scratch.scale_rgba_opaque_arc_into(
+                                                        &video_src_rgba_scratch,
+                                                        w,
+                                                        h,
+                                                        dst,
+                                                        dst_w,
+                                                        dst_h,
+                                                    );
+                                                    Ok(())
+                                                })
+                                                .ok();
+                                            SurfacePresentOutput {
+                                                rgba: buf,
+                                                gpu_surface: None,
+                                                rgba_width: dst_w,
+                                                rgba_height: dst_h,
+                                                used_cas: false,
+                                            }
+                                        } else {
+                                            let buf = rgba_pool
+                                                .fill_frame(expected, |dst| -> Result<(), ()> {
+                                                    bgra_to_rgba_opaque_into(src, dst);
                                                     if let (
                                                         Some(sharp),
                                                         Some((mask, cols, rows, ts)),
@@ -5826,16 +7948,248 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                                             dst, sharp, w, h, mask, cols, rows, ts,
                                                         );
                                                     }
-                                                    Ok::<(), unbezel_stream_hw::HwError>(())
+                                                    Ok(())
                                                 })
                                                 .ok();
-                                            (buf_opt, false)
+                                            SurfacePresentOutput {
+                                                rgba: buf,
+                                                gpu_surface: None,
+                                                rgba_width: w,
+                                                rgba_height: h,
+                                                used_cas: false,
+                                            }
+                                        }
+                                    } else {
+                                        SurfacePresentOutput {
+                                            rgba: None,
+                                            gpu_surface: None,
+                                            rgba_width: 0,
+                                            rgba_height: 0,
+                                            used_cas: false,
+                                        }
+                                    }
+                                } else {
+                                    // Hardware surface (macOS VideoToolbox IOSurface / Windows D3D11):
+                                    // On macOS, run single-pass zero-copy Metal YUV->RGB (with hardware
+                                    // bilinear 4:2:0 chroma upsampling + smart CAS + optional R8UI
+                                    // hybrid ROI mask). When the desktop viewer opts into zero-copy
+                                    // GPU surfaces, output straight to a triple-buffered sRGB BGRA8
+                                    // `IOSurface` (0 bytes read back to CPU!).
+                                    let is_gpu = decoded.surface.is_zero_copy_gpu();
+                                    last_gpu_zero_copy = is_gpu;
+                                    let presented = {
+                                        #[cfg(target_os = "macos")]
+                                        {
+                                            let mut cas = false;
+                                            if is_gpu && !metal_init_attempted {
+                                                metal_init_attempted = true;
+                                                metal_presenter =
+                                                    unbezel_stream_hw::MacMetalSurfacePresenter::new().ok();
+                                            }
+                                            // Disable CAS on native 4:4:4 (already razor-sharp text;
+                                            // avoids haloing), and use tasteful 0.18 CAS on 4:2:0.
+                                            let cas_sharpness =
+                                                if args.chroma == ChromaFormat::Yuv444 {
+                                                    0.0
+                                                } else {
+                                                    0.18
+                                                };
+                                            if is_gpu
+                                                && let Some(ref presenter) = metal_presenter
+                                            {
+                                                if want_gpu_surface
+                                                    && let Ok((out_surf, timing)) = presenter
+                                                        .compose_hybrid_cas_to_surface(
+                                                            &*decoded.surface,
+                                                            sharp_overlay,
+                                                            roi_mask_info,
+                                                            cas_sharpness,
+                                                        )
+                                                {
+                                                    cas = timing.cas_applied;
+                                                    let surf: Arc<
+                                                        dyn unbezel_stream_hw::FrameSurface,
+                                                    > = Arc::new(out_surf);
+                                                    SurfacePresentOutput {
+                                                        rgba: Some(Arc::from([])),
+                                                        gpu_surface: Some(surf),
+                                                        rgba_width: 0,
+                                                        rgba_height: 0,
+                                                        used_cas: cas,
+                                                    }
+                                                } else if let Some((dst_w, dst_h)) = scale_target {
+                                                    let gpu_res = {
+                                                        let scratch = Arc::make_mut(
+                                                            &mut video_src_rgba_scratch,
+                                                        );
+                                                        if scratch.len() != expected {
+                                                            scratch.resize(expected, 0);
+                                                        }
+                                                        presenter.compose_hybrid_cas(
+                                                            &*decoded.surface,
+                                                            sharp_overlay,
+                                                            roi_mask_info,
+                                                            cas_sharpness,
+                                                            Some(scratch),
+                                                        )
+                                                    };
+                                                    if let Ok(timing) = gpu_res {
+                                                        cas = timing.cas_applied;
+                                                        let dst_len = (dst_w as usize)
+                                                            .saturating_mul(dst_h as usize)
+                                                            .saturating_mul(4);
+                                                        let buf = rgba_pool
+                                                            .fill_frame(dst_len, |dst| -> Result<(), ()> {
+                                                                scale_scratch
+                                                                    .scale_rgba_opaque_arc_into(
+                                                                        &video_src_rgba_scratch,
+                                                                        w,
+                                                                        h,
+                                                                        dst,
+                                                                        dst_w,
+                                                                        dst_h,
+                                                                    );
+                                                                Ok(())
+                                                            })
+                                                            .ok();
+                                                        SurfacePresentOutput {
+                                                            rgba: buf,
+                                                            gpu_surface: None,
+                                                            rgba_width: dst_w,
+                                                            rgba_height: dst_h,
+                                                            used_cas: cas,
+                                                        }
+                                                    } else {
+                                                        let (buf_opt, rw, rh) =
+                                                            read_surface_rgba_for_viewer(
+                                                                &*decoded.surface,
+                                                                w,
+                                                                h,
+                                                                scale_target,
+                                                                sharp_overlay,
+                                                                roi_mask_info,
+                                                                &mut rgba_pool,
+                                                                &mut video_src_rgba_scratch,
+                                                                &mut scale_scratch,
+                                                            );
+                                                        SurfacePresentOutput {
+                                                            rgba: buf_opt,
+                                                            gpu_surface: None,
+                                                            rgba_width: rw,
+                                                            rgba_height: rh,
+                                                            used_cas: cas,
+                                                        }
+                                                    }
+                                                } else {
+                                                    let gpu_res =
+                                                        rgba_pool.fill_frame(expected, |dst| {
+                                                            presenter
+                                                                .compose_hybrid_cas(
+                                                                    &*decoded.surface,
+                                                                    sharp_overlay,
+                                                                    roi_mask_info,
+                                                                    cas_sharpness,
+                                                                    Some(dst),
+                                                                )
+                                                                .map(|timing| {
+                                                                    cas = timing.cas_applied;
+                                                                })
+                                                        });
+                                                    let (buf_opt, rw, rh) = match gpu_res {
+                                                        Ok(buf) => (Some(buf), w, h),
+                                                        Err(_) => read_surface_rgba_for_viewer(
+                                                            &*decoded.surface,
+                                                            w,
+                                                            h,
+                                                            None,
+                                                            sharp_overlay,
+                                                            roi_mask_info,
+                                                            &mut rgba_pool,
+                                                            &mut video_src_rgba_scratch,
+                                                            &mut scale_scratch,
+                                                        ),
+                                                    };
+                                                    SurfacePresentOutput {
+                                                        rgba: buf_opt,
+                                                        gpu_surface: None,
+                                                        rgba_width: rw,
+                                                        rgba_height: rh,
+                                                        used_cas: cas,
+                                                    }
+                                                }
+                                            } else {
+                                                let (buf_opt, rw, rh) =
+                                                    read_surface_rgba_for_viewer(
+                                                        &*decoded.surface,
+                                                        w,
+                                                        h,
+                                                        scale_target,
+                                                        sharp_overlay,
+                                                        roi_mask_info,
+                                                        &mut rgba_pool,
+                                                        &mut video_src_rgba_scratch,
+                                                        &mut scale_scratch,
+                                                    );
+                                                SurfacePresentOutput {
+                                                    rgba: buf_opt,
+                                                    gpu_surface: None,
+                                                    rgba_width: rw,
+                                                    rgba_height: rh,
+                                                    used_cas: cas,
+                                                }
+                                            }
+                                        }
+                                        #[cfg(not(target_os = "macos"))]
+                                        {
+                                            let (buf_opt, rw, rh) = read_surface_rgba_for_viewer(
+                                                &*decoded.surface,
+                                                w,
+                                                h,
+                                                scale_target,
+                                                sharp_overlay,
+                                                roi_mask_info,
+                                                &mut rgba_pool,
+                                                &mut video_src_rgba_scratch,
+                                                &mut scale_scratch,
+                                            );
+                                            SurfacePresentOutput {
+                                                rgba: buf_opt,
+                                                gpu_surface: None,
+                                                rgba_width: rw,
+                                                rgba_height: rh,
+                                                used_cas: false,
+                                            }
                                         }
                                     };
-                                    last_gpu_cas_active = used_cas;
-                                    filled
+                                    last_gpu_cas_active = presented.used_cas;
+                                    presented
                                 };
-                                Some((frame_id, w, h, decode_latency_us, rgba))
+                                // Closed-loop VSync PLL feedback on direct LAN/QUIC paths: emit
+                                // phase updates only when a live hardware display VBlank clock
+                                // (`CVDisplayLink` on macOS) is available — never synthesize fake
+                                // phase error from an arbitrary process clock.
+                                #[cfg(target_os = "macos")]
+                                if !relay_active
+                                    && let Some(ref dl) = display_link_vblank
+                                {
+                                    let (live, next_vb, period_us) = dl.predict_next_vblank_us();
+                                    if live {
+                                        receiver.set_vsync_nominal_period_us(period_us as f64);
+                                        let _ = receiver.report_vblank(decode_done_ts_us, next_vb);
+                                    }
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = decode_done_ts_us;
+                                Some(PreparedVisualFrame {
+                                    frame_id,
+                                    width: w,
+                                    height: h,
+                                    rgba_width: out.rgba_width,
+                                    rgba_height: out.rgba_height,
+                                    decode_us: decode_latency_us,
+                                    rgba: out.rgba,
+                                    gpu_surface: out.gpu_surface,
+                                })
                             }
                             ReceivedFrame::Audio {
                                 channels,
@@ -5891,7 +8245,17 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                             }
                         };
 
-                        if let Some((frame_id, width, height, decode_us, rgba_opt)) = visual_frame {
+                        if let Some(PreparedVisualFrame {
+                            frame_id,
+                            width,
+                            height,
+                            rgba_width,
+                            rgba_height,
+                            decode_us,
+                            rgba: rgba_opt,
+                            gpu_surface,
+                        }) = visual_frame
+                        {
                             let frame_prep_us =
                                 u64::try_from(prep_start.elapsed().as_micros()).unwrap_or(u64::MAX);
                             let frame_interval_us = last_visual_frame_at.map_or(0, |prev| {
@@ -5924,11 +8288,12 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         "info",
                                         "usp",
                                         format!(
-                                            "rx first frame peer={} sid={} {}x{} total={}ms (offer_to_accept={}ms, dec_setup={}ms, accept_to_first={}ms, decode={}us, prep={}us)",
+                                            "rx first frame peer={} sid={} {}x{} chroma={:?} total={}ms (offer_to_accept={}ms, dec_setup={}ms, accept_to_first={}ms, decode={}us, prep={}us)",
                                             peer_label,
                                             session_id,
                                             width,
                                             height,
+                                            args.chroma,
                                             startup_first_frame_ms,
                                             args.offer_to_accept_ms,
                                             args.receiver_decoder_setup_ms,
@@ -6040,7 +8405,11 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     frame_id,
                                     width,
                                     height,
+                                    rgba_width,
+                                    rgba_height,
                                     rgba,
+                                    gpu_surface,
+                                    from_desktop_compositor: visual_from_desktop,
                                 };
                                 if !present(&receiver, &pixels, telemetry) {
                                     break;
@@ -6092,13 +8461,91 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     last_muted = cur_muted;
                 }
 
-                // A retried DPI announcement can arrive after the final visual
-                // frame. Reuse its pixels without recording another decoded frame.
+                // A retried DPI announcement or viewer window resize can arrive while idle.
+                // Reuse existing pixels for DPI-only changes, or re-scale from the lossless
+                // desktop compositor scratch buffer when the viewer's physical size changes.
                 if last_pixels.as_ref().is_some_and(|p| !receiver.can_reuse_pixels(p.revision)) {
                     last_pixels = None;
                 }
+                let mut idle_target_resized = false;
+                if let Some(ref mut p) = last_pixels {
+                    if p.from_desktop_compositor
+                        && p.gpu_surface.is_none()
+                        && compositor_rgba_dims == (p.width, p.height)
+                        && compositor_rgba_scratch.len()
+                            == (p.width as usize)
+                                .saturating_mul(p.height as usize)
+                                .saturating_mul(4)
+                    {
+                        let desired =
+                            resolve_viewer_scale_target(p.width, p.height, current_target_px())
+                                .unwrap_or((p.width, p.height));
+                        if desired != (p.rgba_width, p.rgba_height) {
+                            let dst_len = (desired.0 as usize)
+                                .saturating_mul(desired.1 as usize)
+                                .saturating_mul(4);
+                            let rescaled = if desired == (p.width, p.height) {
+                                rgba_pool
+                                    .fill_frame(dst_len, |dst| -> Result<(), ()> {
+                                        dst.copy_from_slice(&compositor_rgba_scratch);
+                                        Ok(())
+                                    })
+                                    .ok()
+                            } else {
+                                rgba_pool
+                                    .fill_frame(dst_len, |dst| -> Result<(), ()> {
+                                        scale_scratch.scale_rgba_opaque_arc_into(
+                                            &compositor_rgba_scratch,
+                                            p.width,
+                                            p.height,
+                                            dst,
+                                            desired.0,
+                                            desired.1,
+                                        );
+                                        Ok(())
+                                    })
+                                    .ok()
+                            };
+                            if let Some(new_rgba) = rescaled {
+                                p.rgba = new_rgba;
+                                p.rgba_width = desired.0;
+                                p.rgba_height = desired.1;
+                                idle_target_resized = true;
+                            }
+                        }
+                    } else if let Some(surf) = p.gpu_surface.as_ref()
+                        && matches!(
+                            current_presentation(),
+                            Some(UspViewerPresentation::CpuScaled { .. })
+                        )
+                    {
+                        // Viewer transitioned to explicit CPU presentation (e.g. macOS portrait
+                        // card, slide animation, or native CALayer unavailable/failed) while the
+                        // remote screen is static: read back & scale off the UI thread once.
+                        let scale_target =
+                            resolve_viewer_scale_target(p.width, p.height, current_target_px());
+                        let (buf_opt, rw, rh) = read_surface_rgba_for_viewer(
+                            &**surf,
+                            p.width,
+                            p.height,
+                            scale_target,
+                            None,
+                            None,
+                            &mut rgba_pool,
+                            &mut video_src_rgba_scratch,
+                            &mut scale_scratch,
+                        );
+                        if let Some(new_rgba) = buf_opt {
+                            p.rgba = new_rgba;
+                            p.rgba_width = rw;
+                            p.rgba_height = rh;
+                            p.gpu_surface = None;
+                            idle_target_resized = true;
+                        }
+                    }
+                }
                 let refresh = last_pixels.as_mut().filter(|p| {
-                    p.revision != receiver.resolution_changes_applied()
+                    idle_target_resized || p.revision != receiver.resolution_changes_applied()
                 });
                 if refresh.is_some() || last_telemetry_at.elapsed() >= TELEMETRY_INTERVAL {
                     let dt = window_start.elapsed();
@@ -6181,6 +8628,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
 
             args.diag
                 .mark_stream_stopped("receiver", session_id, stop_reason.clone());
+            remove_usp_viewer_presentation_slot(session_id);
             if let Some(mut sink) = audio_sink {
                 let _ = sink.stop();
             }
@@ -6527,7 +8975,11 @@ mod tests {
                     screen_capture: bundle.screen_capture,
                     wan_relay_server: None,
                     prebound_ubr3: None,
-                    pending_resize: Arc::new(Mutex::new(None)),
+                    pending_resize: Arc::new(OrderedMutex::new(
+                        None,
+                        LockRank::LEAF,
+                        "usp_stream::test::pending_resize",
+                    )),
                     diag: Arc::new(UspDiagnosticsRegistry::new()),
                     log_store: None,
                 };
@@ -6892,7 +9344,11 @@ mod tests {
             screen_capture: bundle.screen_capture,
             wan_relay_server: Some(relay_server.local_addr()),
             prebound_ubr3: None,
-            pending_resize: Arc::new(Mutex::new(None)),
+            pending_resize: Arc::new(OrderedMutex::new(
+                None,
+                LockRank::LEAF,
+                "usp_stream::test::pending_resize",
+            )),
             diag: Arc::new(UspDiagnosticsRegistry::new()),
             log_store: None,
         };
@@ -7096,7 +9552,7 @@ mod tests {
         // Generate real valid Annex-B H.264 IDR payloads via host HW encoder when both encoder
         // and decoder are available (skips gracefully on headless VMs without HW/MF codecs).
         let enc_cfg = EncodeConfig::low_latency(256, 512, 60, VideoCodec::H264);
-        let Ok(mut hw_enc) = create_hardware_encoder(enc_cfg) else {
+        let Ok(mut hw_enc) = unbezel_stream_hw::create_hardware_encoder(enc_cfg) else {
             return;
         };
         let dec_probe_cfg = DecodeConfig::low_latency(256, 512, VideoCodec::H264);
@@ -7195,7 +9651,11 @@ mod tests {
                     screen_capture: capture,
                     wan_relay_server: None,
                     prebound_ubr3: None,
-                    pending_resize: Arc::new(Mutex::new(None)),
+                    pending_resize: Arc::new(OrderedMutex::new(
+                        None,
+                        LockRank::LEAF,
+                        "usp_stream::test::pending_resize",
+                    )),
                     diag: Arc::new(UspDiagnosticsRegistry::new()),
                     log_store: None,
                 },
@@ -7265,16 +9725,10 @@ mod tests {
         assert_eq!(h, 1280, "portrait long-edge cap must clamp height to 1280");
         assert_eq!(w, 576);
 
-        let pred = predict_receiver_decoder_key(
-            StreamMode::HybridAdaptive,
-            android_display,
-            w,
-            h,
-            true,
-        )
-        .expect("phone peer must predict H264 decoder key");
-        let (ext_w, ext_h, _, _) =
-            compute_external_encoded_dimensions(android_display, w.max(h));
+        let pred =
+            predict_receiver_decoder_key(StreamMode::HybridAdaptive, android_display, w, h, true)
+                .expect("phone peer must predict H264 decoder key");
+        let (ext_w, ext_h, _, _) = compute_external_encoded_dimensions(android_display, w.max(h));
         assert_eq!(pred.codec, CodecMode::H264);
         assert_eq!(pred.mode, StreamMode::UltraLowLatencyVideo);
         assert_eq!((pred.width, pred.height), (ext_w, ext_h));
@@ -7293,7 +9747,11 @@ mod tests {
         let filtered = filter_supported_video_codecs(base, |vc| vc == VideoCodec::H264);
         assert_eq!(
             filtered,
-            vec![CodecMode::H264, CodecMode::YCoCgRLossless, CodecMode::BlitOps]
+            vec![
+                CodecMode::H264,
+                CodecMode::YCoCgRLossless,
+                CodecMode::BlitOps
+            ]
         );
         // Sender encoder candidate selection must NEVER promote HEVC when viewer only offered H.264.
         assert_eq!(
@@ -7379,6 +9837,7 @@ mod tests {
             target: None,
             mode,
             codec_label: "desktop".to_owned(),
+            chroma: ChromaFormat::Yuv420,
             transport_kind: TransportKind::QuicDatagram,
             logical_width: 64,
             logical_height: 64,
@@ -7396,6 +9855,8 @@ mod tests {
             offer_to_accept_ms: 0,
             receiver_decoder_setup_ms: 0,
             decoder_cache_slot: None,
+            target_px_override: Some(Arc::new(AtomicU64::new(0))),
+            finished: Arc::new(AtomicBool::new(false)),
             diag: Arc::new(UspDiagnosticsRegistry::new()),
             log_store: None,
             stop: Arc::clone(&stop),
@@ -7469,7 +9930,11 @@ mod tests {
         let payload: WireStreamOfferPayload = decode_frame(&prepared.offer_bytes).unwrap();
         let stop_sender = Arc::new(WorkerStop::default());
         let stop_sender_clone = Arc::clone(&stop_sender);
-        let pending_resize: PendingSenderResize = Arc::new(Mutex::new(None));
+        let pending_resize: PendingSenderResize = Arc::new(OrderedMutex::new(
+            None,
+            LockRank::LEAF,
+            "UspStreamManager::pending_resize",
+        ));
         let pending_resize_for_sender = Arc::clone(&pending_resize);
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let (_mock, bundle) = unbezel_platform::MockPlatform::create();
@@ -7536,7 +10001,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(saw_initial, "must decode initial 640x360 frame before resize");
+        assert!(
+            saw_initial,
+            "must decode initial 640x360 frame before resize"
+        );
 
         // A DPI-only change must reach the viewer before any pixel resize.
         *pending_resize.lock().unwrap() = Some((640, 360, Some(2.0)));
@@ -7548,7 +10016,10 @@ mod tests {
             {
                 break;
             }
-            assert!(Instant::now() < dpi_deadline, "viewer missed DPI-only update");
+            assert!(
+                Instant::now() < dpi_deadline,
+                "viewer missed DPI-only update"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
 
@@ -7660,6 +10131,1221 @@ mod tests {
         incompat_offer.capabilities = incompatible_caps;
         let rejected = negotiate_sender_stream_accept(&incompat_offer, &desktop_h264_only, 54_008);
         assert!(!rejected.accepted);
-        assert_eq!(rejected.reject_reason, Some(StreamRejectReason::NoCommonCodec));
+        assert_eq!(
+            rejected.reject_reason,
+            Some(StreamRejectReason::NoCommonCodec)
+        );
+    }
+
+    #[test]
+    fn usp_p0_p1_bitrate_pacer_slices_and_444_negotiation_invariants() {
+        // 1. Recommended LAN initial bitrate scales cleanly with pixel rate & chroma.
+        let br_1080p_420 =
+            recommended_lan_initial_bitrate_bps(1920, 1080, 60, ChromaFormat::Yuv420);
+        let br_1080p_444 =
+            recommended_lan_initial_bitrate_bps(1920, 1080, 60, ChromaFormat::Yuv444);
+        let br_4k_420 = recommended_lan_initial_bitrate_bps(3840, 2160, 60, ChromaFormat::Yuv420);
+        assert!(br_1080p_420 >= 12_000_000);
+        assert!(br_1080p_444 > br_1080p_420);
+        assert!(br_4k_420 > br_1080p_420);
+
+        // 2. Production LAN keeps direct wire-speed TX (avoids self-inflicted OWD vs 500 us LAN
+        //    CC budget), while WAN relay enables burst-smoothing pacer + raised 24 Mbps ceiling.
+        let mut scfg = SenderConfig::new(1920, 1080, 60, StreamMode::HybridAdaptive);
+        configure_production_sender(&mut scfg);
+        assert!(!scfg.enable_pacer);
+        assert_eq!(scfg.preferred_slices_per_frame, 1);
+        let mut wan_cfg = scfg;
+        configure_wan_relay_sender(&mut wan_cfg, 25_000, None);
+        assert!(wan_cfg.enable_pacer);
+        assert_eq!(wan_cfg.cc.max_bitrate_bps, WAN_RELAY_MAX_BITRATE_BPS);
+
+        // 3. Even when BOTH peers advertise `[Yuv444, Yuv420]`, negotiating H.264 must clamp
+        //    chroma strictly to `Yuv420` (reserving 4:4:4 for HEVC / AV1).
+        let creds = SessionCredentials::new([0x55u8; 32], [0x66u8; 16], 0).unwrap();
+        let mut offer = build_stream_offer(&scfg, &creds, 55_001, None).unwrap();
+        offer.capabilities.supported_codecs = vec![CodecMode::Hevc, CodecMode::H264];
+        offer.capabilities.supported_chroma_formats =
+            vec![ChromaFormat::Yuv444, ChromaFormat::Yuv420];
+        let mut h264_both_444_caps = StreamCapabilities::desktop_default();
+        h264_both_444_caps.supported_codecs = vec![CodecMode::H264];
+        h264_both_444_caps.supported_chroma_formats =
+            vec![ChromaFormat::Yuv444, ChromaFormat::Yuv420];
+        let accept = negotiate_sender_stream_accept(&offer, &h264_both_444_caps, 55_002);
+        assert!(accept.accepted);
+        assert_eq!(accept.selected_video_codec, CodecMode::H264);
+        assert_eq!(
+            accept.selected_chroma,
+            ChromaFormat::Yuv420,
+            "H.264 negotiation must clamp to Yuv420 even when both peers advertise Yuv444"
+        );
+        assert_eq!(offer.preferred_slices_per_frame, 1);
+
+        // 4. Local capability advertisement only puts Yuv444 ahead of Yuv420 when HEVC HW 4:4:4 is ready.
+        let caps = local_usp_capabilities();
+        let has_hevc = caps.supported_codecs.contains(&CodecMode::Hevc);
+        if has_hevc && unbezel_stream_hw::has_hardware_hevc_444_encoder() {
+            assert_eq!(
+                caps.supported_chroma_formats.first().copied(),
+                Some(ChromaFormat::Yuv444)
+            );
+        } else {
+            assert_eq!(
+                caps.supported_chroma_formats.first().copied(),
+                Some(ChromaFormat::Yuv420)
+            );
+        }
+
+        // 5. Coalescing early captures preserves damage rectangles and drops stale move rects.
+        let s1 = Arc::new(CpuFrameSurface::from_bgra(64, 64, vec![0u8; 64 * 64 * 4]).unwrap());
+        let s2 = Arc::new(CpuFrameSurface::from_bgra(64, 64, vec![1u8; 64 * 64 * 4]).unwrap());
+        let r1 = unbezel_stream_hw::DirtyRect::new(0, 0, 16, 16);
+        let r2 = unbezel_stream_hw::DirtyRect::new(32, 32, 16, 16);
+        let f1 = CapturedFrame {
+            frame_id: 1,
+            capture_ts_us: 1_000,
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Bgra8,
+            dirty_rects: vec![r1],
+            move_rects: Vec::new(),
+            surface: s1,
+            is_idle: false,
+        };
+        let f2 = CapturedFrame {
+            frame_id: 2,
+            capture_ts_us: 9_000,
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Bgra8,
+            dirty_rects: vec![r2],
+            move_rects: Vec::new(),
+            surface: s2,
+            is_idle: false,
+        };
+        let merged = merge_coalesced_frame(f1, f2);
+        assert_eq!(merged.frame_id, 2);
+        assert!(merged.dirty_rects.contains(&r1));
+        assert!(merged.dirty_rects.contains(&r2));
+        assert!(!merged.is_idle);
+
+        // Coalescing a real frame update with a subsequent idle DXGI pointer frame (empty
+        // `dirty_rects`, `is_idle = true`) must NOT drop the earlier change as idle.
+        let s3 = Arc::new(CpuFrameSurface::from_bgra(64, 64, vec![2u8; 64 * 64 * 4]).unwrap());
+        let pointer_idle = CapturedFrame {
+            frame_id: 3,
+            capture_ts_us: 14_000,
+            width: 64,
+            height: 64,
+            pixel_format: PixelFormat::Bgra8,
+            dirty_rects: Vec::new(),
+            move_rects: Vec::new(),
+            surface: s3,
+            is_idle: true,
+        };
+        let merged_ptr = merge_coalesced_frame(merged, pointer_idle);
+        assert!(
+            !merged_ptr.is_idle,
+            "coalescing non-idle update with idle DXGI pointer frame must stay non-idle"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn viewer_scaler_handles_passthrough_upscale_downscale_odd_edges_and_clamping() {
+        let mut scratch = RgbaScaleScratch::default();
+
+        // 1. 1:1 passthrough copies RGB verbatim and guarantees opaque alpha (0xFF).
+        let src_1to1 = vec![10, 20, 30, 0, 40, 50, 60, 128, 70, 80, 90, 255, 1, 2, 3, 7];
+        let mut dst_1to1 = vec![0u8; src_1to1.len()];
+        scratch.scale_rgba_opaque_into(&src_1to1, 2, 2, &mut dst_1to1, 2, 2);
+        assert_eq!(
+            dst_1to1,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 1, 2, 3, 255
+            ]
+        );
+
+        // 2. Solid color stays bit-exact across exact 2:1 box, >2x pyramid+bilinear, odd dims,
+        //    asymmetric ratios, 1x1 corners, and upscales.
+        let solid_px = [0x37u8, 0x9Au8, 0xE2u8, 0x00u8];
+        for (sw, sh, dw, dh) in [
+            (64u32, 36u32, 32u32, 18u32), // exact 2:1 box
+            (256, 144, 64, 36),           // 4:1 box pyramid
+            (384, 216, 111, 63),          // >3x box + bilinear
+            (3, 3, 1, 1),                 // odd 3x3 -> 1x1
+            (7, 5, 3, 2),                 // odd -> odd/even
+            (101, 57, 33, 19),            // odd >2x downscale
+            (33, 19, 101, 57),            // odd upscale
+            (200, 40, 50, 40),            // horizontal-only >2x downscale
+            (40, 200, 40, 50),            // vertical-only >2x downscale
+            (1, 1, 17, 13),               // 1x1 upscale
+            (17, 13, 1, 1),               // -> 1x1 downscale
+        ] {
+            let src: Vec<u8> = solid_px
+                .iter()
+                .copied()
+                .cycle()
+                .take((sw * sh * 4) as usize)
+                .collect();
+            let mut dst = vec![0u8; (dw * dh * 4) as usize];
+            scratch.scale_rgba_opaque_into(&src, sw, sh, &mut dst, dw, dh);
+            for px in dst.as_chunks::<4>().0 {
+                assert_eq!(
+                    *px,
+                    [0x37, 0x9A, 0xE2, 0xFF],
+                    "solid color drift at {sw}x{sh} -> {dw}x{dh}: got {px:?}"
+                );
+            }
+        }
+
+        // 3. Upscaling a 2-pixel horizontal ramp [0, 255] -> 6 pixels uses smooth bilinear
+        //    interpolation (intermediate grey values, NOT jagged nearest-neighbor repeats).
+        let ramp_src = vec![0, 0, 0, 255, 255, 255, 255, 255];
+        let mut ramp_dst = vec![0u8; 6 * 4];
+        scratch.scale_rgba_opaque_into(&ramp_src, 2, 1, &mut ramp_dst, 6, 1);
+        let reds: Vec<u8> = ramp_dst.as_chunks::<4>().0.iter().map(|p| p[0]).collect();
+        assert_eq!(reds[0], 0);
+        assert_eq!(reds[5], 255);
+        assert!(
+            reds.windows(2).all(|w| w[0] <= w[1]),
+            "upscaled ramp must be monotonic: {reds:?}"
+        );
+        assert!(
+            reds.iter().any(|&v| v > 20 && v < 235),
+            "upscaling must interpolate smoothly (not nearest-neighbor): {reds:?}"
+        );
+
+        // 4. Heavy >2x downscale averages high-frequency 1px checkerboard smoothly (~128)
+        //    instead of aliasing to all-0 or all-255.
+        let mut checker = vec![0u8; 128 * 128 * 4];
+        for y in 0..128usize {
+            for x in 0..128usize {
+                let v = if ((x + y) & 1) == 0 { 0u8 } else { 255u8 };
+                let off = (y * 128 + x) * 4;
+                checker[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let mut down = vec![0u8; 30 * 30 * 4];
+        scratch.scale_rgba_opaque_into(&checker, 128, 128, &mut down, 30, 30);
+        for px in down.as_chunks::<4>().0 {
+            assert!(
+                (118..=138).contains(&px[0]) && px[3] == 0xFF,
+                "4.2x checkerboard downscale must anti-alias near 128, got {px:?}"
+            );
+        }
+
+        // 5. Degenerate zero or undersized buffers are safe no-ops without panicking.
+        let mut tiny = vec![0xAAu8; 4];
+        scratch.scale_rgba_opaque_into(&[], 0, 10, &mut tiny, 1, 1);
+        scratch.scale_rgba_opaque_into(&ramp_src, 2, 1, &mut [], 6, 1);
+        scratch.scale_rgba_opaque_into(&ramp_src, 2, 1, &mut tiny, 6, 1);
+        assert_eq!(tiny, vec![0xAAu8; 4]);
+
+        // 6. Multithreaded large-frame path (>= PARALLEL_SCALE_MIN_PIXELS) produces exact results.
+        let big_w = 1280u32;
+        let big_h = 720u32;
+        let mut big_src = vec![0u8; (big_w * big_h * 4) as usize];
+        for y in 0..big_h as usize {
+            let g = ((y * 255) / (big_h as usize - 1)) as u8;
+            for x in 0..big_w as usize {
+                let r = ((x * 255) / (big_w as usize - 1)) as u8;
+                let off = (y * big_w as usize + x) * 4;
+                big_src[off..off + 4].copy_from_slice(&[r, g, 96, 255]);
+            }
+        }
+        let mut big_dst = vec![0u8; 800 * 450 * 4];
+        scratch.scale_rgba_opaque_into(&big_src, big_w, big_h, &mut big_dst, 800, 450);
+        assert_eq!(big_dst[0..4], [0, 0, 96, 255]);
+        let last_off = (800 * 450 - 1) * 4;
+        assert_eq!(big_dst[last_off..last_off + 4], [255, 255, 96, 255]);
+        let mid_off = (225 * 800 + 400) * 4;
+        assert!((120..=135).contains(&big_dst[mid_off]));
+        assert!((120..=135).contains(&big_dst[mid_off + 1]));
+        assert_eq!(big_dst[mid_off + 2], 96);
+        assert_eq!(big_dst[mid_off + 3], 255);
+    }
+
+    #[test]
+    fn viewer_target_px_packing_clamping_and_aspect_resolution() {
+        assert_eq!(pack_viewer_target_px(None), 0);
+        assert_eq!(unpack_viewer_target_px(0), None);
+        assert_eq!(pack_viewer_target_px(Some((0, 1080))), 0);
+        assert_eq!(pack_viewer_target_px(Some((1920, 0))), 0);
+
+        // Normal round-trip.
+        let packed = pack_viewer_target_px(Some((1680, 945)));
+        assert_eq!(unpack_viewer_target_px(packed), Some((1680, 945)));
+
+        // Lower clamp to MIN_VIEWER_TARGET_DIM.
+        assert_eq!(
+            unpack_viewer_target_px(pack_viewer_target_px(Some((4, 8)))),
+            Some((MIN_VIEWER_TARGET_DIM, MIN_VIEWER_TARGET_DIM))
+        );
+
+        // Upper clamp + pixel budget enforcement.
+        let clamped = unpack_viewer_target_px(pack_viewer_target_px(Some((20_000, 20_000))))
+            .expect("clamped target");
+        assert!(clamped.0 <= MAX_VIEWER_TARGET_DIM && clamped.1 <= MAX_VIEWER_TARGET_DIM);
+        assert!(u64::from(clamped.0) * u64::from(clamped.1) <= MAX_VIEWER_TARGET_PIXELS);
+
+        // Exact 1:1 source match -> None (passthrough).
+        assert_eq!(
+            resolve_viewer_scale_target(3840, 2160, Some((3840, 2160))),
+            None
+        );
+        // Aspect-matched downscale & upscale preserve exact target dims (including +/- 2 px rounding).
+        assert_eq!(
+            resolve_viewer_scale_target(3840, 2160, Some((1680, 946))),
+            Some((1680, 946))
+        );
+        assert_eq!(
+            resolve_viewer_scale_target(1920, 1080, Some((2560, 1440))),
+            Some((2560, 1440))
+        );
+        // Stale landscape target against a portrait phone source fits cleanly without stretching.
+        let fitted =
+            resolve_viewer_scale_target(1080, 2400, Some((1104, 621))).expect("portrait fit");
+        assert_eq!(fitted, (279, 621));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn read_surface_rgba_for_viewer_prefers_hardware_scaled_readback_and_falls_back_cleanly() {
+        #[derive(Debug)]
+        struct MockScaledSurface {
+            width: u32,
+            height: u32,
+            hw_scale_supported: bool,
+            scaled_calls: AtomicUsize,
+            full_calls: AtomicUsize,
+        }
+
+        impl unbezel_stream_hw::FrameSurface for MockScaledSurface {
+            fn width(&self) -> u32 {
+                self.width
+            }
+            fn height(&self) -> u32 {
+                self.height
+            }
+            fn pixel_format(&self) -> PixelFormat {
+                PixelFormat::Bgra8
+            }
+            fn native_handle(&self) -> unbezel_stream_hw::NativeSurfaceHandle {
+                unbezel_stream_hw::NativeSurfaceHandle::CpuBuffer
+            }
+            fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()> {
+                self.full_calls.fetch_add(1, Ordering::Relaxed);
+                for px in dst.as_chunks_mut::<4>().0 {
+                    *px = [0x33, 0x22, 0x11, 0x00];
+                }
+                Ok(())
+            }
+            fn read_rgba_scaled_into(
+                &self,
+                dst_w: u32,
+                dst_h: u32,
+                dst: &mut [u8],
+            ) -> HwResult<bool> {
+                self.scaled_calls.fetch_add(1, Ordering::Relaxed);
+                if !self.hw_scale_supported {
+                    return Ok(false);
+                }
+                let len = (dst_w as usize) * (dst_h as usize) * 4;
+                for px in dst[..len].as_chunks_mut::<4>().0 {
+                    // Deliberately return alpha=0 to verify viewer path forces opaque 0xFF.
+                    *px = [0x44, 0x55, 0x66, 0x00];
+                }
+                Ok(true)
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let mut pool = RgbaFramePool::new();
+        let mut src_scratch = Arc::new(Vec::new());
+        let mut scale_scratch = RgbaScaleScratch::default();
+
+        // 1. Hardware scaled readback succeeds -> zero full-res readback, opaque RGBA output.
+        let hw_surf = MockScaledSurface {
+            width: 128,
+            height: 72,
+            hw_scale_supported: true,
+            scaled_calls: AtomicUsize::new(0),
+            full_calls: AtomicUsize::new(0),
+        };
+        let (buf, rw, rh) = read_surface_rgba_for_viewer(
+            &hw_surf,
+            128,
+            72,
+            Some((64, 36)),
+            None,
+            None,
+            &mut pool,
+            &mut src_scratch,
+            &mut scale_scratch,
+        );
+        let buf = buf.expect("hw scaled buffer");
+        assert_eq!((rw, rh), (64, 36));
+        assert_eq!(buf.len(), 64 * 36 * 4);
+        assert_eq!(&buf[..4], &[0x44, 0x55, 0x66, 0xFF]);
+        assert_eq!(hw_surf.scaled_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(hw_surf.full_calls.load(Ordering::Relaxed), 0);
+
+        // 2. Active hybrid ROI mask composites sharp source tiles before CPU scaling.
+        let sharp_overlay = vec![0xEEu8; 128 * 72 * 4];
+        let mask = vec![0u8; 2 * 2]; // all sharp tiles
+        let (roi_buf, rw, rh) = read_surface_rgba_for_viewer(
+            &hw_surf,
+            128,
+            72,
+            Some((64, 36)),
+            Some(&sharp_overlay),
+            Some((&mask, 2, 2, 64)),
+            &mut pool,
+            &mut src_scratch,
+            &mut scale_scratch,
+        );
+        let roi_buf = roi_buf.expect("roi composited scaled buffer");
+        assert_eq!((rw, rh), (64, 36));
+        assert_eq!(&roi_buf[..4], &[0xEE, 0xEE, 0xEE, 0xFF]);
+        assert_eq!(hw_surf.full_calls.load(Ordering::Relaxed), 1);
+
+        // 3. Hardware scaled readback unsupported (Ok(false)) -> clean fallback to CPU scaler.
+        let sw_surf = MockScaledSurface {
+            width: 128,
+            height: 72,
+            hw_scale_supported: false,
+            scaled_calls: AtomicUsize::new(0),
+            full_calls: AtomicUsize::new(0),
+        };
+        let (fb_buf, rw, rh) = read_surface_rgba_for_viewer(
+            &sw_surf,
+            128,
+            72,
+            Some((64, 36)),
+            None,
+            None,
+            &mut pool,
+            &mut src_scratch,
+            &mut scale_scratch,
+        );
+        let fb_buf = fb_buf.expect("cpu fallback scaled buffer");
+        assert_eq!((rw, rh), (64, 36));
+        assert_eq!(fb_buf.len(), 64 * 36 * 4);
+        // BGRA [0x33, 0x22, 0x11] -> RGBA [0x11, 0x22, 0x33, 0xFF]
+        assert_eq!(&fb_buf[..4], &[0x11, 0x22, 0x33, 0xFF]);
+        assert_eq!(sw_surf.scaled_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(sw_surf.full_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn receiver_worker_pre_scales_desktop_frames_and_resizes_live_while_preserving_source_dims() {
+        use unbezel_stream::{HybridFrameView, HybridPixelFormat, MediaDatagramTransport};
+        use unbezel_stream_transport::{
+            QuicDatagramBackend, QuicDatagramConfig, QuicDatagramFallback, TransportError,
+        };
+
+        #[derive(Debug)]
+        struct LoopWire {
+            tx: std::sync::mpsc::Sender<Bytes>,
+            rx: OrderedMutex<std::sync::mpsc::Receiver<Bytes>>,
+        }
+        impl QuicDatagramBackend for LoopWire {
+            fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
+                self.tx.send(data).map_err(|_| TransportError::Closed)
+            }
+            fn try_recv_datagram(&self) -> Result<Option<Bytes>, TransportError> {
+                let rx = self.rx.lock().map_err(|_| TransportError::Closed)?;
+                match rx.try_recv() {
+                    Ok(data) => Ok(Some(data)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(TransportError::Closed),
+                }
+            }
+            fn recv_datagram_timeout(
+                &self,
+                timeout: Duration,
+            ) -> Result<Option<Bytes>, TransportError> {
+                let rx = self.rx.lock().map_err(|_| TransportError::Closed)?;
+                match rx.recv_timeout(timeout) {
+                    Ok(data) => Ok(Some(data)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(TransportError::Closed)
+                    }
+                }
+            }
+            fn max_datagram_size(&self) -> usize {
+                1500
+            }
+            fn peer_addr(&self) -> SocketAddr {
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 1))
+            }
+            fn close(&self) {}
+        }
+
+        let (a_tx, b_rx) = std::sync::mpsc::channel();
+        let (b_tx, a_rx) = std::sync::mpsc::channel();
+        let client = LoopWire {
+            tx: a_tx,
+            rx: OrderedMutex::new(a_rx, LockRank::LEAF, "scale_test::a_rx"),
+        };
+        let peer = LoopWire {
+            tx: b_tx,
+            rx: OrderedMutex::new(b_rx, LockRank::LEAF, "scale_test::b_rx"),
+        };
+        let wire = |end: LoopWire| -> Arc<dyn MediaDatagramTransport> {
+            Arc::new(QuicDatagramFallback::new(
+                end,
+                QuicDatagramConfig::default(),
+                None,
+            ))
+        };
+
+        let mode = StreamMode::SharpDesktop;
+        let mut sender = UspSender::with_transport(
+            SenderConfig::new(128, 72, 60, mode),
+            wire(client),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut cfg = ReceiverConfig::new(128, 72, 60, mode);
+        cfg.max_symbol_bytes = 1500;
+        cfg.reassembler_slots = 8;
+        let receiver = UspReceiver::with_transport(cfg, wire(peer), None).unwrap();
+
+        let target_px = Arc::new(AtomicU64::new(pack_viewer_target_px(Some((64, 36)))));
+        let stop = Arc::new(WorkerStop::default());
+        let (notify_tx, mut events) = mpsc::unbounded_channel();
+        let worker = spawn_receiver_worker(ReceiverWorkerArgs {
+            request_id: 7,
+            session_id: 7,
+            target: None,
+            mode,
+            codec_label: "desktop".to_owned(),
+            chroma: ChromaFormat::Yuv420,
+            transport_kind: TransportKind::QuicDatagram,
+            logical_width: 128,
+            logical_height: 72,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            target_fps: 60,
+            audio_enabled: false,
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            audio_sink: None,
+            receiver,
+            rtt_us: Arc::new(AtomicU64::new(0)),
+            offer_started_at: Instant::now(),
+            accept_received_at: Instant::now(),
+            offer_to_accept_ms: 0,
+            receiver_decoder_setup_ms: 0,
+            decoder_cache_slot: None,
+            target_px_override: Some(Arc::clone(&target_px)),
+            finished: Arc::new(AtomicBool::new(false)),
+            diag: Arc::new(UspDiagnosticsRegistry::new()),
+            log_store: None,
+            stop: Arc::clone(&stop),
+            active_workers: Arc::new(AtomicUsize::new(0)),
+            notify_tx,
+        })
+        .unwrap();
+
+        let mut next_frame = || {
+            let end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end {
+                if let Ok(HubNotification::UspStreamFrame(frame)) = events.try_recv() {
+                    return Some(frame);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            None
+        };
+
+        // Solid BGRA [0x90, 0x50, 0x20, 0xFF] -> RGBA [0x20, 0x50, 0x90, 0xFF].
+        let mut pixels = vec![0u8; 128 * 72 * 4];
+        for px in pixels.as_chunks_mut::<4>().0 {
+            *px = [0x90, 0x50, 0x20, 0xFF];
+        }
+        let view = HybridFrameView::new(&pixels, 128, 72, HybridPixelFormat::Bgra8).unwrap();
+        sender.send_desktop_frame(view, &[], 101).unwrap();
+
+        // 1. Initial frame is pre-scaled to 64x36 while preserving source 128x72 dimensions.
+        let first = next_frame().expect("scaled initial desktop frame");
+        assert_eq!((first.width, first.height), (128, 72));
+        assert_eq!((first.logical_width, first.logical_height), (128, 72));
+        assert_eq!((first.rgba_width, first.rgba_height), (64, 36));
+        assert_eq!(
+            (
+                first.telemetry.presented_width,
+                first.telemetry.presented_height
+            ),
+            (64, 36)
+        );
+        assert_eq!(first.rgba.len(), 64 * 36 * 4);
+        assert_eq!(&first.rgba[..4], &[0x20, 0x50, 0x90, 0xFF]);
+
+        // 2. Resizing the viewer target while static/idle re-scales from lossless compositor to 192x108.
+        target_px.store(pack_viewer_target_px(Some((192, 108))), Ordering::Release);
+        let resized = next_frame().expect("idle-resized desktop frame");
+        assert_eq!((resized.width, resized.height), (128, 72));
+        assert_eq!((resized.rgba_width, resized.rgba_height), (192, 108));
+        assert_eq!(resized.rgba.len(), 192 * 108 * 4);
+        assert_eq!(&resized.rgba[..4], &[0x20, 0x50, 0x90, 0xFF]);
+
+        stop.cancel();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn merge_coalesced_frame_preserves_dxgi_move_destinations_and_full_damage() {
+        use unbezel_stream_hw::{DirtyRect, MoveRect};
+
+        let make_frame = |frame_id: u64,
+                          w: u32,
+                          h: u32,
+                          dirty: Vec<DirtyRect>,
+                          moves: Vec<MoveRect>,
+                          is_idle: bool| {
+            CapturedFrame {
+                frame_id,
+                capture_ts_us: frame_id * 1_000,
+                width: w,
+                height: h,
+                pixel_format: PixelFormat::Bgra8,
+                dirty_rects: dirty,
+                move_rects: moves,
+                surface: Arc::new(
+                    CpuFrameSurface::from_bgra(w, h, vec![0u8; (w * h * 4) as usize]).unwrap(),
+                ),
+                is_idle,
+            }
+        };
+
+        // 1. Distinct dirty rects and DXGI move rects on both frames: all move destinations
+        //    must be folded into `dirty_rects` before clearing `move_rects`.
+        let r1 = DirtyRect::new(0, 0, 16, 16);
+        let m1 = MoveRect {
+            src_x: 0,
+            src_y: 16,
+            dst_x: 0,
+            dst_y: 32,
+            width: 32,
+            height: 16,
+        };
+        let r2 = DirtyRect::new(48, 0, 16, 16);
+        let m2 = MoveRect {
+            src_x: 16,
+            src_y: 16,
+            dst_x: 16,
+            dst_y: 48,
+            width: 32,
+            height: 16,
+        };
+        let m_empty = MoveRect {
+            src_x: 0,
+            src_y: 0,
+            dst_x: 0,
+            dst_y: 0,
+            width: 0,
+            height: 16,
+        };
+        let f1 = make_frame(1, 64, 64, vec![r1], vec![m1, m_empty], false);
+        let f2 = make_frame(2, 64, 64, vec![r2], vec![m2], false);
+        let merged = merge_coalesced_frame(f1, f2);
+        assert!(merged.move_rects.is_empty());
+        assert!(!merged.is_idle);
+        assert!(merged.dirty_rects.contains(&r1));
+        assert!(merged.dirty_rects.contains(&r2));
+        assert!(merged.dirty_rects.contains(&DirtyRect::new(0, 32, 32, 16)));
+        assert!(merged.dirty_rects.contains(&DirtyRect::new(16, 48, 32, 16)));
+        assert_eq!(merged.dirty_rects.len(), 4);
+
+        // 2. Pure DXGI scroll (empty dirty_rects, non-empty move_rects) coalesced with an idle
+        //    DXGI pointer frame must keep non-idle status and preserve the moved destination rect.
+        let scroll_only = make_frame(
+            3,
+            64,
+            64,
+            Vec::new(),
+            vec![MoveRect {
+                src_x: 0,
+                src_y: 0,
+                dst_x: 0,
+                dst_y: 16,
+                width: 64,
+                height: 48,
+            }],
+            false,
+        );
+        let idle_ptr = make_frame(4, 64, 64, Vec::new(), Vec::new(), true);
+        let merged_scroll = merge_coalesced_frame(scroll_only, idle_ptr);
+        assert!(!merged_scroll.is_idle);
+        assert!(merged_scroll.move_rects.is_empty());
+        assert_eq!(
+            merged_scroll.dirty_rects,
+            vec![DirtyRect::new(0, 16, 64, 48)]
+        );
+
+        // 3. Non-idle full-frame damage (empty dirty_rects AND empty move_rects) on either frame
+        //    must stay full-frame damage (empty dirty_rects, empty move_rects, non-idle).
+        let full_prev = make_frame(5, 64, 64, Vec::new(), Vec::new(), false);
+        let partial_newer = make_frame(6, 64, 64, vec![r2], vec![m2], false);
+        let m_full_a = merge_coalesced_frame(full_prev, partial_newer);
+        assert!(!m_full_a.is_idle);
+        assert!(m_full_a.dirty_rects.is_empty());
+        assert!(m_full_a.move_rects.is_empty());
+
+        let partial_prev = make_frame(7, 64, 64, vec![r1], vec![m1], false);
+        let full_newer = make_frame(8, 64, 64, Vec::new(), Vec::new(), false);
+        let m_full_b = merge_coalesced_frame(partial_prev, full_newer);
+        assert!(!m_full_b.is_idle);
+        assert!(m_full_b.dirty_rects.is_empty());
+        assert!(m_full_b.move_rects.is_empty());
+
+        // 4. Dimension change resets to non-idle full-frame damage.
+        let resized = merge_coalesced_frame(
+            make_frame(9, 64, 64, vec![r1], Vec::new(), false),
+            make_frame(10, 128, 64, vec![r2], vec![m2], true),
+        );
+        assert!(!resized.is_idle);
+        assert!(resized.dirty_rects.is_empty());
+        assert!(resized.move_rects.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn decode_backpressure_skip_preserves_disjoint_dirty_edits_and_recovers_on_static_idle() {
+        use unbezel_stream::MediaDatagramTransport;
+        use unbezel_stream_hw::DirtyRect;
+        use unbezel_stream_proto::{
+            FEEDBACK_ACK_LEN, FeedbackAck, FeedbackFlags, HEADER_LEN, PacketFlags, PacketHeader,
+            PacketType, encode_feedback_ack_into, encode_header_into,
+        };
+        use unbezel_stream_transport::{
+            QuicDatagramBackend, QuicDatagramConfig, QuicDatagramFallback, TransportError,
+        };
+
+        #[derive(Debug)]
+        struct LoopWire {
+            tx: std::sync::mpsc::Sender<Bytes>,
+            rx: OrderedMutex<std::sync::mpsc::Receiver<Bytes>>,
+        }
+        impl QuicDatagramBackend for LoopWire {
+            fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
+                self.tx.send(data).map_err(|_| TransportError::Closed)
+            }
+            fn try_recv_datagram(&self) -> Result<Option<Bytes>, TransportError> {
+                let rx = self.rx.lock().map_err(|_| TransportError::Closed)?;
+                match rx.try_recv() {
+                    Ok(data) => Ok(Some(data)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(TransportError::Closed),
+                }
+            }
+            fn recv_datagram_timeout(
+                &self,
+                timeout: Duration,
+            ) -> Result<Option<Bytes>, TransportError> {
+                let rx = self.rx.lock().map_err(|_| TransportError::Closed)?;
+                match rx.recv_timeout(timeout) {
+                    Ok(data) => Ok(Some(data)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(TransportError::Closed)
+                    }
+                }
+            }
+            fn max_datagram_size(&self) -> usize {
+                1500
+            }
+            fn peer_addr(&self) -> SocketAddr {
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 1))
+            }
+            fn close(&self) {}
+        }
+
+        fn paint_rect(buf: &mut [u8], width: u32, rect: DirtyRect, bgra: [u8; 4]) {
+            for y in rect.y..(rect.y + rect.height) {
+                for x in rect.x..(rect.x + rect.width) {
+                    let off = ((y * width + x) as usize) * 4;
+                    buf[off..off + 4].copy_from_slice(&bgra);
+                }
+            }
+        }
+
+        fn send_backpressure_acks(tx: &std::sync::mpsc::Sender<Bytes>) {
+            // Two `FeedbackAck` datagrams with `decode_queue_depth = 6` raise `UspCc`'s
+            // `recommended_fps_divisor` from 1 -> 2 so every odd capture is skipped.
+            for seq in 1u16..=2 {
+                let ack = FeedbackAck {
+                    highest_packet_seq: seq,
+                    decode_queue_depth: 6,
+                    flags: FeedbackFlags::NONE,
+                    echo_capture_ts_us: u32::from(seq) * 1_000,
+                    sack_bitmap: u64::MAX,
+                    owd_gradient_us: 0,
+                    ltr_frame_id: 0,
+                    ltr_slot_id: 0xFF,
+                    recv_rate_kbps: 20_000,
+                };
+                let mut pkt = vec![0u8; HEADER_LEN + FEEDBACK_ACK_LEN];
+                let hdr = PacketHeader::new(
+                    PacketType::FeedbackAck,
+                    PacketFlags::EMPTY,
+                    0,
+                    0,
+                    0,
+                    CodecMode::RawControl,
+                    seq,
+                    u32::from(seq),
+                    0,
+                    1,
+                    0,
+                    u32::from(seq) * 1_000,
+                );
+                encode_header_into(&hdr, &mut pkt[..HEADER_LEN]).unwrap();
+                encode_feedback_ack_into(&ack, &mut pkt[HEADER_LEN..]).unwrap();
+                tx.send(Bytes::from(pkt)).unwrap();
+            }
+        }
+
+        #[derive(Debug)]
+        struct ScriptedCapture {
+            frames: std::collections::VecDeque<CapturedFrame>,
+            idle_timeouts_before_stop: usize,
+            stop: Arc<AtomicBool>,
+        }
+        impl VideoCaptureSource for ScriptedCapture {
+            fn start(&mut self) -> HwResult<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> HwResult<()> {
+                Ok(())
+            }
+            fn is_running(&self) -> bool {
+                !self.stop.load(Ordering::Relaxed)
+            }
+            fn next_frame(&mut self, _: Duration) -> HwResult<CapturedFrame> {
+                if let Some(frame) = self.frames.pop_front() {
+                    return Ok(frame);
+                }
+                if self.idle_timeouts_before_stop > 0 {
+                    self.idle_timeouts_before_stop -= 1;
+                    return Err(HwError::Timeout("static idle".into()));
+                }
+                self.stop.store(true, Ordering::Relaxed);
+                Err(HwError::Timeout("done".into()))
+            }
+        }
+
+        const W: u32 = 128;
+        const H: u32 = 64;
+        let bg = [0x20u8, 0x20, 0x20, 0xFF];
+        let r0 = DirtyRect::new(0, 32, 16, 16);
+        let r1 = DirtyRect::new(0, 0, 32, 32);
+        let r2 = DirtyRect::new(64, 0, 32, 32);
+        let r0_color = [0xCCu8, 0x88, 0x11, 0xFF];
+        let r1_color = [0x00u8, 0x00, 0xEE, 0xFF];
+        let r2_color = [0x00u8, 0xDD, 0x00, 0xFF];
+
+        let run_case = |include_second_edit: bool, idle_timeouts: usize| -> (Vec<u8>, u64, u32) {
+            let (a_tx, b_rx) = std::sync::mpsc::channel();
+            let (b_tx, a_rx) = std::sync::mpsc::channel();
+            send_backpressure_acks(&b_tx);
+
+            let wire = |tx, rx, name| -> Arc<dyn MediaDatagramTransport> {
+                Arc::new(QuicDatagramFallback::new(
+                    LoopWire {
+                        tx,
+                        rx: OrderedMutex::new(rx, LockRank::LEAF, name),
+                    },
+                    QuicDatagramConfig::default(),
+                    None,
+                ))
+            };
+            // Keep `sender_wire` alive past `run_sender_loop` so both channel endpoints stay open
+            // while `receiver.poll_frame` drains buffered frames and emits feedback ACKs.
+            let sender_wire = wire(a_tx, a_rx, "bp_test::a_rx");
+            let mut scfg = SenderConfig::new(W, H, 240, StreamMode::SharpDesktop);
+            scfg.max_fec_parity_m = 0;
+            let mut sender =
+                UspSender::with_transport(scfg, Arc::clone(&sender_wire), None, None).unwrap();
+            let ack_count = sender.poll_feedback().expect("poll backpressure ACKs");
+            assert_eq!(
+                ack_count, 2,
+                "sender must ingest both backpressure FeedbackAcks"
+            );
+            assert_eq!(
+                sender.recommended_fps_divisor(),
+                2,
+                "decode_queue_depth=6 must activate fps divisor = 2"
+            );
+            let mut rcfg = ReceiverConfig::new(W, H, 240, StreamMode::SharpDesktop);
+            rcfg.max_symbol_bytes = 1500;
+            rcfg.reassembler_slots = 16;
+            let mut receiver =
+                UspReceiver::with_transport(rcfg, wire(b_tx, b_rx, "bp_test::b_rx"), None).unwrap();
+
+            // F1: initial keyframe (always sent; clears `pending_hybrid_keyframe`).
+            // F2: first post-keyframe delta (`decode_skip_counter == 0` -> sent, counter -> 1).
+            // F3: edit R1 (`decode_skip_counter == 1`, divisor == 2 -> SKIPPED!).
+            // F4 (optional): disjoint edit R2 (`dirty_rects = [R2]` ONLY, counter == 2 -> sent).
+            let mut base = bg.repeat((W * H) as usize);
+            let f1 = CapturedFrame {
+                frame_id: 1,
+                capture_ts_us: 1_000,
+                width: W,
+                height: H,
+                pixel_format: PixelFormat::Bgra8,
+                dirty_rects: Vec::new(),
+                move_rects: Vec::new(),
+                surface: Arc::new(CpuFrameSurface::from_bgra(W, H, base.clone()).unwrap()),
+                is_idle: false,
+            };
+            paint_rect(&mut base, W, r0, r0_color);
+            let f2 = CapturedFrame {
+                frame_id: 2,
+                capture_ts_us: 2_000,
+                width: W,
+                height: H,
+                pixel_format: PixelFormat::Bgra8,
+                dirty_rects: vec![r0],
+                move_rects: Vec::new(),
+                surface: Arc::new(CpuFrameSurface::from_bgra(W, H, base.clone()).unwrap()),
+                is_idle: false,
+            };
+            paint_rect(&mut base, W, r1, r1_color);
+            let f3 = CapturedFrame {
+                frame_id: 3,
+                capture_ts_us: 3_000,
+                width: W,
+                height: H,
+                pixel_format: PixelFormat::Bgra8,
+                dirty_rects: vec![r1],
+                move_rects: Vec::new(),
+                surface: Arc::new(CpuFrameSurface::from_bgra(W, H, base.clone()).unwrap()),
+                is_idle: false,
+            };
+            let mut queue = std::collections::VecDeque::from([f1, f2, f3]);
+            if include_second_edit {
+                paint_rect(&mut base, W, r2, r2_color);
+                let f4 = CapturedFrame {
+                    frame_id: 4,
+                    capture_ts_us: 4_000,
+                    width: W,
+                    height: H,
+                    pixel_format: PixelFormat::Bgra8,
+                    // Disjoint dirty rect reporting ONLY R2 (simulating DXGI after R1 was skipped).
+                    dirty_rects: vec![r2],
+                    move_rects: Vec::new(),
+                    surface: Arc::new(CpuFrameSurface::from_bgra(W, H, base).unwrap()),
+                    is_idle: false,
+                };
+                queue.push_back(f4);
+            }
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let capture = ScriptedCapture {
+                frames: queue,
+                idle_timeouts_before_stop: idle_timeouts,
+                stop: Arc::clone(&stop),
+            };
+            run_sender_loop(
+                W,
+                H,
+                0,
+                240,
+                Box::new(capture),
+                None,
+                None,
+                sender,
+                &stop,
+                None,
+                Some(&|err| panic!("unexpected sender error: {err}")),
+            );
+
+            let mut last_capture_ts_us = 0u32;
+            while let Ok(Some(frame)) = receiver.poll_frame(Duration::from_millis(20)) {
+                if let ReceivedFrame::Desktop { capture_ts_us, .. } = frame {
+                    last_capture_ts_us = capture_ts_us;
+                }
+            }
+            let completed = receiver.stats().frames_completed;
+            let fb = receiver
+                .compositor()
+                .expect("compositor")
+                .framebuffer()
+                .to_vec();
+            (fb, completed, last_capture_ts_us)
+        };
+
+        let px_at = |fb: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * W + x) as usize) * 4;
+            [fb[off], fb[off + 1], fb[off + 2], fb[off + 3]]
+        };
+
+        // Control: verify F3 (edit R1) is genuinely skipped under decode backpressure before idle retry.
+        let (fb_skipped_only, count_skipped_only, last_ts_skipped) = run_case(false, 0);
+        assert_eq!(
+            count_skipped_only, 2,
+            "F3 must genuinely be skipped under decode backpressure (only F1 + F2 sent)"
+        );
+        assert_eq!(last_ts_skipped, 2_000);
+        assert_eq!(px_at(&fb_skipped_only, 8, 8), bg);
+
+        // Case 1: Two disjoint edits (F3=R1 skipped under decode backpressure, F4=R2 submitted next
+        // with dirty_rects=[R2] only) -> only 3 frames transmitted (F1 + F2 + F4), yet BOTH R1 and
+        // R2 arrive intact on the receiver!
+        let (fb_disjoint, count_disjoint, last_ts_disjoint) = run_case(true, 0);
+        assert_eq!(
+            count_disjoint, 3,
+            "F3 must be skipped while F4 carries both R1 and R2 (expected F1 + F2 + F4)"
+        );
+        assert_eq!(last_ts_disjoint, 4_000, "final delivered frame must be F4");
+        assert_eq!(px_at(&fb_disjoint, 4, 36), r0_color);
+        assert_eq!(
+            px_at(&fb_disjoint, 8, 8),
+            r1_color,
+            "skipped dirty region R1 must NOT be lost when followed by disjoint edit R2"
+        );
+        assert_eq!(
+            px_at(&fb_disjoint, 72, 8),
+            r2_color,
+            "second disjoint edit R2 must arrive intact"
+        );
+        assert_eq!(px_at(&fb_disjoint, 96, 48), bg);
+
+        // Case 2: Skipped non-idle edit F3 (R1) followed by static idle timeouts -> deferred
+        // recovery transmits cached F3 on timeout so R1 never stays permanently stale!
+        let (fb_idle, count_idle, last_ts_idle) = run_case(false, 2);
+        assert_eq!(
+            count_idle, 3,
+            "static idle timeout must recover skipped edit F3 (F1 + F2 + recovered F3)"
+        );
+        assert_eq!(last_ts_idle, 3_000, "recovered frame must be skipped F3");
+        assert_eq!(px_at(&fb_idle, 4, 36), r0_color);
+        assert_eq!(
+            px_at(&fb_idle, 8, 8),
+            r1_color,
+            "skipped edit R1 must recover cleanly on subsequent static idle"
+        );
+        assert_eq!(px_at(&fb_idle, 96, 48), bg);
+    }
+
+    #[test]
+    fn viewer_presentation_mode_overrides_gpu_preference_for_cpu_fallback_and_portrait() {
+        assert_eq!(pack_viewer_presentation(None), 0);
+        assert_eq!(unpack_viewer_presentation(0), None);
+
+        let gpu_packed = pack_viewer_presentation(Some(UspViewerPresentation::NativeGpuLayer));
+        assert_eq!(
+            unpack_viewer_presentation(gpu_packed),
+            Some(UspViewerPresentation::NativeGpuLayer)
+        );
+        assert_eq!(unpack_viewer_target_px(gpu_packed), None);
+
+        let cpu_packed = pack_viewer_presentation(Some(UspViewerPresentation::CpuScaled {
+            width: 540,
+            height: 1200,
+        }));
+        assert_eq!(
+            unpack_viewer_presentation(cpu_packed),
+            Some(UspViewerPresentation::CpuScaled {
+                width: 540,
+                height: 1200,
+            })
+        );
+        assert_eq!(unpack_viewer_target_px(cpu_packed), Some((540, 1200)));
+
+        // Explicit CpuScaled overrides macOS `default_prefer_gpu = true` so portrait phone cards
+        // and unavailable/failed CALayers scale off the UI thread instead of sending `gpu_surface`.
+        assert_eq!(
+            resolve_receiver_presentation(
+                Some(UspViewerPresentation::CpuScaled {
+                    width: 540,
+                    height: 1200,
+                }),
+                true,
+                1080,
+                2400,
+            ),
+            (false, Some((540, 1200)))
+        );
+        // Even at 1:1 source size, explicit CpuScaled still disables `gpu_surface`.
+        assert_eq!(
+            resolve_receiver_presentation(
+                Some(UspViewerPresentation::CpuScaled {
+                    width: 1080,
+                    height: 2400,
+                }),
+                true,
+                1080,
+                2400,
+            ),
+            (false, None)
+        );
+        // Explicit NativeGpuLayer preserves zero-copy GPU surface when host supports it.
+        assert_eq!(
+            resolve_receiver_presentation(
+                Some(UspViewerPresentation::NativeGpuLayer),
+                true,
+                3840,
+                2160,
+            ),
+            (true, None)
+        );
+        assert_eq!(
+            resolve_receiver_presentation(
+                Some(UspViewerPresentation::NativeGpuLayer),
+                false,
+                3840,
+                2160,
+            ),
+            (false, None)
+        );
+        // Unset (`None`) defers to host default without forcing CPU scaling.
+        assert_eq!(
+            resolve_receiver_presentation(None, true, 3840, 2160),
+            (true, None)
+        );
+        assert_eq!(
+            resolve_receiver_presentation(None, false, 3840, 2160),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn viewer_presentation_owner_prevents_stale_session_clear_from_wiping_active_viewer() {
+        let owner_a = allocate_usp_viewer_presentation_owner();
+        let owner_b = allocate_usp_viewer_presentation_owner();
+        assert_ne!(owner_a, 0);
+        assert_ne!(owner_b, 0);
+        assert_ne!(owner_a, owner_b);
+
+        let pres_a = UspViewerPresentation::CpuScaled {
+            width: 800,
+            height: 450,
+        };
+        let pres_b = UspViewerPresentation::CpuScaled {
+            width: 1280,
+            height: 720,
+        };
+
+        set_usp_viewer_presentation_for_owner(owner_a, pres_a);
+        assert_eq!(usp_viewer_presentation(), Some(pres_a));
+        assert_eq!(usp_viewer_target_px(), Some((800, 450)));
+
+        // Session B takes ownership before session A's delayed stop arrives.
+        set_usp_viewer_presentation_for_owner(owner_b, pres_b);
+        assert_eq!(usp_viewer_presentation(), Some(pres_b));
+
+        // Stale clear from owner A (and zero owner) must be no-ops!
+        clear_usp_viewer_presentation_for_owner(owner_a);
+        clear_usp_viewer_presentation_for_owner(0);
+        assert_eq!(
+            usp_viewer_presentation(),
+            Some(pres_b),
+            "stale clear from prior session must never wipe active viewer's presentation"
+        );
+        assert_eq!(usp_viewer_target_px(), Some((1280, 720)));
+
+        // Clearing active owner B resets cleanly.
+        clear_usp_viewer_presentation_for_owner(owner_b);
+        assert_eq!(usp_viewer_presentation(), None);
+        assert_eq!(usp_viewer_target_px(), None);
+    }
+
+    #[test]
+    fn rgba_scale_scratch_persistent_pool_reuses_workers_across_repeated_4k_frames() {
+        const SRC_W: u32 = 3840;
+        const SRC_H: u32 = 2160;
+        const PIXELS: usize = (SRC_W as usize) * (SRC_H as usize);
+        const ITERS: usize = 6;
+
+        // Synthetic 4K BGRA gradient (fast deterministic fill).
+        let mut bgra = vec![0u8; PIXELS * 4];
+        for y in 0..SRC_H as usize {
+            let g = ((y * 255) / (SRC_H as usize - 1)) as u8;
+            let row = &mut bgra[y * (SRC_W as usize) * 4..(y + 1) * (SRC_W as usize) * 4];
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let r = ((x * 255) / (SRC_W as usize - 1)) as u8;
+                *px = [0x40, g, r, 0x00];
+            }
+        }
+
+        let mut rgba_arc = Arc::new(vec![0u8; PIXELS * 4]);
+        let mut scratch = RgbaScaleScratch::new();
+        assert_eq!(scratch.worker_spawn_count(), 0);
+
+        let mut dst_win = vec![0u8; 1120 * 630 * 4];
+        let mut dst_1080 = vec![0u8; 1920 * 1080 * 4];
+
+        // Warmup: convert BGRA->RGBA and scale both exact 2:1 (4K->1080p) and >2x box+bilinear
+        // (4K->1120x630), initializing the persistent worker pool once.
+        for _ in 0..2 {
+            bgra_to_rgba_opaque_into(&bgra, Arc::make_mut(&mut rgba_arc).as_mut_slice());
+            scratch.scale_rgba_opaque_arc_into(&rgba_arc, SRC_W, SRC_H, &mut dst_win, 1120, 630);
+            scratch.scale_rgba_opaque_arc_into(&rgba_arc, SRC_W, SRC_H, &mut dst_1080, 1920, 1080);
+        }
+        let spawned_after_warmup = scratch.worker_spawn_count();
+        let fingerprint_after_warmup = scratch.scratch_buffer_fingerprint();
+        let rgba_ptr_after_warmup = rgba_arc.as_ptr();
+        let avail_cores =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        if avail_cores > 1 {
+            assert!(
+                (1..=MAX_SCALE_WORKERS).contains(&spawned_after_warmup),
+                "expected 1..={MAX_SCALE_WORKERS} persistent pool workers on {avail_cores}-core host, got {spawned_after_warmup}"
+            );
+        }
+
+        // Steady-state repeated 4K conversions: zero new threads created and zero buffer
+        // reallocations across all frames (task/range arrays live on the stack).
+        let t0 = Instant::now();
+        for _ in 0..ITERS {
+            bgra_to_rgba_opaque_into(&bgra, Arc::make_mut(&mut rgba_arc).as_mut_slice());
+            scratch.scale_rgba_opaque_arc_into(&rgba_arc, SRC_W, SRC_H, &mut dst_win, 1120, 630);
+            scratch.scale_rgba_opaque_arc_into(&rgba_arc, SRC_W, SRC_H, &mut dst_1080, 1920, 1080);
+            assert_eq!(Arc::strong_count(&rgba_arc), 1);
+            assert_eq!(rgba_arc.as_ptr(), rgba_ptr_after_warmup);
+        }
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            scratch.worker_spawn_count(),
+            spawned_after_warmup,
+            "steady-state 4K scaling must reuse persistent workers with zero per-frame thread creation"
+        );
+        assert_eq!(
+            scratch.scratch_buffer_fingerprint(),
+            fingerprint_after_warmup,
+            "steady-state 4K box+bilinear passes must reuse all scratch & worker buffers with zero reallocations"
+        );
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "repeated 4K conversion/scaling unexpectedly slow: {elapsed:?}"
+        );
+
+        // Verify bit-exact equivalence against single-threaded reference for both target sizes.
+        let mut single = RgbaScaleScratch::single_threaded();
+        let mut ref_win = vec![0u8; dst_win.len()];
+        let mut ref_1080 = vec![0u8; dst_1080.len()];
+        single.scale_rgba_opaque_arc_into(&rgba_arc, SRC_W, SRC_H, &mut ref_win, 1120, 630);
+        single.scale_rgba_opaque_arc_into(&rgba_arc, SRC_W, SRC_H, &mut ref_1080, 1920, 1080);
+        assert_eq!(
+            dst_win, ref_win,
+            "persistent pool 4K->1120x630 must match single-threaded ref"
+        );
+        assert_eq!(
+            dst_1080, ref_1080,
+            "persistent pool 4K->1080p must match single-threaded ref"
+        );
+        assert_eq!(&dst_win[..4], &[0, 0, 0x40, 0xFF]);
+        let win_last = dst_win.len() - 4;
+        assert_eq!(&dst_win[win_last..], &[255, 255, 0x40, 0xFF]);
     }
 }

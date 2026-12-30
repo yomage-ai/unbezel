@@ -6,9 +6,11 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use raw_window_handle::{RawWindowHandle, WindowHandle};
 
 use crate::error::{HwError, HwResult};
 use crate::nalu::{avcc_to_annex_b, parse_annex_b_to_avcc};
@@ -18,9 +20,9 @@ use crate::traits::{
 };
 use crate::types::{
     BitDepth, BitstreamFormat, CaptureConfig, CapturedFrame, ChromaFormat, CursorCaptureConfig,
-    CursorSnapshot, DecodeConfig, DecodedFrame, EncodeConfig, EncodedSlice, FrameSurface,
-    GpuComposeTiming, GpuPresentTiming, NativeSurfaceHandle, ParameterSets, PixelFormat,
-    VideoCodec, monotonic_now_us,
+    CursorSnapshot, DecodeConfig, DecodedFrame, DirtyRect, EncodeConfig, EncodedSlice,
+    FrameSurface, GpuComposeTiming, GpuPresentTiming, NativeSurfaceHandle, ParameterSets,
+    PixelFormat, VideoCodec, monotonic_now_us,
 };
 
 #[allow(unsafe_code)]
@@ -37,6 +39,33 @@ mod ffi {
 
     #[link(name = "Metal", kind = "framework")]
     unsafe extern "C" {}
+
+    const K_CV_RETURN_SUCCESS: i32 = 0;
+    const K_CV_PIXEL_BUFFER_LOCK_READ_ONLY: u64 = 1;
+    const K_CV_PIXEL_FORMAT_TYPE_32BGRA: u32 = u32::from_be_bytes(*b"BGRA");
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        fn CVPixelBufferLockBaseAddress(pb: *mut OpaqueCvPixelBuffer, lock_flags: u64) -> i32;
+        fn CVPixelBufferUnlockBaseAddress(pb: *mut OpaqueCvPixelBuffer, unlock_flags: u64) -> i32;
+        fn CVPixelBufferGetPixelFormatType(pb: *mut OpaqueCvPixelBuffer) -> u32;
+        fn CVPixelBufferGetWidth(pb: *mut OpaqueCvPixelBuffer) -> usize;
+        fn CVPixelBufferGetHeight(pb: *mut OpaqueCvPixelBuffer) -> usize;
+        fn CVPixelBufferGetBaseAddress(pb: *mut OpaqueCvPixelBuffer) -> *mut c_void;
+        fn CVPixelBufferGetBytesPerRow(pb: *mut OpaqueCvPixelBuffer) -> usize;
+    }
+
+    /// RAII guard balancing `CVPixelBufferLockBaseAddress(..., kCVPixelBufferLock_ReadOnly)`.
+    struct CvPixelBufferReadLockGuard(*mut OpaqueCvPixelBuffer);
+
+    impl Drop for CvPixelBufferReadLockGuard {
+        fn drop(&mut self) {
+            // SAFETY: Balances the read-only lock acquired on this retained `CVPixelBufferRef`.
+            unsafe {
+                let _ = CVPixelBufferUnlockBaseAddress(self.0, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
+            }
+        }
+    }
 
     pub(super) const UNBEZEL_VT_OK: i32 = 0;
     const UNBEZEL_VT_UNAVAILABLE: i32 = 1;
@@ -79,6 +108,16 @@ mod ffi {
 
     #[repr(C)]
     struct OpaqueMetalPresenter {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct OpaqueMacVideoLayerHost {
+        _private: [u8; 0],
+    }
+
+    #[repr(C)]
+    struct OpaqueDisplayLinkVblank {
         _private: [u8; 0],
     }
 
@@ -312,6 +351,7 @@ mod ffi {
             err_buf: *mut c_char,
             err_buf_len: usize,
         ) -> i32;
+        fn unbezel_vt_encoder_data_rate_limits_applied(enc: *const OpaqueVtEncoder) -> u8;
         fn unbezel_vt_encoder_encode(
             enc: *mut OpaqueVtEncoder,
             pixel_buffer: *mut OpaqueCvPixelBuffer,
@@ -442,8 +482,71 @@ mod ffi {
             err_buf: *mut c_char,
             err_buf_len: usize,
         ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        fn unbezel_metal_presenter_compose_to_surface(
+            presenter: *mut OpaqueMetalPresenter,
+            pb: *mut OpaqueCvPixelBuffer,
+            lossless_rgba: *const u8,
+            lossless_rgba_len: usize,
+            tile_mask_r8: *const u8,
+            mask_cols: u32,
+            mask_rows: u32,
+            tile_size: u32,
+            cas_sharpness: f32,
+            expected_ring_gen: u64,
+            busy_mask: u32,
+            out_surface_pb: *mut *mut OpaqueCvPixelBuffer,
+            out_ring_gen: *mut u64,
+            out_slot_index: *mut u32,
+            out_info: *mut RawMetalComposeOut,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+        #[cfg(test)]
+        fn unbezel_iosurface_id_is_in_use(surface_id: u32) -> u8;
+        #[cfg(test)]
+        fn unbezel_iosurface_id_inc_use_count(surface_id: u32);
+        #[cfg(test)]
+        fn unbezel_iosurface_id_dec_use_count(surface_id: u32);
         fn unbezel_metal_presenter_flush(presenter: *mut OpaqueMetalPresenter);
         fn unbezel_metal_presenter_destroy(presenter: *mut OpaqueMetalPresenter);
+
+        fn unbezel_macos_video_layer_create(
+            out_host: *mut *mut OpaqueMacVideoLayerHost,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        fn unbezel_macos_video_layer_sync(
+            host: *mut OpaqueMacVideoLayerHost,
+            raw_ns_view: *mut c_void,
+            stage_x: f64,
+            stage_y: f64,
+            stage_w: f64,
+            stage_h: f64,
+            vid_x: f64,
+            vid_y: f64,
+            vid_w: f64,
+            vid_h: f64,
+            backing_scale: f64,
+            pb: *mut OpaqueCvPixelBuffer,
+            backdrop_rgb: u32,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
+        fn unbezel_macos_video_layer_hide(host: *mut OpaqueMacVideoLayerHost);
+        fn unbezel_macos_video_layer_destroy(host: *mut OpaqueMacVideoLayerHost);
+
+        fn unbezel_macos_main_display_refresh_hz() -> u32;
+        fn unbezel_macos_display_link_create(
+            out_dl: *mut *mut OpaqueDisplayLinkVblank,
+        ) -> i32;
+        fn unbezel_macos_display_link_next_vblank(
+            dl: *mut OpaqueDisplayLinkVblank,
+            out_delta_us: *mut u64,
+            out_period_us: *mut u64,
+        ) -> u8;
+        fn unbezel_macos_display_link_destroy(dl: *mut OpaqueDisplayLinkVblank);
     }
 
     fn chroma_to_id(chroma: ChromaFormat) -> u32 {
@@ -773,6 +876,102 @@ mod ffi {
             Ok(())
         }
 
+        pub(super) fn read_bgra_rects_into(
+            &self,
+            dst: &mut [u8],
+            rects: &[DirtyRect],
+        ) -> HwResult<()> {
+            let expected = PixelFormat::bgra_byte_len(self.width, self.height)?;
+            if dst.len() < expected {
+                return Err(HwError::InvalidInput(format!(
+                    "destination buffer too small: need {expected}, got {}",
+                    dst.len()
+                )));
+            }
+            if rects.is_empty() {
+                return Ok(());
+            }
+
+            let mut non_empty = false;
+            let mut dirty_area = 0u64;
+            for rect in rects {
+                if let Some(clamped) = rect.clamp_to(self.width, self.height) {
+                    non_empty = true;
+                    dirty_area = dirty_area.saturating_add(clamped.area());
+                }
+            }
+            if !non_empty {
+                return Ok(());
+            }
+
+            let frame_area = u64::from(self.width) * u64::from(self.height);
+            // SAFETY: `self.ptr` is a live retained `CVPixelBufferRef`.
+            let cv_fmt = unsafe { CVPixelBufferGetPixelFormatType(self.ptr.as_ptr()) };
+            if self.pixel_format != PixelFormat::Bgra8
+                || cv_fmt != K_CV_PIXEL_FORMAT_TYPE_32BGRA
+                || dirty_area.saturating_mul(4) >= frame_area.saturating_mul(3)
+            {
+                return self.read_bgra_into(&mut dst[..expected]);
+            }
+
+            let pb = self.ptr.as_ptr();
+            // SAFETY: `pb` is live and retained; read-only lock is unconditionally released by `_lock`.
+            let lock_ret =
+                unsafe { CVPixelBufferLockBaseAddress(pb, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) };
+            if lock_ret != K_CV_RETURN_SUCCESS {
+                return Err(HwError::Backend {
+                    code: lock_ret,
+                    message: format!("CVPixelBufferLockBaseAddress failed (CVReturn={lock_ret})"),
+                });
+            }
+            let _lock = CvPixelBufferReadLockGuard(pb);
+
+            // SAFETY: Base address, width, height, and row stride are valid while read-locked.
+            let (cv_w, cv_h, src_stride, base_ptr) = unsafe {
+                (
+                    CVPixelBufferGetWidth(pb),
+                    CVPixelBufferGetHeight(pb),
+                    CVPixelBufferGetBytesPerRow(pb),
+                    CVPixelBufferGetBaseAddress(pb),
+                )
+            };
+            let width_px = self.width as usize;
+            let height_px = self.height as usize;
+            let dst_stride = width_px * 4;
+            if base_ptr.is_null()
+                || cv_w != width_px
+                || cv_h != height_px
+                || src_stride < dst_stride
+            {
+                return Err(HwError::Surface(
+                    "invalid locked BGRA CVPixelBuffer base address, dimensions, or stride"
+                        .to_owned(),
+                ));
+            }
+            let src_len = height_px.checked_mul(src_stride).ok_or_else(|| {
+                HwError::Surface("locked CVPixelBuffer byte length overflow".to_owned())
+            })?;
+            // SAFETY: Locked BGRA pixel buffer exposes `height_px * src_stride` readable bytes.
+            let src_bytes = unsafe { slice::from_raw_parts(base_ptr.cast::<u8>(), src_len) };
+
+            for rect in rects {
+                let Some(clamped) = rect.clamp_to(self.width, self.height) else {
+                    continue;
+                };
+                let x_bytes = (clamped.x as usize) * 4;
+                let row_bytes = (clamped.width as usize) * 4;
+                let y_start = clamped.y as usize;
+                let y_end = y_start + (clamped.height as usize);
+                for y in y_start..y_end {
+                    let src_off = y * src_stride + x_bytes;
+                    let dst_off = y * dst_stride + x_bytes;
+                    dst[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&src_bytes[src_off..src_off + row_bytes]);
+                }
+            }
+            Ok(())
+        }
+
         pub(super) fn read_rgba_into(&self, dst: &mut [u8]) -> HwResult<()> {
             let mut err_buf = [0 as c_char; 512];
             // SAFETY: `self.ptr` is live and `dst` is writable for `dst.len()` bytes; the C shim
@@ -904,6 +1103,11 @@ mod ffi {
 
         pub(super) const fn actual_bit_depth(&self) -> BitDepth {
             self.actual_bit_depth
+        }
+
+        pub(super) fn data_rate_limits_applied(&self) -> bool {
+            // SAFETY: `self.ptr` is live and read-only.
+            unsafe { unbezel_vt_encoder_data_rate_limits_applied(self.ptr.as_ptr()) != 0 }
         }
 
         pub(super) fn set_bitrate(&mut self, bitrate_bps: u32) -> HwResult<()> {
@@ -1547,10 +1751,264 @@ mod ffi {
             })
         }
 
+        pub(super) fn compose_to_surface(
+            &self,
+            pb: &CvPixelBufferHandle,
+            lossless_rgba: Option<&[u8]>,
+            tile_mask_r8: Option<(&[u8], u32, u32, u32)>,
+            cas_sharpness: f32,
+            expected_ring_gen: u64,
+            busy_mask: u32,
+        ) -> HwResult<(CvPixelBufferHandle, u64, u32, GpuComposeTiming)> {
+            let (lossless_ptr, lossless_len, mask_ptr, mask_cols, mask_rows, tile_size) = match (
+                lossless_rgba,
+                tile_mask_r8,
+            ) {
+                (Some(rgba), Some((mask, cols, rows, tsz))) => {
+                    let expected_mask = (cols as usize).saturating_mul(rows as usize);
+                    if cols == 0 || rows == 0 || tsz == 0 || mask.len() < expected_mask {
+                        return Err(HwError::InvalidInput(format!(
+                            "invalid R8UI tile mask: len={} cols={cols} rows={rows} tile_size={tsz}",
+                            mask.len()
+                        )));
+                    }
+                    (rgba.as_ptr(), rgba.len(), mask.as_ptr(), cols, rows, tsz)
+                }
+                (None, None) => (ptr::null(), 0, ptr::null(), 0, 0, 0),
+                _ => {
+                    return Err(HwError::InvalidInput(
+                        "lossless_rgba and tile_mask_r8 must either both be Some or both be None"
+                            .to_owned(),
+                    ));
+                }
+            };
+
+            let mut out_pb: *mut OpaqueCvPixelBuffer = ptr::null_mut();
+            let mut out_ring_gen: u64 = 0;
+            let mut out_slot_index: u32 = 0;
+            let mut raw = RawMetalComposeOut::default();
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: All pointers and lengths are validated above and remain live for the
+            // synchronous Metal compute call; `out_pb` receives a +1 retained `CVPixelBufferRef`.
+            let status = unsafe {
+                unbezel_metal_presenter_compose_to_surface(
+                    self.ptr.as_ptr(),
+                    pb.as_raw(),
+                    lossless_ptr,
+                    lossless_len,
+                    mask_ptr,
+                    mask_cols,
+                    mask_rows,
+                    tile_size,
+                    cas_sharpness,
+                    expected_ring_gen,
+                    busy_mask,
+                    &raw mut out_pb,
+                    &raw mut out_ring_gen,
+                    &raw mut out_slot_index,
+                    &raw mut raw,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "Metal zero-copy compose_to_surface failed",
+                ));
+            }
+            let surface_pb = CvPixelBufferHandle::from_owned_raw(out_pb)?;
+            let timing = GpuComposeTiming {
+                bind_latency_us: raw.bind_latency_us,
+                gpu_compose_us: raw.gpu_compose_us,
+                readback_us: raw.readback_us,
+                total_us: raw.total_us,
+                width: raw.width,
+                height: raw.height,
+                surface_id: raw.iosurface_id,
+                zero_copy: raw.zero_copy != 0,
+                cas_applied: raw.cas_applied != 0,
+                hybrid_mask_applied: raw.hybrid_mask_applied != 0,
+                sharp_tiles: raw.sharp_tiles,
+                video_tiles: raw.video_tiles,
+            };
+            Ok((surface_pb, out_ring_gen, out_slot_index, timing))
+        }
+
+        #[cfg(test)]
+        pub(super) fn iosurface_id_is_in_use(surface_id: u32) -> bool {
+            // SAFETY: Safe CoreFoundation `IOSurfaceLookup` by global ID.
+            unsafe { unbezel_iosurface_id_is_in_use(surface_id) != 0 }
+        }
+
+        #[cfg(test)]
+        pub(super) fn iosurface_id_inc_use_count(surface_id: u32) {
+            // SAFETY: Safe CoreFoundation `IOSurfaceLookup` by global ID.
+            unsafe { unbezel_iosurface_id_inc_use_count(surface_id) };
+        }
+
+        #[cfg(test)]
+        pub(super) fn iosurface_id_dec_use_count(surface_id: u32) {
+            // SAFETY: Safe CoreFoundation `IOSurfaceLookup` by global ID.
+            unsafe { unbezel_iosurface_id_dec_use_count(surface_id) };
+        }
+
         pub(super) fn flush(&self) {
             // SAFETY: `self.ptr` is live and internally mutex-synchronized.
             unsafe { unbezel_metal_presenter_flush(self.ptr.as_ptr()) };
         }
+    }
+
+    pub(super) struct MacVideoLayerHostHandle {
+        ptr: NonNull<OpaqueMacVideoLayerHost>,
+    }
+
+    impl Drop for MacVideoLayerHostHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was allocated by `unbezel_macos_video_layer_create` and is
+            // freed exactly once here (detaches CALayer safely on main thread).
+            unsafe { unbezel_macos_video_layer_destroy(self.ptr.as_ptr()) };
+        }
+    }
+
+    impl MacVideoLayerHostHandle {
+        pub(super) fn create() -> HwResult<Self> {
+            let mut raw: *mut OpaqueMacVideoLayerHost = ptr::null_mut();
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: `raw` and `err_buf` are valid out pointers on the main thread.
+            let status = unsafe {
+                unbezel_macos_video_layer_create(
+                    &raw mut raw,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "failed to create macOS CALayer video host",
+                ));
+            }
+            let ptr = NonNull::new(raw).ok_or_else(|| {
+                HwError::Surface("video_layer_create returned OK with null handle".to_owned())
+            })?;
+            Ok(Self { ptr })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) fn sync(
+            &mut self,
+            raw_ns_view: *mut c_void,
+            stage_rect: (f64, f64, f64, f64),
+            video_rect: (f64, f64, f64, f64),
+            backing_scale: f64,
+            pb: &CvPixelBufferHandle,
+            backdrop_rgb: u32,
+        ) -> HwResult<()> {
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: Caller supplies a live main-thread `NSView` pointer from `RawWindowHandle::AppKit`,
+            // and `pb` is a valid retained `CVPixelBufferRef`.
+            let status = unsafe {
+                unbezel_macos_video_layer_sync(
+                    self.ptr.as_ptr(),
+                    raw_ns_view,
+                    stage_rect.0,
+                    stage_rect.1,
+                    stage_rect.2,
+                    stage_rect.3,
+                    video_rect.0,
+                    video_rect.1,
+                    video_rect.2,
+                    video_rect.3,
+                    backing_scale,
+                    pb.as_raw(),
+                    backdrop_rgb,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "failed to sync macOS CALayer video surface",
+                ));
+            }
+            Ok(())
+        }
+
+        pub(super) fn hide(&mut self) {
+            // SAFETY: `self.ptr` is live; Objective-C implementation guards main thread.
+            unsafe { unbezel_macos_video_layer_hide(self.ptr.as_ptr()) };
+        }
+    }
+
+    pub(super) struct MacDisplayLinkHandle {
+        ptr: NonNull<OpaqueDisplayLinkVblank>,
+    }
+
+    // SAFETY: `UnbezelDisplayLinkVblank` uses atomic loads/stores for snapshot reads and stops
+    // the CVDisplayLink synchronously in `Drop`.
+    unsafe impl Send for MacDisplayLinkHandle {}
+    // SAFETY: Snapshot reads are lock-free atomics.
+    unsafe impl Sync for MacDisplayLinkHandle {}
+
+    impl Drop for MacDisplayLinkHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.ptr` was allocated by `unbezel_macos_display_link_create`.
+            unsafe { unbezel_macos_display_link_destroy(self.ptr.as_ptr()) };
+        }
+    }
+
+    impl MacDisplayLinkHandle {
+        pub(super) fn create() -> HwResult<Self> {
+            let mut raw: *mut OpaqueDisplayLinkVblank = ptr::null_mut();
+            // SAFETY: Valid out-pointer.
+            let status = unsafe { unbezel_macos_display_link_create(&raw mut raw) };
+            if status != UNBEZEL_VT_OK {
+                return Err(HwError::Unsupported(format!(
+                    "CVDisplayLink unavailable (status={status})"
+                )));
+            }
+            let ptr = NonNull::new(raw).ok_or_else(|| {
+                HwError::Surface("display_link_create returned null handle".to_owned())
+            })?;
+            Ok(Self { ptr })
+        }
+
+        pub(super) fn next_vblank_delta_and_period_us(&self) -> (bool, u64, u64) {
+            let mut delta_us = 0u64;
+            let mut period_us = 16_667u64;
+            // SAFETY: `self.ptr` is live and snapshot uses lock-free atomics.
+            let live = unsafe {
+                unbezel_macos_display_link_next_vblank(
+                    self.ptr.as_ptr(),
+                    &raw mut delta_us,
+                    &raw mut period_us,
+                )
+            };
+            (live != 0, delta_us, period_us.max(2_000))
+        }
+    }
+
+    pub(super) fn main_display_refresh_hz() -> u32 {
+        // SAFETY: Pure CoreGraphics query returning display refresh rate in Hz.
+        unsafe { unbezel_macos_main_display_refresh_hz() }
+    }
+}
+
+/// Exclusive lease for one Metal output ring slot; releases its busy bit when the last
+/// `Arc<MetalOutSlotLease>` owner drops (lock-free, safe during panic unwind).
+struct MetalOutSlotLease {
+    mask: Arc<AtomicU8>,
+    bit: u8,
+}
+
+impl Drop for MetalOutSlotLease {
+    fn drop(&mut self) {
+        self.mask.fetch_and(!self.bit, Ordering::Release);
     }
 }
 
@@ -1561,6 +2019,7 @@ mod ffi {
 #[derive(Clone)]
 pub struct MacSurface {
     handle: ffi::CvPixelBufferHandle,
+    out_lease: Option<Arc<MetalOutSlotLease>>,
 }
 
 impl fmt::Debug for MacSurface {
@@ -1570,6 +2029,7 @@ impl fmt::Debug for MacSurface {
             .field("height", &self.handle.height())
             .field("pixel_format", &self.handle.pixel_format())
             .field("iosurface_id", &self.handle.iosurface_id())
+            .field("leased_output_slot", &self.out_lease.is_some())
             .finish()
     }
 }
@@ -1585,7 +2045,10 @@ impl MacSurface {
             )));
         }
         let handle = ffi::CvPixelBufferHandle::from_bgra(width, height, bgra)?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            out_lease: None,
+        })
     }
 
     /// Allocates a new `IOSurface`-backed NV12 (`420v`) `CVPixelBuffer` converted from BGRA8,
@@ -1599,7 +2062,10 @@ impl MacSurface {
             )));
         }
         let handle = ffi::CvPixelBufferHandle::from_bgra_as_nv12(width, height, bgra)?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            out_lease: None,
+        })
     }
 
     /// Allocates a new `IOSurface`-backed 10-bit P010 (`x420`) `CVPixelBuffer` converted from
@@ -1613,7 +2079,10 @@ impl MacSurface {
             )));
         }
         let handle = ffi::CvPixelBufferHandle::from_bgra_as_p010(width, height, bgra, hdr)?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            out_lease: None,
+        })
     }
 
     /// Allocates a new `IOSurface`-backed YUV 4:4:4 bi-planar (`444v` for 8-bit or `x444` for
@@ -1634,11 +2103,27 @@ impl MacSurface {
         }
         let handle =
             ffi::CvPixelBufferHandle::from_bgra_as_yuv444(width, height, bgra, bit_depth, hdr)?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            out_lease: None,
+        })
     }
 
     fn from_handle(handle: ffi::CvPixelBufferHandle) -> Self {
-        Self { handle }
+        Self {
+            handle,
+            out_lease: None,
+        }
+    }
+
+    fn from_handle_with_lease(
+        handle: ffi::CvPixelBufferHandle,
+        lease: MetalOutSlotLease,
+    ) -> Self {
+        Self {
+            handle,
+            out_lease: Some(Arc::new(lease)),
+        }
     }
 
     /// Global `IOSurfaceID` for zero-copy Metal / `CAMetalLayer` texture binding.
@@ -1684,6 +2169,10 @@ impl FrameSurface for MacSurface {
         self.handle.read_bgra_into(dst)
     }
 
+    fn read_bgra_rects_into(&self, dst: &mut [u8], rects: &[DirtyRect]) -> HwResult<()> {
+        self.handle.read_bgra_rects_into(dst, rects)
+    }
+
     fn read_rgba_into(&self, dst: &mut [u8]) -> HwResult<()> {
         let expected = PixelFormat::bgra_byte_len(self.width(), self.height())?;
         if dst.len() < expected {
@@ -1705,6 +2194,7 @@ impl FrameSurface for MacSurface {
 pub struct MacMetalSurfacePresenter {
     handle: ffi::MetalPresenterHandle,
     presented_frames: AtomicU64,
+    out_ring_leases: Mutex<(u64, Arc<AtomicU8>)>,
 }
 
 impl fmt::Debug for MacMetalSurfacePresenter {
@@ -1712,7 +2202,7 @@ impl fmt::Debug for MacMetalSurfacePresenter {
         f.debug_struct("MacMetalSurfacePresenter")
             .field("device_name", &self.handle.device_name())
             .field("presented_frames", &self.presented_frames())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1724,6 +2214,7 @@ impl MacMetalSurfacePresenter {
         Ok(Self {
             handle,
             presented_frames: AtomicU64::new(0),
+            out_ring_leases: Mutex::new((0, Arc::new(AtomicU8::new(0)))),
         })
     }
 
@@ -1777,6 +2268,62 @@ impl MacMetalSurfacePresenter {
         )?;
         self.presented_frames.fetch_add(1, Ordering::Relaxed);
         Ok(timing)
+    }
+
+    /// Zero-copy Metal GPU compositing (YUV->RGB with hardware bilinear 4:2:0 chroma upsampling,
+    /// optional R8UI hybrid lossless tile overlay, optional `FidelityFX` CAS) directly into a
+    /// lease-tracked sRGB BGRA8 `IOSurface`-backed [`MacSurface`] with **zero CPU pixel readback**.
+    ///
+    /// Refuses to overwrite any slot currently leased by a live [`MacSurface`] or in use by
+    /// `WindowServer` (`IOSurfaceIsInUse`), returning `Err(HwError::Unsupported(_))` so callers
+    /// can cleanly fall back to CPU composition instead of tearing/corrupting displayed frames.
+    pub fn compose_hybrid_cas_to_surface(
+        &self,
+        video_surface: &dyn FrameSurface,
+        lossless_rgba: Option<&[u8]>,
+        tile_mask_r8: Option<(&[u8], u32, u32, u32)>,
+        cas_sharpness: f32,
+    ) -> HwResult<(MacSurface, GpuComposeTiming)> {
+        let Some(mac_surface) = video_surface.as_any().downcast_ref::<MacSurface>() else {
+            return Err(HwError::Unsupported(
+                "MacMetalSurfacePresenter::compose_hybrid_cas_to_surface requires an IOSurface-backed MacSurface"
+                    .to_owned(),
+            ));
+        };
+        let mut guard = self
+            .out_ring_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected_gen = guard.0;
+        let busy_mask = u32::from(guard.1.load(Ordering::Acquire));
+        // Only commit a new ring generation AFTER native composition succeeds, so a failed call
+        // (e.g. invalid mask during a resize attempt) can never wipe live leases for the active ring.
+        let (out_pb, actual_gen, slot_idx, timing) = self.handle.compose_to_surface(
+            &mac_surface.handle,
+            lossless_rgba,
+            tile_mask_r8,
+            cas_sharpness,
+            expected_gen,
+            busy_mask,
+        )?;
+        if guard.0 != actual_gen {
+            *guard = (actual_gen, Arc::new(AtomicU8::new(0)));
+        }
+        let lease_mask = Arc::clone(&guard.1);
+        let bit = 1u8.checked_shl(slot_idx).unwrap_or(0);
+        lease_mask.fetch_or(bit, Ordering::AcqRel);
+        drop(guard);
+        self.presented_frames.fetch_add(1, Ordering::Relaxed);
+        Ok((
+            MacSurface::from_handle_with_lease(
+                out_pb,
+                MetalOutSlotLease {
+                    mask: lease_mask,
+                    bit,
+                },
+            ),
+            timing,
+        ))
     }
 
     /// Releases currently bound frame textures and flushes unused `CVMetalTextureCache` entries.
@@ -1899,6 +2446,99 @@ fn split_avcc_nalus_into_slices(
     Ok(payloads)
 }
 
+/// Tracks `VideoToolbox` per-slot LTR acknowledgement tokens with strict hardware confirmation.
+///
+/// Only stores a token and claims `is_ltr = true` when `VideoToolbox` actually emits
+/// `kVTSampleAttachmentKey_RequireLTRAcknowledgementToken`. When an in-range mark request
+/// receives no hardware confirmation token, the requested slot is invalidated (`None`) so no
+/// stale previous anchor survives.
+#[derive(Debug, Clone)]
+struct VtLtrTracker {
+    ltr_slot_tokens: [Option<i64>; LTR_SLOT_COUNT],
+    require_verified_idr: bool,
+}
+
+impl VtLtrTracker {
+    const fn new() -> Self {
+        Self {
+            ltr_slot_tokens: [None; LTR_SLOT_COUNT],
+            require_verified_idr: false,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ltr_slot_tokens.fill(None);
+    }
+
+    const fn requires_verified_idr(&self) -> bool {
+        self.require_verified_idr
+    }
+
+    const fn resolve_directive(
+        &self,
+        ltr_enabled: bool,
+        force_next_keyframe: bool,
+        recover_ltr_slot: Option<u8>,
+    ) -> (bool, bool, Option<i64>) {
+        let mut force_idr = force_next_keyframe || self.require_verified_idr;
+        let mut force_ltr_refresh = false;
+        let mut ack_ltr_token: Option<i64> = None;
+
+        if let Some(slot) = recover_ltr_slot {
+            let slot_idx = slot as usize;
+            if ltr_enabled && !force_idr && slot_idx < LTR_SLOT_COUNT {
+                if let Some(token) = self.ltr_slot_tokens[slot_idx] {
+                    force_ltr_refresh = true;
+                    ack_ltr_token = Some(token);
+                } else {
+                    force_idr = true;
+                }
+            } else {
+                force_idr = true;
+            }
+        }
+
+        (force_idr, force_ltr_refresh, ack_ltr_token)
+    }
+
+    /// Commits a `VideoToolbox` encoded frame outcome, returning `(is_ltr_marked, idr_verified)`.
+    fn commit_output(
+        &mut self,
+        ltr_enabled: bool,
+        force_idr: bool,
+        mark_ltr_slot: Option<u8>,
+        actual_is_idr: bool,
+        emitted_token: Option<i64>,
+    ) -> (bool, bool) {
+        if actual_is_idr {
+            self.ltr_slot_tokens.fill(None);
+            self.require_verified_idr = false;
+        } else if force_idr {
+            self.require_verified_idr = true;
+            if let Some(slot) = mark_ltr_slot
+                && let Some(entry) = self.ltr_slot_tokens.get_mut(usize::from(slot))
+            {
+                *entry = None;
+            }
+            return (false, false);
+        }
+
+        let Some(slot_idx) = mark_ltr_slot.map(usize::from).filter(|&i| i < LTR_SLOT_COUNT) else {
+            return (false, true);
+        };
+
+        if ltr_enabled && let Some(tok) = emitted_token {
+            self.ltr_slot_tokens[slot_idx] = Some(tok);
+            (true, true)
+        } else {
+            // Hardware did not return an LTR acknowledgement token for this requested mark:
+            // invalidate any stale token previously in `slot_idx` and report `is_ltr = false`.
+            self.ltr_slot_tokens[slot_idx] = None;
+            (false, true)
+        }
+    }
+}
+
 /// Real Apple Silicon / macOS hardware low-latency video encoder (`VTCompressionSession`).
 pub struct MacVideoToolboxEncoder {
     config: EncodeConfig,
@@ -1906,7 +2546,7 @@ pub struct MacVideoToolboxEncoder {
     frame_counter: u64,
     force_next_keyframe: bool,
     scratch_bgra: Vec<u8>,
-    ltr_slot_tokens: [Option<i64>; LTR_SLOT_COUNT],
+    ltr: VtLtrTracker,
 }
 
 impl fmt::Debug for MacVideoToolboxEncoder {
@@ -1957,13 +2597,19 @@ impl MacVideoToolboxEncoder {
             config.slice_count,
             enable_ltr,
         )?;
+        let mut config = config;
+        config.chroma_format = handle.actual_chroma();
+        config.bit_depth = handle.actual_bit_depth();
+        if config.bit_depth != BitDepth::Bit10 {
+            config.hdr = false;
+        }
         Ok(Self {
             config,
             handle,
             frame_counter: 0,
             force_next_keyframe: true,
             scratch_bgra: Vec::new(),
-            ltr_slot_tokens: [None; LTR_SLOT_COUNT],
+            ltr: VtLtrTracker::new(),
         })
     }
 
@@ -1988,6 +2634,10 @@ impl MacVideoToolboxEncoder {
             self.config.slice_count,
             true,
         ) && upgraded.is_ltr_enabled()
+            && upgraded.actual_chroma() == self.handle.actual_chroma()
+            && upgraded.actual_bit_depth() == self.handle.actual_bit_depth()
+            && (self.config.hdr && upgraded.actual_bit_depth() == BitDepth::Bit10)
+                == self.config.hdr
         {
             self.handle = upgraded;
         }
@@ -2010,35 +2660,42 @@ impl MacVideoToolboxEncoder {
         self.handle.actual_bit_depth()
     }
 
+    /// Returns `true` when `kVTCompressionPropertyKey_DataRateLimits` was accepted by the
+    /// active `VTCompressionSession` rate controller.
+    pub fn data_rate_limits_applied(&self) -> bool {
+        self.handle.data_rate_limits_applied()
+    }
+
     fn resolve_ltr_encode_directive(
         &mut self,
         recover_ltr_slot: Option<u8>,
     ) -> (bool, bool, Option<i64>) {
-        let mut force_idr = self.force_next_keyframe;
+        let was_forced = self.force_next_keyframe;
         self.force_next_keyframe = false;
-
-        let mut force_ltr_refresh = false;
-        let mut ack_ltr_token: Option<i64> = None;
-
-        if let Some(slot) = recover_ltr_slot {
-            let slot_idx = usize::from(slot) % LTR_SLOT_COUNT;
-            let token = self.ltr_slot_tokens[slot_idx];
-            if self.handle.is_ltr_enabled() && token.is_some() {
-                force_ltr_refresh = true;
-                ack_ltr_token = token;
-            } else {
-                force_idr = true;
-            }
-        }
-
-        (force_idr, force_ltr_refresh, ack_ltr_token)
+        self.ltr
+            .resolve_directive(self.handle.is_ltr_enabled(), was_forced, recover_ltr_slot)
     }
 
-    fn record_ltr_token(&mut self, mark_ltr_slot: Option<u8>, emitted_token: Option<i64>) {
-        if let Some(slot) = mark_ltr_slot
-            && let Some(tok) = emitted_token
+    fn upload_cpu_frame_to_pixel_buffer(
+        &mut self,
+        frame: &CapturedFrame,
+    ) -> HwResult<ffi::CvPixelBufferHandle> {
+        let needed = PixelFormat::bgra_byte_len(frame.width, frame.height)?;
+        if self.scratch_bgra.len() != needed {
+            self.scratch_bgra.resize(needed, 0);
+        }
+        frame.surface.read_bgra_into(&mut self.scratch_bgra)?;
+        if self.handle.actual_bit_depth() == BitDepth::Bit10
+            && self.handle.actual_chroma() == ChromaFormat::Yuv420
         {
-            self.ltr_slot_tokens[usize::from(slot) % LTR_SLOT_COUNT] = Some(tok);
+            ffi::CvPixelBufferHandle::from_bgra_as_p010(
+                frame.width,
+                frame.height,
+                &self.scratch_bgra,
+                self.config.hdr,
+            )
+        } else {
+            ffi::CvPixelBufferHandle::from_bgra(frame.width, frame.height, &self.scratch_bgra)
         }
     }
 
@@ -2074,23 +2731,7 @@ impl MacVideoToolboxEncoder {
         {
             &mac_surface.handle
         } else {
-            let needed = PixelFormat::bgra_byte_len(frame.width, frame.height)?;
-            if self.scratch_bgra.len() != needed {
-                self.scratch_bgra.resize(needed, 0);
-            }
-            frame.surface.read_bgra_into(&mut self.scratch_bgra)?;
-            uploaded = if self.handle.actual_bit_depth() == BitDepth::Bit10
-                && self.handle.actual_chroma() == ChromaFormat::Yuv420
-            {
-                ffi::CvPixelBufferHandle::from_bgra_as_p010(
-                    frame.width,
-                    frame.height,
-                    &self.scratch_bgra,
-                    self.config.hdr,
-                )?
-            } else {
-                ffi::CvPixelBufferHandle::from_bgra(frame.width, frame.height, &self.scratch_bgra)?
-            };
+            uploaded = self.upload_cpu_frame_to_pixel_buffer(frame)?;
             &uploaded
         };
 
@@ -2112,9 +2753,6 @@ impl MacVideoToolboxEncoder {
             return Ok(Vec::new());
         }
 
-        self.record_ltr_token(mark_ltr_slot, raw.ltr_token);
-
-        let is_ltr = raw.is_keyframe || raw.ltr_token.is_some() || mark_ltr_slot.is_some();
         let slice_payloads = split_avcc_nalus_into_slices(
             self.config.codec,
             &raw.avcc_data,
@@ -2122,6 +2760,22 @@ impl MacVideoToolboxEncoder {
             raw.parameter_sets.as_ref(),
             self.config.slice_count,
         )?;
+        let actual_is_idr = raw.is_keyframe
+            && slice_payloads
+                .iter()
+                .any(|p| crate::nalu::annex_b_has_strict_idr(self.config.codec, p));
+        let (is_ltr, idr_verified) = self.ltr.commit_output(
+            self.handle.is_ltr_enabled(),
+            force_idr,
+            mark_ltr_slot,
+            actual_is_idr,
+            raw.ltr_token,
+        );
+        self.force_next_keyframe = self.ltr.requires_verified_idr();
+        if !idr_verified && recover_ltr_slot.is_some() {
+            return Ok(Vec::new());
+        }
+
         let slice_count = u8::try_from(slice_payloads.len()).unwrap_or(u8::MAX);
         let encode_done_ts_us = monotonic_now_us();
         let mut param_sets = raw.parameter_sets;
@@ -2135,7 +2789,7 @@ impl MacVideoToolboxEncoder {
                 slice_count,
                 codec: self.config.codec,
                 format: BitstreamFormat::AnnexB,
-                is_keyframe: raw.is_keyframe,
+                is_keyframe: actual_is_idr,
                 is_ltr,
                 capture_ts_us: frame.capture_ts_us,
                 encode_done_ts_us,
@@ -2160,6 +2814,14 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
 
     fn is_hardware_accelerated(&self) -> bool {
         self.handle.is_hardware()
+    }
+
+    fn effective_chroma_format(&self) -> ChromaFormat {
+        self.handle.actual_chroma()
+    }
+
+    fn effective_bit_depth(&self) -> BitDepth {
+        self.handle.actual_bit_depth()
     }
 
     fn set_bitrate(&mut self, bitrate_bps: u32) -> HwResult<()> {
@@ -2203,13 +2865,31 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
             next_config.slice_count,
             enable_ltr,
         )?;
+        let new_hdr = next_config.hdr && new_handle.actual_bit_depth() == BitDepth::Bit10;
+        if new_handle.actual_chroma() != self.handle.actual_chroma()
+            || new_handle.actual_bit_depth() != self.handle.actual_bit_depth()
+            || new_hdr != self.config.hdr
+        {
+            return Err(HwError::Codec(format!(
+                "VideoToolbox resize to {width}x{height} changed negotiated contract: ({:?}, {:?}, hdr={}) -> ({:?}, {:?}, hdr={})",
+                self.handle.actual_chroma(),
+                self.handle.actual_bit_depth(),
+                self.config.hdr,
+                new_handle.actual_chroma(),
+                new_handle.actual_bit_depth(),
+                new_hdr,
+            )));
+        }
+        next_config.chroma_format = new_handle.actual_chroma();
+        next_config.bit_depth = new_handle.actual_bit_depth();
+        next_config.hdr = new_hdr;
         self.handle.flush();
         self.handle = new_handle;
         self.config = next_config;
         self.frame_counter = 0;
         self.force_next_keyframe = true;
         self.scratch_bgra.clear();
-        self.ltr_slot_tokens.fill(None);
+        self.ltr.clear();
         Ok(())
     }
 
@@ -2219,6 +2899,14 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
 
     fn supports_native_ltr(&self) -> bool {
         self.handle.is_ltr_enabled()
+    }
+
+    fn max_ltr_slots(&self) -> usize {
+        if self.handle.is_ltr_enabled() {
+            LTR_SLOT_COUNT
+        } else {
+            0
+        }
     }
 
     fn encode_frame_with_ltr(
@@ -2232,6 +2920,8 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
 
     fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
         self.handle.flush();
+        self.ltr.clear();
+        self.force_next_keyframe = true;
         Ok(Vec::new())
     }
 }
@@ -2632,5 +3322,364 @@ impl AudioRenderSink for MacAudioRenderSink {
         if let Some(h) = self.handle.as_ref() {
             h.set_muted(muted);
         }
+    }
+}
+
+/// Verified 64x64 8-bit HEVC Main444 (`chroma_format_idc == 3`) IDR access unit generated by
+/// `VideoToolbox` so hardware 4:4:4 decode capability can be probed independently of local encode.
+const STATIC_HEVC_444_PROBE_VPS: &[u8] = &[
+    0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xBE, 0x08, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x1E, 0x17, 0x02, 0x40,
+];
+const STATIC_HEVC_444_PROBE_SPS: &[u8] = &[
+    0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0xBE, 0x08, 0x00, 0x00, 0x03, 0x00, 0x00,
+    0x1E, 0x90, 0x02, 0x84, 0x08, 0x38, 0x18, 0x7C, 0x40, 0xBD, 0xC8, 0xB2, 0x29, 0x7F, 0xE5, 0xCF,
+    0xE2, 0x7F, 0x44,
+];
+const STATIC_HEVC_444_PROBE_PPS: &[u8] = &[0x44, 0x01, 0xC0, 0x72, 0xF4, 0x53, 0x64];
+const STATIC_HEVC_444_PROBE_IDR_NALU: &[u8] = &[
+    0x28, 0x01, 0xAF, 0x10, 0x89, 0x10, 0xE9, 0x58, 0x34, 0x05, 0x0F, 0xE5, 0x83, 0x9A, 0x70, 0x91,
+    0x77, 0xED, 0x8D, 0xC1, 0x22, 0xBB, 0x68,
+];
+
+fn probe_hardware_hevc_444_encoder() -> bool {
+    const PROBE_W: u32 = 256;
+    const PROBE_H: u32 = 144;
+    let mut enc_cfg = EncodeConfig::low_latency(PROBE_W, PROBE_H, 60, VideoCodec::Hevc);
+    enc_cfg.chroma_format = ChromaFormat::Yuv444;
+    enc_cfg.bit_depth = BitDepth::Bit8;
+    enc_cfg.bitrate_bps = 4_000_000;
+    let Ok(mut enc) = MacVideoToolboxEncoder::new(enc_cfg) else {
+        return false;
+    };
+    if enc.effective_chroma_format() != ChromaFormat::Yuv444 || !enc.is_hardware_accelerated() {
+        return false;
+    }
+    let bgra = vec![0x80u8; (PROBE_W * PROBE_H * 4) as usize];
+    let Ok(surf) = MacSurface::from_bgra(PROBE_W, PROBE_H, &bgra) else {
+        return false;
+    };
+    let frame = CapturedFrame {
+        frame_id: 0,
+        capture_ts_us: 0,
+        width: PROBE_W,
+        height: PROBE_H,
+        pixel_format: PixelFormat::Bgra8,
+        dirty_rects: Vec::new(),
+        move_rects: Vec::new(),
+        surface: Arc::new(surf),
+        is_idle: false,
+    };
+    let Ok(slices) = enc.encode_frame(&frame) else {
+        return false;
+    };
+    slices.first().is_some_and(|slice| {
+        slice
+            .parameter_sets
+            .as_ref()
+            .and_then(|ps| crate::nalu::hevc_sps_chroma_format_idc(&ps.sps))
+            == Some(3)
+    })
+}
+
+fn probe_hardware_hevc_444_decoder() -> bool {
+    let mut annex_b = Vec::with_capacity(128);
+    for nalu in [
+        STATIC_HEVC_444_PROBE_VPS,
+        STATIC_HEVC_444_PROBE_SPS,
+        STATIC_HEVC_444_PROBE_PPS,
+        STATIC_HEVC_444_PROBE_IDR_NALU,
+    ] {
+        annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        annex_b.extend_from_slice(nalu);
+    }
+    let ps = ParameterSets {
+        vps: Some(STATIC_HEVC_444_PROBE_VPS.to_vec()),
+        sps: STATIC_HEVC_444_PROBE_SPS.to_vec(),
+        pps: STATIC_HEVC_444_PROBE_PPS.to_vec(),
+    };
+    let slice = EncodedSlice {
+        frame_id: 0,
+        slice_id: 0,
+        slice_count: 1,
+        codec: VideoCodec::Hevc,
+        format: BitstreamFormat::AnnexB,
+        is_keyframe: true,
+        is_ltr: false,
+        capture_ts_us: 0,
+        encode_done_ts_us: 0,
+        encode_latency_us: 0,
+        payload: annex_b,
+        parameter_sets: Some(ps),
+    };
+    let mut dec_cfg = DecodeConfig::low_latency(64, 64, VideoCodec::Hevc);
+    dec_cfg.output_format = PixelFormat::Nv12;
+    dec_cfg.chroma_format = ChromaFormat::Yuv444;
+    dec_cfg.bit_depth = BitDepth::Bit8;
+    let Ok(mut dec) = MacVideoToolboxDecoder::new(dec_cfg) else {
+        return false;
+    };
+    dec.decode_slice(&slice)
+        .ok()
+        .flatten()
+        .is_some_and(|decoded| {
+            decoded
+                .surface
+                .as_any()
+                .downcast_ref::<MacSurface>()
+                .is_some_and(|ms| {
+                    // Accept 8/10-bit bi-planar 4:4:4 (`444v`/`444f`/`x444`/`xf44`) or `BGRA`.
+                    matches!(
+                        ms.cv_pixel_format_fourcc(),
+                        0x3434_3476 | 0x3434_3466 | 0x7834_3434 | 0x7866_3434 | 0x4247_5241
+                    )
+                })
+        })
+        && dec.is_hardware_accelerated()
+}
+
+fn probe_hardware_hevc_444_caps() -> (bool, bool) {
+    static CAPS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *CAPS.get_or_init(|| {
+        (
+            probe_hardware_hevc_444_encoder(),
+            probe_hardware_hevc_444_decoder(),
+        )
+    })
+}
+
+/// Probes whether this Mac supports hardware-accelerated `VideoToolbox` HEVC Main444 encoding.
+pub fn has_hardware_hevc_444_encoder() -> bool {
+    probe_hardware_hevc_444_caps().0
+}
+
+/// Probes whether this Mac supports hardware-accelerated `VideoToolbox` HEVC Main444 decoding.
+pub fn has_hardware_hevc_444_decoder() -> bool {
+    probe_hardware_hevc_444_caps().1
+}
+
+/// Returns the main macOS display's nominal refresh rate in Hz (clamped to `24..=240`, default `60`).
+pub fn main_display_refresh_hz() -> u32 {
+    ffi::main_display_refresh_hz().clamp(24, 240)
+}
+
+/// Native macOS `CALayer` sublayer presenter displaying zero-copy `IOSurface` frames directly via
+/// `WindowServer` behind a transparent `cpui` UI overlay layer (`zPosition = -1.0`), avoiding all
+/// GPU->CPU readback, CPU bitmap downscaling, and CPU canvas blits.
+///
+/// Must be created and used on the macOS `AppKit` main thread.
+pub struct MacVideoLayerHost {
+    handle: ffi::MacVideoLayerHostHandle,
+    /// Keeps the currently presented surface's ring-slot lease alive while `CALayer.contents`
+    /// references its `IOSurface`. Declared after `handle` so layer teardown runs first on drop.
+    displayed_surface: Option<MacSurface>,
+}
+
+impl fmt::Debug for MacVideoLayerHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacVideoLayerHost")
+            .field("has_displayed_surface", &self.displayed_surface.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl MacVideoLayerHost {
+    /// Allocates a hidden `CALayer` sublayer host on the macOS main thread.
+    pub fn new() -> HwResult<Self> {
+        Ok(Self {
+            handle: ffi::MacVideoLayerHostHandle::create()?,
+            displayed_surface: None,
+        })
+    }
+
+    /// Attaches (if needed) to the `AppKit` `NSView` from `window_handle`, sizes the opaque dark
+    /// backdrop (`stage_rect`) and zero-copy `IOSurface` layer (`video_rect`) in top-left logical
+    /// points, and swaps `surface`'s `IOSurface` directly into `CoreAnimation` with implicit
+    /// animations off.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_surface(
+        &mut self,
+        window_handle: WindowHandle<'_>,
+        stage_rect: (f64, f64, f64, f64),
+        video_rect: (f64, f64, f64, f64),
+        backing_scale: f64,
+        surface: &dyn FrameSurface,
+        backdrop_rgb: u32,
+    ) -> HwResult<()> {
+        let RawWindowHandle::AppKit(appkit) = window_handle.as_raw() else {
+            return Err(HwError::Unsupported(
+                "MacVideoLayerHost::sync_surface requires an AppKit WindowHandle".to_owned(),
+            ));
+        };
+        let Some(mac_surface) = surface.as_any().downcast_ref::<MacSurface>() else {
+            return Err(HwError::Unsupported(
+                "MacVideoLayerHost::sync_surface requires an IOSurface-backed MacSurface"
+                    .to_owned(),
+            ));
+        };
+        self.handle.sync(
+            appkit.ns_view.as_ptr(),
+            stage_rect,
+            video_rect,
+            backing_scale,
+            &mac_surface.handle,
+            backdrop_rgb,
+        )?;
+        self.displayed_surface = Some(mac_surface.clone());
+        Ok(())
+    }
+
+    /// Hides the video sublayer and releases its displayed `IOSurface` reference.
+    pub fn hide(&mut self) {
+        self.handle.hide();
+        self.displayed_surface = None;
+    }
+}
+
+/// Real macOS hardware display `VBlank` tracker backed by `CVDisplayLink`.
+///
+/// Supplies microsecond-accurate next-`VBlank` predictions aligned to [`crate::monotonic_now_us`]
+/// for closed-loop `VsyncPll` phase locking.
+pub struct MacDisplayLinkVblank {
+    handle: ffi::MacDisplayLinkHandle,
+}
+
+impl fmt::Debug for MacDisplayLinkVblank {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacDisplayLinkVblank").finish_non_exhaustive()
+    }
+}
+
+impl MacDisplayLinkVblank {
+    /// Starts a live `CVDisplayLink` callback tracking hardware display `VBlanks`.
+    pub fn new() -> HwResult<Self> {
+        Ok(Self {
+            handle: ffi::MacDisplayLinkHandle::create()?,
+        })
+    }
+
+    /// Returns `(has_live_vblank, next_vblank_ts_us, period_us)` in the exact
+    /// [`crate::monotonic_now_us`] clock epoch.
+    pub fn predict_next_vblank_us(&self) -> (bool, u64, u64) {
+        let (live, delta_us, period_us) = self.handle.next_vblank_delta_and_period_us();
+        let now_us = crate::monotonic_now_us();
+        (live, now_us.saturating_add(delta_us), period_us)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_output_ring_respects_system_wide_iosurface_in_use_after_rust_drop() {
+        let presenter = MacMetalSurfacePresenter::new().expect("Metal presenter");
+        let bgra = vec![0x44u8; 160 * 96 * 4];
+        let src = MacSurface::from_bgra_as_nv12(160, 96, &bgra).expect("src nv12");
+
+        // Lease all 4 ring slots. Each returned `MacSurface` owns a `CVPixelBufferCreateWithIOSurface`
+        // wrapper so `IOSurfaceIsInUse` is true while live and returns to false once dropped.
+        let mut retained = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (surf, _) = presenter
+                .compose_hybrid_cas_to_surface(&src, None, None, 0.0)
+                .expect("acquire slot");
+            assert!(
+                ffi::MetalPresenterHandle::iosurface_id_is_in_use(surf.surface_id()),
+                "live CVPixelBuffer-backed output surface must report IOSurfaceIsInUse == true"
+            );
+            retained.push(surf);
+        }
+
+        // Simulate WindowServer holding the 4th IOSurface for scanout even AFTER Rust drops its
+        // `MacSurface` (and its `CVPixelBuffer` wrapper + `MetalOutSlotLease`):
+        let surf_id = retained.last().expect("4th surface").surface_id();
+        ffi::MetalPresenterHandle::iosurface_id_inc_use_count(surf_id);
+        let _ = retained.pop(); // Releases Rust lease AND destroys the per-frame CVPixelBuffer!
+        assert!(
+            ffi::MetalPresenterHandle::iosurface_id_is_in_use(surf_id),
+            "externally held IOSurface must still report IOSurfaceIsInUse == true after Rust drop"
+        );
+
+        // Although Rust's busy_mask now has slot 3 cleared, `IOSurfaceIsInUse()` MUST still block
+        // overwriting that surface while WindowServer holds it.
+        assert!(
+            presenter
+                .compose_hybrid_cas_to_surface(&src, None, None, 0.0)
+                .is_err(),
+            "Metal output ring must refuse to overwrite an IOSurface still in use by WindowServer"
+        );
+
+        // Once WindowServer finishes scanout (`IOSurfaceDecrementUseCount`), IOSurfaceIsInUse drops
+        // to false and reuse succeeds cleanly!
+        ffi::MetalPresenterHandle::iosurface_id_dec_use_count(surf_id);
+        assert!(
+            !ffi::MetalPresenterHandle::iosurface_id_is_in_use(surf_id),
+            "dropped and externally released ring IOSurface must report IOSurfaceIsInUse == false"
+        );
+        let (_reused, _) = presenter
+            .compose_hybrid_cas_to_surface(&src, None, None, 0.0)
+            .expect("released IOSurface must become reusable");
+    }
+
+    #[test]
+    fn static_hevc_444_probe_sample_has_444_sps_and_independent_decode_probe() {
+        assert_eq!(
+            crate::nalu::hevc_sps_chroma_format_idc(STATIC_HEVC_444_PROBE_SPS),
+            Some(3),
+            "static HEVC 4:4:4 probe SPS must declare chroma_format_idc == 3"
+        );
+        // Independent decode probe runs cleanly without depending on local encoder availability.
+        let _dec_ok = probe_hardware_hevc_444_decoder();
+    }
+
+    #[test]
+    fn vt_ltr_tracker_rejects_unconfirmed_mark_clears_stale_token_and_forces_idr() {
+        let mut tracker = VtLtrTracker::new();
+
+        // 1. Confirmed mark on IDR stores hardware token and reports `is_ltr = true`.
+        let (is_ltr0, idr_ok0) = tracker.commit_output(true, true, Some(0), true, Some(42));
+        assert!(is_ltr0 && idr_ok0);
+        assert_eq!(
+            tracker.resolve_directive(true, false, Some(0)),
+            (false, true, Some(42))
+        );
+
+        // 2. Promoting a newer P-frame into slot 0 when hardware emits NO ack token (`None`):
+        //    must return `is_ltr = false` AND invalidate stale token `42` in slot 0!
+        let (is_ltr1, idr_ok1) = tracker.commit_output(true, false, Some(0), false, None);
+        assert!(!is_ltr1);
+        assert!(idr_ok1);
+        assert_eq!(
+            tracker.resolve_directive(true, false, Some(0)),
+            (true, false, None),
+            "subsequent recovery targeting invalidated slot 0 must force IDR instead of reusing stale token"
+        );
+
+        // 3. Re-establish slot 0 (token 99); out-of-range mark (slot 16) must not claim LTR or
+        //    clobber confirmed slot 0.
+        let (is_ltr2, _) = tracker.commit_output(true, true, Some(0), true, Some(99));
+        assert!(is_ltr2);
+        let (is_ltr_oob, _) = tracker.commit_output(true, false, Some(16), false, Some(100));
+        assert!(!is_ltr_oob);
+        assert_eq!(
+            tracker.resolve_directive(true, false, Some(0)),
+            (false, true, Some(99))
+        );
+
+        // 4. Ignored force-IDR (hardware emitted non-IDR) must report `idr_verified = false` and
+        //    keep `requires_verified_idr() == true` until an actual strict IDR is emitted.
+        let (is_ltr_no_idr, idr_verified) =
+            tracker.commit_output(true, true, Some(0), false, Some(101));
+        assert!(!is_ltr_no_idr);
+        assert!(!idr_verified);
+        assert!(tracker.requires_verified_idr());
+        assert_eq!(
+            tracker.resolve_directive(true, false, Some(0)),
+            (true, false, None)
+        );
+        let (_, idr_ok_final) = tracker.commit_output(true, true, None, true, None);
+        assert!(idr_ok_final);
+        assert!(!tracker.requires_verified_idr());
     }
 }

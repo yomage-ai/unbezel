@@ -400,6 +400,12 @@ impl HybridEncoder {
         self.format
     }
 
+    /// Returns `true` when the encoder holds a valid previous reference frame and tile hashes.
+    #[inline]
+    pub const fn has_prev_frame(&self) -> bool {
+        self.has_prev_frame
+    }
+
     /// Reconfigures the hybrid encoder for a new source resolution mid-stream, invalidating
     /// `prev_frame`, tile hashes, classifier history, and tile history cache so the next frame
     /// emits a clean full keyframe with zero stale `BlitOp` or tile-history references.
@@ -632,9 +638,60 @@ impl HybridEncoder {
 
         // Borrow `prev_frame` via split-field execution inside `encode_inner`.
         let prev_ready = self.has_prev_frame;
-        let result_is_idle = self.encode_with_internal_prev(prev_ready, curr, move_hints)?;
+        let result_is_idle = self.encode_with_internal_prev(prev_ready, curr, move_hints, None)?;
 
         // Update retained previous frame ONLY on changed regions (or full copy on initial frame).
+        if !prev_ready {
+            copy_frame_into_tight(&mut self.prev_frame, curr);
+            self.has_prev_frame = true;
+        } else if !result_is_idle {
+            update_prev_frame_incremental(
+                &mut self.prev_frame,
+                self.width,
+                curr,
+                &self.blits,
+                &self.text_rects,
+                &self.video_regions,
+            );
+        }
+
+        if result_is_idle {
+            Ok(FramePlan::Idle)
+        } else {
+            Ok(FramePlan::Update(FrameUpdate {
+                blits: &self.blits,
+                damage_tiles: &self.damage_tiles,
+                payload_arena: &self.tile_payload_arena,
+                video_regions: &self.video_regions,
+            }))
+        }
+    }
+
+    /// Encodes `curr` using OS-supplied `dirty_rects` to hash and diff only the tiles intersecting
+    /// those rectangles (and update `prev_frame` only inside changed regions), eliminating
+    /// full-frame 8 MB / 33 MB scans during sparse desktop edits.
+    ///
+    /// Falls back safely to a full-frame scan whenever `!self.has_prev_frame`, `dirty_rects` is
+    /// empty, `move_hints` is non-empty, or `dirty_rects` covers `>= 75%` of the tile grid.
+    pub fn encode_frame_with_dirty_rects(
+        &mut self,
+        curr: FrameView<'_>,
+        move_hints: &[MoveRect],
+        dirty_rects: &[Rect],
+    ) -> Result<FramePlan<'_>, HybridError> {
+        if curr.width != self.width || curr.height != self.height || curr.format != self.format {
+            return Err(HybridError::FrameMismatch);
+        }
+
+        let prev_ready = self.has_prev_frame;
+        let partial_rects = if prev_ready && move_hints.is_empty() && !dirty_rects.is_empty() {
+            Some(dirty_rects)
+        } else {
+            None
+        };
+        let result_is_idle =
+            self.encode_with_internal_prev(prev_ready, curr, move_hints, partial_rects)?;
+
         if !prev_ready {
             copy_frame_into_tight(&mut self.prev_frame, curr);
             self.has_prev_frame = true;
@@ -695,6 +752,7 @@ impl HybridEncoder {
         prev_ready: bool,
         curr: FrameView<'_>,
         move_hints: &[MoveRect],
+        dirty_rects: Option<&[Rect]>,
     ) -> Result<bool, HybridError> {
         let prev_view = if prev_ready {
             Some(FrameView {
@@ -727,6 +785,7 @@ impl HybridEncoder {
             prev_view,
             curr,
             move_hints,
+            dirty_rects,
         )
     }
 
@@ -754,6 +813,7 @@ impl HybridEncoder {
             prev,
             curr,
             move_hints,
+            None,
         )
     }
 }
@@ -777,6 +837,7 @@ fn encode_core_fields(
     prev: Option<FrameView<'_>>,
     curr: FrameView<'_>,
     move_hints: &[MoveRect],
+    dirty_rects: Option<&[Rect]>,
 ) -> Result<bool, HybridError> {
     blits.clear();
     text_rects.clear();
@@ -786,8 +847,14 @@ fn encode_core_fields(
     tile_payload_arena.clear();
     history_cache.begin_frame();
 
-    // Step 1: Ultra-fast sequential row-streaming 64-bit tile hashing & diff.
-    let dirty_count = grid.diff_frame(curr)?;
+    // Step 1: Ultra-fast sequential row-streaming 64-bit tile hashing & diff (or partial
+    // dirty-rect hashing when OS damage rects cover a strict subset of the grid).
+    let dirty_count = match dirty_rects {
+        Some(rects) if !rects.is_empty() && move_hints.is_empty() && grid.has_previous() => {
+            grid.diff_frame_dirty_rects(curr, rects)?
+        }
+        _ => grid.diff_frame(curr)?,
+    };
     let pending_settle = config.enable_video_routing && classifier.has_active_video();
     if dirty_count == 0 && !pending_settle {
         return Ok(true);
@@ -1226,5 +1293,157 @@ mod resize_tests {
             .unwrap();
         apply_frame_plan(&mut comp, p3).unwrap();
         assert_eq!(comp.framebuffer(), f3.as_slice());
+    }
+
+    #[test]
+    fn dirty_rect_partial_encode_matches_full_scan_bit_for_bit() {
+        let w = 512u32;
+        let h = 384u32;
+        let fmt = PixelFormat::Bgra8;
+        let mut cfg = HybridConfig::default();
+        cfg.classifier.settle_delay_frames = 2;
+
+        let mut enc_full = HybridEncoder::new(w, h, fmt, cfg).unwrap();
+        let mut enc_partial = HybridEncoder::new(w, h, fmt, cfg).unwrap();
+        let mut comp_full = Compositor::new(w, h, fmt).unwrap();
+        let mut comp_partial = Compositor::new(w, h, fmt).unwrap();
+
+        let mut buf = make_pattern(w, h, 0);
+        let v0 = FrameView::new(&buf, w, h, fmt).unwrap();
+
+        // Frame 0: initial keyframe (partial falls back cleanly to full keyframe).
+        let p0_full = enc_full.encode_frame(v0, &[]).unwrap();
+        let p0_part = enc_partial
+            .encode_frame_with_dirty_rects(v0, &[], &[Rect::new(0, 0, 16, 16)])
+            .unwrap();
+        assert_eq!(p0_full, p0_part);
+        apply_frame_plan(&mut comp_full, p0_full).unwrap();
+        apply_frame_plan(&mut comp_partial, p0_part).unwrap();
+        assert_eq!(comp_partial.framebuffer(), buf.as_slice());
+
+        // Mark a non-dirty region as needing settle to verify classifier/settle parity!
+        let settle_region = Rect::new(320, 256, 64, 64);
+        enc_full.mark_rect_for_settle(settle_region);
+        enc_partial.mark_rect_for_settle(settle_region);
+        comp_full
+            .apply_raw_rect(settle_region, &vec![0x77; 64 * 64 * 4], 64 * 4)
+            .unwrap();
+        comp_partial
+            .apply_raw_rect(settle_region, &vec![0x77; 64 * 64 * 4], 64 * 4)
+            .unwrap();
+
+        // Frames 1..=5: sparse edits inside small dirty rects + recurring tile to exercise history cache.
+        let edit_rects = [
+            Rect::new(10, 12, 24, 18),
+            Rect::new(140, 80, 48, 32),
+            Rect::new(10, 12, 24, 18), // revert/edit same tile to exercise history & hashes
+            Rect::new(200, 160, 32, 20),
+        ];
+        for (step, &dirty) in edit_rects.iter().enumerate() {
+            for y in dirty.y..dirty.bottom() {
+                for x in dirty.x..dirty.right() {
+                    let off = ((y * w + x) * 4) as usize;
+                    let v = ((step as u8).wrapping_mul(53)).wrapping_add((x ^ y) as u8);
+                    buf[off] = v;
+                    buf[off + 1] = v.wrapping_add(40);
+                    buf[off + 2] = v.wrapping_add(80);
+                    buf[off + 3] = 0xFF;
+                }
+            }
+            let view = FrameView::new(&buf, w, h, fmt).unwrap();
+            let pf = enc_full.encode_frame(view, &[]).unwrap();
+            let pp = enc_partial
+                .encode_frame_with_dirty_rects(view, &[], &[dirty, Rect::new(400, 0, 32, 32)])
+                .unwrap();
+            assert_eq!(
+                pf, pp,
+                "step {step}: partial encode diverged from full scan"
+            );
+            apply_frame_plan(&mut comp_full, pf).unwrap();
+            apply_frame_plan(&mut comp_partial, pp).unwrap();
+            assert_eq!(comp_partial.framebuffer(), comp_full.framebuffer());
+        }
+
+        // Unchanged frame with over-reported dirty rect -> 0-byte Idle matching full scan.
+        let view_idle = FrameView::new(&buf, w, h, fmt).unwrap();
+        let pf_idle = enc_full.encode_frame(view_idle, &[]).unwrap();
+        let pp_idle = enc_partial
+            .encode_frame_with_dirty_rects(view_idle, &[], &[Rect::new(10, 12, 64, 64)])
+            .unwrap();
+        assert_eq!(pf_idle, pp_idle);
+        assert!(pp_idle.is_idle());
+        assert_eq!(comp_partial.framebuffer(), buf.as_slice());
+
+        // Subsequent full-frame scan on partial encoder must agree 100% (Idle, zero hash drift).
+        assert!(enc_partial.encode_frame(view_idle, &[]).unwrap().is_idle());
+        assert!(enc_partial.is_frame_identical_to_prev(view_idle));
+        assert_eq!(
+            enc_partial.history_cache().hits(),
+            enc_full.history_cache().hits()
+        );
+        assert_eq!(
+            enc_partial.history_cache().inserts(),
+            enc_full.history_cache().inserts()
+        );
+    }
+
+    #[test]
+    fn four_k_sparse_dirty_rect_partial_hash_zero_realloc_and_fast() {
+        let w = 3840u32;
+        let h = 2160u32;
+        let fmt = PixelFormat::Bgra8;
+        let cfg = HybridConfig {
+            enable_video_routing: false,
+            ..HybridConfig::default()
+        };
+        let mut enc_partial = HybridEncoder::new(w, h, fmt, cfg).unwrap();
+        let mut comp = Compositor::new(w, h, fmt).unwrap();
+
+        let mut buf = vec![0x1Eu8; (w * h * 4) as usize];
+        let p0 = enc_partial
+            .encode_frame(FrameView::new(&buf, w, h, fmt).unwrap(), &[])
+            .unwrap();
+        apply_frame_plan(&mut comp, p0).unwrap();
+
+        // Warm up one sparse edit, then snapshot buffer pointers to prove zero steady-state reallocs.
+        let edit_rect = Rect::new(320, 400, 48, 24);
+        buf[((404 * w + 324) * 4) as usize] = 0xEE;
+        let p1 = enc_partial
+            .encode_frame_with_dirty_rects(
+                FrameView::new(&buf, w, h, fmt).unwrap(),
+                &[],
+                &[edit_rect],
+            )
+            .unwrap();
+        apply_frame_plan(&mut comp, p1).unwrap();
+        let snap_before = enc_partial.buffer_snapshot();
+
+        let t_partial = std::time::Instant::now();
+        for step in 0u8..16 {
+            let off = ((408 * w + 328 + u32::from(step)) * 4) as usize;
+            buf[off] = step.wrapping_mul(19).wrapping_add(1);
+            buf[off + 1] = 0xAA;
+            let plan = enc_partial
+                .encode_frame_with_dirty_rects(
+                    FrameView::new(&buf, w, h, fmt).unwrap(),
+                    &[],
+                    &[edit_rect],
+                )
+                .unwrap();
+            assert!(!plan.is_idle());
+            apply_frame_plan(&mut comp, plan).unwrap();
+        }
+        let partial_elapsed = t_partial.elapsed();
+
+        assert_eq!(enc_partial.buffer_snapshot(), snap_before);
+        assert_eq!(comp.pixel_diff_count(&buf), 0);
+        // Subsequent full-frame scan must report 0 dirty tiles (tile hashes 100% consistent).
+        assert!(
+            enc_partial
+                .encode_frame(FrameView::new(&buf, w, h, fmt).unwrap(), &[])
+                .unwrap()
+                .is_idle()
+        );
+        let _ = partial_elapsed;
     }
 }

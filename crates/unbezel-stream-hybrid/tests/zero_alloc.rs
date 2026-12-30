@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use unbezel_stream_hybrid::codec::CodecModePreference;
 use unbezel_stream_hybrid::compositor::Compositor;
 use unbezel_stream_hybrid::history::{SenderTileHistoryCache, TILE_HISTORY_SLOTS};
-use unbezel_stream_hybrid::tile::PixelFormat;
+use unbezel_stream_hybrid::tile::{PixelFormat, Rect};
 use unbezel_stream_hybrid::workload::DesktopScene;
 use unbezel_stream_hybrid::{HybridConfig, HybridEncoder, apply_frame_plan};
 
@@ -133,6 +133,26 @@ fn zero_alloc_steady_state_hot_path_with_positive_canary() {
     );
 
     // 2. ForcePredictiveYCoCgR mode (planar Y/Co/Cg/A + Paeth/Up/Left + RLE/LZ + Compositor decode).
+    let (pred_allocs, pred_bytes) = assert_predictive_zero_alloc(w, h, fmt, &scenes);
+
+    // 3. Partial dirty-rect encode path (sparse typing/edit rects -> zero steady-state allocs).
+    let (dirty_allocs, dirty_bytes) =
+        assert_dirty_rect_partial_zero_alloc(w, h, fmt, scenes[0].pixels());
+
+    println!(
+        "[unbezel-stream-hybrid zero_alloc] canary=({canary_allocs} allocs, {canary_bytes} B) | \
+         auto_scroll+idle=({auto_allocs} allocs, {auto_bytes} B) | \
+         predictive_ycocg_r=({pred_allocs} allocs, {pred_bytes} B) | \
+         dirty_rect_partial=({dirty_allocs} allocs, {dirty_bytes} B)"
+    );
+}
+
+fn assert_predictive_zero_alloc(
+    w: u32,
+    h: u32,
+    fmt: PixelFormat,
+    scenes: &[DesktopScene],
+) -> (usize, usize) {
     let mut enc_pred = HybridEncoder::new(
         w,
         h,
@@ -173,10 +193,56 @@ fn zero_alloc_steady_state_hot_path_with_positive_canary() {
         (0, 0),
         "PredictiveYCoCgR steady-state hot path allocated: allocs={pred_allocs} bytes={pred_bytes}"
     );
+    (pred_allocs, pred_bytes)
+}
 
-    println!(
-        "[unbezel-stream-hybrid zero_alloc] canary=({canary_allocs} allocs, {canary_bytes} B) | \
-         auto_scroll+idle=({auto_allocs} allocs, {auto_bytes} B) | \
-         predictive_ycocg_r=({pred_allocs} allocs, {pred_bytes} B)"
+fn assert_dirty_rect_partial_zero_alloc(
+    w: u32,
+    h: u32,
+    fmt: PixelFormat,
+    base_pixels: &[u8],
+) -> (usize, usize) {
+    let mut enc_dirty = HybridEncoder::new(w, h, fmt, HybridConfig::default()).unwrap();
+    let mut comp_dirty = Compositor::new(w, h, fmt).unwrap();
+    let mut edit_buf = base_pixels.to_vec();
+    let p0 = enc_dirty
+        .encode_frame(
+            unbezel_stream_hybrid::tile::FrameView::new(&edit_buf, w, h, fmt).unwrap(),
+            &[],
+        )
+        .unwrap();
+    apply_frame_plan(&mut comp_dirty, p0).unwrap();
+
+    let dirty_rect = Rect::new(128, 128, 64, 32);
+    // Warm up one dirty edit so tile arena capacity is settled.
+    edit_buf[((128 * w + 128) * 4) as usize] ^= 0x55;
+    let p1 = enc_dirty
+        .encode_frame_with_dirty_rects(
+            unbezel_stream_hybrid::tile::FrameView::new(&edit_buf, w, h, fmt).unwrap(),
+            &[],
+            &[dirty_rect],
+        )
+        .unwrap();
+    apply_frame_plan(&mut comp_dirty, p1).unwrap();
+
+    let (dirty_allocs, dirty_bytes) = measure_allocs(|| {
+        for step in 0u8..16 {
+            let off = ((132 * w + 132 + u32::from(step)) * 4) as usize;
+            edit_buf[off] = step.wrapping_mul(17);
+            edit_buf[off + 1] = step.wrapping_mul(31);
+            let view = unbezel_stream_hybrid::tile::FrameView::new(&edit_buf, w, h, fmt).unwrap();
+            let plan = enc_dirty
+                .encode_frame_with_dirty_rects(black_box(view), &[], &[dirty_rect])
+                .unwrap();
+            let _ = black_box(plan.wire_bytes());
+            apply_frame_plan(&mut comp_dirty, black_box(plan)).unwrap();
+        }
+    });
+    assert_eq!(comp_dirty.pixel_diff_count(&edit_buf), 0);
+    assert_eq!(
+        (dirty_allocs, dirty_bytes),
+        (0, 0),
+        "dirty-rect partial encode hot path allocated: allocs={dirty_allocs} bytes={dirty_bytes}"
     );
+    (dirty_allocs, dirty_bytes)
 }
