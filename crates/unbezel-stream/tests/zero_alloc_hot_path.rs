@@ -2,12 +2,8 @@
 //! USP v2 hot paths inside `unbezel-stream` (Audio 12B header + IMA-ADPCM + `Pcm16` + `JitterBuffer`
 //! + PLC + `AvSyncTracker`, Cursor 16B Move + 20B Shape RLE + LRU cache, and Annex-B IDR splitter).
 
-#![allow(unsafe_code)]
-
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::f64::consts::TAU;
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use unbezel_stream::packetizer::split_annexb_into_blocks;
@@ -20,50 +16,17 @@ use unbezel_stream::{
     encode_cursor_move_into, synthesize_plc_waveform,
 };
 
-struct CountingAlloc;
-
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
-        // SAFETY: Delegates directly to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: Delegates directly to the system allocator.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-        }
-        // SAFETY: Delegates directly to the system allocator.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+// Reuse the performance gate's thread-local counter without pulling its
+// dependency graph (which includes the stream crates) into these tests.
+#[path = "../../unbezel-perf/src/alloc_counter.rs"]
+pub mod alloc_counter;
 
 #[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
+static GLOBAL: alloc_counter::CountingAlloc = alloc_counter::CountingAlloc;
 
-fn measure_allocs<F: FnOnce()>(f: F) -> (usize, usize) {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    ALLOC_BYTES.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
-    f();
-    TRACKING.store(false, Ordering::SeqCst);
-    (
-        ALLOC_COUNT.load(Ordering::SeqCst),
-        ALLOC_BYTES.load(Ordering::SeqCst),
-    )
+fn measure_allocs(f: impl FnOnce()) -> (usize, usize) {
+    let ((), stats) = alloc_counter::measure_allocations(f);
+    (stats.alloc_count, stats.alloc_bytes)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -201,4 +164,29 @@ fn zero_alloc_audio_cursor_and_annexb_hot_paths_with_canary() {
         avg_audio_pair_us < 10.0,
         "expected < 10 us IMA-ADPCM encode+decode+jitter per frame in release, got {avg_audio_pair_us:.2} us"
     );
+}
+
+#[test]
+fn allocation_counter_excludes_other_threads() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // A blocking barrier can itself allocate when parking the measured thread.
+    let start = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !start.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            black_box(vec![0_u8; 96]);
+            done.store(true, Ordering::Release);
+        });
+        let counts = measure_allocs(|| {
+            start.store(true, Ordering::Release);
+            while !done.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+        });
+        assert_eq!(counts, (0, 0));
+    });
 }

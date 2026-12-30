@@ -1,11 +1,7 @@
 //! Verifies zero steady-state heap allocations on the `unbezel-stream-hybrid`
 //! encode + decode hot paths (static idle, scrolling, typing, and predictive YCoCg-R).
 
-#![allow(unsafe_code)]
-
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use unbezel_stream_hybrid::codec::CodecModePreference;
 use unbezel_stream_hybrid::compositor::Compositor;
@@ -14,50 +10,17 @@ use unbezel_stream_hybrid::tile::{PixelFormat, Rect};
 use unbezel_stream_hybrid::workload::DesktopScene;
 use unbezel_stream_hybrid::{HybridConfig, HybridEncoder, apply_frame_plan};
 
-struct CountingAlloc;
-
-static TRACKING: AtomicBool = AtomicBool::new(false);
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
-
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
-        // SAFETY: Delegates directly to the system allocator.
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: Delegates directly to the system allocator.
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if TRACKING.load(Ordering::Relaxed) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add(new_size, Ordering::Relaxed);
-        }
-        // SAFETY: Delegates directly to the system allocator.
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
+// Reuse the performance gate's thread-local counter without pulling its
+// dependency graph (which includes the stream crates) into these tests.
+#[path = "../../unbezel-perf/src/alloc_counter.rs"]
+pub mod alloc_counter;
 
 #[global_allocator]
-static GLOBAL: CountingAlloc = CountingAlloc;
+static GLOBAL: alloc_counter::CountingAlloc = alloc_counter::CountingAlloc;
 
-fn measure_allocs<F: FnOnce()>(f: F) -> (usize, usize) {
-    ALLOC_COUNT.store(0, Ordering::SeqCst);
-    ALLOC_BYTES.store(0, Ordering::SeqCst);
-    TRACKING.store(true, Ordering::SeqCst);
-    f();
-    TRACKING.store(false, Ordering::SeqCst);
-    (
-        ALLOC_COUNT.load(Ordering::SeqCst),
-        ALLOC_BYTES.load(Ordering::SeqCst),
-    )
+fn measure_allocs(f: impl FnOnce()) -> (usize, usize) {
+    let ((), stats) = alloc_counter::measure_allocations(f);
+    (stats.alloc_count, stats.alloc_bytes)
 }
 
 #[test]
