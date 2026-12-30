@@ -9103,15 +9103,18 @@ mod tests {
 
                 let deadline = Instant::now() + Duration::from_secs(4);
                 let mut got_frame = None;
-                while Instant::now() < deadline {
-                    if let Ok(note) = notify_rx.try_recv()
-                        && let HubNotification::UspStreamFrame(frame) = note
-                        && frame.session_id == prep.session_id
-                    {
-                        got_frame = Some(frame);
-                        break;
+                while Instant::now() < deadline && got_frame.is_none() {
+                    while let Ok(note) = notify_rx.try_recv() {
+                        if let HubNotification::UspStreamFrame(frame) = note
+                            && frame.session_id == prep.session_id
+                        {
+                            got_frame = Some(frame);
+                            break;
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    if got_frame.is_none() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 }
                 let frame =
                     got_frame.expect("must receive live RGBA8 frame over QuicDatagramFallback");
@@ -9787,12 +9790,16 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut decoded_frame = None;
-        while Instant::now() < deadline {
-            if let Ok(HubNotification::UspStreamFrame(frame)) = viewer_rx.try_recv() {
-                decoded_frame = Some(frame);
-                break;
+        while Instant::now() < deadline && decoded_frame.is_none() {
+            while let Ok(ev) = viewer_rx.try_recv() {
+                if let HubNotification::UspStreamFrame(frame) = ev {
+                    decoded_frame = Some(frame);
+                    break;
+                }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if decoded_frame.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         let frame = decoded_frame.expect("viewer must receive real decoded H.264 USP frame");
@@ -9963,8 +9970,10 @@ mod tests {
         let mut next = || {
             let end = Instant::now() + Duration::from_secs(2);
             while Instant::now() < end {
-                if let Ok(HubNotification::UspStreamFrame(frame)) = events.try_recv() {
-                    return Some(frame);
+                while let Ok(ev) = events.try_recv() {
+                    if let HubNotification::UspStreamFrame(frame) = ev {
+                        return Some(frame);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -10085,17 +10094,23 @@ mod tests {
         );
 
         // Wait for an initial 640x360 decoded frame.
+        // Drain all queued notifications (including high-rate synthetic cursor updates) on every
+        // poll so the unbounded channel never builds a backlog faster than a single pop per sleep.
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut saw_initial = false;
-        while Instant::now() < deadline {
-            if let Ok(HubNotification::UspStreamFrame(frame)) = viewer_rx.try_recv()
-                && frame.width == 640
-                && frame.height == 360
-            {
-                saw_initial = true;
-                break;
+        while Instant::now() < deadline && !saw_initial {
+            while let Ok(ev) = viewer_rx.try_recv() {
+                if let HubNotification::UspStreamFrame(frame) = ev
+                    && frame.width == 640
+                    && frame.height == 360
+                {
+                    saw_initial = true;
+                    break;
+                }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if !saw_initial {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         assert!(
             saw_initial,
@@ -10105,11 +10120,18 @@ mod tests {
         // A DPI-only change must reach the viewer before any pixel resize.
         *pending_resize.lock().unwrap() = Some((640, 360, Some(2.0)));
         let dpi_deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(HubNotification::UspStreamFrame(frame)) = viewer_rx.try_recv()
-                && (frame.width, frame.height) == (640, 360)
-                && (frame.logical_width, frame.logical_height) == (320, 180)
-            {
+        let mut saw_dpi = false;
+        while !saw_dpi {
+            while let Ok(ev) = viewer_rx.try_recv() {
+                if let HubNotification::UspStreamFrame(frame) = ev
+                    && (frame.width, frame.height) == (640, 360)
+                    && (frame.logical_width, frame.logical_height) == (320, 180)
+                {
+                    saw_dpi = true;
+                    break;
+                }
+            }
+            if saw_dpi {
                 break;
             }
             assert!(
@@ -10124,15 +10146,19 @@ mod tests {
 
         let resize_deadline = Instant::now() + Duration::from_secs(5);
         let mut resized_frame = None;
-        while Instant::now() < resize_deadline {
-            if let Ok(HubNotification::UspStreamFrame(frame)) = viewer_rx.try_recv()
-                && frame.width == 800
-                && frame.height == 450
-            {
-                resized_frame = Some(frame);
-                break;
+        while Instant::now() < resize_deadline && resized_frame.is_none() {
+            while let Ok(ev) = viewer_rx.try_recv() {
+                if let HubNotification::UspStreamFrame(frame) = ev
+                    && frame.width == 800
+                    && frame.height == 450
+                {
+                    resized_frame = Some(frame);
+                    break;
+                }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if resized_frame.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         let frame = resized_frame.expect("viewer must receive live resized 800x450 frame");
         assert_eq!(frame.width, 800);
@@ -10754,8 +10780,10 @@ mod tests {
         let mut next_frame = || {
             let end = Instant::now() + Duration::from_secs(2);
             while Instant::now() < end {
-                if let Ok(HubNotification::UspStreamFrame(frame)) = events.try_recv() {
-                    return Some(frame);
+                while let Ok(ev) = events.try_recv() {
+                    if let HubNotification::UspStreamFrame(frame) = ev {
+                        return Some(frame);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }

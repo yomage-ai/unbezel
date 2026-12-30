@@ -11,6 +11,7 @@ struct Desk {
     commands: tokio_mpsc::UnboundedReceiver<UiCommand>,
     ctx: cpui::Context,
     surface: cpui::Offscreen,
+    now: std::time::Instant,
 }
 
 impl Desk {
@@ -62,6 +63,7 @@ impl Desk {
             commands,
             ctx: cpui::Context::new(theme),
             surface: cpui::Offscreen::new(920., 620., 1.).unwrap(),
+            now: std::time::Instant::now(),
         }
     }
 
@@ -80,9 +82,17 @@ impl Desk {
         assert!((origin_y_mm - y).abs() < 0.001);
     }
 
+    fn frame(&mut self) {
+        // Advance a deterministic 60 Hz frame clock so cpui's 500 ms double-click window never
+        // flakes when software offscreen rasterization stalls on busy CI runners.
+        self.now += std::time::Duration::from_millis(16);
+        self.ctx.input.time = Some(self.now);
+        self.ctx.frame(&mut self.surface, &mut self.app);
+    }
+
     fn render(&mut self) {
         for _ in 0..3 {
-            self.ctx.frame(&mut self.surface, &mut self.app);
+            self.frame();
         }
     }
 
@@ -112,7 +122,7 @@ impl Desk {
         input.pressed = down && !input.down;
         input.released = !down && input.down;
         input.down = down;
-        self.ctx.frame(&mut self.surface, &mut self.app);
+        self.frame();
     }
 
     fn click(&mut self, pos: (f32, f32)) {
