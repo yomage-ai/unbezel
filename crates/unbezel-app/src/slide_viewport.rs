@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::{
-    Bitmap, Color, ColorStop, GradientShape, IconName, Key, Options, Painter, Rect, Sizing, Style,
-    Theme, Ui, Window,
+    Bitmap, Color, ColorStop, CursorIcon, GradientShape, IconName, Key, Options, Painter, Rect,
+    Sizing, Style, Theme, Ui, Window,
 };
 use unbezel_proto::Edge;
 
@@ -70,12 +70,31 @@ const EDGE_GLOW_CORE_PX: f32 = 4.0;
 const HUD_CAPSULE_H: f32 = 46.0;
 /// Top inset of the revealed floating HUD capsule.
 const HUD_CAPSULE_TOP: f32 = 12.0;
-/// Compact frosted mini-capsule height shown when `return_edge_occupied == true`.
-const MINI_PILL_H: f32 = 24.0;
-/// Top inset of the persistent mini-capsule when `return_edge_occupied == true`.
-const MINI_PILL_TOP: f32 = 8.0;
-/// Initial entry helper hint duration when `return_edge_occupied == true`.
-pub(crate) const OCCUPIED_RETURN_HINT_DURATION: Duration = Duration::from_secs(2);
+/// Display TTL of the cobalt exit return light strip offered on the adjacent monitor (3 s).
+pub(crate) const RETURN_STRIP_TTL: Duration = Duration::from_secs(3);
+/// Smooth fade-out duration at the tail of [`RETURN_STRIP_TTL`] when not highlighted.
+const RETURN_STRIP_FADE_OUT: Duration = Duration::from_millis(220);
+/// Minimum grace remaining after leaving the proximity highlight zone so minor jitter doesn't vanish abruptly.
+const RETURN_STRIP_LEAVE_GRACE: Duration = Duration::from_millis(1_000);
+/// Brief proximity dwell before expanding the clickable frosted pill beside the blue light strip.
+pub(crate) const RETURN_STRIP_EXPAND_DWELL: Duration = Duration::from_millis(110);
+/// Brief initial settle window right after crossing B -> A so fast travel into A keeps the light strip sleek
+/// instead of flashing the expanded pill directly under the passing cursor.
+const RETURN_STRIP_INITIAL_SETTLE: Duration = Duration::from_millis(120);
+/// Highlight transition duration (seconds) for the exit return light strip.
+const RETURN_STRIP_HIGHLIGHT_SECS: f32 = 0.12;
+/// Length of the clickable cobalt exit return light strip along the exit edge (logical px).
+const RETURN_STRIP_SPAN_PX: f32 = 220.0;
+/// Thin idle window thickness of the cobalt exit return light strip (logical px).
+const RETURN_STRIP_IDLE_THICK_PX: f32 = 22.0;
+/// Expanded window width on Left/Right edges when the frosted `收起 设备名` pill is visible.
+const RETURN_STRIP_EXPANDED_W_PX: f32 = 168.0;
+/// Expanded window height on Top/Bottom edges when the frosted `收起 设备名` pill is visible.
+const RETURN_STRIP_EXPANDED_H_PX: f32 = 50.0;
+/// Inward proximity distance from the exit edge on the neighbor monitor that triggers highlight & pauses TTL.
+pub(crate) const RETURN_STRIP_PROXIMITY_INWARD_PX: f32 = 56.0;
+/// Extra perpendicular halo margin along the strip span for comfortable approach detection.
+const RETURN_STRIP_PROXIMITY_MARGIN_PX: f32 = 32.0;
 /// Distance from a viewport edge within which crossing dwell accumulates (logical px).
 const RETURN_EDGE_BAND_PX: f32 = 3.0;
 /// Inward travel required away from `entry_edge` before outer-edge re-crossing arms (anti-bounce).
@@ -471,13 +490,6 @@ pub(crate) struct SlideViewportActions {
     pub(crate) retry_connect: bool,
 }
 
-fn point_in_rect(pointer: Option<(f32, f32)>, rect: Rect) -> bool {
-    let Some((px, py)) = pointer else {
-        return false;
-    };
-    px >= rect.x && px <= rect.x + rect.w && py >= rect.y && py <= rect.y + rect.h
-}
-
 /// Returns whether local monitor `monitor_index`'s `edge` at `cursor_frac` touches an adjacent
 /// local physical monitor (OS-internal seam), delegating to `unbezel-core`'s single source of truth.
 pub(crate) fn is_local_edge_internal(
@@ -505,40 +517,6 @@ pub(crate) fn is_local_return_edge_occupied(
     return_edge: Edge,
 ) -> bool {
     unbezel_runtime::monitor_edge_has_adjacent(&snap.local_monitors, monitor_index, return_edge)
-}
-
-/// Directional return arrow shown on the frosted toggle-back edge pill when pushing `push_edge`.
-pub(crate) const fn return_arrow_for_push_edge(push_edge: Edge) -> &'static str {
-    match push_edge {
-        Edge::Right => "←",
-        Edge::Left => "→",
-        Edge::Bottom => "↑",
-        Edge::Top => "↓",
-    }
-}
-
-/// Formats the frosted reverse pill shown while dwelling on an entry outer edge (`dock_edge`)
-/// when the opposite `return_edge` is occupied by an adjacent local monitor.
-/// Core P4 toggle-back always clears the monitor's slide stack back to `LocalNative`.
-pub(crate) fn format_toggle_back_pill(push_edge: Edge, device_name: &str) -> String {
-    let arrow = return_arrow_for_push_edge(push_edge);
-    let name = device_name.trim();
-    if name.is_empty() {
-        format!("{arrow} 收起远程画面 · 还原此屏")
-    } else {
-        format!("{arrow} 收起 {name} · 还原此屏")
-    }
-}
-
-/// Subtle 2-second helper hint shown below the persistent top mini-capsule on entry when
-/// `return_edge_occupied == true`.
-pub(crate) const fn occupied_return_hint_copy(dock_edge: Edge) -> &'static str {
-    match dock_edge {
-        Edge::Right => "推回右边缘或点「还原」可恢复此屏",
-        Edge::Left => "推回左边缘或点「还原」可恢复此屏",
-        Edge::Top => "推回上边缘或点「还原」可恢复此屏",
-        Edge::Bottom => "推回下边缘或点「还原」可恢复此屏",
-    }
 }
 
 /// Computes the idle repaint polling interval when `ui.pointer()` is `None` in an active
@@ -571,8 +549,8 @@ pub(crate) fn idle_edge_poll_interval(
     Some(Duration::from_millis(32))
 }
 
-/// Best-effort lookup of which local OS monitor currently contains the global pointer (used by
-/// `Ctrl/Cmd + Shift + S` when no slide viewport currently holds window focus).
+/// Best-effort lookup of which local OS monitor currently contains the global pointer (used when
+/// selecting the target monitor for manual remote workspace entry).
 pub(crate) fn current_pointer_monitor_index(local_os_monitors: &[Rect]) -> Option<usize> {
     #[cfg(all(windows, not(test)))]
     {
@@ -594,14 +572,12 @@ pub(crate) fn current_pointer_monitor_index(local_os_monitors: &[Rect]) -> Optio
     }
 }
 
-/// Classifies the active edge dwell so the viewport renders the right feedback (e.g. frosted
-/// toggle-back pill `← 收起 设备名 · 还原此屏` when dismissing via the entry outer edge).
+/// Classifies the active edge dwell so the viewport renders the right feedback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingSlideEdgeKind {
     InternalMonitor,
     NormalReturn,
     ChainPeer,
-    ToggleBack,
 }
 
 /// Spatial edge-crossing action detected while inside an active full-display `SlideScreen`.
@@ -613,13 +589,11 @@ pub(crate) enum SlideEdgeAction {
         push_edge: Edge,
         mapped_frac: f32,
     },
-    /// Push an outer boundary of the active remote host (stepping back along the slide stack,
-    /// chaining forward into another same-side `SlideScreen` peer, or toggling back via the entry
-    /// outer edge when `return_edge` is occupied by an adjacent local monitor).
+    /// Push an outer boundary of the active remote host (stepping back along the slide stack or
+    /// chaining forward into another same-side `SlideScreen` peer).
     CrossOuterEdge {
         push_edge: Edge,
         cursor_frac: f32,
-        is_toggle_back: bool,
     },
 }
 
@@ -634,7 +608,7 @@ pub(crate) struct SlideViewportState {
     /// Outer edge that steps back along the slide stack (`dock_edge.opposite()`).
     pub(crate) return_edge: Edge,
     /// `true` when `return_edge` touches an adjacent local physical monitor (OS-internal seam),
-    /// enabling entry-edge toggle-back and the persistent compact top-center mini-capsule.
+    /// so crossing back across that seam offers a clickable cobalt return strip on the neighbor.
     pub(crate) return_edge_occupied: bool,
     /// Viewport edge where the local cursor arrived on the most recent entry or monitor switch.
     pub(crate) entry_edge: Edge,
@@ -657,8 +631,6 @@ pub(crate) struct SlideViewportState {
     pub(crate) hud_revealed: bool,
     pub(crate) hud_reveal_t: f32,
     pub(crate) hud_hide_at: Option<Instant>,
-    pub(crate) mini_pill_rect: Option<Rect>,
-    pub(crate) mini_pill_restore_rect: Option<Rect>,
     pub(crate) popover_open: bool,
     pub(crate) ime_open: bool,
     pub(crate) hotkeys_open: bool,
@@ -713,8 +685,6 @@ impl Default for SlideViewportState {
             hud_revealed: false,
             hud_reveal_t: 0.0,
             hud_hide_at: None,
-            mini_pill_rect: None,
-            mini_pill_restore_rect: None,
             popover_open: false,
             ime_open: false,
             hotkeys_open: false,
@@ -978,8 +948,6 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
-        self.mini_pill_rect = None;
-        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1050,8 +1018,6 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
-        self.mini_pill_rect = None;
-        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1146,8 +1112,6 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
-        self.mini_pill_rect = None;
-        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1198,8 +1162,6 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
-        self.mini_pill_rect = None;
-        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1283,8 +1245,6 @@ impl SlideViewportState {
         self.demoting_to_physical = false;
         self.hud_revealed = false;
         self.hud_hide_at = None;
-        self.mini_pill_rect = None;
-        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1329,8 +1289,6 @@ impl SlideViewportState {
         self.demoting_to_physical = true;
         self.hud_revealed = false;
         self.hud_hide_at = None;
-        self.mini_pill_rect = None;
-        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1373,8 +1331,6 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
-        self.mini_pill_rect = None;
-        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.ime_open = false;
         self.hotkeys_open = false;
@@ -1417,8 +1373,6 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
-        self.mini_pill_rect = None;
-        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.ime_open = false;
         self.hotkeys_open = false;
@@ -1460,8 +1414,6 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
-        self.mini_pill_rect = None;
-        self.mini_pill_restore_rect = None;
         self.popover_open = false;
         self.ime_open = false;
         self.hotkeys_open = false;
@@ -1604,16 +1556,7 @@ impl SlideViewportState {
             return None;
         }
         let pinned_by_overlay = self.popover_open || self.hotkeys_open || self.ime_open;
-        let over_mini_restore = !self.hud_revealed
-            && self
-                .mini_pill_restore_rect
-                .is_some_and(|r| point_in_rect(pointer, r));
-        let in_zone = !over_mini_restore
-            && (pointer_in_hud_hotzone(pointer, win_w, self.hud_revealed)
-                || (!self.hud_revealed
-                    && self
-                        .mini_pill_rect
-                        .is_some_and(|r| point_in_rect(pointer, r))));
+        let in_zone = pointer_in_hud_hotzone(pointer, win_w, self.hud_revealed);
         if in_zone || pinned_by_overlay {
             self.hud_revealed = true;
             self.hud_hide_at = None;
@@ -1762,10 +1705,9 @@ impl SlideViewportState {
             return (None, Some(INTERNAL_MONITOR_DWELL.saturating_sub(elapsed)));
         }
 
-        // Priority 2 / 3 / 4: Outer boundary of the remote peer on an OS outer edge.
+        // Priority 2 / 3: Outer boundary of the remote peer on an OS outer edge.
         let effective_return_occupied = self.return_edge_occupied
             || is_local_return_edge_occupied(snap, self.monitor_index, self.return_edge);
-        let dock_edge = self.return_edge.opposite();
         let is_normal_return = push_edge == self.return_edge && !effective_return_occupied;
         let can_chain = !is_normal_return
             && self.active_peer_id().is_some_and(|peer_id| {
@@ -1777,14 +1719,10 @@ impl SlideViewportState {
                     cursor_frac,
                 )
             });
-        let is_toggle_back =
-            effective_return_occupied && push_edge == dock_edge && !can_chain;
         let edge_kind = if is_normal_return {
             PendingSlideEdgeKind::NormalReturn
         } else if can_chain {
             PendingSlideEdgeKind::ChainPeer
-        } else if is_toggle_back {
-            PendingSlideEdgeKind::ToggleBack
         } else {
             self.pending_edge_push = None;
             self.pending_edge_kind = None;
@@ -1849,7 +1787,6 @@ impl SlideViewportState {
                 Some(SlideEdgeAction::CrossOuterEdge {
                     push_edge,
                     cursor_frac,
-                    is_toggle_back,
                 }),
                 None,
             )
@@ -2186,15 +2123,13 @@ fn paint_slide_seam(p: &mut Painter<'_>, edge: Edge, alpha: f32) {
     }
 }
 
-/// Renders the auto-hiding top-center floating capsule HUD (matching `control_banner.rs` visual language),
-/// or the compact persistent top-center mini-capsule when `return_edge_occupied == true`.
+/// Renders the auto-hiding top-center floating capsule HUD (matching `control_banner.rs` visual language).
 #[allow(clippy::too_many_lines)]
 fn render_slide_hud_capsule(
     ui: &mut Ui<'_>,
     snap: &AppSnapshot,
     state: &mut SlideViewportState,
     win_w: f32,
-    now: Instant,
     commands: &mut Vec<UiCommand>,
     actions: &mut SlideViewportActions,
 ) -> Option<Rect> {
@@ -2209,124 +2144,10 @@ fn render_slide_hud_capsule(
     } else {
         theme.accent
     };
-    let effective_return_occupied = state.return_edge_occupied
-        || is_local_return_edge_occupied(snap, state.monitor_index, state.return_edge);
     let reveal_t = ease_out_cubic(state.hud_reveal_t);
     if reveal_t <= 0.01 && !state.hud_revealed {
         if state.phase == SlidePhase::Active {
-            if effective_return_occupied {
-                let dock_edge = state.return_edge.opposite();
-                let hint_tip = occupied_return_hint_copy(dock_edge);
-                let mini_theme = Theme {
-                    control_height_sm: 18.0,
-                    radius: 8.0,
-                    font_size_sm: 11.5,
-                    ..theme
-                };
-                let mut mini_restore_clicked = false;
-                let mut pill_rect = None;
-                let mut restore_rect = None;
-                ui.row()
-                    .absolute()
-                    .top(MINI_PILL_TOP)
-                    .left(0)
-                    .w(win_w)
-                    .justify_center()
-                    .children(|ui| {
-                        let ((), resp) = ui
-                            .row()
-                            .h(MINI_PILL_H)
-                            .max_w((win_w - 24.0).clamp(160.0, 260.0))
-                            .px(8)
-                            .gap(6)
-                            .rounded(12)
-                            .bg(theme.surface.alpha(0.92))
-                            .border(1, theme.border_strong.alpha(0.86))
-                            .shadow(10, 2, a_card_shadow())
-                            .items_center()
-                            .children_with_response(|ui| {
-                                ui.with_theme(mini_theme, |ui| {
-                                    ui.row()
-                                        .w(6)
-                                        .h(6)
-                                        .rounded(3)
-                                        .bg(dot_color)
-                                        .children(|_| {});
-                                    ui.row().max_w(116).children(|ui| {
-                                        ui.text(&device_name)
-                                            .text_size(11.5)
-                                            .font_semibold()
-                                            .text_color(theme.foreground)
-                                            .truncate()
-                                            .tooltip(&device_name);
-                                    });
-                                    ui.row()
-                                        .w(1)
-                                        .h(12)
-                                        .bg(theme.border)
-                                        .children(|_| {});
-                                    let (clicked, btn_resp) = ui
-                                        .row()
-                                        .items_center()
-                                        .children_with_response(|ui| {
-                                            ui.button("还原")
-                                                .outline()
-                                                .small()
-                                                .tooltip(hint_tip)
-                                                .clicked()
-                                        });
-                                    mini_restore_clicked = clicked;
-                                    restore_rect = Some(btn_resp.rect());
-                                });
-                            });
-                        pill_rect = Some(resp.rect());
-                    });
-
-                state.mini_pill_rect = pill_rect;
-                state.mini_pill_restore_rect = restore_rect;
-
-                if let Some(entered_at) = state.entered_at {
-                    let elapsed = now.saturating_duration_since(entered_at);
-                    if elapsed < OCCUPIED_RETURN_HINT_DURATION {
-                        let remaining = OCCUPIED_RETURN_HINT_DURATION.saturating_sub(elapsed);
-                        ui.request_repaint_after(remaining);
-                        ui.row()
-                            .absolute()
-                            .top(MINI_PILL_TOP + MINI_PILL_H + 6.0)
-                            .left(0)
-                            .w(win_w)
-                            .justify_center()
-                            .children(|ui| {
-                                ui.row()
-                                    .h(22)
-                                    .px(10)
-                                    .rounded(11)
-                                    .bg(theme.surface.alpha(0.90))
-                                    .border(1, theme.border.alpha(0.90))
-                                    .shadow(8, 2, a_card_shadow())
-                                    .items_center()
-                                    .children(|ui| {
-                                        ui.text(hint_tip)
-                                            .text_size(11.5)
-                                            .text_color(theme.muted_foreground);
-                                    });
-                            });
-                    }
-                }
-
-                if mini_restore_clicked {
-                    commands.extend(state.begin_slide_out(now));
-                    commands.push(UiCommand::ExitSlideMonitor {
-                        monitor_index: state.monitor_index,
-                    });
-                    actions.return_to_local = true;
-                }
-                return pill_rect;
-            }
-
-            state.mini_pill_rect = None;
-            state.mini_pill_restore_rect = None;
-            // Quiet 48×4 whisper handle at top-center on single-monitor setups.
+            // Quiet 48×4 whisper handle at top-center so users always know where to reveal the HUD.
             let handle_w = 48.0;
             let left = (win_w - handle_w) * 0.5;
             ui.row()
@@ -2338,15 +2159,10 @@ fn render_slide_hud_capsule(
                 .rounded(2)
                 .bg(Color::hex(0xE2E8F0).alpha(0.34))
                 .children(|_| {});
-        } else {
-            state.mini_pill_rect = None;
-            state.mini_pill_restore_rect = None;
         }
         return None;
     }
 
-    state.mini_pill_rect = None;
-    state.mini_pill_restore_rect = None;
     let compact = win_w < 900.0;
     let monitors = target_monitors_for(snap, state.target.as_ref());
     let display_options = build_display_options(monitors);
@@ -2497,7 +2313,7 @@ fn render_slide_hud_capsule(
     } else if handoff_clicked {
         actions.handoff_to_window = true;
     } else if return_clicked {
-        commands.extend(state.begin_slide_out(now));
+        commands.extend(state.begin_slide_out(Instant::now()));
         commands.push(UiCommand::ExitSlideMonitor {
             monitor_index: state.monitor_index,
         });
@@ -2579,98 +2395,6 @@ fn slide_device_display_name(snap: &AppSnapshot, target: Option<&UiTarget>) -> S
             t.display_label(snap.local_id()).to_owned()
         },
     )
-}
-
-/// Renders the frosted light reverse pill (`← 收起 设备名 · 还原此屏`) next to the cobalt edge
-/// dwell glow when toggling back via the entry outer edge.
-fn render_toggle_back_edge_pill(
-    ui: &mut Ui<'_>,
-    push_edge: Edge,
-    progress: f32,
-    cursor_frac: f32,
-    pill_text: &str,
-    win_w: f32,
-    win_h: f32,
-) {
-    if pill_text.is_empty() || win_w < 160.0 || win_h < 120.0 {
-        return;
-    }
-    let pill_h = 28.0_f32;
-    let pill_max_w = 280.0_f32.min((win_w - 32.0).max(120.0));
-    let pill_alpha = (0.35 + 0.65 * ease_out_cubic(progress.clamp(0.0, 1.0))).clamp(0.0, 1.0);
-    let frac = cursor_frac.clamp(0.12, 0.88);
-    let cobalt = Color::hex(0x284EF5);
-    let render_card = |ui: &mut Ui<'_>| {
-        ui.row()
-            .h(pill_h)
-            .max_w(pill_max_w)
-            .px(10)
-            .gap(6)
-            .rounded(14)
-            .bg(Color::hex(0xFFFFFF).alpha(0.94 * pill_alpha))
-            .border(1, Color::hex(0xE5E9F0).alpha(pill_alpha))
-            .shadow(12, 3, a_card_shadow())
-            .items_center()
-            .children(|ui| {
-                ui.row()
-                    .w(6)
-                    .h(6)
-                    .rounded(3)
-                    .bg(cobalt.alpha(pill_alpha))
-                    .children(|_| {});
-                ui.text(pill_text)
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(Color::hex(0x14161C).alpha(pill_alpha))
-                    .truncate();
-            });
-    };
-
-    match push_edge {
-        Edge::Right => {
-            let top =
-                (win_h * frac - pill_h * 0.5).clamp(14.0, (win_h - pill_h - 14.0).max(14.0));
-            ui.row()
-                .absolute()
-                .left((win_w - pill_max_w - 14.0).max(12.0))
-                .top(top)
-                .w(pill_max_w)
-                .h(pill_h)
-                .justify_end()
-                .items_center()
-                .children(render_card);
-        }
-        Edge::Left => {
-            let top =
-                (win_h * frac - pill_h * 0.5).clamp(14.0, (win_h - pill_h - 14.0).max(14.0));
-            ui.row()
-                .absolute()
-                .left(14)
-                .top(top)
-                .w(pill_max_w)
-                .h(pill_h)
-                .items_center()
-                .children(render_card);
-        }
-        Edge::Top | Edge::Bottom => {
-            let left =
-                (win_w * frac - pill_max_w * 0.5).clamp(14.0, (win_w - pill_max_w - 14.0).max(14.0));
-            let top = if push_edge == Edge::Top {
-                14.0
-            } else {
-                (win_h - pill_h - 14.0).max(14.0)
-            };
-            ui.row()
-                .absolute()
-                .left(left)
-                .top(top)
-                .w(pill_max_w)
-                .h(pill_h)
-                .justify_center()
-                .items_center()
-                .children(render_card);
-        }
-    }
 }
 
 /// Renders the compact edge-docked Phone Drawer presentation (`SlidePresentation::PhoneDrawer`).
@@ -3251,9 +2975,8 @@ pub(crate) fn render_slide_viewport_window_with_focus(
         Some(SlideEdgeAction::CrossOuterEdge {
             push_edge,
             cursor_frac,
-            is_toggle_back,
         }) => {
-            if is_toggle_back || (push_edge == state.return_edge && !state.has_chained_parent) {
+            if push_edge == state.return_edge && !state.has_chained_parent {
                 state.edge = state.return_edge.opposite();
                 commands.extend(state.begin_slide_out(now));
             } else if let Some(ref outgoing) = state.viewer.last_frame {
@@ -3312,10 +3035,6 @@ pub(crate) fn render_slide_viewport_window_with_focus(
     let overlays_blocking = state.popover_open
         || state.hotkeys_open
         || (state.hud_revealed && pointer_in_hud_hotzone(pointer, win_w, true))
-        || (!state.hud_revealed
-            && state
-                .mini_pill_rect
-                .is_some_and(|r| point_in_rect(pointer, r)))
         || (uipi_banner_visible && pointer_in_hud_hotzone(pointer, win_w, true))
         || (state.viewer.ime_open && pointer.is_some_and(|(_, py)| py >= win_h - 86.0));
     let pointer_blocked = is_animating || overlays_blocking;
@@ -3383,7 +3102,6 @@ pub(crate) fn render_slide_viewport_window_with_focus(
                         snap,
                         state,
                         rr.w,
-                        now,
                         commands,
                         &mut actions,
                     ) {
@@ -3437,19 +3155,6 @@ pub(crate) fn render_slide_viewport_window_with_focus(
                         paint_edge_glow(p, push_edge, progress);
                     });
                 });
-                if state.pending_edge_kind == Some(PendingSlideEdgeKind::ToggleBack) {
-                    let device_name = slide_device_display_name(snap, state.target.as_ref());
-                    let pill_text = format_toggle_back_pill(push_edge, &device_name);
-                    render_toggle_back_edge_pill(
-                        ui,
-                        push_edge,
-                        progress,
-                        state.pending_edge_cursor_frac,
-                        &pill_text,
-                        win_w,
-                        win_h,
-                    );
-                }
             }
         });
 
@@ -3616,7 +3321,29 @@ pub(crate) fn render_edge_glow_window(
     let os_monitors: Vec<Rect> = ui.monitors().iter().map(|m| m.bounds).collect();
     let resolved_bounds =
         resolve_logical_monitor_bounds(&os_monitors, state.monitor_index, state.monitor_bounds);
-    if !state.placed || (!os_monitors.is_empty() && resolved_bounds != state.monitor_bounds) {
+    let bounds_diverged = !os_monitors.is_empty() && resolved_bounds != state.monitor_bounds;
+    if !state.placed || bounds_diverged {
+        if bounds_diverged {
+            let prev = state.monitor_bounds;
+            commands.push(UiCommand::RecordEdgeGlowEvent {
+                reopen: false,
+                detail: format!(
+                    "edge_glow bounds_fix mon={} edge={:?} placed={} state_bounds=({:.0},{:.0},{:.0}x{:.0}) os_bounds=({:.0},{:.0},{:.0}x{:.0}) os_monitors={}",
+                    state.monitor_index,
+                    state.edge,
+                    state.placed,
+                    prev.x,
+                    prev.y,
+                    prev.w,
+                    prev.h,
+                    resolved_bounds.x,
+                    resolved_bounds.y,
+                    resolved_bounds.w,
+                    resolved_bounds.h,
+                    os_monitors.len(),
+                ),
+            });
+        }
         state.monitor_bounds = resolved_bounds;
         let r = compute_edge_glow_portal_window_bounds(state.edge, resolved_bounds, has_label);
         ui.set_window_size(r.w, r.h);
@@ -3851,6 +3578,608 @@ fn paint_edge_glow_scoped(
                 cobalt.alpha(alpha),
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clickable Exit Return Light Strip on Adjacent Local Monitor (e.g. A's Right edge)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn slide_return_strip_window() -> Window {
+    Window::named("unbezel_slide_return_strip")
+}
+
+/// Computes the exact window bounds of the clickable cobalt exit return light strip along
+/// `exit_edge` of `exit_monitor_bounds`, centered on `anchor_frac` (`0.0..=1.0`).
+pub(crate) fn compute_return_strip_window_bounds(
+    exit_edge: Edge,
+    exit_monitor_bounds: Rect,
+    anchor_frac: f32,
+    expanded: bool,
+) -> Rect {
+    let mon_w = exit_monitor_bounds.w.max(320.0);
+    let mon_h = exit_monitor_bounds.h.max(240.0);
+    let anchor = if anchor_frac.is_finite() {
+        anchor_frac.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let margin = 16.0;
+    match exit_edge {
+        Edge::Right | Edge::Left => {
+            let span = RETURN_STRIP_SPAN_PX.min((mon_h - margin * 2.0).max(80.0));
+            let thick = if expanded {
+                RETURN_STRIP_EXPANDED_W_PX.min((mon_w - 24.0).max(RETURN_STRIP_IDLE_THICK_PX))
+            } else {
+                RETURN_STRIP_IDLE_THICK_PX
+            };
+            let min_y = exit_monitor_bounds.y + margin;
+            let max_y = (exit_monitor_bounds.y + mon_h - span - margin).max(min_y);
+            let y = (exit_monitor_bounds.y + mon_h * anchor - span * 0.5).clamp(min_y, max_y);
+            let x = if exit_edge == Edge::Right {
+                exit_monitor_bounds.x + mon_w - thick
+            } else {
+                exit_monitor_bounds.x
+            };
+            Rect::new(x.round(), y.round(), thick.round(), span.round())
+        }
+        Edge::Top | Edge::Bottom => {
+            let span = RETURN_STRIP_SPAN_PX.min((mon_w - margin * 2.0).max(80.0));
+            let thick = if expanded {
+                RETURN_STRIP_EXPANDED_H_PX.min((mon_h - 24.0).max(RETURN_STRIP_IDLE_THICK_PX))
+            } else {
+                RETURN_STRIP_IDLE_THICK_PX
+            };
+            let min_x = exit_monitor_bounds.x + margin;
+            let max_x = (exit_monitor_bounds.x + mon_w - span - margin).max(min_x);
+            let x = (exit_monitor_bounds.x + mon_w * anchor - span * 0.5).clamp(min_x, max_x);
+            let y = if exit_edge == Edge::Bottom {
+                exit_monitor_bounds.y + mon_h - thick
+            } else {
+                exit_monitor_bounds.y
+            };
+            Rect::new(x.round(), y.round(), span.round(), thick.round())
+        }
+    }
+}
+
+/// Non-focus-stealing clickable overlay window options for the cobalt exit return light strip.
+pub(crate) fn slide_return_strip_window_options(bounds: Rect) -> Options {
+    crate::desktop_window("Unbezel 还原屏幕")
+        .size(bounds.w, bounds.h)
+        .position(bounds.x, bounds.y)
+        .decorations(false)
+        .always_on_top(true)
+        .transparent(true)
+        .resizable(false)
+        .focused(false)
+        .skip_taskbar(true)
+}
+
+/// Formats the compact clickable action label revealed beside the highlighted cobalt return strip.
+pub(crate) fn format_return_strip_label(device_name: &str) -> String {
+    let name = device_name.trim();
+    if name.is_empty() {
+        "收起远程画面".to_owned()
+    } else {
+        format!("收起 {name}")
+    }
+}
+
+/// Returns whether an OS global pointer lies inside the proximity band along `exit_edge` on
+/// `exit_monitor_bounds` (used to highlight the strip and pause its 3-second countdown).
+pub(crate) fn pointer_near_return_strip(
+    global_pointer: Option<(f32, f32)>,
+    exit_edge: Edge,
+    exit_monitor_bounds: Rect,
+    anchor_frac: f32,
+    expanded: bool,
+) -> bool {
+    let Some((gx, gy)) = global_pointer else {
+        return false;
+    };
+    let strip = compute_return_strip_window_bounds(exit_edge, exit_monitor_bounds, anchor_frac, expanded);
+    let mon = exit_monitor_bounds;
+    let tol = 2.0;
+    if gx < mon.x - tol
+        || gx > mon.x + mon.w + tol
+        || gy < mon.y - tol
+        || gy > mon.y + mon.h + tol
+    {
+        return false;
+    }
+    let inward = if expanded {
+        RETURN_STRIP_EXPANDED_W_PX.max(RETURN_STRIP_PROXIMITY_INWARD_PX) + 12.0
+    } else {
+        RETURN_STRIP_PROXIMITY_INWARD_PX
+    };
+    let perp_margin = RETURN_STRIP_PROXIMITY_MARGIN_PX;
+    match exit_edge {
+        Edge::Right => {
+            gx >= mon.x + mon.w - inward
+                && gy >= strip.y - perp_margin
+                && gy <= strip.y + strip.h + perp_margin
+        }
+        Edge::Left => {
+            gx <= mon.x + inward
+                && gy >= strip.y - perp_margin
+                && gy <= strip.y + strip.h + perp_margin
+        }
+        Edge::Bottom => {
+            let inward_h = if expanded {
+                RETURN_STRIP_EXPANDED_H_PX.max(RETURN_STRIP_PROXIMITY_INWARD_PX) + 12.0
+            } else {
+                RETURN_STRIP_PROXIMITY_INWARD_PX
+            };
+            gy >= mon.y + mon.h - inward_h
+                && gx >= strip.x - perp_margin
+                && gx <= strip.x + strip.w + perp_margin
+        }
+        Edge::Top => {
+            let inward_h = if expanded {
+                RETURN_STRIP_EXPANDED_H_PX.max(RETURN_STRIP_PROXIMITY_INWARD_PX) + 12.0
+            } else {
+                RETURN_STRIP_PROXIMITY_INWARD_PX
+            };
+            gy <= mon.y + inward_h
+                && gx >= strip.x - perp_margin
+                && gx <= strip.x + strip.w + perp_margin
+        }
+    }
+}
+
+fn pointer_strictly_inside_monitor(global_pointer: Option<(f32, f32)>, bounds: Rect) -> bool {
+    let Some((gx, gy)) = global_pointer else {
+        return false;
+    };
+    if bounds.w < 32.0 || bounds.h < 32.0 {
+        return false;
+    }
+    let inset = 4.0;
+    gx >= bounds.x + inset
+        && gx <= bounds.x + bounds.w - inset
+        && gy >= bounds.y + inset
+        && gy <= bounds.y + bounds.h - inset
+}
+
+/// Actions emitted by [`render_slide_return_strip_window`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlideReturnStripActions {
+    /// User clicked the strip/pill to collapse the remote screen and restore `source_monitor_index`.
+    pub(crate) restore_source_monitor: Option<usize>,
+    /// Strip expired, source monitor closed, or pointer returned to the source monitor.
+    pub(crate) close_strip: bool,
+}
+
+/// State for the 3-second clickable cobalt exit return light strip shown on the neighbor monitor
+/// (e.g. Monitor A's right edge when crossing from B -> A in `[A | B] - C`).
+#[derive(Debug, Clone)]
+pub(crate) struct SlideReturnStripState {
+    pub(crate) active: bool,
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
+    pub(crate) source_monitor_index: usize,
+    pub(crate) exit_monitor_index: usize,
+    pub(crate) exit_edge: Edge,
+    pub(crate) anchor_frac: f32,
+    pub(crate) exit_monitor_bounds: Rect,
+    pub(crate) source_monitor_bounds: Rect,
+    pub(crate) remaining: Duration,
+    pub(crate) shown_at: Instant,
+    pub(crate) last_tick_at: Instant,
+    pub(crate) near_since: Option<Instant>,
+    pub(crate) highlighted: bool,
+    pub(crate) expanded: bool,
+    pub(crate) highlight_t: f32,
+    pub(crate) placed_bounds: Option<Rect>,
+}
+
+impl Default for SlideReturnStripState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            device_id: String::new(),
+            device_name: String::new(),
+            source_monitor_index: 0,
+            exit_monitor_index: 0,
+            exit_edge: Edge::Right,
+            anchor_frac: 0.5,
+            exit_monitor_bounds: Rect::new(0.0, 0.0, 1440.0, 900.0),
+            source_monitor_bounds: Rect::new(1440.0, 0.0, 1440.0, 900.0),
+            remaining: Duration::ZERO,
+            shown_at: Instant::now(),
+            last_tick_at: Instant::now(),
+            near_since: None,
+            highlighted: false,
+            expanded: false,
+            highlight_t: 0.0,
+            placed_bounds: None,
+        }
+    }
+}
+
+impl SlideReturnStripState {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn show(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        source_monitor_index: usize,
+        exit_monitor_index: usize,
+        exit_edge: Edge,
+        anchor_frac: f32,
+        exit_monitor_bounds: Rect,
+        source_monitor_bounds: Rect,
+        now: Instant,
+    ) {
+        self.active = true;
+        self.device_id = device_id;
+        self.device_name = device_name;
+        self.source_monitor_index = source_monitor_index;
+        self.exit_monitor_index = exit_monitor_index;
+        self.exit_edge = exit_edge;
+        self.anchor_frac = if anchor_frac.is_finite() {
+            anchor_frac.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        self.exit_monitor_bounds = exit_monitor_bounds;
+        self.source_monitor_bounds = source_monitor_bounds;
+        self.remaining = RETURN_STRIP_TTL;
+        self.shown_at = now;
+        self.last_tick_at = now;
+        self.near_since = None;
+        self.highlighted = false;
+        self.expanded = false;
+        self.highlight_t = 0.0;
+        self.placed_bounds = None;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active = false;
+        self.remaining = Duration::ZERO;
+        self.near_since = None;
+        self.highlighted = false;
+        self.expanded = false;
+        self.highlight_t = 0.0;
+        self.placed_bounds = None;
+    }
+
+    pub(crate) fn window_bounds(&self) -> Rect {
+        compute_return_strip_window_bounds(
+            self.exit_edge,
+            self.exit_monitor_bounds,
+            self.anchor_frac,
+            self.expanded,
+        )
+    }
+
+    /// Advances countdown, proximity highlight ("靠近高亮不消失"), and fade-out alpha.
+    /// Returns `Some(alpha)` while visible (`0.0..=1.0`), or `None` when the strip should close.
+    pub(crate) fn tick(
+        &mut self,
+        now: Instant,
+        ui_pointer: Option<(f32, f32)>,
+        global_pointer: Option<(f32, f32)>,
+        source_still_visible: bool,
+    ) -> Option<f32> {
+        if !self.active || !source_still_visible {
+            self.clear();
+            return None;
+        }
+        if ui_pointer.is_none()
+            && pointer_strictly_inside_monitor(global_pointer, self.source_monitor_bounds)
+        {
+            self.clear();
+            return None;
+        }
+        let dt = now.saturating_duration_since(self.last_tick_at);
+        self.last_tick_at = now;
+
+        let hovered = ui_pointer.is_some();
+        let near = hovered
+            || pointer_near_return_strip(
+                global_pointer,
+                self.exit_edge,
+                self.exit_monitor_bounds,
+                self.anchor_frac,
+                self.expanded,
+            );
+        if near {
+            self.highlighted = true;
+            let since = *self.near_since.get_or_insert(now);
+            let settled =
+                now.saturating_duration_since(self.shown_at) >= RETURN_STRIP_INITIAL_SETTLE;
+            self.expanded = (hovered && settled)
+                || now.saturating_duration_since(since) >= RETURN_STRIP_EXPAND_DWELL;
+        } else {
+            if self.highlighted {
+                self.remaining = self.remaining.max(RETURN_STRIP_LEAVE_GRACE);
+            }
+            self.highlighted = false;
+            self.expanded = false;
+            self.near_since = None;
+            self.remaining = self.remaining.saturating_sub(dt);
+            if self.remaining.is_zero() {
+                self.clear();
+                return None;
+            }
+        }
+
+        let dt_secs = dt.as_secs_f32().clamp(0.0, 0.05);
+        let target_t = if self.highlighted { 1.0 } else { 0.0 };
+        if (self.highlight_t - target_t).abs() <= 0.01 {
+            self.highlight_t = target_t;
+        } else if target_t > self.highlight_t {
+            self.highlight_t = (self.highlight_t + dt_secs / RETURN_STRIP_HIGHLIGHT_SECS).min(1.0);
+        } else {
+            self.highlight_t = (self.highlight_t - dt_secs / RETURN_STRIP_HIGHLIGHT_SECS).max(0.0);
+        }
+
+        let fade_alpha = if self.highlighted || self.remaining >= RETURN_STRIP_FADE_OUT {
+            1.0
+        } else {
+            (self.remaining.as_secs_f32() / RETURN_STRIP_FADE_OUT.as_secs_f32()).clamp(0.0, 1.0)
+        };
+        Some(fade_alpha)
+    }
+}
+
+/// Renders the clickable cobalt exit return light strip on the adjacent local monitor.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn render_slide_return_strip_window(
+    ui: &mut Ui<'_>,
+    state: &mut SlideReturnStripState,
+    source_still_visible: bool,
+) -> SlideReturnStripActions {
+    let mut actions = SlideReturnStripActions::default();
+    let now = Instant::now();
+    let os_monitors: Vec<Rect> = ui.monitors().iter().map(|m| m.bounds).collect();
+    if !os_monitors.is_empty() {
+        state.exit_monitor_bounds = resolve_logical_monitor_bounds(
+            &os_monitors,
+            state.exit_monitor_index,
+            state.exit_monitor_bounds,
+        );
+        state.source_monitor_bounds = resolve_logical_monitor_bounds(
+            &os_monitors,
+            state.source_monitor_index,
+            state.source_monitor_bounds,
+        );
+    }
+
+    let pointer = ui.pointer();
+    #[cfg(not(test))]
+    let global_pointer = phone_drawer_global_pointer(ui);
+    #[cfg(test)]
+    let global_pointer: Option<(f32, f32)> = None;
+
+    let Some(alpha) = state.tick(now, pointer, global_pointer, source_still_visible) else {
+        actions.close_strip = true;
+        return actions;
+    };
+
+    let desired_bounds = state.window_bounds();
+    if state.placed_bounds != Some(desired_bounds) {
+        ui.set_window_size(desired_bounds.w, desired_bounds.h);
+        ui.set_window_position(desired_bounds.x, desired_bounds.y);
+        state.placed_bounds = Some(desired_bounds);
+    }
+
+    let (win_w, win_h) = ui.window_size();
+    let exit_edge = state.exit_edge;
+    let highlight_t = ease_out_cubic(state.highlight_t);
+    let remaining_frac = if state.highlighted {
+        1.0
+    } else {
+        (state.remaining.as_secs_f32() / RETURN_STRIP_TTL.as_secs_f32()).clamp(0.0, 1.0)
+    };
+    let label = format_return_strip_label(&state.device_name);
+    let expanded = state.expanded;
+    let mut clicked = false;
+
+    ui.stack().w(win_w).h(win_h).children(|ui| {
+        let strip_resp = ui
+            .canvas(win_w, win_h)
+            .track_pointer()
+            .aria_label("还原屏幕光带")
+            .paint(move |p| {
+                paint_return_strip_glow(p, exit_edge, highlight_t, alpha, remaining_frac);
+            });
+        if strip_resp.clicked() {
+            clicked = true;
+        }
+
+        if expanded {
+            let pill_h = 30.0_f32;
+            let pill_alpha = (0.45 + 0.55 * highlight_t) * alpha;
+            let cobalt = Color::hex(0x284EF5);
+            let pill_theme = Theme {
+                control_height_sm: pill_h,
+                radius: 12.0,
+                font_size_sm: 12.5,
+                ..ui.theme()
+            };
+            let render_pill = |ui: &mut Ui<'_>| -> bool {
+                let mut hit = false;
+                ui.with_theme(pill_theme, |ui| {
+                    let (btn_hit, row_resp) = ui
+                        .row()
+                        .h(pill_h)
+                        .px(10)
+                        .gap(6)
+                        .rounded(12)
+                        .bg(Color::hex(0xFFFFFF).alpha(0.95 * pill_alpha))
+                        .border(1, cobalt.alpha(0.65 * pill_alpha))
+                        .shadow(14, 3, a_card_shadow())
+                        .items_center()
+                        .children_with_response(|ui| {
+                            ui.row()
+                                .w(6)
+                                .h(6)
+                                .rounded(3)
+                                .bg(cobalt.alpha(pill_alpha))
+                                .children(|_| {});
+                            ui.button(&label)
+                                .ghost()
+                                .small()
+                                .tooltip("点击收起远端画面并还原原显示器")
+                                .clicked()
+                        });
+                    hit = btn_hit || row_resp.clicked();
+                });
+                hit
+            };
+
+            match exit_edge {
+                Edge::Right => {
+                    let top = ((win_h - pill_h) * 0.5).max(4.0);
+                    let box_w = (win_w - 18.0).max(80.0);
+                    ui.row()
+                        .absolute()
+                        .left(4)
+                        .top(top)
+                        .w(box_w)
+                        .h(pill_h)
+                        .justify_end()
+                        .items_center()
+                        .children(|ui| {
+                            if render_pill(ui) {
+                                clicked = true;
+                            }
+                        });
+                }
+                Edge::Left => {
+                    let top = ((win_h - pill_h) * 0.5).max(4.0);
+                    let box_w = (win_w - 18.0).max(80.0);
+                    ui.row()
+                        .absolute()
+                        .left(14)
+                        .top(top)
+                        .w(box_w)
+                        .h(pill_h)
+                        .justify_start()
+                        .items_center()
+                        .children(|ui| {
+                            if render_pill(ui) {
+                                clicked = true;
+                            }
+                        });
+                }
+                Edge::Top | Edge::Bottom => {
+                    let top = if exit_edge == Edge::Top {
+                        14.0
+                    } else {
+                        (win_h - pill_h - 14.0).max(4.0)
+                    };
+                    ui.row()
+                        .absolute()
+                        .left(0)
+                        .top(top)
+                        .w(win_w)
+                        .h(pill_h)
+                        .justify_center()
+                        .items_center()
+                        .children(|ui| {
+                            if render_pill(ui) {
+                                clicked = true;
+                            }
+                        });
+                }
+            }
+        }
+    });
+
+    if pointer.is_some() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+
+    if clicked {
+        let src_mon = state.source_monitor_index;
+        state.clear();
+        actions.restore_source_monitor = Some(src_mon);
+        actions.close_strip = true;
+        return actions;
+    }
+
+    ui.request_repaint_after(Duration::from_millis(32));
+    actions
+}
+
+fn paint_return_strip_glow(
+    p: &mut Painter<'_>,
+    exit_edge: Edge,
+    highlight_t: f32,
+    alpha: f32,
+    remaining_frac: f32,
+) {
+    let (w, h) = p.size();
+    if w <= 0.5 || h <= 0.5 || alpha <= 0.005 {
+        return;
+    }
+    let cobalt = Color::hex(0x284EF5);
+    let sky = Color::hex(0x60A5FA);
+    let bright = Color::hex(0x93C5FD);
+    let core_thick = 5.0 + 2.5 * highlight_t;
+    let aura_thick = 16.0 + 6.0 * highlight_t;
+    let core_alpha = ((0.82 + 0.18 * highlight_t) * alpha).clamp(0.0, 1.0);
+    let aura_alpha = ((0.46 + 0.36 * highlight_t) * alpha).clamp(0.0, 1.0);
+    let stops = [
+        ColorStop::new(cobalt.alpha(0.75 * aura_alpha), 0.0),
+        ColorStop::new(sky.alpha(0.38 * aura_alpha), 0.45),
+        ColorStop::new(cobalt.alpha(0.0), 1.0),
+    ];
+    let pad = 6.0;
+    let frac = 0.18 + 0.82 * remaining_frac.clamp(0.0, 1.0);
+    let (vertical, start_side, angle) = match exit_edge {
+        Edge::Left => (true, true, 90.0),
+        Edge::Right => (true, false, 270.0),
+        Edge::Top => (false, true, 180.0),
+        Edge::Bottom => (false, false, 0.0),
+    };
+    let make_rect = |along_start: f32, along_len: f32, cross_start: f32, cross_len: f32| {
+        if vertical {
+            Rect::new(cross_start, along_start, cross_len, along_len)
+        } else {
+            Rect::new(along_start, cross_start, along_len, cross_len)
+        }
+    };
+    let (along_total, cross_total) = if vertical { (h, w) } else { (w, h) };
+    let a_thick = aura_thick.min(cross_total);
+    let a_cross = if start_side { 0.0 } else { (cross_total - a_thick).max(0.0) };
+    p.fill_gradient(
+        make_rect(4.0, (along_total - 8.0).max(16.0), a_cross, a_thick),
+        4.0,
+        GradientShape::Linear(angle),
+        &stops,
+    );
+    let c_thick = core_thick.min(cross_total);
+    let c_cross = if start_side { 0.0 } else { (cross_total - c_thick).max(0.0) };
+    let full_len = (along_total - pad * 2.0).max(16.0);
+    p.rounded(
+        make_rect(pad, full_len, c_cross, c_thick),
+        c_thick * 0.5,
+        cobalt.alpha(0.28 * alpha),
+    );
+    let active_len = (full_len * frac).min(full_len);
+    let active_start = pad + (full_len - active_len) * 0.5;
+    p.rounded(
+        make_rect(active_start, active_len, c_cross, c_thick),
+        c_thick * 0.5,
+        cobalt.alpha(core_alpha),
+    );
+    if highlight_t > 0.05 {
+        let inner_t = (c_thick * 0.42).max(1.5);
+        let inner_cross = if start_side {
+            1.0
+        } else {
+            (cross_total - inner_t - 1.0).max(0.0)
+        };
+        p.rounded(
+            make_rect(active_start + 2.0, (active_len - 4.0).max(4.0), inner_cross, inner_t),
+            inner_t * 0.5,
+            bright.alpha(0.72 * highlight_t * alpha),
+        );
     }
 }
 
@@ -5284,7 +5613,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn occupied_return_edge_os_internal_ignored_and_entry_edge_toggle_back_triggers() {
+    fn occupied_return_edge_os_internal_ignored_no_toggle_back_and_chained_peer_still_works() {
         use unbezel_proto::{
             DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect,
             Platform,
@@ -5333,24 +5662,6 @@ mod tests {
         assert!(is_local_return_edge_occupied(&snap, 1, Edge::Left));
         assert!(!is_local_return_edge_occupied(&snap, 0, Edge::Left));
 
-        // 2. Directional reverse pill formatting across all 4 push edges.
-        assert_eq!(
-            format_toggle_back_pill(Edge::Right, "MacBook"),
-            "← 收起 MacBook · 还原此屏"
-        );
-        assert_eq!(
-            format_toggle_back_pill(Edge::Left, "MacBook"),
-            "→ 收起 MacBook · 还原此屏"
-        );
-        assert_eq!(
-            format_toggle_back_pill(Edge::Bottom, "MacBook"),
-            "↑ 收起 MacBook · 还原此屏"
-        );
-        assert_eq!(
-            format_toggle_back_pill(Edge::Top, "MacBook"),
-            "↓ 收起 MacBook · 还原此屏"
-        );
-
         let t0 = Instant::now();
         let mut st = SlideViewportState::default();
         let _ = st.begin_slide_in_with_hub_stream_ex(
@@ -5379,7 +5690,7 @@ mod tests {
         );
         assert!(st.return_edge_armed);
 
-        // 3. P0 OS-Internal Priority: dwelling on Monitor 1's Left seam (A | B) MUST NOT stick or close B!
+        // 2. P0 OS-Internal Priority: dwelling on Monitor 1's Left seam (A | B) MUST NOT stick or close B!
         let (left_act0, left_wait0) = st.update_slide_edge_crossing(
             t_armed + Duration::from_millis(10),
             Some((1.0, 540.0)),
@@ -5398,8 +5709,7 @@ mod tests {
         assert_eq!((left_act1, left_wait1), (None, None));
         assert_eq!(st.pending_edge_kind, None);
 
-        // 4. P4 Entry-edge toggle-back: pushing Monitor 1's Right outer edge dwells 220ms with
-        //    ToggleBack kind and triggers CrossOuterEdge { is_toggle_back: true }.
+        // 3. Same-edge push on Monitor 1's Right edge with NO chained peer MUST NOT toggle-back.
         let t_push = t_armed + Duration::from_millis(450);
         let (a0, wait0) = st.update_slide_edge_crossing(
             t_push,
@@ -5408,27 +5718,10 @@ mod tests {
             1080.0,
             &snap,
         );
-        assert_eq!(a0, None);
-        assert!(wait0.is_some());
-        assert_eq!(st.pending_edge_kind, Some(PendingSlideEdgeKind::ToggleBack));
+        assert_eq!((a0, wait0), (None, None));
+        assert_eq!(st.pending_edge_kind, None);
 
-        let (a1, _) = st.update_slide_edge_crossing(
-            t_push + RETURN_EDGE_DWELL + Duration::from_millis(10),
-            Some((1918.0, 540.0)),
-            1920.0,
-            1080.0,
-            &snap,
-        );
-        assert!(matches!(
-            a1,
-            Some(SlideEdgeAction::CrossOuterEdge {
-                push_edge: Edge::Right,
-                is_toggle_back: true,
-                ..
-            })
-        ));
-
-        // 5. P3 Chained peer priority over P4 toggle-back: add chained peer to the Right of mac-c.
+        // 4. P3 Chained peer still works when a chained peer sits to the Right of mac-c.
         let mut chained = crate::state::test_hub_peer(
             DeviceInfo::new(
                 DeviceId::new("ipad-chain"),
@@ -5468,7 +5761,6 @@ mod tests {
             a_chain,
             Some(SlideEdgeAction::CrossOuterEdge {
                 push_edge: Edge::Right,
-                is_toggle_back: false,
                 ..
             })
         ));
@@ -5476,7 +5768,200 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn occupied_return_edge_mini_capsule_entry_hint_toggle_pill_and_single_monitor_whisper() {
+    fn slide_return_strip_3s_countdown_proximity_highlight_keep_alive_and_click_restore() {
+        struct ReturnStripApp {
+            state: SlideReturnStripState,
+            source_visible: bool,
+            last_actions: SlideReturnStripActions,
+            restored_monitor: Option<usize>,
+            saw_close: bool,
+        }
+        impl cpui::App for ReturnStripApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.last_actions =
+                    render_slide_return_strip_window(ui, &mut self.state, self.source_visible);
+                if let Some(m) = self.last_actions.restore_source_monitor {
+                    self.restored_monitor = Some(m);
+                }
+                if self.last_actions.close_strip {
+                    self.saw_close = true;
+                }
+            }
+        }
+
+        let mon_a = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let mon_b = Rect::new(1920.0, 0.0, 1920.0, 1080.0);
+        let t0 = Instant::now();
+
+        // 1. All 4 edge bounds align flush with exit_monitor_bounds (incl. negative origins).
+        let neg_mon = Rect::new(-1920.0, -120.0, 1920.0, 1080.0);
+        for edge in [Edge::Right, Edge::Left, Edge::Top, Edge::Bottom] {
+            let idle = compute_return_strip_window_bounds(edge, neg_mon, 0.5, false);
+            let exp = compute_return_strip_window_bounds(edge, neg_mon, 0.5, true);
+            match edge {
+                Edge::Right => {
+                    assert_eq!(idle.x + idle.w, neg_mon.x + neg_mon.w);
+                    assert_eq!(exp.x + exp.w, neg_mon.x + neg_mon.w);
+                    assert!(exp.w > idle.w);
+                }
+                Edge::Left => {
+                    assert_eq!(idle.x, neg_mon.x);
+                    assert_eq!(exp.x, neg_mon.x);
+                    assert!(exp.w > idle.w);
+                }
+                Edge::Bottom => {
+                    assert_eq!(idle.y + idle.h, neg_mon.y + neg_mon.h);
+                    assert_eq!(exp.y + exp.h, neg_mon.y + neg_mon.h);
+                    assert!(exp.h > idle.h);
+                }
+                Edge::Top => {
+                    assert_eq!(idle.y, neg_mon.y);
+                    assert_eq!(exp.y, neg_mon.y);
+                    assert!(exp.h > idle.h);
+                }
+            }
+        }
+
+        // 2. Proximity highlight pauses the 3-second countdown indefinitely ("靠近高亮不消失").
+        let mut strip = SlideReturnStripState::default();
+        strip.show(
+            "mac-c".into(),
+            "MacBook Pro".into(),
+            1,
+            0,
+            Edge::Right,
+            0.5,
+            mon_a,
+            mon_b,
+            t0,
+        );
+        // Far away in Monitor A: counts down 2.0 s -> still visible with ~1.0 s left.
+        let a1 = strip.tick(t0 + Duration::from_secs(2), None, Some((400.0, 540.0)), true);
+        assert!(a1.is_some());
+        assert!(!strip.highlighted);
+        assert!(!strip.expanded);
+
+        // Move close to A's right edge (within 56 px): highlights immediately & freezes TTL!
+        let t_near = t0 + Duration::from_millis(2_100);
+        let a_near = strip.tick(t_near, None, Some((1890.0, 540.0)), true);
+        assert!(a_near.is_some());
+        assert!(strip.highlighted);
+        let rem_frozen = strip.remaining;
+        // Stay close for 5 full seconds (past the original 3s TTL!) -> STILL alive, highlighted & expanded!
+        let t_stay = t_near + Duration::from_secs(5);
+        let a_stay = strip.tick(t_stay, None, Some((1890.0, 540.0)), true);
+        assert_eq!(a_stay, Some(1.0));
+        assert!(strip.highlighted);
+        assert!(strip.expanded);
+        assert_eq!(strip.remaining, rem_frozen);
+
+        // Move away from strip -> leaves highlight with >= 1s grace, then expires cleanly!
+        let t_away = t_stay + Duration::from_millis(50);
+        let a_away = strip.tick(t_away, None, Some((400.0, 540.0)), true);
+        assert!(a_away.is_some());
+        assert!(!strip.highlighted);
+        assert!(!strip.expanded);
+        let a_expired = strip.tick(
+            t_away + Duration::from_secs(2),
+            None,
+            Some((400.0, 540.0)),
+            true,
+        );
+        assert_eq!(a_expired, None);
+        assert!(!strip.active);
+
+        // 3. Returning cursor strictly back inside Monitor B auto-closes the strip immediately.
+        strip.show(
+            "mac-c".into(),
+            "MacBook Pro".into(),
+            1,
+            0,
+            Edge::Right,
+            0.5,
+            mon_a,
+            mon_b,
+            t0,
+        );
+        let back_in_b = strip.tick(
+            t0 + Duration::from_millis(200),
+            None,
+            Some((2000.0, 540.0)),
+            true,
+        );
+        assert_eq!(back_in_b, None);
+        assert!(!strip.active);
+
+        // 4. Offscreen render & click on expanded frosted pill restores source monitor 1.
+        let now = Instant::now()
+            .checked_sub(Duration::from_millis(300))
+            .expect("300ms ago");
+        strip.show(
+            "mac-c".into(),
+            "MacBook Pro".into(),
+            1,
+            0,
+            Edge::Right,
+            0.5,
+            mon_a,
+            mon_b,
+            now,
+        );
+        strip.highlighted = true;
+        strip.expanded = true;
+        strip.highlight_t = 1.0;
+        let bounds = strip.window_bounds();
+        let mut app = ReturnStripApp {
+            state: strip,
+            source_visible: true,
+            last_actions: SlideReturnStripActions::default(),
+            restored_monitor: None,
+            saw_close: false,
+        };
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(bounds.w, bounds.h, 1.0).unwrap();
+        ctx.input.pointer = Some((bounds.w * 0.5, bounds.h * 0.5));
+        ctx.frame(&mut surface, &mut app);
+        ctx.frame(&mut surface, &mut app);
+        assert!(!app.saw_close);
+        assert_eq!(app.restored_monitor, None);
+
+        click_label(&mut ctx, &mut surface, &mut app, "收起 MacBook Pro");
+        assert_eq!(app.restored_monitor, Some(1));
+        assert!(app.saw_close);
+        assert!(!app.state.active);
+
+        // 4b. Clicking directly on the unexpanded blue cobalt strip also restores source monitor 1.
+        let mut strip_idle = SlideReturnStripState::default();
+        strip_idle.show(
+            "mac-c".into(),
+            "MacBook Pro".into(),
+            1,
+            0,
+            Edge::Right,
+            0.5,
+            mon_a,
+            mon_b,
+            Instant::now(),
+        );
+        let idle_bounds = strip_idle.window_bounds();
+        let mut idle_app = ReturnStripApp {
+            state: strip_idle,
+            source_visible: true,
+            last_actions: SlideReturnStripActions::default(),
+            restored_monitor: None,
+            saw_close: false,
+        };
+        let mut idle_ctx = cpui::Context::new(crate::unbezel_theme());
+        let mut idle_surface = cpui::Offscreen::new(idle_bounds.w, idle_bounds.h, 1.0).unwrap();
+        idle_ctx.frame(&mut idle_surface, &mut idle_app);
+        click_label(&mut idle_ctx, &mut idle_surface, &mut idle_app, "还原屏幕光带");
+        assert_eq!(idle_app.restored_monitor, Some(1));
+        assert!(idle_app.saw_close);
+        assert!(!idle_app.state.active);
+
+        // 5. Collapsed HUD on occupied return edge stays quiet 48×4 whisper handle (no mini-capsule!).
         let mut snap = make_peer_snap("mac-c", "MacBook Pro", Platform::MacOs, Vec::new());
         snap.local_monitors = vec![
             MonitorRect {
@@ -5493,10 +5978,7 @@ mod tests {
             },
         ];
         let peer = UiTarget::Peer("mac-c".into());
-        let bounds = Rect::new(1280.0, 0.0, 1280.0, 720.0);
-        let t0 = Instant::now();
-
-        let mut app = SlideTestApp {
+        let mut vp_app = SlideTestApp {
             snap,
             state: SlideViewportState::default(),
             commands: Vec::new(),
@@ -5505,7 +5987,7 @@ mod tests {
             saw_demote: false,
             saw_return: false,
         };
-        let _ = app.state.begin_slide_in_with_hub_stream_ex(
+        let _ = vp_app.state.begin_slide_in_with_hub_stream_ex(
             peer.clone(),
             Edge::Right,
             Edge::Right,
@@ -5513,124 +5995,23 @@ mod tests {
             false,
             true,
             false,
-            bounds,
+            Rect::new(1280.0, 0.0, 1280.0, 720.0),
             1,
-            t0,
+            Instant::now(),
         );
-        app.state.on_usp_started(
-            unbezel_runtime::USP_PREWARM_REQUEST_ID,
-            77,
-            &peer,
-            UspStreamMode::HybridAdaptive,
-        );
-        app.state.on_usp_frame(make_frame(
-            peer,
-            unbezel_runtime::USP_PREWARM_REQUEST_ID,
-            77,
-            320,
-            180,
-        ));
-        app.state.phase = SlidePhase::Active;
-        app.state.anim_t = 1.0;
-
-        let mut theme = crate::unbezel_theme();
-        theme.motion = 0.0;
-        let mut ctx = cpui::Context::new(theme);
-        let mut surface = cpui::Offscreen::new(1280.0, 720.0, 1.0).unwrap();
-
-        // 1. Collapsed HUD on occupied return edge shows compact mini-pill ("还原") + 2s helper hint.
-        ctx.input.pointer = Some((640.0, 400.0));
-        ctx.frame(&mut surface, &mut app);
-        ctx.frame(&mut surface, &mut app);
-        let texts: Vec<String> = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .flat_map(|(_, n)| [n.label(), n.value()])
-            .flatten()
-            .map(str::to_owned)
-            .collect();
-        assert!(texts.iter().any(|t| t == "MacBook Pro"));
-        assert!(texts.iter().any(|t| t == "还原"));
-        assert!(texts.iter().any(|t| t == "推回右边缘或点「还原」可恢复此屏"));
-        assert!(app.state.mini_pill_rect.is_some());
-        assert!(app.state.mini_pill_restore_rect.is_some());
-
-        // 2. Past 2s entry hint window, hint vanishes while persistent mini-pill remains.
-        app.state.entered_at = Instant::now().checked_sub(Duration::from_secs(3));
-        ctx.frame(&mut surface, &mut app);
-        let texts_after: Vec<String> = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .flat_map(|(_, n)| [n.label(), n.value()])
-            .flatten()
-            .map(str::to_owned)
-            .collect();
-        assert!(texts_after.iter().any(|t| t == "还原"));
+        vp_app.state.phase = SlidePhase::Active;
+        vp_app.state.anim_t = 1.0;
+        let mut vp_ctx = cpui::Context::new(crate::unbezel_theme());
+        let mut vp_surf = cpui::Offscreen::new(1280.0, 720.0, 1.0).unwrap();
+        vp_ctx.input.pointer = Some((640.0, 400.0));
+        vp_ctx.frame(&mut vp_surf, &mut vp_app);
         assert!(
-            !texts_after
-                .iter()
-                .any(|t| t == "推回右边缘或点「还原」可恢复此屏")
-        );
-
-        // 3. During toggle-back dwell, frosted reverse pill renders cleanly inside viewport.
-        app.state.pending_edge_push = Some((
-            Edge::Right,
-            Instant::now()
-                .checked_sub(Duration::from_millis(120))
-                .expect("instant minus 120ms"),
-        ));
-        ctx.input.pointer = Some((1278.0, 360.0));
-        ctx.frame(&mut surface, &mut app);
-        let pill_rect = ctx
-            .accessibility()
-            .nodes
-            .iter()
-            .find(|(_, n)| {
-                n.value() == Some("← 收起 MacBook Pro · 还原此屏")
-                    || n.label() == Some("← 收起 MacBook Pro · 还原此屏")
-            })
-            .and_then(|(_, n)| n.bounds())
-            .expect("missing frosted toggle-back edge pill");
-        assert!(pill_rect.x0 >= 0.0 && pill_rect.x1 <= 1280.0);
-        assert!(pill_rect.y0 >= 0.0 && pill_rect.y1 <= 720.0);
-
-        // 4. Clicking compact 「还原」 button restores ONLY monitor 1 via ExitSlideMonitor.
-        ctx.input.pointer = Some((640.0, 400.0));
-        ctx.frame(&mut surface, &mut app);
-        app.commands.clear();
-        app.saw_return = false;
-        click_label(&mut ctx, &mut surface, &mut app, "还原");
-        assert!(app.saw_return);
-        assert_eq!(app.state.phase, SlidePhase::SlidingOut);
-        assert!(
-            app.commands
-                .iter()
-                .any(|c| matches!(c, UiCommand::ExitSlideMonitor { monitor_index: 1 }))
-        );
-        assert!(
-            !app.commands
-                .iter()
-                .any(|c| matches!(c, UiCommand::EmergencyEscape))
-        );
-
-        // 5. On single-monitor setup (return_edge_occupied == false), collapsed HUD stays quiet
-        //    48×4 whisper line without showing 「还原」.
-        app.snap.local_monitors.clear();
-        app.state.return_edge_occupied = false;
-        app.state.phase = SlidePhase::Active;
-        app.state.anim_t = 1.0;
-        app.state.hud_revealed = false;
-        app.state.hud_reveal_t = 0.0;
-        ctx.input.pointer = Some((640.0, 400.0));
-        ctx.frame(&mut surface, &mut app);
-        assert!(
-            !ctx.accessibility()
+            !vp_ctx
+                .accessibility()
                 .nodes
                 .iter()
                 .any(|(_, n)| n.label() == Some("还原")),
-            "single-monitor setup must keep quiet 48x4 whisper handle instead of mini-pill"
+            "collapsed slide viewport must NOT show persistent mini-capsule"
         );
     }
 
@@ -5844,8 +6225,9 @@ mod tests {
             "vertically offset chained peer on same outer edge must match via find_slide_edge_fallback"
         );
 
-        // 4. Chained P4 toggle-back (`has_chained_parent = true`) slides out immediately via
-        //    render_slide_viewport_window and uses `还原此屏` copy.
+        // 4. Pushing the entry outer edge with no chained neighbor does NOT trigger toggle-back
+        //    even when `return_edge_occupied = true` and `has_chained_parent = true`; the viewport
+        //    remains active (user returns via the A-side exit return strip or Esc × 2).
         snap.connected_peers.retain(|p| p.device.id.as_str() == "mac-c");
         let mut app = SlideTestApp {
             snap,
@@ -5888,8 +6270,8 @@ mod tests {
         ctx.frame(&mut surface, &mut app);
         assert_eq!(
             app.state.phase,
-            SlidePhase::SlidingOut,
-            "chained P4 toggle-back must immediately begin_slide_out to LocalNative"
+            SlidePhase::Active,
+            "entry outer edge with no chained neighbor must stay active (no P4 toggle-back)"
         );
     }
 }

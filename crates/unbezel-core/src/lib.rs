@@ -17,8 +17,8 @@ pub mod resistance;
 
 pub use clipboard::{ClipboardCoordinator, SpatialShelf};
 pub use engine::{
-    CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, MonitorSlideEntry,
-    PeerAvailability, PeerState, WorkspaceMode,
+    CrossingMode, DeskEngine, EdgeApproachClearDiag, EdgeApproachClearReason, EngineConfig,
+    EngineEffect, EngineInput, MonitorSlideEntry, PeerAvailability, PeerState, WorkspaceMode,
 };
 pub use error::CoreError;
 pub use keymap::{KeyTranslator, KeymapConfig};

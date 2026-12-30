@@ -3398,7 +3398,7 @@ pub(crate) fn render_viewer_window_with_focus(
                                     .button("放回原屏")
                                     .outline()
                                     .small()
-                                    .tooltip("关闭本机画面并将键鼠无损交还对方实体显示器 (Cmd/Ctrl+Shift+S)");
+                                    .tooltip("关闭本机画面并将键鼠无损交还对方实体显示器");
                                 if demote_btn.clicked() {
                                     viewer.pending_demote_to_physical = true;
                                 }

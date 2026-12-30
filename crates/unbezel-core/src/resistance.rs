@@ -113,6 +113,12 @@ impl EdgeResistanceTracker {
         self.pushing.map(|p| (p.edge, p.started_at_ms))
     }
 
+    /// Returns `(edge, started_at_ms, accumulated_mm)` if an edge push is currently holding.
+    pub fn pending_push_state(&self) -> Option<(Edge, u64, f32)> {
+        self.pushing
+            .map(|p| (p.edge, p.started_at_ms, p.accumulated_mm))
+    }
+
     /// Returns the effective dwell threshold in milliseconds for `is_slide` vs physical crossing.
     pub fn effective_dwell_ms(&self, is_slide: bool) -> u64 {
         if is_slide {

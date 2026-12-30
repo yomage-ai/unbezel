@@ -51,11 +51,11 @@ use crate::remote_viewer::{
     viewer_window, viewer_window_options,
 };
 use crate::slide_viewport::{
-    EdgeGlowState, SlidePhase, SlidePresentation, SlideViewportState,
+    EdgeGlowState, SlidePhase, SlidePresentation, SlideReturnStripState, SlideViewportState,
     current_pointer_monitor_index, edge_glow_portal_window_options, edge_glow_window,
-    is_local_return_edge_occupied, render_edge_glow_window,
-    render_slide_viewport_window_with_focus, slide_viewport_window_for,
-    slide_viewport_window_options,
+    is_local_return_edge_occupied, render_edge_glow_window, render_slide_return_strip_window,
+    render_slide_viewport_window_with_focus, slide_return_strip_window,
+    slide_return_strip_window_options, slide_viewport_window_for, slide_viewport_window_options,
 };
 #[cfg(test)]
 use crate::remote_viewer::render_viewer_window;
@@ -224,6 +224,10 @@ struct UnbezelApp {
     active_slide_focus_monitor: Option<usize>,
     edge_glow: EdgeGlowState,
     edge_glow_open_key: Option<(Edge, usize, Rect, bool)>,
+    edge_glow_reopens_in_burst: u32,
+    edge_glow_last_reopen_log: Option<Instant>,
+    slide_return_strip: SlideReturnStripState,
+    slide_return_strip_open_key: Option<(usize, usize, Edge)>,
     local_os_monitors: Vec<Rect>,
     local_snapshot_req_id: u64,
     local_snapshot_reqs: HashMap<u64, usize>,
@@ -264,7 +268,9 @@ struct UnbezelApp {
     trace_status: TraceStatus,
     edge_approach_started: Option<(usize, String, Instant)>,
     recent_edge_approach_ended: Option<(usize, String, Instant, Instant)>,
+    edge_approach_burst: Option<(usize, String, Instant, u32, Instant)>,
     pending_slide_startups: BTreeMap<usize, (String, Instant, u64)>,
+    pending_slide_edge_bursts: BTreeMap<usize, (u32, u64, u32)>,
 
     // Granular Permission Policy form (live-synced when backend policy changes)
     policy_draft: PermissionPolicy,
@@ -368,6 +374,10 @@ impl UnbezelApp {
             active_slide_focus_monitor: None,
             edge_glow: EdgeGlowState::default(),
             edge_glow_open_key: None,
+            edge_glow_reopens_in_burst: 0,
+            edge_glow_last_reopen_log: None,
+            slide_return_strip: SlideReturnStripState::default(),
+            slide_return_strip_open_key: None,
             local_os_monitors: Vec::new(),
             local_snapshot_req_id: 0,
             local_snapshot_reqs: HashMap::new(),
@@ -404,7 +414,9 @@ impl UnbezelApp {
             trace_status: TraceStatus::default(),
             edge_approach_started: None,
             recent_edge_approach_ended: None,
+            edge_approach_burst: None,
             pending_slide_startups: BTreeMap::new(),
+            pending_slide_edge_bursts: BTreeMap::new(),
             policy_draft: PermissionPolicy::default(),
             policy_roots_input: String::new(),
             policy_synced_snapshot: None,
@@ -493,29 +505,6 @@ impl UnbezelApp {
         self.slide_viewports
             .iter()
             .find(|(_, vp)| vp.parked_peer_id() == Some(peer_id))
-            .map(|(&idx, _)| idx)
-    }
-
-    fn target_slide_monitor_for_shortcut(&self) -> Option<usize> {
-        if let Some(idx) = self.active_slide_focus_monitor
-            && self
-                .slide_viewports
-                .get(&idx)
-                .is_some_and(|vp| vp.is_visible() && vp.phase != SlidePhase::SlidingOut)
-        {
-            return Some(idx);
-        }
-        if let Some(ptr_mon) = current_pointer_monitor_index(&self.local_os_monitors)
-            && self
-                .slide_viewports
-                .get(&ptr_mon)
-                .is_some_and(|vp| vp.is_visible() && vp.phase != SlidePhase::SlidingOut)
-        {
-            return Some(ptr_mon);
-        }
-        self.slide_viewports
-            .iter()
-            .find(|(_, vp)| vp.is_visible() && vp.phase != SlidePhase::SlidingOut)
             .map(|(&idx, _)| idx)
     }
 
@@ -1073,64 +1062,6 @@ impl UnbezelApp {
         }
     }
 
-    fn trigger_pull_or_push_screen(&mut self) {
-        if let Some(monitor_index) = self.target_slide_monitor_for_shortcut() {
-            let peer_id = self
-                .slide_viewports
-                .get(&monitor_index)
-                .and_then(|vp| vp.active_peer_id().map(str::to_owned));
-            if let Some(pid) = peer_id
-                && self.snap.can_demote_to_physical(&pid)
-            {
-                if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
-                    let cmds = vp.begin_slide_out_for_demote(Instant::now());
-                    for cmd in cmds {
-                        self.send(cmd);
-                    }
-                }
-                if self.active_slide_focus_monitor == Some(monitor_index) {
-                    self.active_slide_focus_monitor = None;
-                }
-                self.send(UiCommand::DemoteTargetToPhysical { device_id: pid });
-            } else {
-                // When physical demotion is unavailable (Portable mode, WAN peer, or SlideScreen-only),
-                // smoothly slide out & restore that monitor instead of silently doing nothing.
-                if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
-                    let cmds = vp.begin_slide_out(Instant::now());
-                    for cmd in cmds {
-                        self.send(cmd);
-                    }
-                }
-                if self.active_slide_focus_monitor == Some(monitor_index) {
-                    self.active_slide_focus_monitor = None;
-                }
-                self.send(UiCommand::ExitSlideMonitor { monitor_index });
-            }
-            return;
-        }
-        if self.viewer_window_open
-            && let Some(UiTarget::Peer(pid)) = self.viewer.target.clone()
-        {
-            if self.snap.can_demote_to_physical(&pid) {
-                self.viewer
-                    .clear_local_control_tracking_without_focus_leave();
-                self.send(UiCommand::DemoteTargetToPhysical { device_id: pid });
-                if let Some(stop_cmd) = self.viewer.stop_stream() {
-                    self.send(stop_cmd);
-                }
-                self.viewer_window_open = false;
-                self.close_viewer_requested = true;
-                self.sync_tray_menu();
-            } else {
-                self.handoff_viewer_to_slide();
-            }
-            return;
-        }
-        if self.remote_focus_active() {
-            self.send(UiCommand::PromotePhysicalToSlide { edge: None });
-        }
-    }
-
     fn handle_switcher_action(&mut self, action: SwitcherAction) {
         match action {
             SwitcherAction::FocusLocal => {
@@ -1406,6 +1337,7 @@ impl UnbezelApp {
                     let bounds = self.local_monitor_bounds(monitor_index);
                     let mon_visible = self.is_slide_viewport_visible_on(monitor_index);
                     if progress > 0.0 && !mon_visible {
+                        let now = Instant::now();
                         self.recent_edge_approach_ended = None;
                         let same_peer = self
                             .edge_approach_started
@@ -1413,7 +1345,30 @@ impl UnbezelApp {
                             .is_some_and(|(m, id, _)| *m == monitor_index && id == &device_id);
                         if !same_peer {
                             self.edge_approach_started =
-                                Some((monitor_index, device_id.clone(), Instant::now()));
+                                Some((monitor_index, device_id.clone(), now));
+                            match self.edge_approach_burst.as_mut() {
+                                Some((m, id, _, cnt, last_at))
+                                    if *m == monitor_index
+                                        && *id == device_id
+                                        && now.saturating_duration_since(*last_at)
+                                            <= Duration::from_secs(5) =>
+                                {
+                                    *cnt = cnt.saturating_add(1);
+                                    *last_at = now;
+                                }
+                                _ => {
+                                    self.edge_approach_burst =
+                                        Some((monitor_index, device_id.clone(), now, 1, now));
+                                    self.edge_glow_reopens_in_burst = 0;
+                                    self.edge_glow_last_reopen_log = None;
+                                }
+                            }
+                        } else if let Some((m, id, _, _, last_at)) =
+                            self.edge_approach_burst.as_mut()
+                            && *m == monitor_index
+                            && *id == device_id
+                        {
+                            *last_at = now;
                         }
                     } else if progress <= 0.0
                         && self
@@ -1422,7 +1377,14 @@ impl UnbezelApp {
                             .is_some_and(|(m, _, _)| *m == monitor_index)
                         && let Some((m, id, started)) = self.edge_approach_started.take()
                     {
-                        self.recent_edge_approach_ended = Some((m, id, started, Instant::now()));
+                        let now = Instant::now();
+                        if let Some((bm, bid, _, _, last_at)) = self.edge_approach_burst.as_mut()
+                            && *bm == m
+                            && *bid == id
+                        {
+                            *last_at = now;
+                        }
+                        self.recent_edge_approach_ended = Some((m, id, started, now));
                     }
                     if mon_visible {
                         if self.edge_glow.monitor_index == monitor_index {
@@ -1675,23 +1637,50 @@ impl UnbezelApp {
                         self.send(cmd);
                     }
                     self.slide_focus_requested_monitor = (!is_phone).then_some(monitor_index);
+                    let (burst_attempts, burst_total_ms) = match self.edge_approach_burst.take() {
+                        Some((m, id, first_at, cnt, _))
+                            if m == monitor_index && id == device_id =>
+                        {
+                            (
+                                cnt,
+                                u64::try_from(now.saturating_duration_since(first_at).as_millis())
+                                    .unwrap_or(u64::MAX),
+                            )
+                        }
+                        other => {
+                            self.edge_approach_burst = other;
+                            (1, edge_to_enter_ms)
+                        }
+                    };
+                    let glow_reopens = std::mem::take(&mut self.edge_glow_reopens_in_burst);
+                    self.edge_glow_last_reopen_log = None;
                     if had_prewarm_frame {
                         self.pending_slide_startups.remove(&monitor_index);
+                        self.pending_slide_edge_bursts.remove(&monitor_index);
                         self.send(UiCommand::RecordDiagnosticLog {
                             level: "info".to_owned(),
                             subsystem: "slide".to_owned(),
                             message: format!(
-                                "slide enter mon={monitor_index} peer={device_id} phone={is_phone} edge_to_enter={edge_to_enter_ms}ms first_frame=0ms (prewarm_hit)"
+                                "slide enter mon={monitor_index} peer={device_id} phone={is_phone} edge_to_enter={edge_to_enter_ms}ms attempts={burst_attempts} burst_ms={burst_total_ms}ms glow_reopens={glow_reopens} first_frame=0ms (prewarm_hit)"
                             ),
                         });
                     } else {
                         self.pending_slide_startups
                             .insert(monitor_index, (device_id.clone(), now, edge_to_enter_ms));
+                        self.pending_slide_edge_bursts.insert(
+                            monitor_index,
+                            (burst_attempts, burst_total_ms, glow_reopens),
+                        );
                     }
                     if !is_phone {
                         self.release_other_remote_kb_focus(Some(monitor_index), false);
                         self.active_slide_focus_monitor = Some(monitor_index);
                         self.sync_multi_viewport_audio_follow(monitor_index);
+                    }
+                    if self.slide_return_strip.active
+                        && self.slide_return_strip.source_monitor_index == monitor_index
+                    {
+                        self.slide_return_strip.clear();
                     }
                     self.sync_tray_menu();
                 }
@@ -1728,6 +1717,47 @@ impl UnbezelApp {
                         if self.active_slide_focus_monitor == Some(idx) {
                             self.active_slide_focus_monitor = None;
                         }
+                        if self.slide_return_strip.active
+                            && self.slide_return_strip.source_monitor_index == idx
+                        {
+                            self.slide_return_strip.clear();
+                        }
+                    }
+                }
+                UiPushEvent::SlideReturnStripOffered {
+                    device_id,
+                    device_name,
+                    source_monitor_index,
+                    exit_monitor_index,
+                    exit_edge,
+                    anchor_frac,
+                } => {
+                    let source_active = self.slide_viewports.get(&source_monitor_index).is_some_and(
+                        |vp| {
+                            vp.is_visible()
+                                && vp.phase != SlidePhase::SlidingOut
+                                && vp.presentation == SlidePresentation::FullDisplay
+                        },
+                    );
+                    if source_active {
+                        let exit_bounds = self.local_monitor_bounds(exit_monitor_index);
+                        let source_bounds = self.local_monitor_bounds(source_monitor_index);
+                        let resolved_name = if device_name.trim().is_empty() {
+                            device_id.clone()
+                        } else {
+                            device_name
+                        };
+                        self.slide_return_strip.show(
+                            device_id,
+                            resolved_name,
+                            source_monitor_index,
+                            exit_monitor_index,
+                            exit_edge,
+                            anchor_frac,
+                            exit_bounds,
+                            source_bounds,
+                            Instant::now(),
+                        );
                     }
                 }
                 UiPushEvent::ViewModeHandoff { device_id, to } => {
@@ -1742,6 +1772,11 @@ impl UnbezelApp {
                                 demote_cmds.extend(vp.begin_slide_out_for_demote(now));
                                 if self.active_slide_focus_monitor == Some(idx) {
                                     self.active_slide_focus_monitor = None;
+                                }
+                                if self.slide_return_strip.active
+                                    && self.slide_return_strip.source_monitor_index == idx
+                                {
+                                    self.slide_return_strip.clear();
                                 }
                             }
                         }
@@ -1913,9 +1948,6 @@ impl UnbezelApp {
                 UiPushEvent::ToggleSpaceSwitcher => {
                     self.toggle_space_switcher();
                 }
-                UiPushEvent::TriggerPullOrPushScreen => {
-                    self.trigger_pull_or_push_screen();
-                }
                 UiPushEvent::PeerElevatedInputStatus {
                     device_id,
                     supported,
@@ -2080,11 +2112,15 @@ impl UnbezelApp {
                 if let Some(vp) = self.slide_viewports.get_mut(&monitor_index) {
                     vp.viewer.last_slide_startup_ms = Some((edge_ms, enter_to_first_ms, false));
                 }
+                let (burst_attempts, burst_total_ms, glow_reopens) = self
+                    .pending_slide_edge_bursts
+                    .remove(&monitor_index)
+                    .unwrap_or((1, edge_ms, 0));
                 self.send(UiCommand::RecordDiagnosticLog {
                     level: "info".to_owned(),
                     subsystem: "slide".to_owned(),
                     message: format!(
-                        "slide first frame mon={monitor_index} peer={peer_id} edge_to_enter={edge_ms}ms enter_to_first={enter_to_first_ms}ms usp_startup={}ms(offer_accept={}ms) transport={} codec={} decode={}us prep={}us",
+                        "slide first frame mon={monitor_index} peer={peer_id} edge_to_enter={edge_ms}ms attempts={burst_attempts} burst_ms={burst_total_ms}ms glow_reopens={glow_reopens} enter_to_first={enter_to_first_ms}ms usp_startup={}ms(offer_accept={}ms) transport={} codec={} decode={}us prep={}us",
                         tel.startup_first_frame_ms,
                         tel.startup_offer_to_accept_ms,
                         tel.transport_label(),
@@ -2794,7 +2830,7 @@ impl UnbezelApp {
                 .icon(IconName::Monitor)
                 .outline()
                 .small()
-                .tooltip("把当前远端屏幕直接拉入本机全屏滑入（Cmd/Ctrl + Shift + S）")
+                .tooltip("把当前远端屏幕直接拉入本机全屏滑入")
                 .clicked()
         {
             self.send(UiCommand::PromotePhysicalToSlide { edge: None });
@@ -6232,9 +6268,6 @@ impl UnbezelApp {
                         ui.text("• Cmd / Ctrl + Shift + M：快速切换「同桌态 / 随身态」。")
                             .text_sm()
                             .muted();
-                        ui.text("• Cmd / Ctrl + Shift + S：把当前实体跨屏的远端画面拉入本机，或放回原屏。")
-                            .text_sm()
-                            .muted();
                         ui.text("• 按住 Option / Alt 推边：在同桌态下临时以滑入方式进入实体邻屏。")
                             .text_sm()
                             .muted();
@@ -7899,6 +7932,42 @@ impl UnbezelApp {
                 return;
             }
             if glow_open {
+                self.edge_glow_reopens_in_burst =
+                    self.edge_glow_reopens_in_burst.saturating_add(1);
+                let now = Instant::now();
+                let should_emit = self.edge_glow_reopens_in_burst <= 8
+                    || self.edge_glow_last_reopen_log.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= Duration::from_millis(250)
+                    });
+                if should_emit {
+                    self.edge_glow_last_reopen_log = Some(now);
+                    let prev_desc = self.edge_glow_open_key.map_or_else(
+                        || "none".to_owned(),
+                        |(pe, pm, pb, pl)| {
+                            format!(
+                                "mon={pm} edge={pe:?} bounds=({:.0},{:.0},{:.0}x{:.0}) label={pl}",
+                                pb.x, pb.y, pb.w, pb.h
+                            )
+                        },
+                    );
+                    let db = desired.2;
+                    self.send(UiCommand::RecordEdgeGlowEvent {
+                        reopen: true,
+                        detail: format!(
+                            "edge_glow reopen mon={} edge={:?} progress={:.2} prev=[{prev_desc}] desired=[bounds=({:.0},{:.0},{:.0}x{:.0}) label={}] local_os_monitors={} burst_reopens={}",
+                            desired.1,
+                            desired.0,
+                            self.edge_glow.progress,
+                            db.x,
+                            db.y,
+                            db.w,
+                            db.h,
+                            desired.3,
+                            self.local_os_monitors.len(),
+                            self.edge_glow_reopens_in_burst,
+                        ),
+                    });
+                }
                 app.close_window(glow_win);
             }
             self.edge_glow.placed = false;
@@ -7908,11 +7977,66 @@ impl UnbezelApp {
             );
             self.edge_glow_open_key = Some(desired);
         } else if glow_open {
+            if !mon_visible {
+                let prev_bounds = self.edge_glow_open_key.map_or_else(
+                    || "none".to_owned(),
+                    |(_, _, pb, _)| format!("({:.0},{:.0},{:.0}x{:.0})", pb.x, pb.y, pb.w, pb.h),
+                );
+                self.send(UiCommand::RecordEdgeGlowEvent {
+                    reopen: false,
+                    detail: format!(
+                        "edge_glow close mon={} edge={:?} progress={:.3} prev_bounds={prev_bounds} local_os_monitors={} burst_reopens={}",
+                        self.edge_glow.monitor_index,
+                        self.edge_glow.edge,
+                        self.edge_glow.progress,
+                        self.local_os_monitors.len(),
+                        self.edge_glow_reopens_in_burst,
+                    ),
+                });
+            }
             app.close_window(glow_win);
             self.edge_glow.placed = false;
             self.edge_glow_open_key = None;
         } else {
             self.edge_glow_open_key = None;
+        }
+    }
+
+    fn sync_slide_return_strip_window(&mut self, app: &mut AppControl<'_>) {
+        let strip_win = slide_return_strip_window();
+        let strip_open = app.windows().contains(&strip_win);
+        let source_visible = self
+            .slide_viewports
+            .get(&self.slide_return_strip.source_monitor_index)
+            .is_some_and(|vp| {
+                vp.is_visible()
+                    && vp.phase != SlidePhase::SlidingOut
+                    && vp.presentation == SlidePresentation::FullDisplay
+            });
+        if self.slide_return_strip.active && source_visible {
+            let desired = (
+                self.slide_return_strip.source_monitor_index,
+                self.slide_return_strip.exit_monitor_index,
+                self.slide_return_strip.exit_edge,
+            );
+            if strip_open && self.slide_return_strip_open_key == Some(desired) {
+                return;
+            }
+            if strip_open {
+                app.close_window(strip_win);
+            }
+            self.slide_return_strip.placed_bounds = None;
+            let bounds = self.slide_return_strip.window_bounds();
+            app.open_window(strip_win, slide_return_strip_window_options(bounds));
+            self.slide_return_strip_open_key = Some(desired);
+        } else {
+            if strip_open {
+                app.close_window(strip_win);
+            }
+            if !source_visible {
+                self.slide_return_strip.clear();
+            }
+            self.slide_return_strip_open_key = None;
         }
     }
 
@@ -8130,9 +8254,59 @@ impl App for UnbezelApp {
                 self.send(cmd);
             }
             if close_glow {
+                let mon_visible = self.is_slide_viewport_visible_on(self.edge_glow.monitor_index);
+                if !mon_visible && self.edge_glow_open_key.is_some() {
+                    let prev_bounds = self.edge_glow_open_key.map_or_else(
+                        || "none".to_owned(),
+                        |(_, _, pb, _)| format!("({:.0},{:.0},{:.0}x{:.0})", pb.x, pb.y, pb.w, pb.h),
+                    );
+                    self.send(UiCommand::RecordEdgeGlowEvent {
+                        reopen: false,
+                        detail: format!(
+                            "edge_glow close(render) mon={} edge={:?} progress={:.3} prev_bounds={prev_bounds} local_os_monitors={} burst_reopens={}",
+                            self.edge_glow.monitor_index,
+                            self.edge_glow.edge,
+                            self.edge_glow.progress,
+                            self.local_os_monitors.len(),
+                            self.edge_glow_reopens_in_burst,
+                        ),
+                    });
+                }
                 self.edge_glow.progress = 0.0;
                 self.edge_glow.placed = false;
                 self.edge_glow_open_key = None;
+                ui.close_window();
+            }
+            return;
+        }
+        if ui.window() == slide_return_strip_window() {
+            let source_visible = self
+                .slide_viewports
+                .get(&self.slide_return_strip.source_monitor_index)
+                .is_some_and(|vp| {
+                    vp.is_visible()
+                        && vp.phase != SlidePhase::SlidingOut
+                        && vp.presentation == SlidePresentation::FullDisplay
+                });
+            let actions =
+                render_slide_return_strip_window(ui, &mut self.slide_return_strip, source_visible);
+            if let Some(src_mon) = actions.restore_source_monitor {
+                if let Some(vp) = self.slide_viewports.get_mut(&src_mon) {
+                    let cmds = vp.begin_slide_out(Instant::now());
+                    for cmd in cmds {
+                        self.send(cmd);
+                    }
+                }
+                if self.active_slide_focus_monitor == Some(src_mon) {
+                    self.active_slide_focus_monitor = None;
+                }
+                self.send(UiCommand::ExitSlideMonitor {
+                    monitor_index: src_mon,
+                });
+            }
+            if actions.close_strip {
+                self.slide_return_strip.clear();
+                self.slide_return_strip_open_key = None;
                 ui.close_window();
             }
             return;
@@ -8289,6 +8463,11 @@ impl App for UnbezelApp {
             self.edge_glow_open_key = None;
             return true;
         }
+        if window == slide_return_strip_window() {
+            self.slide_return_strip.clear();
+            self.slide_return_strip_open_key = None;
+            return true;
+        }
         if window == switcher_window() {
             self.switcher.close();
             self.switcher_window_open = false;
@@ -8440,6 +8619,7 @@ impl App for UnbezelApp {
 
         self.sync_control_banner_window(app);
         self.sync_edge_glow_window(app);
+        self.sync_slide_return_strip_window(app);
         self.sync_switcher_window(app);
         self.sync_slide_viewport_windows(app);
         self.sync_viewer_window(app);
@@ -11112,13 +11292,6 @@ mod tests {
         let _ = app.drain_backend_events_inner();
         assert!(!app.switcher.open && app.close_switcher_requested);
 
-        sink.send_event(UiPushEvent::TriggerPullOrPushScreen).unwrap();
-        let _ = app.drain_backend_events_inner();
-        assert!(matches!(
-            cmds.try_recv(),
-            Ok(UiCommand::PromotePhysicalToSlide { edge: None })
-        ));
-
         // 3. OnDemandDialFailed & WakeDisplayResult(awake=false) populate exact error transition copy.
         app.enter_remote_workspace("Office-Mac", Some("bb".repeat(32)), false);
         assert_eq!(
@@ -11324,14 +11497,22 @@ mod tests {
         )));
         app.toggle_space_switcher();
 
-        // 4. `trigger_pull_or_push_screen` from Standalone Viewer emits DemoteTargetToPhysical
-        //    without emitting SetRemoteWindowControl(None) / FocusLeave.
+        // 4. Lossless demotion from Standalone Viewer back to physical display via HUD/toolbar
+        //    preserves the remote lease without emitting SetRemoteWindowControl(None) / FocusLeave.
         app.handoff_slide_to_viewer(0);
         while cmds.try_recv().is_ok() {}
         app.viewer_window_open = true;
         app.viewer.kb_passthrough_active = true;
         app.viewer.kb_passthrough_target = Some(UiTarget::Peer("Studio-Win".into()));
-        app.trigger_pull_or_push_screen();
+        app.viewer.clear_local_control_tracking_without_focus_leave();
+        app.send(UiCommand::DemoteTargetToPhysical {
+            device_id: "Studio-Win".to_owned(),
+        });
+        if let Some(stop_cmd) = app.viewer.stop_stream() {
+            app.send(stop_cmd);
+        }
+        app.viewer_window_open = false;
+        app.close_viewer_requested = true;
         let demote_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
         assert!(demote_cmds.iter().any(|c| matches!(
             c,
@@ -11719,15 +11900,32 @@ mod tests {
         assert_eq!(app.slide_viewport(0).unwrap().phase, SlidePhase::Active);
         assert_eq!(app.slide_viewport(1).unwrap().phase, SlidePhase::Active);
 
-        // 5. Ctrl/Cmd+Shift+S (`trigger_pull_or_push_screen`) on focused Monitor 1 when
-        //    `can_demote_to_physical == false` restores ONLY Monitor 1 via ExitSlideMonitor.
-        app.active_slide_focus_monitor = Some(1);
-        app.trigger_pull_or_push_screen();
-        let shortcut_cmds: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
-        assert!(shortcut_cmds.iter().any(|c| matches!(
-            c,
-            UiCommand::ExitSlideMonitor { monitor_index: 1 }
-        )));
+        // 5. Crossing from Monitor 1 (B, showing C) back into Monitor 0 (A) emits
+        //    `SlideReturnStripOffered` which opens the 3-second cobalt return strip on A's Right edge,
+        //    and exiting Monitor 1 clears the strip while keeping Monitor 0 (Linux D) active!
+        sink.send_event(UiPushEvent::SlideReturnStripOffered {
+            device_id: "mac-c".into(),
+            device_name: "MacBook C".into(),
+            source_monitor_index: 1,
+            exit_monitor_index: 0,
+            exit_edge: Edge::Right,
+            anchor_frac: 0.5,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(app.slide_return_strip.active);
+        assert_eq!(app.slide_return_strip.source_monitor_index, 1);
+        assert_eq!(app.slide_return_strip.exit_monitor_index, 0);
+        assert_eq!(app.slide_return_strip.exit_edge, Edge::Right);
+
+        sink.send_event(UiPushEvent::SlideFocusExited {
+            device_id: "mac-c".into(),
+            edge: Edge::Right,
+            monitor_index: 1,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(!app.slide_return_strip.active);
         assert_eq!(app.slide_viewport(1).unwrap().phase, SlidePhase::SlidingOut);
         assert_eq!(app.slide_viewport(0).unwrap().phase, SlidePhase::Active);
 
@@ -12092,5 +12290,63 @@ mod tests {
             )),
             "HostDisconnectedControl must emit SetRemoteWindowControl(None): {busy_cmds:?}"
         );
+    }
+
+    #[test]
+    fn edge_approach_burst_attempts_recorded_in_slide_enter_log() {
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, _cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+        let local_display = DisplaySpec::from_diagonal_inches(1440, 900, 14.2, 2.0);
+        app.snap.local_device = Some(DeviceInfo::new(
+            DeviceId::new("mac-local"),
+            "MacBook",
+            Platform::MacOs,
+            DeviceRole::Control,
+            local_display,
+            DeviceCapabilities::desktop_full(),
+        ));
+        app.local_os_monitors = vec![Rect::new(0.0, 0.0, 1440.0, 900.0)];
+
+        for &p in &[0.3_f32, 0.0, 0.4, 0.0, 0.5, 0.0] {
+            sink.send_event(UiPushEvent::EdgeApproach {
+                device_id: "win-peer".into(),
+                device_name: "Win Peer".into(),
+                edge: Edge::Right,
+                progress: p,
+                start_ratio: 0.0,
+                end_ratio: 1.0,
+                monitor_index: 0,
+                needs_connect: false,
+                target_asleep: false,
+                file_drag: false,
+            })
+            .unwrap();
+        }
+        let _ = app.drain_backend_events_inner();
+        app.edge_glow_reopens_in_burst = 2;
+        sink.send_event(UiPushEvent::SlideFocusEntered {
+            device_id: "win-peer".into(),
+            edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            monitor_index: 0,
+            return_edge_occupied: false,
+            cursor_anchor_frac: None,
+            needs_connect: false,
+        })
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+
+        let &(attempts, _burst_ms, glow_reopens) = app
+            .pending_slide_edge_bursts
+            .get(&0)
+            .expect("cold slide enter must record pending_slide_edge_bursts");
+        assert_eq!(attempts, 3);
+        assert_eq!(glow_reopens, 2);
+        assert_eq!(app.edge_glow_reopens_in_burst, 0);
     }
 }

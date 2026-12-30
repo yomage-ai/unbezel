@@ -331,6 +331,14 @@ pub(crate) enum UiPushEvent {
         edge: Edge,
         monitor_index: usize,
     },
+    SlideReturnStripOffered {
+        device_id: String,
+        device_name: String,
+        source_monitor_index: usize,
+        exit_monitor_index: usize,
+        exit_edge: Edge,
+        anchor_frac: f32,
+    },
     ViewModeHandoff {
         device_id: String,
         to: CrossingMode,
@@ -353,7 +361,6 @@ pub(crate) enum UiPushEvent {
         state: PrivacyCurtainState,
     },
     ToggleSpaceSwitcher,
-    TriggerPullOrPushScreen,
     OnDemandDialFailed {
         device_id: String,
         fingerprint: String,
@@ -414,6 +421,10 @@ pub(crate) enum UiCommand {
         level: String,
         subsystem: String,
         message: String,
+    },
+    RecordEdgeGlowEvent {
+        reopen: bool,
+        detail: String,
     },
     SetConfig {
         device_id: Option<String>,
@@ -1208,7 +1219,6 @@ async fn run_backend(
             let label = match id {
                 GlobalShortcutId::SpaceSwitcher => "全局工作区切换器 (Option/Alt + Space)",
                 GlobalShortcutId::ToggleWorkspaceMode => "切换工作模式 (Cmd/Ctrl + Shift + M)",
-                GlobalShortcutId::PullRemoteScreen => "拉入/放回画面 (Cmd/Ctrl + Shift + S)",
                 GlobalShortcutId::Custom(_) => "自定义快捷键",
             };
             shortcut_warnings.push(format!("{label} 暂不可用（{reason}）"));
@@ -3066,6 +3076,13 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         } => {
             st.log_store.record(&level, &subsystem, &message);
             st.push_log(&level, &message);
+        }
+        UiCommand::RecordEdgeGlowEvent { reopen, detail } => {
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.record_edge_glow_event(reopen, detail);
+            } else {
+                st.log_store.record("perf", "edge", &detail);
+            }
         }
         UiCommand::SetConfig {
             device_id,
@@ -5786,9 +5803,6 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let next = st.config.workspace_mode.toggled().to_runtime();
                 st.apply_workspace_mode(next, true);
             }
-            GlobalShortcutId::PullRemoteScreen => {
-                let _ = st.proxy.send_event(UiPushEvent::TriggerPullOrPushScreen);
-            }
             GlobalShortcutId::Custom(_) => {}
         },
         InternalEvent::RelayDialFinished {
@@ -6084,6 +6098,25 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     edge,
                     monitor_index,
                 });
+            }
+            HubNotification::SlideReturnStripOffered {
+                device_id,
+                device_name,
+                source_monitor_index,
+                exit_monitor_index,
+                exit_edge,
+                anchor_frac,
+            } => {
+                let _ = st
+                    .proxy
+                    .send_event(UiPushEvent::SlideReturnStripOffered {
+                        device_id: device_id.as_str().to_owned(),
+                        device_name,
+                        source_monitor_index,
+                        exit_monitor_index,
+                        exit_edge,
+                        anchor_frac,
+                    });
             }
             HubNotification::ViewModeHandoff { target, from, to } => {
                 st.push_log(

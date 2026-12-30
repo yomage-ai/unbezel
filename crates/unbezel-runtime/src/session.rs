@@ -2118,6 +2118,7 @@ impl LivePeerRuntime {
             EngineEffect::EdgeApproach { .. }
             | EngineEffect::SlideFocusEntered { .. }
             | EngineEffect::SlideFocusExited { .. }
+            | EngineEffect::SlideReturnStripOffered { .. }
             | EngineEffect::ViewModeHandoff { .. }
             | EngineEffect::RequestDisplayWake { .. } => {}
             EngineEffect::FetchClipboardPayload {

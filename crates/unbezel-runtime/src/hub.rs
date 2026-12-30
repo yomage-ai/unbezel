@@ -695,6 +695,12 @@ pub enum HubCommand {
     GetTraceSamples {
         reply: oneshot::Sender<(TraceStatus, Vec<TraceSample>)>,
     },
+    /// Records a UI-side edge-preheat glow lifecycle event (e.g. forced reopen or non-entry close)
+    /// into `FlightRecorder`, `UnbezelLogStore`, and active `StreamTraceRecorder`.
+    RecordEdgeGlowEvent {
+        reopen: bool,
+        detail: String,
+    },
     /// Starts a 0-RTT USP live screen stream (`target: None` = local loopback self-test,
     /// `target: Some(peer)` = remote peer over mTLS QUIC control + encrypted UDP).
     StartUspStream {
@@ -945,7 +951,8 @@ pub enum HubNotification {
         has_chained_parent: bool,
         monitor_index: usize,
         /// `true` when `edge.opposite()` (the return edge) touches an adjacent local OS monitor
-        /// (`MonitorEdgeKind::OsInternal`), enabling occupied-return-edge toggle-back UX.
+        /// (`MonitorEdgeKind::OsInternal`), so crossing back across that seam offers a clickable
+        /// cobalt return strip on the adjacent monitor.
         return_edge_occupied: bool,
         /// Cursor position fraction (`0.0..=1.0`) along the docked edge on the active monitor so
         /// a Phone Drawer slides out right where the pointer pushed instead of far away.
@@ -959,6 +966,17 @@ pub enum HubNotification {
         device_id: DeviceId,
         edge: Edge,
         monitor_index: usize,
+    },
+    /// Emitted when the cursor crosses from a monitor hosting an active full-display `SlideScreen`
+    /// across its `OsInternal` return seam into an adjacent local monitor, offering a 3-second
+    /// clickable cobalt return light strip along `exit_monitor_index`'s `exit_edge`.
+    SlideReturnStripOffered {
+        device_id: DeviceId,
+        device_name: String,
+        source_monitor_index: usize,
+        exit_monitor_index: usize,
+        exit_edge: Edge,
+        anchor_frac: f32,
     },
     /// Emitted when an active control session transitions in-place between `Physical` and
     /// `SlideScreen` without dropping the remote control lease.
@@ -1838,6 +1856,10 @@ impl DeskHubClient {
             .map_err(|_| "hub closed before trace_samples reply".to_owned())
     }
 
+    pub fn record_edge_glow_event(&self, reopen: bool, detail: String) -> Result<(), String> {
+        self.send(HubCommand::RecordEdgeGlowEvent { reopen, detail })
+    }
+
     pub async fn remote_diagnostics(
         &self,
         target: DeviceId,
@@ -2414,6 +2436,9 @@ pub struct DeskHubRuntime {
     usp_prewarm_retreat_deadlines: HashMap<DeviceId, (u64, Instant)>,
     pending_usp_cap_starts: HashMap<DeviceId, PendingUspCapStart>,
     active_drag_edge_approach: Option<(DeviceId, Edge, f32, f32, usize)>,
+    edge_approach_active: HashMap<usize, (DeviceId, Edge, Instant, f32)>,
+    edge_approach_burst: HashMap<usize, (DeviceId, Instant, u32, Instant, Instant)>,
+    last_pointer_clock_skew_ms: Option<i64>,
     last_host_control_status: Option<HostControlStatus>,
     dormant_peers: HashMap<DeviceId, workspace::DormantPeer>,
     remembered_portal_slots: HashMap<DeviceId, EdgePortalSlot>,
@@ -2677,6 +2702,9 @@ impl DeskHubRuntime {
             usp_prewarm_retreat_deadlines: HashMap::new(),
             pending_usp_cap_starts: HashMap::new(),
             active_drag_edge_approach: None,
+            edge_approach_active: HashMap::new(),
+            edge_approach_burst: HashMap::new(),
+            last_pointer_clock_skew_ms: None,
             last_host_control_status: None,
             dormant_peers: HashMap::new(),
             remembered_portal_slots: HashMap::new(),
@@ -4001,6 +4029,10 @@ impl DeskHubRuntime {
                 }
                 let union_x = x_px + self.primary_offset.0;
                 let union_y = y_px + self.primary_offset.1;
+                let hub_ms = self.now_ms();
+                self.last_pointer_clock_skew_ms = i64::try_from(now_ms)
+                    .ok()
+                    .and_then(|p| i64::try_from(hub_ms).ok().map(|h| p.saturating_sub(h)));
                 if !self.engine.focus().is_remote() {
                     self.last_local_cursor_px = Some((union_x, union_y));
                 }
@@ -5213,6 +5245,19 @@ impl DeskHubRuntime {
             HubCommand::GetTraceSamples { reply } => {
                 let trace = self.usp_streams.diag().trace();
                 let _ = reply.send((trace.status(), trace.snapshot_samples()));
+            }
+            HubCommand::RecordEdgeGlowEvent { reopen, detail } => {
+                let now_ms = self.now_ms();
+                self.flight.record_edge_glow_event(now_ms, reopen, detail.clone());
+                self.log_store.record("perf", "edge", detail.clone());
+                if self.usp_streams.diag().trace().is_active() {
+                    self.usp_streams.diag().trace().record(TraceSample {
+                        ts_ms: 0,
+                        kind: TraceEventKind::EdgeApproach,
+                        detail: Some(detail),
+                        ..TraceSample::default()
+                    });
+                }
             }
             HubCommand::GetRemoteDiagnostics {
                 target,
@@ -9857,6 +9902,139 @@ impl DeskHubRuntime {
                 monitor_index,
             } => {
                 let is_connected = self.peers.contains_key(&target);
+                let device_name = self.peer_display_name(&target);
+                let needs_connect = self.engine.is_peer_dormant(&target);
+                let target_asleep = self.engine.layout().is_asleep(&target);
+                let now_inst = Instant::now();
+                let hub_ms = self.now_ms();
+                if progress > 0.0 {
+                    let already_active = self
+                        .edge_approach_active
+                        .get_mut(&monitor_index)
+                        .is_some_and(|(active_id, active_edge, _, max_p)| {
+                            if *active_id == target && *active_edge == edge {
+                                if progress > *max_p {
+                                    *max_p = progress;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if !already_active {
+                        const EDGE_BURST_WINDOW: Duration = Duration::from_secs(5);
+                        let (attempts, burst_ms) = match self.edge_approach_burst.get_mut(&monitor_index) {
+                            Some((prev_id, first_at, cnt, last_started, last_at))
+                                if *prev_id == target
+                                    && now_inst.saturating_duration_since(*last_at) <= EDGE_BURST_WINDOW =>
+                            {
+                                *cnt = cnt.saturating_add(1);
+                                *last_started = now_inst;
+                                *last_at = now_inst;
+                                (
+                                    *cnt,
+                                    u64::try_from(first_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                                )
+                            }
+                            _ => {
+                                self.edge_approach_burst.insert(
+                                    monitor_index,
+                                    (target.clone(), now_inst, 1, now_inst, now_inst),
+                                );
+                                (1, 0)
+                            }
+                        };
+                        self.edge_approach_active
+                            .insert(monitor_index, (target.clone(), edge, now_inst, progress));
+                        self.flight.inc_edge_approach_start();
+                        let skew_str = self
+                            .last_pointer_clock_skew_ms
+                            .map_or_else(|| "na".to_owned(), |s| format!("{s:+}ms"));
+                        let msg = format!(
+                            "edge approach start mon={monitor_index} peer={target} edge={edge:?} progress={progress:.2} attempt={attempts} burst_ms={burst_ms} needs_connect={needs_connect} asleep={target_asleep} skew={skew_str}"
+                        );
+                        self.log_store.record("perf", "edge", msg.clone());
+                        if self.usp_streams.diag().trace().is_active() {
+                            self.usp_streams.diag().trace().record(TraceSample {
+                                ts_ms: 0,
+                                kind: TraceEventKind::EdgeApproach,
+                                peer_id: Some(target.as_str().to_owned()),
+                                detail: Some(msg),
+                                ..TraceSample::default()
+                            });
+                        }
+                    }
+                } else {
+                    let diag = self.engine.take_last_edge_approach_clear();
+                    let active = self.edge_approach_active.remove(&monitor_index);
+                    let attempts = if let Some((prev_id, _, cnt, _, last_at)) =
+                        self.edge_approach_burst.get_mut(&monitor_index)
+                        && *prev_id == target
+                    {
+                        *last_at = now_inst;
+                        *cnt
+                    } else {
+                        1
+                    };
+                    let is_interruption = match diag {
+                        Some(d) => d.reason.is_interruption(),
+                        None => {
+                            active.is_some()
+                                && self.engine.focus().active_device != target
+                                && !self.is_peer_in_active_slide(&target)
+                        }
+                    };
+                    if is_interruption {
+                        let dwell_ms = active.as_ref().map_or(0, |(_, _, started, _)| {
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+                        });
+                        let msg = if let Some(d) = diag {
+                            let skew_ms = if d.input_now_ms > 0 && !d.from_tick {
+                                i64::try_from(d.input_now_ms)
+                                    .ok()
+                                    .and_then(|p| i64::try_from(hub_ms).ok().map(|h| p.saturating_sub(h)))
+                            } else {
+                                self.last_pointer_clock_skew_ms
+                            };
+                            let skew_str =
+                                skew_ms.map_or_else(|| "na".to_owned(), |s| format!("{s:+}ms"));
+                            let engine_dwell = d.push_started_ms.map_or_else(
+                                || "na".to_owned(),
+                                |s| format!("{}ms", d.input_now_ms.saturating_sub(s)),
+                            );
+                            format!(
+                                "edge approach reset mon={monitor_index} peer={target} edge={edge:?} reason={} progress={:.2}->0 dwell={dwell_ms}ms(eng={engine_dwell}) acc={:.1}mm pos=({:.1},{:.1}) delta=({:.1},{:.1}) dist={:.1}px tick={} skew={skew_str} attempt={attempts}",
+                                d.reason.as_str(),
+                                d.prev_progress,
+                                d.push_accumulated_mm,
+                                d.x_px,
+                                d.y_px,
+                                d.dx_px,
+                                d.dy_px,
+                                d.edge_dist_px,
+                                d.from_tick,
+                            )
+                        } else {
+                            let prev_p = active.map_or(0.0, |(_, _, _, p)| p);
+                            format!(
+                                "edge approach reset mon={monitor_index} peer={target} edge={edge:?} reason=unknown progress={prev_p:.2}->0 dwell={dwell_ms}ms attempt={attempts}"
+                            )
+                        };
+                        self.log_store.record("perf", "edge", msg.clone());
+                        self.flight
+                            .record_edge_approach_reset(hub_ms, target.as_str(), msg.clone());
+                        if self.usp_streams.diag().trace().is_active() {
+                            self.usp_streams.diag().trace().record(TraceSample {
+                                ts_ms: 0,
+                                kind: TraceEventKind::EdgeApproach,
+                                peer_id: Some(target.as_str().to_owned()),
+                                stage1_us: dwell_ms.saturating_mul(1_000),
+                                detail: Some(msg),
+                                ..TraceSample::default()
+                            });
+                        }
+                    }
+                }
                 if progress >= 0.25 && is_connected {
                     self.usp_prewarm_retreat_deadlines.remove(&target);
                     let (cx, cy) = self.engine.cursor_px();
@@ -9894,9 +10072,6 @@ impl DeskHubRuntime {
                         }
                     }
                 }
-                let device_name = self.peer_display_name(&target);
-                let needs_connect = self.engine.is_peer_dormant(&target);
-                let target_asleep = self.engine.layout().is_asleep(&target);
                 let _ = self.notify_tx.send(HubNotification::EdgeApproach {
                     device_id: target,
                     device_name,
@@ -9920,6 +10095,49 @@ impl DeskHubRuntime {
                 return_edge_occupied,
                 needs_connect,
             } => {
+                let _ = self.engine.take_last_edge_approach_clear();
+                let active_approach = self.edge_approach_active.remove(&monitor_index);
+                let (attempts, burst_ms, last_dwell_ms) =
+                    match self.edge_approach_burst.remove(&monitor_index) {
+                        Some((id, first_at, cnt, last_started, _)) if id == target => (
+                            cnt,
+                            u64::try_from(first_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            u64::try_from(last_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        ),
+                        _ => (
+                            1,
+                            0,
+                            active_approach.map_or(0, |(_, _, started, _)| {
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+                            }),
+                        ),
+                    };
+                let skew_str = self
+                    .last_pointer_clock_skew_ms
+                    .map_or_else(|| "na".to_owned(), |s| format!("{s:+}ms"));
+                let enter_msg = format!(
+                    "edge slide enter mon={monitor_index} peer={target} edge={edge:?} attempts={attempts} last_dwell={last_dwell_ms}ms burst_ms={burst_ms} needs_connect={needs_connect} skew={skew_str}"
+                );
+                self.log_store.record("perf", "edge", enter_msg.clone());
+                if attempts > 1 {
+                    self.flight.record_event(
+                        self.now_ms(),
+                        FlightEventKind::EdgeApproach,
+                        Some(target.as_str()),
+                        enter_msg.clone(),
+                    );
+                }
+                if self.usp_streams.diag().trace().is_active() {
+                    self.usp_streams.diag().trace().record(TraceSample {
+                        ts_ms: 0,
+                        kind: TraceEventKind::EdgeApproach,
+                        peer_id: Some(target.as_str().to_owned()),
+                        stage1_us: burst_ms.saturating_mul(1_000),
+                        stage2_us: last_dwell_ms.saturating_mul(1_000),
+                        detail: Some(enter_msg),
+                        ..TraceSample::default()
+                    });
+                }
                 self.clear_transient_slide_override();
                 self.usp_prewarm_retreat_deadlines.remove(&target);
                 self.usp_prewarm_sessions.remove(&target);
@@ -9975,6 +10193,25 @@ impl DeskHubRuntime {
                     edge,
                     monitor_index,
                 });
+            }
+            EngineEffect::SlideReturnStripOffered {
+                target,
+                source_monitor_index,
+                exit_monitor_index,
+                exit_edge,
+                anchor_frac,
+            } => {
+                let device_name = self.peer_display_name(&target);
+                let _ = self
+                    .notify_tx
+                    .send(HubNotification::SlideReturnStripOffered {
+                        device_id: target,
+                        device_name,
+                        source_monitor_index,
+                        exit_monitor_index,
+                        exit_edge,
+                        anchor_frac,
+                    });
             }
             EngineEffect::ViewModeHandoff { target, from, to } => {
                 self.record_view_mode_handoff(target, from, to);
@@ -14268,7 +14505,7 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn dual_monitor_hub_concurrent_slide_slots_streams_and_toggle_back() {
+    async fn dual_monitor_hub_concurrent_slide_slots_streams_and_return_strip() {
         let dev_host = make_device("win-dual", Platform::Windows, 3840, 1080, 32.0);
         let dev_c = make_device("mac-c", Platform::MacOs, 640, 360, 14.0);
         let dev_d = make_device("linux-d", Platform::Linux, 640, 360, 14.0);
@@ -14502,18 +14739,34 @@ mod tests {
         }
 
         let mut sid_d = None;
+        let mut saw_c_return_strip = false;
         let mut saw_d_enter = false;
         let mut saw_c_concurrent_frame = false;
         let mut saw_d_concurrent_frame = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while tokio::time::Instant::now() < deadline
-            && !(saw_d_enter && saw_c_concurrent_frame && saw_d_concurrent_frame)
+            && !(saw_c_return_strip
+                && saw_d_enter
+                && saw_c_concurrent_frame
+                && saw_d_concurrent_frame)
         {
             if let Ok(Some(note)) =
                 tokio::time::timeout(Duration::from_millis(200), hub_host.notifications.recv())
                     .await
             {
                 match note {
+                    HubNotification::SlideReturnStripOffered {
+                        device_id,
+                        source_monitor_index,
+                        exit_monitor_index,
+                        exit_edge,
+                        ..
+                    } if device_id == dev_c.id => {
+                        assert_eq!(source_monitor_index, 1);
+                        assert_eq!(exit_monitor_index, 0);
+                        assert_eq!(exit_edge, Edge::Right);
+                        saw_c_return_strip = true;
+                    }
                     HubNotification::SlideFocusEntered {
                         device_id,
                         edge,
@@ -14554,6 +14807,10 @@ mod tests {
                 }
             }
         }
+        assert!(
+            saw_c_return_strip,
+            "crossing B -> A across OS-internal seam must emit SlideReturnStripOffered on A's right edge"
+        );
         assert!(saw_d_enter, "expected SlideFocusEntered for Peer D on monitor 0");
         assert!(saw_d_concurrent_frame, "expected live USP frames from Peer D");
         assert!(
@@ -14574,14 +14831,12 @@ mod tests {
         );
         assert_eq!(client.usp_active_workers().await.unwrap(), 2);
 
-        // 3. Occupied-return-edge toggle-back on Monitor 1 (push Edge::Right on monitor 1)
-        //    restores Monitor 1 WITHOUT affecting Monitor 0's slide slot or Peer D's USP stream!
-        client
-            .slide_cross_outer_edge(1, Edge::Right, 0, 0.5)
-            .unwrap();
-        let mut saw_c_toggle_exit = false;
+        // 3. Explicit per-monitor exit on Monitor 1 (e.g. clicking the A-side exit return strip or
+        //    Esc × 2) restores Monitor 1 WITHOUT affecting Monitor 0's slide slot or Peer D's stream!
+        client.exit_slide_monitor(1).unwrap();
+        let mut saw_c_exit = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline && !saw_c_toggle_exit {
+        while tokio::time::Instant::now() < deadline && !saw_c_exit {
             if let Ok(Some(HubNotification::SlideFocusExited {
                 device_id,
                 edge,
@@ -14592,12 +14847,12 @@ mod tests {
                 assert_eq!(device_id, dev_c.id);
                 assert_eq!(edge, Edge::Right);
                 assert_eq!(monitor_index, 1);
-                saw_c_toggle_exit = true;
+                saw_c_exit = true;
             }
         }
         assert!(
-            saw_c_toggle_exit,
-            "occupied-return-edge toggle-back on Monitor 1 must emit SlideFocusExited for monitor 1"
+            saw_c_exit,
+            "exit_slide_monitor(1) must emit SlideFocusExited for monitor 1"
         );
 
         let snap_after_toggle = client.snapshot().await.unwrap();
@@ -14999,5 +15254,153 @@ mod tests {
         ));
         assert!(!entry.matches_auto_dedup("image/png", "abc123", t0));
         assert!(!entry.matches_auto_dedup("text/plain", "def456", t0));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn edge_approach_resets_and_multi_attempt_slide_entry_recorded_in_perf_logs_flight_and_trace()
+    {
+        let display = DisplaySpec::from_diagonal_inches(1920, 1080, 27.0, 1.0);
+        let device = DeviceInfo::new(
+            DeviceId::new("local-edge-diag"),
+            "Local Edge Diag",
+            Platform::MacOs,
+            DeviceRole::Control,
+            display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HubConfig::new(Edge::Right, dir.path().to_owned());
+        let (mut hub, _client, _cmd, _wire, _notify_rx) =
+            DeskHubRuntime::build(device, services, cfg).unwrap();
+
+        let peer = make_device("peer-edge-diag", Platform::Windows, 1920, 1080, 27.0);
+        let _ = hub
+            .handle_command(HubCommand::UpsertReachablePeer {
+                device: peer.clone(),
+                fingerprint: "aa".repeat(32),
+                origin_mm: None,
+                preferred_edge: Some(Edge::Right),
+                portal_slot: None,
+            })
+            .await;
+        hub.dispatch_engine(EngineInput::SetPeerCrossingMode {
+            device: peer.id.clone(),
+            mode: CrossingMode::SlideScreen,
+        });
+
+        let _ = hub.usp_streams.diag().trace().start(30);
+
+        // Attempt 1: push right edge, then inward micro-jitter resets dwell.
+        hub.handle_platform_event(PlatformEvent::PointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 4.0,
+            dy_px: 0.0,
+            now_ms: 1_000,
+        })
+        .await;
+        hub.handle_platform_event(PlatformEvent::PointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: -1.0,
+            dy_px: 0.0,
+            now_ms: 1_040,
+        })
+        .await;
+
+        // Attempt 2: push right edge, then diagonal drift > 12 px resets dwell.
+        hub.handle_platform_event(PlatformEvent::PointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 4.0,
+            dy_px: 0.0,
+            now_ms: 1_100,
+        })
+        .await;
+        hub.handle_platform_event(PlatformEvent::PointerMove {
+            x_px: 1919.0,
+            y_px: 558.0,
+            dx_px: 0.0,
+            dy_px: 18.0,
+            now_ms: 1_130,
+        })
+        .await;
+
+        // Simulate a UI edge-glow window reopen during approach.
+        let _ = hub
+            .handle_command(HubCommand::RecordEdgeGlowEvent {
+                reopen: true,
+                detail: "edge_glow reopen mon=0 edge=Right progress=0.30".to_owned(),
+            })
+            .await;
+
+        // Attempt 3: sustained dwell past 200 ms enters slide viewport.
+        hub.handle_platform_event(PlatformEvent::PointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 4.0,
+            dy_px: 0.0,
+            now_ms: 1_200,
+        })
+        .await;
+        hub.handle_platform_event(PlatformEvent::PointerMove {
+            x_px: 1919.0,
+            y_px: 540.0,
+            dx_px: 2.0,
+            dy_px: 0.0,
+            now_ms: 1_430,
+        })
+        .await;
+
+        let snap = hub.flight.snapshot(hub.local_device.id.as_str(), hub.now_ms(), &[]);
+        assert_eq!(snap.counters.edge_approach_starts, 3);
+        assert_eq!(snap.counters.edge_approach_resets, 2);
+        assert_eq!(snap.counters.edge_glow_reopens, 1);
+
+        let edge_logs: Vec<String> = hub
+            .log_store
+            .recent(64)
+            .into_iter()
+            .filter(|e| e.subsystem == "edge")
+            .map(|e| e.message)
+            .collect();
+        assert!(
+            edge_logs.iter().any(|m| m.contains("reason=inward_delta")),
+            "expected inward_delta reset log: {edge_logs:?}"
+        );
+        assert!(
+            edge_logs.iter().any(|m| m.contains("reason=ortho_overflow")),
+            "expected ortho_overflow reset log: {edge_logs:?}"
+        );
+        assert!(
+            edge_logs.iter().any(|m| m.contains("edge_glow reopen")),
+            "expected edge_glow reopen log: {edge_logs:?}"
+        );
+        assert!(
+            edge_logs
+                .iter()
+                .any(|m| m.contains("edge slide enter") && m.contains("attempts=3")),
+            "expected multi-attempt slide enter log: {edge_logs:?}"
+        );
+
+        assert!(
+            snap.recent_events
+                .iter()
+                .any(|ev| ev.kind == FlightEventKind::EdgeApproach),
+            "expected FlightEventKind::EdgeApproach in flight ring"
+        );
+
+        let trace_samples = hub.usp_streams.diag().trace().snapshot_samples();
+        let edge_trace_count = trace_samples
+            .iter()
+            .filter(|s| s.kind == TraceEventKind::EdgeApproach)
+            .count();
+        assert!(
+            edge_trace_count >= 5,
+            "expected start/reset/reopen/enter trace samples, got {edge_trace_count}"
+        );
     }
 }

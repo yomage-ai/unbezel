@@ -47,6 +47,7 @@ pub enum FlightEventKind {
     UspStream,
     Warning,
     StallDetected,
+    EdgeApproach,
 }
 
 /// Single timestamped entry stored in the bounded [`FlightRecorder`] ring buffer.
@@ -86,6 +87,9 @@ pub struct TelemetryCounters {
     pub ui_max_stall_ms: u64,
     pub hook_stall_events: u64,
     pub hook_max_stall_ms: u64,
+    pub edge_approach_starts: u64,
+    pub edge_approach_resets: u64,
+    pub edge_glow_reopens: u64,
 }
 
 /// Per-peer QUIC RTT summary included in [`DiagnosticsSnapshot`].
@@ -202,6 +206,7 @@ pub enum TraceEventKind {
     InputButtonTx,
     InputPointerRx,
     StreamEvent,
+    EdgeApproach,
 }
 
 /// Single privacy-safe microsecond-timestamped trace entry captured during active recording.
@@ -863,6 +868,42 @@ impl FlightRecorder {
             Some(peer_id),
             format!("rx {kind} ({bytes} B)"),
         );
+    }
+
+    /// Increments the local slide-edge approach start counter (`0 -> >0` transition).
+    pub fn inc_edge_approach_start(&mut self) {
+        self.counters.edge_approach_starts = self.counters.edge_approach_starts.saturating_add(1);
+    }
+
+    /// Records an interrupted/reset edge approach before slide entry (e.g. micro-jitter,
+    /// diagonal drift overflow, corner guard, or cooldown bounce).
+    pub fn record_edge_approach_reset(
+        &mut self,
+        ts_ms: u64,
+        peer_id: &str,
+        detail: impl Into<String>,
+    ) {
+        self.counters.edge_approach_resets = self.counters.edge_approach_resets.saturating_add(1);
+        self.record_event(
+            ts_ms,
+            FlightEventKind::EdgeApproach,
+            Some(peer_id),
+            detail,
+        );
+    }
+
+    /// Records a UI edge-preheat glow window lifecycle anomaly (e.g. forced close+reopen due to
+    /// mismatched monitor bounds or non-entry close).
+    pub fn record_edge_glow_event(
+        &mut self,
+        ts_ms: u64,
+        reopen: bool,
+        detail: impl Into<String>,
+    ) {
+        if reopen {
+            self.counters.edge_glow_reopens = self.counters.edge_glow_reopens.saturating_add(1);
+        }
+        self.record_event(ts_ms, FlightEventKind::EdgeApproach, None, detail);
     }
 
     /// Records a bulk stream receive error.

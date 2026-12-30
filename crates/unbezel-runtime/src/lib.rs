@@ -76,10 +76,11 @@ pub use telemetry::{
     UspStartupTiming, UspStreamDiagnostics,
 };
 pub use unbezel_core::{
-    Alignment, CrossingMode, ExtractedOtp, MonitorEdgeKind, MonitorSlideEntry, PeerAvailability,
-    PlacedDevice, SEAM_EPSILON_MM, SpaceLayout, WorkspaceMode, classify_monitor_edge,
-    default_alignment_for_edge, extract_sms_otp, find_adjacent_monitor, monitor_edge_has_adjacent,
-    monitor_edge_to_desktop_px, screens_can_cross, select_entry_monitor_index,
+    Alignment, CrossingMode, EdgeApproachClearDiag, EdgeApproachClearReason, ExtractedOtp,
+    MonitorEdgeKind, MonitorSlideEntry, PeerAvailability, PlacedDevice, SEAM_EPSILON_MM,
+    SpaceLayout, WorkspaceMode, classify_monitor_edge, default_alignment_for_edge, extract_sms_otp,
+    find_adjacent_monitor, monitor_edge_has_adjacent, monitor_edge_to_desktop_px,
+    screens_can_cross, select_entry_monitor_index,
 };
 pub use unbezel_proto::{
     DisplayProfileAck, DisplayProfileRequest, EdgePortalSlot, PortalLayoutSync,

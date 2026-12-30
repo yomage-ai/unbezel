@@ -23,8 +23,6 @@ pub enum GlobalShortcutId {
     SpaceSwitcher,
     /// Toggles Desk (同桌态) vs Portable (随身态) workspace mode (default: `Cmd/Ctrl+Shift+M`).
     ToggleWorkspaceMode,
-    /// Pulls a remote device screen into full-screen slide-in or pushes it back (default: `Cmd/Ctrl+Shift+S`).
-    PullRemoteScreen,
     /// Extensible caller-defined shortcut slot.
     Custom(u32),
 }
@@ -37,10 +35,6 @@ impl GlobalShortcutId {
             Self::ToggleWorkspaceMode => Some(GlobalShortcut::new(
                 ShortcutModifiers::PRIMARY_SHIFT,
                 KeyCode::KeyM,
-            )),
-            Self::PullRemoteScreen => Some(GlobalShortcut::new(
-                ShortcutModifiers::PRIMARY_SHIFT,
-                KeyCode::KeyS,
             )),
             Self::Custom(_) => None,
         }
@@ -356,14 +350,13 @@ impl GlobalShortcutManager {
         }
     }
 
-    /// Registers the three default Unbezel workspace shortcuts (`SpaceSwitcher`,
-    /// `ToggleWorkspaceMode`, `PullRemoteScreen`) and reports each outcome individually so a
+    /// Registers the default Unbezel workspace shortcuts (`SpaceSwitcher`,
+    /// `ToggleWorkspaceMode`) and reports each outcome individually so a
     /// single OS conflict never blocks the remaining shortcuts.
     pub fn register_defaults(&mut self) -> Vec<(GlobalShortcutId, ShortcutRegisterOutcome)> {
         let defaults = [
             GlobalShortcutId::SpaceSwitcher,
             GlobalShortcutId::ToggleWorkspaceMode,
-            GlobalShortcutId::PullRemoteScreen,
         ];
         defaults
             .into_iter()
@@ -452,16 +445,10 @@ mod tests {
         let mode = GlobalShortcutId::ToggleWorkspaceMode
             .default_shortcut()
             .unwrap();
-        let pull = GlobalShortcutId::PullRemoteScreen
-            .default_shortcut()
-            .unwrap();
 
         assert!(switcher.validate().is_ok());
         assert!(mode.validate().is_ok());
-        assert!(pull.validate().is_ok());
         assert_ne!(switcher, mode);
-        assert_ne!(mode, pull);
-        assert_ne!(switcher, pull);
         assert_eq!(switcher.key, KeyCode::Space);
         assert!(switcher.modifiers.alt);
     }
@@ -489,9 +476,9 @@ mod tests {
     fn manager_registers_detects_duplicates_dispatches_and_unregisters() {
         let (mut mgr, rx) = GlobalShortcutManager::new_in_memory();
         let outcomes = mgr.register_defaults();
-        assert_eq!(outcomes.len(), 3);
+        assert_eq!(outcomes.len(), 2);
         assert!(outcomes.iter().all(|(_, o)| o.is_registered()));
-        assert_eq!(mgr.registered().len(), 3);
+        assert_eq!(mgr.registered().len(), 2);
 
         // Duplicate binding for another action degrades gracefully to Unavailable.
         let dup = mgr.register(

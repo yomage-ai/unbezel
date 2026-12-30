@@ -145,6 +145,19 @@ pub fn analyze_bundle_hints(input: &DiagnosticBundleInput) -> Vec<String> {
             input.local_diagnostics.counters.hook_max_stall_ms
         ));
     }
+    if input.local_diagnostics.counters.edge_glow_reopens > 0 {
+        hints.push(format!(
+            "边缘预热蓝条窗口发生 {} 次异常重建（疑似 monitor_bounds 失配乒乓闪烁），请查看 local_logs.jsonl 中 subsystem=edge 记录",
+            input.local_diagnostics.counters.edge_glow_reopens
+        ));
+    }
+    if input.local_diagnostics.counters.edge_approach_resets >= 3 {
+        hints.push(format!(
+            "边缘跨屏预热过程中发生 {} 次中断重置（共发起 {} 次），请结合 local_logs.jsonl / trace_frames.jsonl 中 subsystem=edge 的 reason 定位具体抖动原因",
+            input.local_diagnostics.counters.edge_approach_resets,
+            input.local_diagnostics.counters.edge_approach_starts
+        ));
+    }
 
     if hints.is_empty() {
         hints.push("未检测到明显配置异常；如仍体感卡顿请结合 trace_frames.jsonl 分析各段耗时".to_owned());
@@ -281,6 +294,11 @@ pub fn build_diagnostic_zip_bytes_with_crashes(
         "peers": peer_summaries,
         "trace_status": input.trace_status,
         "trace_sample_count": input.trace_samples.len(),
+        "edge_diagnostics": {
+            "edge_approach_starts": input.local_diagnostics.counters.edge_approach_starts,
+            "edge_approach_resets": input.local_diagnostics.counters.edge_approach_resets,
+            "edge_glow_reopens": input.local_diagnostics.counters.edge_glow_reopens,
+        },
         "recent_crashes_count": crashes.len(),
         "hints": hints,
     });
@@ -585,5 +603,46 @@ mod tests {
                 .iter()
                 .any(|n| n.starts_with("crashes/crash_0_"))
         );
+    }
+
+    #[test]
+    fn diagnostic_bundle_emits_edge_flicker_and_glow_reopen_hints_and_summary() {
+        let mut local_diag = DiagnosticsSnapshot::idle("mac-edge", 1);
+        local_diag.counters.edge_approach_starts = 5;
+        local_diag.counters.edge_approach_resets = 4;
+        local_diag.counters.edge_glow_reopens = 3;
+
+        let input = DiagnosticBundleInput {
+            exported_at_ms: 1_700_000_100_000,
+            local_diagnostics: local_diag,
+            local_logs: Vec::new(),
+            net_doctor: None,
+            peers: Vec::new(),
+            trace_status: TraceStatus::default(),
+            trace_samples: Vec::new(),
+        };
+
+        let hints = analyze_bundle_hints(&input);
+        assert!(
+            hints.iter().any(|h| h.contains("边缘预热蓝条窗口发生 3 次异常重建")),
+            "expected glow reopen hint: {hints:?}"
+        );
+        assert!(
+            hints.iter().any(|h| h.contains("边缘跨屏预热过程中发生 4 次中断重置")),
+            "expected edge reset burst hint: {hints:?}"
+        );
+
+        let bytes = build_diagnostic_zip_bytes_with_crashes(&input, &[]).expect("zip bytes");
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("open zip");
+        let mut summary_raw = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("summary.json").expect("summary.json"),
+            &mut summary_raw,
+        )
+        .expect("read summary");
+        let summary: Value = serde_json::from_str(&summary_raw).expect("parse summary");
+        assert_eq!(summary["edge_diagnostics"]["edge_approach_starts"], 5);
+        assert_eq!(summary["edge_diagnostics"]["edge_approach_resets"], 4);
+        assert_eq!(summary["edge_diagnostics"]["edge_glow_reopens"], 3);
     }
 }
