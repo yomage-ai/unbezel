@@ -173,6 +173,11 @@ def main() -> None:
         help="Fail closed if no Ed25519 signing key is configured",
     )
     parser.add_argument(
+        "--expected-pubkey-b64",
+        default=None,
+        help="Fail closed if signing key is missing or does not derive this 32-byte raw Base64 Ed25519 public key",
+    )
+    parser.add_argument(
         "--print-pubkey-b64",
         action="store_true",
         help="Print derived 32-byte raw Ed25519 public key (for UNBEZEL_UPDATE_PUBKEY_B64)",
@@ -190,8 +195,13 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="unbezel-manifest-sign-") as tmp:
         tmp_dir = Path(tmp)
         signing = prepare_signing_key(tmp_dir, args.signing_key_pem, args.signing_seed_b64)
-        if args.require_signature and signing is None:
-            raise SystemExit("error: --require-signature was specified but no Ed25519 signing key was provided")
+        expected_pubkey = (args.expected_pubkey_b64 or "").strip()
+        if (args.require_signature or expected_pubkey) and signing is None:
+            raise SystemExit("error: Ed25519 signature required but no signing key was provided")
+        if expected_pubkey and signing is not None and signing[2] != expected_pubkey:
+            raise SystemExit(
+                f"error: derived Ed25519 public key ({signing[2]}) does not match --expected-pubkey-b64 ({expected_pubkey})"
+            )
 
         platforms = {}
         for spec in args.artifact:

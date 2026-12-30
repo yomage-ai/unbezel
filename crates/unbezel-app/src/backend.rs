@@ -1323,6 +1323,20 @@ async fn run_backend(
     let mut reports = st.personal.report_revision();
     let mut expiry = time::interval(Duration::from_secs(30));
     expiry.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut host_wake_lock = unbezel_platform::HostWakeLockController::new();
+    let mut last_wake_lock_active: Option<bool> = None;
+    let mut last_screen_active: Option<bool> = None;
+    if cfg!(target_os = "macos") {
+        let active = host_wake_lock.sync(unbezel_platform::HostSleepPolicy::AcPowerOnly, false);
+        last_wake_lock_active = Some(active);
+        if active {
+            st.push_diag_log(
+                "info",
+                "power",
+                "已启用 macOS 插电防系统休眠守卫（屏幕可正常熄灭省电，保持远程随时可唤醒）",
+            );
+        }
+    }
     loop {
         tokio::select! {
             _ = expiry.tick() => st.push_state(),
@@ -1398,6 +1412,28 @@ async fn run_backend(
                 st.refresh_listen_addr_if_changed();
                 st.expire_pending_timers();
                 st.push_permissions();
+                if cfg!(target_os = "macos") {
+                    let wake_lock_now =
+                        host_wake_lock.sync(unbezel_platform::HostSleepPolicy::AcPowerOnly, false);
+                    if last_wake_lock_active != Some(wake_lock_now) {
+                        last_wake_lock_active = Some(wake_lock_now);
+                        let msg = if wake_lock_now {
+                            "已启用 macOS 插电防系统休眠守卫（屏幕可正常熄灭省电，保持远程随时可唤醒）"
+                        } else {
+                            "已释放 macOS 防系统休眠守卫（当前为电池供电，避免后台耗电）"
+                        };
+                        st.push_diag_log("info", "power", msg);
+                    }
+                }
+                if let Some(ref hub) = st.hub_client {
+                    let screen_active = !unbezel_platform::local_screen_state().display_asleep;
+                    if last_screen_active != Some(screen_active) {
+                        last_screen_active = Some(screen_active);
+                        let _ = hub.set_screen_active(screen_active);
+                    }
+                } else {
+                    last_screen_active = None;
+                }
             }
         }
     }
@@ -6827,6 +6863,18 @@ fn format_usp_stream_error(reason: &str) -> String {
         "对端已关闭远端查看权限，极速串流已自动停止".to_owned()
     } else if reason.contains("stopped_by_host") {
         "对方已主动断开远程控制".to_owned()
+    } else if let Some(rest) = reason.split_once("secure_desktop_blocked:").map(|(_, r)| r.trim()) {
+        if rest.is_empty() {
+            "远端 Windows 正处于锁屏/登录安全桌面（Winlogon），请在远端「系统权限」安装或更新系统服务后重试"
+                .to_owned()
+        } else {
+            rest.to_owned()
+        }
+    } else if reason.contains("DuplicateOutput")
+        && (reason.contains("0x80070005") || reason.contains("-2147024891"))
+    {
+        "远端 Windows 正处于锁屏/登录安全桌面（Winlogon），请在远端「系统权限」安装或更新系统服务后重试"
+            .to_owned()
     } else if reason.contains("missing_os_permission") {
         "目标设备缺少系统「屏幕录制」权限，请先在系统设置中授予后重试".to_owned()
     } else if reason.contains("quic_fallback_unavailable") {
@@ -7525,5 +7573,22 @@ mod tests {
             Ok((WorkspaceMode::Portable, "portable"))
         );
         assert!(parse_ipc_workspace_mode("invalid").is_err());
+    }
+
+    #[test]
+    fn format_usp_stream_error_translates_windows_secure_desktop_access_denied() {
+        let legacy = format_usp_stream_error(
+            "hardware capture start failed: backend error (code=-2147024891): IDXGIOutput1::DuplicateOutput failed: 拒绝访问。 (0x80070005)",
+        );
+        assert!(legacy.contains("锁屏/登录安全桌面"));
+        assert!(legacy.contains("系统权限"));
+
+        let prefixed = format_usp_stream_error(
+            "secure_desktop_blocked: 系统服务版本已过期，请在「系统权限」点击「更新服务」",
+        );
+        assert_eq!(
+            prefixed,
+            "系统服务版本已过期，请在「系统权限」点击「更新服务」"
+        );
     }
 }

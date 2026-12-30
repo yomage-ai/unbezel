@@ -123,6 +123,16 @@ pub(crate) struct StagedPayload {
     pub(crate) target: InstallTarget,
     pub(crate) staged_primary: PathBuf,
     pub(crate) staged_cli: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) version: String,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) platform_key: String,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) archive_path: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) archive_ext: Option<String>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) signature_b64: Option<String>,
 }
 
 /// Returns the manifest platform key for the current build target.
@@ -266,14 +276,7 @@ pub(crate) fn canonical_signature_message(
     )
 }
 
-fn active_pubkey_bytes() -> Result<Option<Vec<u8>>, String> {
-    let raw = std::env::var("UNBEZEL_UPDATE_PUBKEY_B64")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| COMPILED_UPDATE_PUBKEY_B64.map(ToOwned::to_owned));
-    let Some(b64) = raw else {
-        return Ok(None);
-    };
+fn decode_ed25519_pubkey_b64(b64: &str) -> Result<Vec<u8>, String> {
     let bytes = BASE64
         .decode(b64.trim())
         .map_err(|e| format!("解析更新公钥失败: {e}"))?;
@@ -283,7 +286,39 @@ fn active_pubkey_bytes() -> Result<Option<Vec<u8>>, String> {
             bytes.len()
         ));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
+}
+
+/// Resolves the Ed25519 verification public key with strict security precedence:
+/// - A compile-time embedded key (`compiled_b64`) ALWAYS takes precedence and cannot be
+///   overridden by environment variables (`UNBEZEL_UPDATE_PUBKEY_B64`).
+/// - When `compiled_only` is `true` (used by `LocalSystem` silent self-update), environment
+///   variables are never consulted and the caller fails closed if no compile-time key exists.
+fn resolve_pubkey_bytes(
+    compiled_b64: Option<&str>,
+    env_b64: Option<&str>,
+    compiled_only: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    if let Some(b64) = compiled_b64.map(str::trim).filter(|s| !s.is_empty()) {
+        return decode_ed25519_pubkey_b64(b64).map(Some);
+    }
+    if compiled_only {
+        return Ok(None);
+    }
+    if let Some(b64) = env_b64.map(str::trim).filter(|s| !s.is_empty()) {
+        return decode_ed25519_pubkey_b64(b64).map(Some);
+    }
+    Ok(None)
+}
+
+fn active_pubkey_bytes() -> Result<Option<Vec<u8>>, String> {
+    let env_b64 = std::env::var("UNBEZEL_UPDATE_PUBKEY_B64").ok();
+    resolve_pubkey_bytes(COMPILED_UPDATE_PUBKEY_B64, env_b64.as_deref(), false)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn compiled_update_pubkey_bytes() -> Result<Option<Vec<u8>>, String> {
+    resolve_pubkey_bytes(COMPILED_UPDATE_PUBKEY_B64, None, true)
 }
 
 /// Verifies an Ed25519 signature over [`canonical_signature_message`].
@@ -403,6 +438,7 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
 
 /// Streams the update archive to `~/.unbezel/updates/<version>/`, computes SHA-256 on the fly,
 /// verifies the digest and optional Ed25519 signature, and extracts & validates the staged payload.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn download_verify_and_stage<F>(
     release: &AvailableRelease,
     mut on_progress: F,
@@ -478,6 +514,14 @@ where
         )?;
     }
 
+    let keep_signed_archive = cfg!(target_os = "windows")
+        && archive_kind == ArchiveKind::Zip
+        && release
+            .artifact
+            .signature
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
     if archive_kind == ArchiveKind::WindowsSetup {
         let install_dir = match &target {
             InstallTarget::StandaloneBinary { exe_path, .. } => exe_path
@@ -495,8 +539,13 @@ where
         };
         return Ok(StagedPayload {
             target: InstallTarget::WindowsSetup { install_dir },
-            staged_primary: archive_path,
+            staged_primary: archive_path.clone(),
             staged_cli: None,
+            version: release.version.clone(),
+            platform_key: release.platform_key.clone(),
+            archive_path: Some(archive_path),
+            archive_ext: Some(archive_ext.to_owned()),
+            signature_b64: release.artifact.signature.clone(),
         });
     }
 
@@ -514,8 +563,18 @@ where
     .await
     .map_err(|e| format!("解压任务异常退出: {e}"))??;
 
-    let _ = fs::remove_file(&archive_path);
-    prepare_staged_payload(&extract_dir, target)
+    if !keep_signed_archive {
+        let _ = fs::remove_file(&archive_path);
+    }
+    let mut staged = prepare_staged_payload(&extract_dir, target)?;
+    staged.version.clone_from(&release.version);
+    staged.platform_key.clone_from(&release.platform_key);
+    if keep_signed_archive {
+        staged.archive_path = Some(archive_path);
+        staged.archive_ext = Some(archive_ext.to_owned());
+        staged.signature_b64.clone_from(&release.artifact.signature);
+    }
+    Ok(staged)
 }
 
 async fn download_single_url<F>(
@@ -910,6 +969,11 @@ fn prepare_staged_payload(
                 target,
                 staged_primary: app_bundle,
                 staged_cli: None,
+                version: String::new(),
+                platform_key: String::new(),
+                archive_path: None,
+                archive_ext: None,
+                signature_b64: None,
             })
         }
         InstallTarget::StandaloneBinary { .. } => {
@@ -931,6 +995,11 @@ fn prepare_staged_payload(
                 target,
                 staged_primary,
                 staged_cli,
+                version: String::new(),
+                platform_key: String::new(),
+                archive_path: None,
+                archive_ext: None,
+                signature_b64: None,
             })
         }
         InstallTarget::WindowsSetup { .. } => {
@@ -1183,12 +1252,76 @@ fn dir_requires_elevation_windows(dir: &Path) -> bool {
     }
 }
 
+/// Builds a validated `ElevatedUpdateRequest` for the `LocalSystem` zero-UAC service updater
+/// when the staged payload retains its signed `.zip` archive file.
+#[cfg(any(target_os = "windows", test))]
+fn build_signed_service_update_request(
+    staged: &StagedPayload,
+) -> Option<unbezel_platform::win_elevated::ElevatedUpdateRequest> {
+    let archive_path = staged.archive_path.as_ref()?;
+    if !archive_path.is_file() {
+        return None;
+    }
+    let archive_ext = staged.archive_ext.as_deref()?;
+    if archive_ext != "zip" {
+        return None;
+    }
+    let signature_b64 = staged
+        .signature_b64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let version = staged.version.trim();
+    if version.is_empty() {
+        return None;
+    }
+    let req = unbezel_platform::win_elevated::ElevatedUpdateRequest {
+        archive_path: archive_path.to_string_lossy().into_owned(),
+        archive_ext: archive_ext.to_owned(),
+        version: version.to_owned(),
+        platform_key: staged.platform_key.clone(),
+        signature_b64: signature_b64.to_owned(),
+    };
+    unbezel_platform::win_elevated::validate_elevated_update_request(&req).ok()?;
+    Some(req)
+}
+
+/// Attempts to hand off an Ed25519-signed update to the running `LocalSystem` `UnbezelInputService`
+/// so the upgrade completes silently with zero UAC prompts. Returns `false` to fall back cleanly
+/// to the standard UAC applier whenever the service is absent, older, or the build lacks a
+/// compile-time Ed25519 public key.
+#[cfg(target_os = "windows")]
+fn try_spawn_signed_service_update(staged: &StagedPayload) -> bool {
+    if !unbezel_platform::windows_input_service_installed() {
+        return false;
+    }
+    if compiled_update_pubkey_bytes().ok().flatten().is_none() {
+        return false;
+    }
+    let Some(req) = build_signed_service_update_request(staged) else {
+        return false;
+    };
+    match unbezel_platform::request_windows_signed_service_update(&req, Duration::from_millis(1200))
+    {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("Unbezel signed service update unavailable, falling back to UAC: {err}");
+            false
+        }
+    }
+}
+
 /// Copies the current executable to a temporary applier directory and spawns it detached
 /// with `--apply-update` so the running app can exit cleanly while the swap proceeds.
 #[cfg(not(target_os = "macos"))]
 #[allow(clippy::too_many_lines)]
 pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(target_os = "windows")]
+    if try_spawn_signed_service_update(staged) {
+        return Ok(());
+    }
 
     if let InstallTarget::WindowsSetup { ref install_dir } = staged.target {
         #[cfg(target_os = "windows")]
@@ -1329,7 +1462,8 @@ pub(crate) fn spawn_apply_helper(staged: &StagedPayload) -> Result<(), String> {
     Ok(())
 }
 
-/// Intercepts `--apply-update` and `--cleanup-old` CLI flags before CPUI initialization.
+/// Intercepts `--apply-signed-service-update`, `--apply-update`, and `--cleanup-old` CLI flags
+/// before CPUI initialization.
 ///
 /// Returns `Some(exit_code)` if the process handled an applier invocation and should exit
 /// immediately; returns `None` to proceed with normal GUI startup.
@@ -1337,6 +1471,15 @@ pub(crate) fn maybe_run_cli_mode() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--cleanup-old") {
         cleanup_old_artifacts();
+    }
+    if args.iter().any(|a| a == "--apply-signed-service-update") {
+        return Some(match run_apply_signed_service_update(&args) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("Unbezel signed service update applier failed: {err}");
+                1
+            }
+        });
     }
     if !args.iter().any(|a| a == "--apply-update") {
         return None;
@@ -1351,6 +1494,117 @@ pub(crate) fn maybe_run_cli_mode() -> Option<i32> {
             Some(1)
         }
     }
+}
+
+/// Strictly verifies a staged archive before `LocalSystem` silent installation:
+/// 1. `target_platform_key` must match `expected_platform_key`.
+/// 2. `target_version` must parse as semver and be strictly greater than `current_version`
+///    (anti-downgrade / anti-replay protection).
+/// 3. Computes SHA-256 directly from the protected on-disk `payload_path`.
+/// 4. Verifies the Ed25519 signature over `unbezel-update-v1:<ver>:<platform>:<sha256>`
+///    using the compile-time embedded public key.
+#[cfg(any(target_os = "windows", test))]
+fn verify_signed_service_update_artifact(
+    pubkey_bytes: &[u8],
+    current_version: &str,
+    expected_platform_key: &str,
+    payload_path: &Path,
+    target_version: &str,
+    target_platform_key: &str,
+    signature_b64: &str,
+) -> Result<String, String> {
+    if target_platform_key.trim() != expected_platform_key.trim() {
+        return Err(format!(
+            "更新包目标平台不匹配（期望 {expected_platform_key}，实际 {target_platform_key}）"
+        ));
+    }
+    let cur_ver = parse_semver(current_version)?;
+    let new_ver = parse_semver(target_version)?;
+    if new_ver <= cur_ver {
+        return Err(format!(
+            "拒绝安装非严格升级版本（当前 v{cur_ver}，目标 v{new_ver}）"
+        ));
+    }
+    let actual_sha =
+        sha256_file(payload_path).map_err(|e| format!("计算受保护更新包 SHA-256 失败: {e}"))?;
+    let clean_target = new_ver.to_string();
+    verify_ed25519_signature(
+        pubkey_bytes,
+        &clean_target,
+        expected_platform_key,
+        &actual_sha,
+        signature_b64,
+    )?;
+    Ok(actual_sha)
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_lines)]
+fn run_apply_signed_service_update(args: &[String]) -> Result<(), String> {
+    let job_path = PathBuf::from(
+        arg_value(args, "--job").ok_or_else(|| "缺少 --job 参数".to_owned())?,
+    );
+    // Validate staging containment, non-reparse handles, Admin/SYSTEM ownership, and trusted target
+    // BEFORE touching any file or writing any diagnostic log.
+    let job = unbezel_platform::verify_windows_protected_update_job(&job_path)
+        .map_err(|e| format!("受保护更新任务校验失败: {e}"))?;
+    let run_dir = job_path
+        .parent()
+        .ok_or_else(|| "无法解析受保护更新暂存目录".to_owned())?;
+
+    let result = (|| -> Result<(), String> {
+        let pubkey = compiled_update_pubkey_bytes()?
+            .ok_or_else(|| "未内置编译期 Ed25519 更新公钥，已拒绝静默更新".to_owned())?;
+        let payload_path = Path::new(&job.payload_path);
+        verify_signed_service_update_artifact(
+            &pubkey,
+            APP_VERSION,
+            current_platform_key(),
+            payload_path,
+            &job.version,
+            &job.platform_key,
+            &job.signature_b64,
+        )?;
+
+        if job.client_pid > 0 {
+            wait_for_pid_exit(job.client_pid, Duration::from_secs(15));
+        }
+
+        let target_exe = PathBuf::from(&job.target_exe_path);
+        match job.archive_ext.as_str() {
+            "zip" => {
+                let extracted_dir = run_dir.join("extracted");
+                let _ = fs::remove_dir_all(&extracted_dir);
+                fs::create_dir_all(&extracted_dir)
+                    .map_err(|e| format!("创建静默更新解压目录失败: {e}"))?;
+                extract_zip(payload_path, &extracted_dir)?;
+                let staged_primary =
+                    find_named_file(&extracted_dir, &["unbezel-app.exe", "Unbezel.exe"], 5)
+                        .ok_or_else(|| "解压后的更新包中未找到 unbezel-app.exe 主程序".to_owned())?;
+                let staged_cli = find_named_file(&extracted_dir, &["unbezel-cli.exe"], 5);
+                let cli_dst = target_exe.parent().map(|d| d.join("unbezel-cli.exe"));
+                apply_signed_service_standalone_binary(
+                    &staged_primary,
+                    &target_exe,
+                    staged_cli.as_deref(),
+                    cli_dst.as_deref(),
+                    &job.version,
+                    job.session_id,
+                )
+            }
+            other => Err(format!("系统服务静默更新仅支持 .zip 压缩包，已拒绝: {other}")),
+        }
+    })();
+
+    if let Err(ref err) = result {
+        let _ = fs::write(run_dir.join("apply-error.log"), format!("{err}\n"));
+    }
+    result
+}
+
+#[cfg(not(target_os = "windows"))]
+fn run_apply_signed_service_update(_args: &[String]) -> Result<(), String> {
+    Err("仅 Windows 支持系统服务静默更新".to_owned())
 }
 
 fn cleanup_old_artifacts() {
@@ -1519,6 +1773,99 @@ fn apply_mac_app_bundle(src_app: &Path, dst_app: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Atomically replaces `dst_bin` (and optional sibling `cli_dst`) by copying from `src_bin`
+/// while preserving `src_bin` inside its Admin+SYSTEM-only staging directory so `LocalSystem`
+/// can refresh `UnbezelInputService` without ever executing from a user-writable install dir.
+#[cfg(any(target_os = "windows", test))]
+fn replace_binary_preserve_source(
+    src_bin: &Path,
+    dst_bin: &Path,
+    cli_src: Option<&Path>,
+    cli_dst: Option<&Path>,
+) -> Result<(), String> {
+    if !src_bin.is_file() {
+        return Err(format!("暂存主程序不存在: {}", src_bin.display()));
+    }
+    if fs::symlink_metadata(dst_bin).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "目标主程序路径为符号链接，已拒绝覆盖: {}",
+            dst_bin.display()
+        ));
+    }
+
+    let backup = old_backup_path(dst_bin);
+    let _ = fs::remove_file(&backup);
+
+    let mut moved_old = false;
+    if dst_bin.exists() {
+        rename_with_retry(dst_bin, &backup, Duration::from_secs(6))
+            .map_err(|e| format!("无法备份旧版主程序 `{}`: {e}", dst_bin.display()))?;
+        moved_old = true;
+    }
+
+    if let Err(err) = fs::copy(src_bin, dst_bin) {
+        let _ = fs::remove_file(dst_bin);
+        if moved_old {
+            let _ = fs::rename(&backup, dst_bin);
+        }
+        return Err(format!("替换主程序失败（已自动回滚）: {err}"));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst_bin, fs::Permissions::from_mode(0o755));
+    }
+
+    if let (Some(c_src), Some(c_dst)) = (cli_src, cli_dst)
+        && c_src.is_file()
+        && !fs::symlink_metadata(c_dst).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        let c_bak = old_backup_path(c_dst);
+        let _ = fs::remove_file(&c_bak);
+        let moved_cli_old = c_dst.exists() && fs::rename(c_dst, &c_bak).is_ok();
+        if fs::copy(c_src, c_dst).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(c_dst, fs::Permissions::from_mode(0o755));
+            }
+            let _ = fs::remove_file(&c_bak);
+        } else if moved_cli_old {
+            let _ = fs::remove_file(c_dst);
+            let _ = fs::rename(&c_bak, c_dst);
+        }
+    }
+
+    let _ = fs::remove_file(&backup);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn apply_signed_service_standalone_binary(
+    src_bin: &Path,
+    dst_bin: &Path,
+    cli_src: Option<&Path>,
+    cli_dst: Option<&Path>,
+    new_version: &str,
+    session_id: u32,
+) -> Result<(), String> {
+    let _ = unbezel_platform::stop_windows_input_service(Duration::from_secs(6));
+
+    if let Err(err) = replace_binary_preserve_source(src_bin, dst_bin, cli_src, cli_dst) {
+        let _ = unbezel_platform::start_windows_input_service(Duration::from_secs(6));
+        return Err(err);
+    }
+
+    let refresh_res = unbezel_platform::refresh_windows_service_from_verified_binary(
+        src_bin,
+        dst_bin,
+        new_version,
+    );
+    unbezel_platform::relaunch_windows_in_user_session(dst_bin, Some(session_id));
+    refresh_res.map_err(|e| format!("主程序已更新并重启，但刷新 UnbezelInputService 失败: {e}"))
+}
+
 fn apply_standalone_binary(
     src_bin: &Path,
     dst_bin: &Path,
@@ -1683,8 +2030,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Computes lowercase hex SHA-256 of any local file (used in tests and release helpers).
-#[cfg(test)]
+/// Computes lowercase hex SHA-256 of any local file (used by signed service verification & tests).
+#[cfg(any(target_os = "windows", test))]
 fn sha256_file(path: &Path) -> io::Result<String> {
     use std::io::Read as _;
     let mut file = fs::File::open(path)?;
@@ -2052,5 +2399,188 @@ mod tests {
         }
         assert!(extract_zip(&evil_zip, &dest).is_err());
         assert!(!dir.path().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn pubkey_resolution_enforces_compiled_precedence_and_compiled_only_fail_closed() {
+        let compiled_b64 = BASE64.encode([0x11u8; 32]);
+        let env_b64 = BASE64.encode([0x22u8; 32]);
+
+        // 1. Compile-time key ALWAYS overrides environment variable.
+        let resolved = resolve_pubkey_bytes(Some(&compiled_b64), Some(&env_b64), false)
+            .expect("resolve compiled over env")
+            .expect("key present");
+        assert_eq!(resolved, vec![0x11u8; 32]);
+
+        // 2. Compiled-only mode (used by LocalSystem silent update) ignores env vars and fails closed.
+        assert_eq!(
+            resolve_pubkey_bytes(None, Some(&env_b64), true).expect("compiled-only without key"),
+            None
+        );
+        let compiled_only_key = resolve_pubkey_bytes(Some(&compiled_b64), Some(&env_b64), true)
+            .expect("compiled-only with compiled key")
+            .expect("compiled key present");
+        assert_eq!(compiled_only_key, vec![0x11u8; 32]);
+
+        // 3. Dev builds without a compiled key still allow env override for non-privileged checks.
+        let dev_key = resolve_pubkey_bytes(None, Some(&env_b64), false)
+            .expect("dev env key")
+            .expect("env key present");
+        assert_eq!(dev_key, vec![0x22u8; 32]);
+
+        // 4. Malformed / wrong-length keys fail closed, and compiled_update_pubkey_bytes never panics.
+        assert!(resolve_pubkey_bytes(Some("not-base64!!!"), None, true).is_err());
+        assert!(resolve_pubkey_bytes(Some(&BASE64.encode([0x33u8; 16])), None, true).is_err());
+        assert!(compiled_update_pubkey_bytes().is_ok());
+    }
+
+    #[test]
+    fn signed_service_update_verifier_enforces_ed25519_semver_monotonicity_and_platform() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("keygen");
+        let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse keypair");
+        let pubkey = kp.public_key().as_ref();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let payload = dir.path().join("payload.zip");
+        fs::write(&payload, b"authentic-signed-release-archive").expect("write payload");
+        let sha = sha256_file(&payload).expect("sha256");
+
+        let sign_for = |ver: &str, plat: &str, digest: &str| {
+            let msg = canonical_signature_message(ver, plat, digest);
+            BASE64.encode(kp.sign(msg.as_bytes()).as_ref())
+        };
+
+        // 1. Valid strict upgrade succeeds.
+        let sig_upgrade = sign_for("0.3.1", "windows-x86_64", &sha);
+        let verified_sha = verify_signed_service_update_artifact(
+            pubkey,
+            "0.3.0",
+            "windows-x86_64",
+            &payload,
+            "0.3.1",
+            "windows-x86_64",
+            &sig_upgrade,
+        )
+        .expect("valid signed upgrade must verify");
+        assert_eq!(verified_sha, sha);
+
+        // 2. Downgrade and same-version replay must be rejected even with a valid signature.
+        let sig_same = sign_for("0.3.0", "windows-x86_64", &sha);
+        assert!(
+            verify_signed_service_update_artifact(
+                pubkey,
+                "0.3.0",
+                "windows-x86_64",
+                &payload,
+                "0.3.0",
+                "windows-x86_64",
+                &sig_same,
+            )
+            .is_err()
+        );
+        let sig_downgrade = sign_for("0.2.99", "windows-x86_64", &sha);
+        assert!(
+            verify_signed_service_update_artifact(
+                pubkey,
+                "0.3.0",
+                "windows-x86_64",
+                &payload,
+                "0.2.99",
+                "windows-x86_64",
+                &sig_downgrade,
+            )
+            .is_err()
+        );
+
+        // 3. Cross-platform artifact must be rejected even if signed for another platform.
+        let sig_mac = sign_for("0.3.1", "darwin-aarch64", &sha);
+        assert!(
+            verify_signed_service_update_artifact(
+                pubkey,
+                "0.3.0",
+                "windows-x86_64",
+                &payload,
+                "0.3.1",
+                "darwin-aarch64",
+                &sig_mac,
+            )
+            .is_err()
+        );
+
+        // 4. Post-sign payload tampering must be rejected.
+        fs::write(&payload, b"tampered-release-archive").expect("tamper payload");
+        assert!(
+            verify_signed_service_update_artifact(
+                pubkey,
+                "0.3.0",
+                "windows-x86_64",
+                &payload,
+                "0.3.1",
+                "windows-x86_64",
+                &sig_upgrade,
+            )
+            .is_err()
+        );
+
+        // 5. build_signed_service_update_request accepts valid staged Windows .zip and rejects unsigned/.exe/non-Windows.
+        let staged_ok = StagedPayload {
+            target: InstallTarget::StandaloneBinary {
+                exe_path: dir.path().join("unbezel-app.exe"),
+                cli_path: None,
+            },
+            staged_primary: dir.path().join("extracted.exe"),
+            staged_cli: None,
+            version: "0.3.1".to_owned(),
+            platform_key: "windows-x86_64".to_owned(),
+            archive_path: Some(payload.clone()),
+            archive_ext: Some("zip".to_owned()),
+            signature_b64: Some(sig_upgrade),
+        };
+        assert!(build_signed_service_update_request(&staged_ok).is_some());
+
+        let mut staged_exe = staged_ok.clone();
+        staged_exe.archive_ext = Some("exe".to_owned());
+        assert!(build_signed_service_update_request(&staged_exe).is_none());
+
+        let mut staged_unsigned = staged_ok.clone();
+        staged_unsigned.signature_b64 = None;
+        assert!(build_signed_service_update_request(&staged_unsigned).is_none());
+
+        let mut staged_mac = staged_ok;
+        staged_mac.platform_key = "darwin-aarch64".to_owned();
+        assert!(build_signed_service_update_request(&staged_mac).is_none());
+    }
+
+    #[test]
+    fn replace_binary_preserve_source_swaps_atomically_and_rejects_symlink_targets() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src_app = dir.path().join("staged-app");
+        let src_cli = dir.path().join("staged-cli");
+        let dst_app = dir.path().join("unbezel-app");
+        let dst_cli = dir.path().join("unbezel-cli");
+
+        fs::write(&src_app, b"new-app-bytes").expect("write src app");
+        fs::write(&src_cli, b"new-cli-bytes").expect("write src cli");
+        fs::write(&dst_app, b"old-app-bytes").expect("write dst app");
+        fs::write(&dst_cli, b"old-cli-bytes").expect("write dst cli");
+
+        replace_binary_preserve_source(&src_app, &dst_app, Some(&src_cli), Some(&dst_cli))
+            .expect("swap must succeed");
+        assert_eq!(fs::read(&dst_app).unwrap(), b"new-app-bytes");
+        assert_eq!(fs::read(&dst_cli).unwrap(), b"new-cli-bytes");
+        // Source binary must remain intact in protected staging for service refresh.
+        assert_eq!(fs::read(&src_app).unwrap(), b"new-app-bytes");
+        assert!(!old_backup_path(&dst_app).exists());
+
+        #[cfg(unix)]
+        {
+            let victim = dir.path().join("victim");
+            fs::write(&victim, b"do-not-overwrite").expect("write victim");
+            let link_dst = dir.path().join("symlink-app");
+            std::os::unix::fs::symlink(&victim, &link_dst).expect("create symlink");
+            assert!(replace_binary_preserve_source(&src_app, &link_dst, None, None).is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"do-not-overwrite");
+        }
     }
 }

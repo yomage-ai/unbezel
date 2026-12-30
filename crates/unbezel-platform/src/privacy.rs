@@ -32,6 +32,77 @@ pub const fn windows_supports_exclude_from_capture(major: u32, build: u32) -> bo
     major > 10 || (major == 10 && build >= WIN10_2004_MIN_BUILD)
 }
 
+/// Live local display power & session lock snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScreenPowerState {
+    /// `true` when the primary display is currently powered off / asleep (`CGDisplayIsAsleep`).
+    pub display_asleep: bool,
+    /// `true` when the desktop session is locked or on a secure login desktop.
+    pub screen_locked: bool,
+}
+
+/// Policy controlling whether a desktop host prevents whole-machine System Sleep while idle.
+///
+/// Note: preventing System Sleep does **not** prevent Display Sleep — the screen still turns off
+/// normally to save power while keeping network/relay reachability alive for remote wake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostSleepPolicy {
+    /// Prevent whole-machine System Sleep only while on AC / desktop power (release on battery).
+    AcPowerOnly,
+    /// Never hold an idle System Sleep assertion.
+    Disabled,
+}
+
+/// Pure decision function for whether the host should hold a `PreventUserIdleSystemSleep` assertion.
+#[must_use]
+pub const fn should_hold_system_sleep_assertion(
+    policy: HostSleepPolicy,
+    on_ac_power: bool,
+    has_active_remote_stream: bool,
+) -> bool {
+    if has_active_remote_stream {
+        return true;
+    }
+    match policy {
+        HostSleepPolicy::AcPowerOnly => on_ac_power,
+        HostSleepPolicy::Disabled => false,
+    }
+}
+
+/// Returns `true` when this machine is plugged into AC / desktop power (or battery state is N/A).
+#[must_use]
+pub fn is_on_ac_power() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::workspace::is_on_ac_power()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::win::workspace::is_on_ac_power()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        true
+    }
+}
+
+/// Queries live local display sleep and lock-screen state (lock-free & thread-safe).
+#[must_use]
+pub fn local_screen_state() -> ScreenPowerState {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::workspace::local_screen_state()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::win::workspace::local_screen_state()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        ScreenPowerState::default()
+    }
+}
+
 /// Wakes a sleeping display so lock-screen streaming works without injecting destructive keystrokes.
 ///
 /// - **macOS**: Declares local user activity via `IOKit` `IOPMAssertionDeclareUserActivity`
@@ -52,6 +123,98 @@ pub fn wake_display() -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Err("wake_display is only supported on macOS and Windows".to_owned())
+    }
+}
+
+/// Wakes a sleeping display and waits up to `timeout` for the primary panel to report awake.
+pub fn wake_display_and_wait(timeout: Duration) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::workspace::wake_display_and_wait(timeout)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::win::workspace::wake_display_and_wait(timeout)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = timeout;
+        Err("wake_display_and_wait is only supported on macOS and Windows".to_owned())
+    }
+}
+
+/// RAII guard preventing whole-machine System Sleep (and macOS App Nap) while allowing Display Sleep.
+#[derive(Debug)]
+pub struct SystemSleepAssertionGuard {
+    #[cfg(target_os = "macos")]
+    _inner: crate::mac::workspace::MacPowerAssertion,
+}
+
+impl SystemSleepAssertionGuard {
+    pub fn acquire(reason: &str) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let inner = crate::mac::workspace::MacPowerAssertion::prevent_system_sleep(reason)?;
+            Ok(Self { _inner: inner })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = reason;
+            Ok(Self {})
+        }
+    }
+}
+
+/// RAII guard preventing both Display Sleep and System Sleep (and macOS App Nap) during an active
+/// remote screen stream; released immediately when dropped.
+#[derive(Debug)]
+pub struct DisplaySleepAssertionGuard {
+    #[cfg(target_os = "macos")]
+    _inner: crate::mac::workspace::MacPowerAssertion,
+}
+
+impl DisplaySleepAssertionGuard {
+    pub fn acquire(reason: &str) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let inner = crate::mac::workspace::MacPowerAssertion::prevent_display_sleep(reason)?;
+            Ok(Self { _inner: inner })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = reason;
+            Ok(Self {})
+        }
+    }
+}
+
+/// Stateful host keep-awake controller that acquires/releases [`SystemSleepAssertionGuard`] only
+/// on power-state transitions and guarantees cleanup on `Drop`.
+#[derive(Debug, Default)]
+pub struct HostWakeLockController {
+    guard: Option<SystemSleepAssertionGuard>,
+}
+
+impl HostWakeLockController {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { guard: None }
+    }
+
+    /// Reconciles the OS system-sleep assertion against `policy`, live AC power state, and active
+    /// stream state. Returns `true` when the assertion is currently held.
+    pub fn sync(&mut self, policy: HostSleepPolicy, has_active_remote_stream: bool) -> bool {
+        let want =
+            should_hold_system_sleep_assertion(policy, is_on_ac_power(), has_active_remote_stream);
+        if want {
+            if self.guard.is_none() {
+                self.guard =
+                    SystemSleepAssertionGuard::acquire("Unbezel AC Remote Wake Reachability").ok();
+            }
+        } else {
+            self.guard = None;
+        }
+        self.guard.is_some()
     }
 }
 
@@ -411,6 +574,37 @@ mod tests {
     }
 
     #[test]
+    fn host_sleep_policy_respects_ac_power_battery_and_active_streams() {
+        // AC power keeps system awake (display may still sleep); battery releases when idle.
+        assert!(should_hold_system_sleep_assertion(
+            HostSleepPolicy::AcPowerOnly,
+            true,
+            false
+        ));
+        assert!(!should_hold_system_sleep_assertion(
+            HostSleepPolicy::AcPowerOnly,
+            false,
+            false
+        ));
+        // Active remote stream keeps system awake even on battery or when idle keep-awake is disabled.
+        assert!(should_hold_system_sleep_assertion(
+            HostSleepPolicy::AcPowerOnly,
+            false,
+            true
+        ));
+        assert!(should_hold_system_sleep_assertion(
+            HostSleepPolicy::Disabled,
+            false,
+            true
+        ));
+        assert!(!should_hold_system_sleep_assertion(
+            HostSleepPolicy::Disabled,
+            true,
+            false
+        ));
+    }
+
+    #[test]
     fn wake_display_succeeds_safely_without_panicking() {
         #[cfg(target_os = "macos")]
         {
@@ -419,6 +613,20 @@ mod tests {
                 res.is_ok(),
                 "IOPMAssertionDeclareUserActivity should succeed on macOS: {res:?}"
             );
+            let _ = is_on_ac_power();
+            let _ = local_screen_state();
+            let sys_guard = SystemSleepAssertionGuard::acquire("Unbezel Unit Test System Sleep");
+            assert!(
+                sys_guard.is_ok(),
+                "PreventUserIdleSystemSleep assertion should succeed on macOS: {sys_guard:?}"
+            );
+            drop(sys_guard);
+            let disp_guard = DisplaySleepAssertionGuard::acquire("Unbezel Unit Test Display Sleep");
+            assert!(
+                disp_guard.is_ok(),
+                "PreventUserIdleDisplaySleep assertion should succeed on macOS: {disp_guard:?}"
+            );
+            drop(disp_guard);
         }
     }
 }

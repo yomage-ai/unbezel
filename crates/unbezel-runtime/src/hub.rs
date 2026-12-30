@@ -1921,7 +1921,7 @@ enum PeerWireEvent {
         peer_id: DeviceId,
         conn_gen: u64,
         request_id: u64,
-        result: Result<(), String>,
+        result: Result<unbezel_platform::ScreenPowerState, String>,
     },
     DisplayProfileNegotiated {
         peer_id: DeviceId,

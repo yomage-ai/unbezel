@@ -2931,12 +2931,14 @@ pub(crate) fn render_remote_status_card(
     ui: &mut Ui<'_>,
     viewer: &mut RemoteViewerState,
     is_phone: bool,
+    is_windows: bool,
     commands: &mut Vec<UiCommand>,
 ) {
     let stage_fg = Color::hex(0xF1F5F9);
     let stage_muted = Color::hex(0x94A3B8);
     let mut retry_stream = false;
     let mut single_frame = false;
+    let mut send_cad = false;
     let device_icon = if is_phone {
         IconName::Smartphone
     } else {
@@ -2945,7 +2947,7 @@ pub(crate) fn render_remote_status_card(
 
     ui.column()
         .p(20)
-        .max_w(332)
+        .max_w(388)
         .gap(10)
         .rounded(16)
         .bg(Color::hex(0x171D2B))
@@ -3028,6 +3030,17 @@ pub(crate) fn render_remote_status_card(
                         if ui.button("重试").primary().small().clicked() {
                             retry_stream = true;
                         }
+                        if is_windows
+                            && viewer.is_live_control_active()
+                            && ui
+                                .button("Ctrl+Alt+Del")
+                                .outline()
+                                .small()
+                                .tooltip("向远端 Windows 发送安全注意序列 (SendSAS) 以呼出登录框")
+                                .clicked()
+                        {
+                            send_cad = true;
+                        }
                         if ui
                             .button("刷新单帧")
                             .outline()
@@ -3107,6 +3120,13 @@ pub(crate) fn render_remote_status_card(
 
     if retry_stream && let Some(cmd) = viewer.start_stream() {
         commands.push(cmd);
+    }
+    if send_cad && let Some(target) = viewer.target.clone() {
+        commands.push(UiCommand::RemoteHotkey {
+            target,
+            modifiers: vec![KeyCode::ControlLeft, KeyCode::AltLeft],
+            key: KeyCode::Delete,
+        });
     }
     if single_frame && let Some(cmd) = viewer.request_capture(None) {
         commands.push(cmd);
@@ -3529,6 +3549,7 @@ pub(crate) fn render_remote_frame_stage(
     commands: &mut Vec<UiCommand>,
 ) {
     let is_phone = is_phone_target(snap, viewer.target.as_ref());
+    let is_windows = target_platform_for(snap, viewer.target.as_ref()) == Platform::Windows;
     let Some(frame) = viewer.last_frame.clone() else {
         ui.column()
             .w_fill()
@@ -3538,7 +3559,7 @@ pub(crate) fn render_remote_frame_stage(
             .justify_center()
             .bg(Color::hex(STAGE_BACKDROP_HEX))
             .children(|ui| {
-                render_remote_status_card(ui, viewer, is_phone, commands);
+                render_remote_status_card(ui, viewer, is_phone, is_windows, commands);
             });
         return;
     };
@@ -5478,5 +5499,38 @@ mod tests {
                 .any(|c| matches!(c, UiCommand::StartUspStream { .. })),
             "dormant/connecting peer must wait for WAN connect before starting USP stream"
         );
+    }
+
+    #[test]
+    fn windows_error_status_card_offers_ctrl_alt_del_hotkey_for_lock_screen_recovery() {
+        let snap = make_remote_peer_snapshot("Studio-Win", Platform::Windows, Vec::new());
+        let mut app = RemoteControlTestApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        let _ = app.viewer.select_target(UiTarget::Peer("Studio-Win".into()));
+        app.viewer.auto_stream_pending = false;
+        app.viewer.control_enabled = true;
+        app.viewer.last_error = Some(
+            "远端 Windows 正处于锁屏/登录安全桌面（Winlogon），请在远端「系统权限」安装或更新系统服务后重试"
+                .to_owned(),
+        );
+
+        let mut ctx = cpui::Context::new(Theme::light());
+        let mut surface = cpui::Offscreen::new(1120.0, 720.0, 1.0).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        app.commands.clear();
+
+        click_label(&mut ctx, &mut surface, &mut app, "Ctrl+Alt+Del");
+        assert!(app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::RemoteHotkey {
+                target: UiTarget::Peer(id),
+                modifiers,
+                key: KeyCode::Delete,
+            } if id == "Studio-Win"
+                && modifiers.as_slice() == [KeyCode::ControlLeft, KeyCode::AltLeft]
+        )));
     }
 }

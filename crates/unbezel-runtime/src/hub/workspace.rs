@@ -963,9 +963,12 @@ impl DeskHubRuntime {
         let peer_id = peer_id.clone();
         let request_id = req.request_id;
         tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(unbezel_platform::wake_display)
-                .await
-                .unwrap_or_else(|e| Err(format!("wake_display task panicked: {e}")));
+            let result = tokio::task::spawn_blocking(|| {
+                unbezel_platform::wake_display_and_wait(Duration::from_millis(1500))?;
+                Ok(unbezel_platform::local_screen_state())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("wake_display task panicked: {e}")));
             let _ = wire_tx.send(PeerWireEvent::LocalDisplayWakeFinished {
                 peer_id,
                 conn_gen,
@@ -980,7 +983,7 @@ impl DeskHubRuntime {
         peer_id: &DeviceId,
         conn_gen: u64,
         request_id: u64,
-        result: Result<(), String>,
+        result: Result<unbezel_platform::ScreenPowerState, String>,
     ) {
         if self
             .peers
@@ -990,17 +993,21 @@ impl DeskHubRuntime {
             return;
         }
         let ack = match result {
-            Ok(()) => {
-                self.set_screen_active(true);
+            Ok(screen_state) => {
+                let awake = !screen_state.display_asleep;
+                self.set_screen_active(awake);
                 self.log_store.record(
                     "info",
                     "hub",
-                    format!("woke local display on remote request from `{peer_id}` (req={request_id})"),
+                    format!(
+                        "woke local display on remote request from `{peer_id}` (req={request_id}, awake={awake}, locked={})",
+                        screen_state.screen_locked
+                    ),
                 );
                 WakeDisplayResult {
                     request_id,
-                    awake: true,
-                    screen_locked: false,
+                    awake,
+                    screen_locked: screen_state.screen_locked,
                     error: None,
                 }
             }

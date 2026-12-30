@@ -1495,14 +1495,17 @@ impl LivePeerRuntime {
                 }
                 let tx = self.control.clone();
                 tokio::spawn(async move {
-                    let res = tokio::task::spawn_blocking(unbezel_platform::wake_display)
-                        .await
-                        .unwrap_or_else(|e| Err(format!("wake_display task failed: {e}")));
+                    let res = tokio::task::spawn_blocking(|| {
+                        unbezel_platform::wake_display_and_wait(Duration::from_millis(1500))?;
+                        Ok(unbezel_platform::local_screen_state())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("wake_display task failed: {e}")));
                     let ack = match res {
-                        Ok(()) => unbezel_proto::WakeDisplayResult {
+                        Ok(screen_state) => unbezel_proto::WakeDisplayResult {
                             request_id,
-                            awake: true,
-                            screen_locked: false,
+                            awake: !screen_state.display_asleep,
+                            screen_locked: screen_state.screen_locked,
                             error: None,
                         },
                         Err(err) => unbezel_proto::WakeDisplayResult {

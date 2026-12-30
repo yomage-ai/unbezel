@@ -40,6 +40,26 @@ pub const HANDSHAKE_MAGIC: [u8; 4] = *b"UBEL";
 pub const HANDSHAKE_VERSION: u8 = 3;
 /// `LocalSystem` session-agent service pipe handshake version (same-session + canonical exe check).
 pub const SERVICE_HANDSHAKE_VERSION: u8 = 4;
+/// Magic header for the `LocalSystem` Secure Desktop capture Named Pipe handshake (`UBEC`).
+pub const CAPTURE_HANDSHAKE_MAGIC: [u8; 4] = *b"UBEC";
+/// `LocalSystem` session-agent capture pipe protocol version.
+pub const SERVICE_CAPTURE_HANDSHAKE_VERSION: u8 = 1;
+/// Magic header for the `LocalSystem` Ed25519-verified silent update Named Pipe handshake (`UBEU`).
+pub const UPDATE_HANDSHAKE_MAGIC: [u8; 4] = *b"UBEU";
+/// `LocalSystem` session-agent signed-update pipe protocol version.
+pub const SERVICE_UPDATE_HANDSHAKE_VERSION: u8 = 1;
+/// Maximum serialized byte size of an [`ElevatedUpdateRequest`] frame.
+pub const MAX_ELEVATED_UPDATE_REQ_BYTES: usize = 8192;
+/// Maximum serialized byte size of a silent-update response message.
+pub const MAX_ELEVATED_UPDATE_RESP_BYTES: usize = 2048;
+/// Maximum update archive size copied by `LocalSystem` into protected staging (512 MiB).
+pub const MAX_ELEVATED_UPDATE_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+/// Maximum display dimension accepted on the elevated Secure Desktop capture pipe.
+pub const MAX_ELEVATED_CAPTURE_DIM: u32 = 8192;
+/// Maximum BGRA frame payload accepted on the elevated Secure Desktop capture pipe (64 MiB).
+pub const MAX_ELEVATED_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum UTF-8 error message length transmitted over the elevated capture pipe.
+pub const MAX_ELEVATED_CAPTURE_ERR_BYTES: usize = 1024;
 pub const HANDSHAKE_NONCE_LEN: usize = 32;
 pub const HANDSHAKE_ACK_OK: u8 = 0x01;
 pub const PING_ACK_BYTE: u8 = 0xAA;
@@ -179,6 +199,18 @@ pub fn service_pipe_name_for_session(session_id: u32) -> String {
     format!(r"\\.\pipe\unbezel-input-service-s{session_id}")
 }
 
+/// Builds the session-scoped Named Pipe name served by the `LocalSystem` Session-N Secure Desktop
+/// (`WinSta0\Winlogon` / UAC) screen capture server.
+pub fn service_capture_pipe_name_for_session(session_id: u32) -> String {
+    format!(r"\\.\pipe\unbezel-capture-service-s{session_id}")
+}
+
+/// Builds the session-scoped Named Pipe name served by the `LocalSystem` Session-N signed
+/// zero-UAC self-update receiver.
+pub fn service_update_pipe_name_for_session(session_id: u32) -> String {
+    format!(r"\\.\pipe\unbezel-update-service-s{session_id}")
+}
+
 /// Builds the global named manual-reset stop event signaled by Session-0 `UnbezelInputService`
 /// to gracefully terminate its Session-N input agent before releasing held keys.
 pub fn service_agent_stop_event_name(session_id: u32) -> String {
@@ -246,6 +278,69 @@ pub(crate) const fn win_input_desktop_access_masks(write_access: bool) -> &'stat
         // Querying desktop name only needs DESKTOP_READOBJECTS (0x0001) before wider fallbacks.
         &[0x0001, 0x01FF, 0x1000_0000]
     }
+}
+
+/// Win32 `KEYEVENTF_EXTENDEDKEY` / `KEYEVENTF_KEYUP` flag constants mirrored for pure unit testing.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WIN_KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WIN_KEYEVENTF_KEYUP: u32 = 0x0002;
+
+/// Combines a `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` result with `extended` and `key_up` into
+/// `(wScan, dwFlags)` for Win32 `KEYBDINPUT`.
+///
+/// Populating the hardware scan code (`wScan`) ensures Windows 10/11 `LogonUI.exe` password/PIN
+/// inputs and Secure Desktop controls accept synthetic `SendInput` keystrokes instead of dropping
+/// `wScan == 0` events.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn build_win_keybd_scan_and_flags(
+    mapped_vsc_ex: u32,
+    extended: bool,
+    key_up: bool,
+) -> (u16, u32) {
+    let scan = (mapped_vsc_ex & 0x00FF) as u16;
+    let is_extended = extended || (mapped_vsc_ex & 0xFF00) == 0xE000;
+    let mut flags = if is_extended {
+        WIN_KEYEVENTF_EXTENDEDKEY
+    } else {
+        0
+    };
+    if key_up {
+        flags |= WIN_KEYEVENTF_KEYUP;
+    }
+    (scan, flags)
+}
+
+/// Returns how frequently `DesktopInputDispatcher` re-checks the active Windows input desktop
+/// (`Default` vs `Winlogon`) before dispatching `cmd`.
+///
+/// Discrete keyboard/click/SAS commands use a tight `20 ms` interval so typing immediately after
+/// dismissing the Windows Lock Screen curtain never lands on the stale `Default` desktop, while
+/// high-frequency mouse movement keeps the lightweight `150 ms` cadence.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn input_desktop_refresh_interval(cmd: &ElevatedCommand) -> std::time::Duration {
+    match cmd {
+        ElevatedCommand::Key { .. }
+        | ElevatedCommand::MouseButton { .. }
+        | ElevatedCommand::TypeUnicode { .. }
+        | ElevatedCommand::ReleaseAll
+        | ElevatedCommand::SendSas => std::time::Duration::from_millis(20),
+        ElevatedCommand::MoveDelta { .. }
+        | ElevatedCommand::WarpAbsolute { .. }
+        | ElevatedCommand::Scroll { .. }
+        | ElevatedCommand::Ping
+        | ElevatedCommand::Shutdown => std::time::Duration::from_millis(150),
+    }
+}
+
+/// Returns `true` when the active input worker thread should respawn to bind `active_desktop`.
+///
+/// Unlike an earlier guard that skipped empty `bound_desktop`, this recovers automatically even if
+/// initial desktop binding failed transiently during session startup or desktop transition.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn needs_input_desktop_rebind(bound_desktop: &str, active_desktop: &str) -> bool {
+    !active_desktop.is_empty()
+        && (bound_desktop.is_empty() || !bound_desktop.eq_ignore_ascii_case(active_desktop))
 }
 
 /// Builds the SDDL string allowing ONLY `user_sid` read/write access to the Named Pipe while
@@ -399,6 +494,385 @@ pub fn read_command<R: std::io::Read>(reader: &mut R) -> std::io::Result<Elevate
     }
 }
 
+/// Whitelisted screen-capture requests accepted by the `LocalSystem` Session-N capture pipe.
+///
+/// Strictly read-only frame queries — zero command execution, file access, or input mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevatedCaptureRequest {
+    CaptureDisplay { display_index: u32, max_width: u32 },
+    Shutdown,
+}
+
+/// Raw tightly-packed opaque BGRA8 frame returned by the `LocalSystem` Secure Desktop capture pipe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElevatedCapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+/// Monitor rectangle used for canonical display-index selection on the `LocalSystem` capture thread.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureMonitorRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Selects the target monitor matching `display_index` in canonical order (primary `(0, 0)` first,
+/// then ascending `(left, top)`), falling back to the primary monitor when out of bounds.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn select_canonical_capture_monitor(
+    monitors: &[CaptureMonitorRect],
+    display_index: u32,
+) -> Option<CaptureMonitorRect> {
+    let mut valid: Vec<CaptureMonitorRect> = monitors
+        .iter()
+        .copied()
+        .filter(|m| m.width > 0 && m.height > 0)
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by_key(|m| (!(m.left == 0 && m.top == 0), m.left, m.top));
+    valid
+        .get(display_index as usize)
+        .or_else(|| valid.first())
+        .copied()
+}
+
+/// Computes bounded output dimensions `(dst_w, dst_h)` for `LocalSystem` GDI display capture.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn compute_capture_scaled_dims(src_w: u32, src_h: u32, max_width: u32) -> (u32, u32) {
+    let sw = src_w.clamp(1, MAX_ELEVATED_CAPTURE_DIM);
+    let sh = src_h.clamp(1, MAX_ELEVATED_CAPTURE_DIM);
+    if max_width > 0 && sw > max_width {
+        let dst_w = max_width.clamp(1, MAX_ELEVATED_CAPTURE_DIM);
+        let dst_h = ((u64::from(sh) * u64::from(dst_w)) / u64::from(sw))
+            .clamp(1, u64::from(MAX_ELEVATED_CAPTURE_DIM)) as u32;
+        (dst_w, dst_h)
+    } else {
+        (sw, sh)
+    }
+}
+
+/// Encodes an [`ElevatedCaptureRequest`] into a compact binary frame for the local capture pipe.
+pub fn encode_capture_request(req: ElevatedCaptureRequest, out: &mut Vec<u8>) {
+    out.clear();
+    match req {
+        ElevatedCaptureRequest::CaptureDisplay {
+            display_index,
+            max_width,
+        } => {
+            out.push(1);
+            out.extend_from_slice(&display_index.to_le_bytes());
+            out.extend_from_slice(&max_width.to_le_bytes());
+        }
+        ElevatedCaptureRequest::Shutdown => {
+            out.push(2);
+        }
+    }
+}
+
+/// Reads and decodes a single [`ElevatedCaptureRequest`] from a byte reader.
+pub fn read_capture_request<R: std::io::Read>(
+    reader: &mut R,
+) -> std::io::Result<ElevatedCaptureRequest> {
+    let mut tag = [0u8; 1];
+    reader.read_exact(&mut tag)?;
+    match tag[0] {
+        1 => {
+            let mut buf = [0u8; 8];
+            reader.read_exact(&mut buf)?;
+            Ok(ElevatedCaptureRequest::CaptureDisplay {
+                display_index: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+                max_width: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            })
+        }
+        2 => Ok(ElevatedCaptureRequest::Shutdown),
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown elevated capture request tag {other}"),
+        )),
+    }
+}
+
+/// Encodes a Secure Desktop capture response (either BGRA8 frame or bounded UTF-8 error message).
+pub fn encode_capture_response(
+    res: &Result<ElevatedCapturedFrame, String>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    out.clear();
+    match res {
+        Ok(frame) => {
+            if frame.width == 0
+                || frame.height == 0
+                || frame.width > MAX_ELEVATED_CAPTURE_DIM
+                || frame.height > MAX_ELEVATED_CAPTURE_DIM
+            {
+                return Err(format!(
+                    "elevated capture dimensions out of bounds: {}x{}",
+                    frame.width, frame.height
+                ));
+            }
+            let expected = (frame.width as usize)
+                .saturating_mul(frame.height as usize)
+                .saturating_mul(4);
+            if frame.bgra.len() != expected || expected > MAX_ELEVATED_CAPTURE_BYTES {
+                return Err(format!(
+                    "elevated capture payload size mismatch: len={} expected={expected}",
+                    frame.bgra.len()
+                ));
+            }
+            out.reserve(13 + expected);
+            out.push(0);
+            out.extend_from_slice(&frame.width.to_le_bytes());
+            out.extend_from_slice(&frame.height.to_le_bytes());
+            out.extend_from_slice(&(expected as u32).to_le_bytes());
+            out.extend_from_slice(&frame.bgra);
+        }
+        Err(msg) => {
+            let bytes = msg.as_bytes();
+            let clamped_len = bytes.len().min(MAX_ELEVATED_CAPTURE_ERR_BYTES);
+            // Truncate cleanly on a UTF-8 char boundary if error text was unexpectedly long.
+            let mut valid_len = clamped_len;
+            while valid_len > 0 && std::str::from_utf8(&bytes[..valid_len]).is_err() {
+                valid_len -= 1;
+            }
+            out.reserve(3 + valid_len);
+            out.push(1);
+            out.extend_from_slice(&(valid_len as u16).to_le_bytes());
+            out.extend_from_slice(&bytes[..valid_len]);
+        }
+    }
+    Ok(())
+}
+
+/// Reads and validates a single Secure Desktop capture response from a byte reader.
+pub fn read_capture_response<R: std::io::Read>(
+    reader: &mut R,
+) -> std::io::Result<Result<ElevatedCapturedFrame, String>> {
+    let mut status = [0u8; 1];
+    reader.read_exact(&mut status)?;
+    match status[0] {
+        0 => {
+            let mut hdr = [0u8; 12];
+            reader.read_exact(&mut hdr)?;
+            let width = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let height = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let byte_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+            if width == 0
+                || height == 0
+                || width > MAX_ELEVATED_CAPTURE_DIM
+                || height > MAX_ELEVATED_CAPTURE_DIM
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "elevated capture dimensions out of bounds",
+                ));
+            }
+            let expected = (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4);
+            if byte_len != expected || byte_len > MAX_ELEVATED_CAPTURE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "elevated capture byte length out of bounds",
+                ));
+            }
+            let mut bgra = vec![0u8; byte_len];
+            reader.read_exact(&mut bgra)?;
+            Ok(Ok(ElevatedCapturedFrame {
+                width,
+                height,
+                bgra,
+            }))
+        }
+        1 => {
+            let mut len_buf = [0u8; 2];
+            reader.read_exact(&mut len_buf)?;
+            let msg_len = usize::from(u16::from_le_bytes(len_buf));
+            if msg_len > MAX_ELEVATED_CAPTURE_ERR_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "elevated capture error length exceeds cap",
+                ));
+            }
+            let mut raw = vec![0u8; msg_len];
+            reader.read_exact(&mut raw)?;
+            Ok(Err(String::from_utf8_lossy(&raw).into_owned()))
+        }
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown elevated capture response tag {other}"),
+        )),
+    }
+}
+
+/// Signed silent-update request sent by the Medium-IL GUI to the `LocalSystem` Session-N agent.
+///
+/// The agent never executes or trusts `archive_path` in place: it copies the archive into an
+/// Admin+SYSTEM-only staging directory (`PROTECTED_HELPER_DIR_SDDL`) first, resolves the trusted
+/// target executable from Admin-only install metadata (never from client input), and spawns a
+/// protected `LocalSystem` applier that strictly verifies the compile-time Ed25519 signature and
+/// semver monotonicity (`new_ver > current_ver`) before replacing any file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElevatedUpdateRequest {
+    pub archive_path: String,
+    pub archive_ext: String,
+    pub version: String,
+    pub platform_key: String,
+    pub signature_b64: String,
+}
+
+/// Admin+SYSTEM-only job descriptor written into `<ProgramData>\Unbezel\elevated\update-staging\`
+/// by the Session-N `LocalSystem` agent and re-validated by `--apply-signed-service-update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedUpdateJob {
+    pub payload_path: String,
+    pub archive_ext: String,
+    pub target_exe_path: String,
+    pub version: String,
+    pub platform_key: String,
+    pub signature_b64: String,
+    pub client_pid: u32,
+    pub session_id: u32,
+}
+
+/// Validates syntax and security bounds on an [`ElevatedUpdateRequest`] before any filesystem I/O.
+pub fn validate_elevated_update_request(req: &ElevatedUpdateRequest) -> Result<(), String> {
+    if req.archive_path.trim().is_empty()
+        || req.archive_path.len() > 2048
+        || req.archive_path.contains('\0')
+    {
+        return Err("更新包路径非法或过长".to_owned());
+    }
+    if req.archive_ext != "zip" {
+        return Err(format!("系统服务静默更新仅支持 .zip 压缩包: {}", req.archive_ext));
+    }
+    let ver = req.version.trim();
+    if ver.is_empty()
+        || ver.len() > 64
+        || !ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return Err(format!("更新版本号格式非法: {}", req.version));
+    }
+    if !matches!(
+        req.platform_key.as_str(),
+        "windows-x86_64" | "windows-aarch64"
+    ) {
+        return Err(format!("不支持的 Windows 平台标识: {}", req.platform_key));
+    }
+    let sig = req.signature_b64.trim();
+    if sig.is_empty()
+        || sig.len() > 256
+        || !sig
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return Err("缺少有效的 Ed25519 更新签名".to_owned());
+    }
+    Ok(())
+}
+
+/// Encodes an [`ElevatedUpdateRequest`] into a length-prefixed JSON frame for the update pipe.
+pub fn encode_update_request(
+    req: &ElevatedUpdateRequest,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    validate_elevated_update_request(req)?;
+    let json = serde_json::to_vec(req).map_err(|e| format!("serialize update request failed: {e}"))?;
+    if json.len() > MAX_ELEVATED_UPDATE_REQ_BYTES {
+        return Err(format!(
+            "update request frame ({} bytes) exceeds cap ({MAX_ELEVATED_UPDATE_REQ_BYTES})",
+            json.len()
+        ));
+    }
+    out.clear();
+    out.reserve(4 + json.len());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&json);
+    Ok(())
+}
+
+/// Reads and validates a single [`ElevatedUpdateRequest`] frame from a byte reader.
+pub fn read_update_request<R: std::io::Read>(
+    reader: &mut R,
+) -> std::io::Result<ElevatedUpdateRequest> {
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_ELEVATED_UPDATE_REQ_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "elevated update request frame length out of bounds",
+        ));
+    }
+    let mut raw = vec![0u8; len];
+    reader.read_exact(&mut raw)?;
+    let req: ElevatedUpdateRequest = serde_json::from_slice(&raw).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid elevated update request JSON: {e}"),
+        )
+    })?;
+    validate_elevated_update_request(&req)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(req)
+}
+
+/// Encodes a silent-update response (`Ok(())` or bounded UTF-8 error message).
+pub fn encode_update_response(res: &Result<(), String>, out: &mut Vec<u8>) {
+    out.clear();
+    match res {
+        Ok(()) => out.push(0),
+        Err(msg) => {
+            let bytes = msg.as_bytes();
+            let mut valid_len = bytes.len().min(MAX_ELEVATED_UPDATE_RESP_BYTES);
+            while valid_len > 0 && std::str::from_utf8(&bytes[..valid_len]).is_err() {
+                valid_len -= 1;
+            }
+            out.reserve(3 + valid_len);
+            out.push(1);
+            out.extend_from_slice(&(valid_len as u16).to_le_bytes());
+            out.extend_from_slice(&bytes[..valid_len]);
+        }
+    }
+}
+
+/// Reads a silent-update response from a byte reader.
+pub fn read_update_response<R: std::io::Read>(
+    reader: &mut R,
+) -> std::io::Result<Result<(), String>> {
+    let mut status = [0u8; 1];
+    reader.read_exact(&mut status)?;
+    match status[0] {
+        0 => Ok(Ok(())),
+        1 => {
+            let mut len_buf = [0u8; 2];
+            reader.read_exact(&mut len_buf)?;
+            let len = usize::from(u16::from_le_bytes(len_buf));
+            if len > MAX_ELEVATED_UPDATE_RESP_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "elevated update response length exceeds cap",
+                ));
+            }
+            let mut raw = vec![0u8; len];
+            reader.read_exact(&mut raw)?;
+            Ok(Err(String::from_utf8_lossy(&raw).into_owned()))
+        }
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown elevated update response tag {other}"),
+        )),
+    }
+}
+
 /// Escapes special XML characters for safe embedding into Task Scheduler XML definitions.
 pub fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -522,7 +996,14 @@ mod imp {
         Foundation::{
             CloseHandle, ERROR_CANCELLED, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
             ERROR_PIPE_CONNECTED, FreeLibrary, GENERIC_READ, GENERIC_WRITE, HANDLE,
-            INVALID_HANDLE_VALUE, LUID, LocalFree, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            INVALID_HANDLE_VALUE, LPARAM, LUID, LocalFree, NO_ERROR, RECT, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
+        },
+        Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors,
+            GetDC, GetDIBits, HALFTONE, HDC, HMONITOR, ReleaseDC, SRCCOPY, SelectObject,
+            SetBrushOrgEx, SetStretchBltMode, StretchBlt,
         },
         Security::{
             ACL, AdjustTokenPrivileges, Authorization::{
@@ -559,6 +1040,7 @@ mod imp {
             RemoteDesktop::{
                 ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_PROCESS_INFOW,
                 WTSEnumerateProcessesW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+                WTSQueryUserToken,
             },
             Services::{
                 CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW,
@@ -586,31 +1068,45 @@ mod imp {
                 SetThreadDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-                KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-                MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-                MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+                KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_ABSOLUTE,
+                MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+                MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+                MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MapVirtualKeyW,
+                SendInput,
             },
             Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
-            WindowsAndMessaging::{SW_HIDE, XBUTTON1, XBUTTON2},
+            WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, XBUTTON1, XBUTTON2,
+            },
         },
     };
 
     use super::{
-        ClientQueueState, ELEVATED_SERVICE_DISPLAY_NAME, ELEVATED_SERVICE_NAME, ElevatedCommand,
-        HANDSHAKE_ACK_OK, HANDSHAKE_MAGIC, HANDSHAKE_NONCE_LEN, HANDSHAKE_VERSION, PING_ACK_BYTE,
-        PROTECTED_HELPER_DIR_SDDL, SERVICE_HANDSHAKE_VERSION, build_scheduled_task_xml,
-        encode_base64, encode_command, encode_powershell_utf16le_base64,
-        is_admin_protected_install_path, is_valid_windows_sid, pipe_name_for_sid,
-        pipe_sddl_for_sid, read_command, release_held_with_retries, service_agent_process_sddl,
-        service_agent_stop_event_name, service_pipe_name_for_session, service_pipe_sddl,
-        service_stop_event_sddl, task_name_for_sid, task_sddl_for_sid,
-        win_input_desktop_access_masks,
+        CAPTURE_HANDSHAKE_MAGIC, CaptureMonitorRect, ClientQueueState,
+        ELEVATED_SERVICE_DISPLAY_NAME, ELEVATED_SERVICE_NAME, ElevatedCaptureRequest,
+        ElevatedCapturedFrame, ElevatedCommand, ElevatedUpdateRequest, HANDSHAKE_ACK_OK,
+        HANDSHAKE_MAGIC, HANDSHAKE_NONCE_LEN, HANDSHAKE_VERSION, MAX_ELEVATED_UPDATE_ARCHIVE_BYTES,
+        PING_ACK_BYTE, PROTECTED_HELPER_DIR_SDDL, ProtectedUpdateJob,
+        SERVICE_CAPTURE_HANDSHAKE_VERSION, SERVICE_HANDSHAKE_VERSION,
+        SERVICE_UPDATE_HANDSHAKE_VERSION, UPDATE_HANDSHAKE_MAGIC, build_scheduled_task_xml,
+        build_win_keybd_scan_and_flags, compute_capture_scaled_dims, encode_base64,
+        encode_capture_request, encode_capture_response, encode_command,
+        encode_powershell_utf16le_base64, encode_update_request, encode_update_response,
+        input_desktop_refresh_interval, is_admin_protected_install_path, is_valid_windows_sid,
+        needs_input_desktop_rebind, pipe_name_for_sid, pipe_sddl_for_sid, read_capture_request,
+        read_capture_response, read_command, read_update_request, read_update_response,
+        release_held_with_retries, select_canonical_capture_monitor, service_agent_process_sddl,
+        service_agent_stop_event_name, service_capture_pipe_name_for_session,
+        service_pipe_name_for_session, service_pipe_sddl, service_stop_event_sddl,
+        service_update_pipe_name_for_session, task_name_for_sid, task_sddl_for_sid,
+        validate_elevated_update_request, win_input_desktop_access_masks,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const SESSION_NONCE_TTL_MS: u64 = 30_000;
     const HANDSHAKE_IO_TIMEOUT_MS: u32 = 2_000;
     const WORKER_WRITE_TIMEOUT_MS: u32 = 500;
@@ -1148,6 +1644,14 @@ mod imp {
     }
 
     fn install_protected_helper_copy(source_exe: &Path) -> Result<PathBuf, String> {
+        install_protected_helper_copy_with_record(source_exe, source_exe, HELPER_APP_VERSION)
+    }
+
+    fn install_protected_helper_copy_with_record(
+        source_exe: &Path,
+        recorded_client_exe: &Path,
+        helper_version: &str,
+    ) -> Result<PathBuf, String> {
         // Validate every ancestor component of the protected hierarchy using handles (no reparse points).
         let prog_data = program_data_dir();
         let _pd_handle = open_no_reparse_handle(&prog_data, READ_CONTROL, true)?;
@@ -1189,17 +1693,72 @@ mod imp {
         atomic_replace_file(&staged, &dest)?;
 
         // Persist canonical client executable path & helper version in Admin-only metadata.
-        let canonical_client = std::fs::canonicalize(source_exe)
-            .unwrap_or_else(|_| source_exe.to_path_buf());
+        let canonical_client = std::fs::canonicalize(recorded_client_exe)
+            .unwrap_or_else(|_| recorded_client_exe.to_path_buf());
         let record = ProtectedInstallRecord {
             client_exe_path: normalize_win_path(&canonical_client),
-            helper_version: HELPER_APP_VERSION.to_owned(),
+            helper_version: helper_version.to_owned(),
         };
         let record_bytes = serde_json::to_vec(&record)
             .map_err(|e| format!("encode install record failed: {e}"))?;
         write_protected_file_bytes(&dir, &protected_install_record_path(), &record_bytes)?;
 
         Ok(dest)
+    }
+
+    /// Refreshes and restarts `UnbezelInputService` after a signed silent update without ever
+    /// executing a binary from a user-writable custom install directory as `LocalSystem`.
+    pub fn refresh_service_from_verified_binary(
+        verified_binary: &Path,
+        target_client_exe: &Path,
+        new_version: &str,
+    ) -> Result<(), String> {
+        if !is_process_elevated() {
+            return Err("刷新系统服务需要管理员/SYSTEM 权限".to_owned());
+        }
+        let staging_root = protected_update_staging_root();
+        if !is_path_strictly_inside(verified_binary, &staging_root) {
+            return Err("已校验二进制不在受保护更新暂存目录内，已拒绝刷新系统服务".to_owned());
+        }
+        let verified_handle = open_no_reparse_handle(verified_binary, READ_CONTROL, false)?;
+        if !is_file_handle_owned_by_admin_or_system(verified_handle.0) {
+            return Err("已校验二进制属主非 Administrators/SYSTEM，已拒绝刷新系统服务".to_owned());
+        }
+        drop(verified_handle);
+
+        let target_clean = normalize_win_path(
+            &std::fs::canonicalize(target_client_exe)
+                .unwrap_or_else(|_| target_client_exe.to_path_buf()),
+        );
+        let sys_drive = system_drive_prefix();
+        let service_runner_exe = if is_admin_protected_install_path(&target_clean, &sys_drive) {
+            PathBuf::from(&target_clean)
+        } else {
+            // Custom user-writable install directory: copy the already-verified binary directly
+            // from Admin+SYSTEM-only staging into `%ProgramData%\Unbezel\elevated\unbezel-helper.exe`
+            // and record `target_client_exe` so `LocalSystem` never executes from the custom dir.
+            install_protected_helper_copy_with_record(
+                verified_binary,
+                target_client_exe,
+                new_version,
+            )?
+        };
+
+        let status = Command::new(&service_runner_exe)
+            .arg("--ensure-windows-service")
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("刷新 UnbezelInputService 失败: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "刷新 UnbezelInputService 返回非零退出码: {:?}",
+                status.code()
+            ));
+        }
+        Ok(())
     }
 
     fn read_protected_install_record() -> Option<ProtectedInstallRecord> {
@@ -1503,6 +2062,231 @@ mod imp {
             }
         }
         Ok(())
+    }
+
+    /// Admin-only directory inside `<SystemDrive>\ProgramData\Unbezel\elevated\update-staging`
+    /// where `LocalSystem` copies and verifies signed update payloads before applying them.
+    pub fn protected_update_staging_root() -> PathBuf {
+        protected_helper_dir().join("update-staging")
+    }
+
+    fn is_file_handle_owned_by_admin_or_system(handle: HANDLE) -> bool {
+        // SAFETY: Read-only Win32 `GetSecurityInfo(SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION)`.
+        unsafe {
+            let mut owner_sid: PSID = ptr::null_mut();
+            let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let status = GetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &raw mut owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut sd,
+            );
+            if status != NO_ERROR || owner_sid.is_null() {
+                if !sd.is_null() {
+                    LocalFree(sd);
+                }
+                return false;
+            }
+            let mut sid_str_ptr: *mut u16 = ptr::null_mut();
+            let ok = ConvertSidToStringSidW(owner_sid, &raw mut sid_str_ptr) != 0
+                && !sid_str_ptr.is_null();
+            let trusted = if ok {
+                let mut len = 0usize;
+                while *sid_str_ptr.add(len) != 0 && len < 128 {
+                    len += 1;
+                }
+                let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str_ptr, len));
+                LocalFree(sid_str_ptr.cast());
+                // `NT AUTHORITY\SYSTEM` (`S-1-5-18`) or `BUILTIN\Administrators` (`S-1-5-32-544`).
+                sid_str.eq_ignore_ascii_case("S-1-5-18")
+                    || sid_str.eq_ignore_ascii_case("S-1-5-32-544")
+            } else {
+                false
+            };
+            if !sd.is_null() {
+                LocalFree(sd);
+            }
+            trusted
+        }
+    }
+
+    fn is_path_strictly_inside(path: &Path, root: &Path) -> bool {
+        let p = normalize_win_path(&std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        let mut r = normalize_win_path(&std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+        if !r.ends_with('\\') {
+            r.push('\\');
+        }
+        p.starts_with(&r) && p.len() > r.len()
+    }
+
+    fn cleanup_stale_update_staging() {
+        let root = protected_update_staging_root();
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
+        let current_exe = std::env::current_exe().ok();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if current_exe
+                .as_ref()
+                .is_some_and(|exe| is_path_strictly_inside(exe, &path))
+            {
+                continue;
+            }
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn relaunch_via_user_session_token(exe: &Path, preferred_session_id: Option<u32>) -> bool {
+        type CreateEnvFn =
+            unsafe extern "system" fn(*mut *mut std::ffi::c_void, HANDLE, i32) -> i32;
+        type DestroyEnvFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+
+        let _ = enable_token_privilege("SeTcbPrivilege");
+        let _ = enable_token_privilege("SeAssignPrimaryTokenPrivilege");
+        let _ = enable_token_privilege("SeIncreaseQuotaPrivilege");
+
+        // SAFETY: Uses Win32 `WTSQueryUserToken` + `userenv.dll!CreateEnvironmentBlock` +
+        // `CreateProcessAsUserW` from `LocalSystem` to start the updated GUI cleanly in the
+        // logged-in desktop user's Medium-IL token and user environment (`USERPROFILE`/`APPDATA`).
+        unsafe {
+            let mut session_id = preferred_session_id.unwrap_or(u32::MAX);
+            if session_id == u32::MAX {
+                session_id = WTSGetActiveConsoleSessionId();
+            }
+            if session_id == u32::MAX {
+                return false;
+            }
+
+            let mut user_tok: HANDLE = ptr::null_mut();
+            if WTSQueryUserToken(session_id, &raw mut user_tok) == 0 || user_tok.is_null() {
+                // Retry active console session if the caller's session changed during update.
+                let active_sid = WTSGetActiveConsoleSessionId();
+                if active_sid == u32::MAX
+                    || active_sid == session_id
+                    || WTSQueryUserToken(active_sid, &raw mut user_tok) == 0
+                    || user_tok.is_null()
+                {
+                    return false;
+                }
+            }
+            let user_tok_guard = ScopedHandle(user_tok);
+
+            let mut primary_tok: HANDLE = ptr::null_mut();
+            if DuplicateTokenEx(
+                user_tok_guard.0,
+                TOKEN_ALL_ACCESS,
+                ptr::null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &raw mut primary_tok,
+            ) == 0
+                || primary_tok.is_null()
+            {
+                return false;
+            }
+            let primary_guard = ScopedHandle(primary_tok);
+
+            // Build the real user's environment block so `USERPROFILE`/`APPDATA` do not inherit SYSTEM.
+            let mut userenv_dll = to_wide_nul("userenv.dll");
+            let userenv_mod = LoadLibraryW(userenv_dll.as_mut_ptr());
+            let mut env_block: *mut std::ffi::c_void = ptr::null_mut();
+            let destroy_env: Option<DestroyEnvFn> = if userenv_mod.is_null() {
+                None
+            } else {
+                let create_fn =
+                    GetProcAddress(userenv_mod, c"CreateEnvironmentBlock".as_ptr().cast());
+                let destroy_fn =
+                    GetProcAddress(userenv_mod, c"DestroyEnvironmentBlock".as_ptr().cast());
+                if let Some(cf) = create_fn {
+                    let create_env: CreateEnvFn = std::mem::transmute(cf);
+                    if create_env(&raw mut env_block, primary_guard.0, 0) == 0 {
+                        env_block = ptr::null_mut();
+                    }
+                }
+                destroy_fn.map(|df| std::mem::transmute::<_, DestroyEnvFn>(df))
+            };
+
+            let exe_clean = exe
+                .to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&exe.to_string_lossy())
+                .to_owned();
+            let mut cmdline_w = to_wide_nul(&format!("\"{exe_clean}\" --cleanup-old"));
+            let work_dir_w = exe.parent().map(|p| {
+                let s = p.to_string_lossy();
+                to_wide_nul(s.strip_prefix(r"\\?\").unwrap_or(&s))
+            });
+            let mut desktop_w = to_wide_nul(r"winsta0\default");
+
+            let mut si: STARTUPINFOW = std::mem::zeroed();
+            si.cb = size_of::<STARTUPINFOW>() as u32;
+            si.lpDesktop = desktop_w.as_mut_ptr();
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let flags = if env_block.is_null() {
+                0
+            } else {
+                CREATE_UNICODE_ENVIRONMENT
+            };
+
+            let ok = CreateProcessAsUserW(
+                primary_guard.0,
+                ptr::null(),
+                cmdline_w.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                flags,
+                env_block.cast_const(),
+                work_dir_w.as_ref().map_or(ptr::null(), Vec::as_ptr),
+                &raw const si,
+                &raw mut pi,
+            );
+            if !env_block.is_null()
+                && let Some(destroy) = destroy_env
+            {
+                let _ = destroy(env_block);
+            }
+            if !userenv_mod.is_null() {
+                FreeLibrary(userenv_mod);
+            }
+            if ok != 0 {
+                if !pi.hThread.is_null() {
+                    CloseHandle(pi.hThread);
+                }
+                if !pi.hProcess.is_null() {
+                    CloseHandle(pi.hProcess);
+                }
+                true
+            } else {
+                append_service_diag_log(
+                    "update",
+                    &format!(
+                        "CreateProcessAsUserW relaunch failed (session={session_id}): {}",
+                        io::Error::last_os_error()
+                    ),
+                );
+                false
+            }
+        }
+    }
+
+    /// Relaunches `exe` in the interactive desktop user's non-elevated Medium-IL session.
+    ///
+    /// When invoked from `LocalSystem` (e.g. after a zero-UAC signed service update), spawns the
+    /// GUI using `WTSQueryUserToken` + `CreateEnvironmentBlock` + `CreateProcessAsUserW` on
+    /// `winsta0\default`; when invoked from an Administrator UAC process, falls back to
+    /// `explorer.exe` de-elevation.
+    pub fn relaunch_deelevated_in_session(exe: &Path, session_id: Option<u32>) {
+        if relaunch_via_user_session_token(exe, session_id) {
+            return;
+        }
+        relaunch_deelevated(exe);
     }
 
     /// Relaunches `exe` in the interactive desktop user's non-elevated Medium-IL session when the
@@ -3241,6 +4025,30 @@ mod imp {
             Some(ScopedHandle(stop_handle_raw))
         };
         let stop_event = stop_guard.as_ref().map(|g| g.0);
+        let stop_event_raw = stop_event.map_or(0isize, |h| h as isize);
+
+        // Spawn the dedicated read-only Secure Desktop (`WinSta0\Winlogon`) capture pipe server
+        // alongside the input pipe so large BGRA frames never head-of-line block low-latency
+        // mouse/keyboard input.
+        cleanup_stale_update_staging();
+        let capture_server_handle = {
+            let cap_exe = self_exe.clone();
+            std::thread::Builder::new()
+                .name("unbezel-elevated-capture-server".to_owned())
+                .spawn(move || {
+                    run_elevated_capture_server(session_id, &cap_exe, stop_event_raw);
+                })
+                .ok()
+        };
+        let update_server_handle = {
+            let upd_exe = self_exe.clone();
+            std::thread::Builder::new()
+                .name("unbezel-elevated-update-server".to_owned())
+                .spawn(move || {
+                    run_elevated_update_server(session_id, &upd_exe, stop_event_raw);
+                })
+                .ok()
+        };
 
         let pipe_name = service_pipe_name_for_session(session_id);
         let pipe_w = to_wide_nul(&pipe_name);
@@ -3334,7 +4142,1283 @@ mod imp {
                 DisconnectNamedPipe(pipe.handle);
             }
         }
+        if let Some(handle) = capture_server_handle {
+            let _ = handle.join();
+        }
+        if let Some(handle) = update_server_handle {
+            let _ = handle.join();
+        }
         0
+    }
+
+    // -------------------------------------------------------------------------
+    // `LocalSystem` Session-N Secure Desktop (`WinSta0\Winlogon`) Capture Pipe
+    // -------------------------------------------------------------------------
+
+    const CAPTURE_PIPE_BUF_BYTES: u32 = 65_536;
+    const CAPTURE_REQUEST_TIMEOUT_MS: u32 = 2_500;
+    const CAPTURE_RESPONSE_TIMEOUT_MS: u32 = 3_000;
+
+    /// Returns `true` when the active interactive input desktop cannot be opened by the current
+    /// process (e.g. `WinSta0\Winlogon` Lock Screen / Login Screen / UAC Secure Desktop queried
+    /// from Medium or High IL).
+    pub fn is_active_input_desktop_inaccessible() -> bool {
+        use windows::Win32::System::StationsAndDesktops::{
+            CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop,
+        };
+
+        // SAFETY: Read-only Win32 probe against the active interactive input desktop.
+        match unsafe {
+            OpenInputDesktop(
+                DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_ACCESS_FLAGS(0x0001), // DESKTOP_READOBJECTS
+            )
+        } {
+            Ok(h) => {
+                // SAFETY: Releases transient desktop handle returned by `OpenInputDesktop`.
+                let _ = unsafe { CloseDesktop(h) };
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
+    fn enumerate_desktop_monitors_on_thread() -> Vec<CaptureMonitorRect> {
+        unsafe extern "system" fn visit(
+            _monitor: HMONITOR,
+            _hdc: HDC,
+            rect: *mut RECT,
+            data: LPARAM,
+        ) -> i32 {
+            if rect.is_null() || data == 0 {
+                return 1;
+            }
+            // SAFETY: `EnumDisplayMonitors` invokes `visit` synchronously with valid pointers.
+            let (out, r) = unsafe { (&mut *(data as *mut Vec<CaptureMonitorRect>), &*rect) };
+            let width = r.right.saturating_sub(r.left).max(0) as u32;
+            let height = r.bottom.saturating_sub(r.top).max(0) as u32;
+            if width > 0 && height > 0 {
+                out.push(CaptureMonitorRect {
+                    left: r.left,
+                    top: r.top,
+                    width,
+                    height,
+                });
+            }
+            1
+        }
+
+        let mut monitors: Vec<CaptureMonitorRect> = Vec::with_capacity(4);
+        // SAFETY: `monitors` outlives the synchronous `EnumDisplayMonitors` callback.
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                ptr::null_mut(),
+                ptr::null(),
+                Some(visit),
+                (&raw mut monitors) as LPARAM,
+            );
+        }
+        if monitors.is_empty() {
+            // SAFETY: Read-only display dimension fallback if monitor enumeration yields empty.
+            let (left, top, width, height) = unsafe {
+                let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                if vw > 0 && vh > 0 {
+                    (vx, vy, vw as u32, vh as u32)
+                } else {
+                    (
+                        0,
+                        0,
+                        GetSystemMetrics(SM_CXSCREEN).max(1) as u32,
+                        GetSystemMetrics(SM_CYSCREEN).max(1) as u32,
+                    )
+                }
+            };
+            monitors.push(CaptureMonitorRect {
+                left,
+                top,
+                width,
+                height,
+            });
+        }
+        monitors
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn capture_gdi_bgra_on_current_thread(
+        display_index: u32,
+        max_width: u32,
+    ) -> Result<ElevatedCapturedFrame, String> {
+        let monitors = enumerate_desktop_monitors_on_thread();
+        let target = select_canonical_capture_monitor(&monitors, display_index)
+            .ok_or_else(|| "no active display found on current Windows desktop".to_owned())?;
+        let (dst_w, dst_h) = compute_capture_scaled_dims(target.width, target.height, max_width);
+
+        // SAFETY: Standard Win32 GDI BitBlt/StretchBlt + GetDIBits capture on the calling
+        // thread's currently bound desktop (`Default` or `Winlogon`) with deterministic cleanup.
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return Err(format!("GetDC(NULL) failed: {}", io::Error::last_os_error()));
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                let err = io::Error::last_os_error();
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err(format!("CreateCompatibleDC failed: {err}"));
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, dst_w as i32, dst_h as i32);
+            if bmp.is_null() {
+                let err = io::Error::last_os_error();
+                DeleteDC(mem_dc);
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return Err(format!("CreateCompatibleBitmap failed: {err}"));
+            }
+            let old_obj = SelectObject(mem_dc, bmp);
+            let blt_ok = if dst_w == target.width && dst_h == target.height {
+                BitBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    dst_w as i32,
+                    dst_h as i32,
+                    screen_dc,
+                    target.left,
+                    target.top,
+                    SRCCOPY,
+                )
+            } else {
+                let _ = SetStretchBltMode(mem_dc, HALFTONE);
+                let _ = SetBrushOrgEx(mem_dc, 0, 0, ptr::null_mut());
+                StretchBlt(
+                    mem_dc,
+                    0,
+                    0,
+                    dst_w as i32,
+                    dst_h as i32,
+                    screen_dc,
+                    target.left,
+                    target.top,
+                    target.width as i32,
+                    target.height as i32,
+                    SRCCOPY,
+                )
+            };
+
+            let mut bgra = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dst_w as i32,
+                biHeight: -(dst_h as i32), // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            };
+
+            let lines = if blt_ok != 0 {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    dst_h,
+                    bgra.as_mut_ptr().cast(),
+                    &raw mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+            let os_err = if blt_ok == 0 || lines == 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+
+            SelectObject(mem_dc, old_obj);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+
+            if let Some(err) = os_err {
+                return Err(format!(
+                    "LocalSystem GDI capture failed (blt_ok={blt_ok} lines={lines}): {err}"
+                ));
+            }
+
+            // Force opaque alpha so hybrid tile hashes and hardware encoders receive clean BGRA8.
+            for px in bgra.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+            Ok(ElevatedCapturedFrame {
+                width: dst_w,
+                height: dst_h,
+                bgra,
+            })
+        }
+    }
+
+    enum CaptureDispatchOutcome {
+        Done(Result<ElevatedCapturedFrame, String>),
+        NeedRespawn,
+    }
+
+    struct CaptureDispatchReq {
+        display_index: u32,
+        max_width: u32,
+        reply: mpsc::SyncSender<CaptureDispatchOutcome>,
+    }
+
+    struct DesktopCaptureWorker {
+        bound_desktop: String,
+        tx: Option<mpsc::SyncSender<CaptureDispatchReq>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl DesktopCaptureWorker {
+        fn spawn() -> Option<Self> {
+            let (req_tx, req_rx) = mpsc::sync_channel::<CaptureDispatchReq>(2);
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<String, String>>(1);
+            let handle = std::thread::Builder::new()
+                .name("unbezel-desktop-capture".to_owned())
+                .spawn(move || {
+                    let mut bound_desktop = match bind_thread_to_active_input_desktop() {
+                        Ok(name) => {
+                            let _ = ready_tx.send(Ok(name.clone()));
+                            name
+                        }
+                        Err(err) => {
+                            let msg = format!("initial capture desktop bind failed: {err}");
+                            append_service_diag_log("capture", &msg);
+                            let _ = ready_tx.send(Err(msg));
+                            String::new()
+                        }
+                    };
+
+                    while let Ok(req) = req_rx.recv() {
+                        match capture_gdi_bgra_on_current_thread(req.display_index, req.max_width) {
+                            Ok(frame) => {
+                                let _ = req.reply.send(CaptureDispatchOutcome::Done(Ok(frame)));
+                            }
+                            Err(first_err) => match bind_thread_to_active_input_desktop() {
+                                Ok(new_desk) => {
+                                    if !new_desk.eq_ignore_ascii_case(&bound_desktop) {
+                                        append_service_diag_log(
+                                            "capture",
+                                            &format!(
+                                                "rebound capture desktop inline: {bound_desktop} -> {new_desk}"
+                                            ),
+                                        );
+                                        bound_desktop = new_desk;
+                                    }
+                                    let retry = capture_gdi_bgra_on_current_thread(
+                                        req.display_index,
+                                        req.max_width,
+                                    );
+                                    let _ = req.reply.send(CaptureDispatchOutcome::Done(retry));
+                                }
+                                Err(bind_err) => {
+                                    append_service_diag_log(
+                                        "capture",
+                                        &format!(
+                                            "capture desktop rebind requires fresh thread (desktop={bound_desktop} cap_err={first_err} bind_err={bind_err})"
+                                        ),
+                                    );
+                                    let _ = req.reply.send(CaptureDispatchOutcome::NeedRespawn);
+                                    return;
+                                }
+                            },
+                        }
+                    }
+                })
+                .ok()?;
+
+            let bound_desktop = match ready_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(name)) => name,
+                _ => String::new(),
+            };
+            Some(Self {
+                bound_desktop,
+                tx: Some(req_tx),
+                handle: Some(handle),
+            })
+        }
+
+        fn capture(&self, display_index: u32, max_width: u32) -> Option<CaptureDispatchOutcome> {
+            let tx = self.tx.as_ref()?;
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            tx.send(CaptureDispatchReq {
+                display_index,
+                max_width,
+                reply: reply_tx,
+            })
+            .ok()?;
+            reply_rx.recv_timeout(Duration::from_secs(2)).ok()
+        }
+
+        fn stop(mut self) {
+            self.tx.take();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    impl Drop for DesktopCaptureWorker {
+        fn drop(&mut self) {
+            self.tx.take();
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct DesktopCaptureDispatcher {
+        worker: Option<DesktopCaptureWorker>,
+        last_desktop_check: Instant,
+    }
+
+    impl DesktopCaptureDispatcher {
+        fn new() -> Self {
+            Self {
+                worker: DesktopCaptureWorker::spawn(),
+                last_desktop_check: Instant::now(),
+            }
+        }
+
+        fn respawn_worker(&mut self) {
+            if let Some(old) = self.worker.take() {
+                old.stop();
+            }
+            self.worker = DesktopCaptureWorker::spawn();
+            self.last_desktop_check = Instant::now();
+        }
+
+        fn maybe_refresh_desktop(&mut self) {
+            if self.last_desktop_check.elapsed() < Duration::from_millis(100) {
+                return;
+            }
+            self.last_desktop_check = Instant::now();
+            if let Some(active_name) = query_active_input_desktop_name()
+                && let Some(ref w) = self.worker
+                && needs_input_desktop_rebind(&w.bound_desktop, &active_name)
+            {
+                append_service_diag_log(
+                    "capture",
+                    &format!(
+                        "active capture desktop switched ({} -> {active_name}); respawning clean capture thread",
+                        if w.bound_desktop.is_empty() {
+                            "<unbound>"
+                        } else {
+                            &w.bound_desktop
+                        }
+                    ),
+                );
+                self.respawn_worker();
+            }
+        }
+
+        fn capture(
+            &mut self,
+            display_index: u32,
+            max_width: u32,
+        ) -> Result<ElevatedCapturedFrame, String> {
+            self.maybe_refresh_desktop();
+            if self.worker.is_none() {
+                self.respawn_worker();
+            }
+            if let Some(ref w) = self.worker {
+                match w.capture(display_index, max_width) {
+                    Some(CaptureDispatchOutcome::Done(res)) => return res,
+                    Some(CaptureDispatchOutcome::NeedRespawn) | None => {}
+                }
+            }
+            self.respawn_worker();
+            if let Some(ref w) = self.worker
+                && let Some(CaptureDispatchOutcome::Done(res)) =
+                    w.capture(display_index, max_width)
+            {
+                return res;
+            }
+            Err("LocalSystem desktop capture worker failed to capture active desktop".to_owned())
+        }
+
+        fn shutdown(&mut self) {
+            if let Some(old) = self.worker.take() {
+                old.stop();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn serve_elevated_capture_loop(
+        pipe: &mut OverlappedPipe,
+        client_pid: u32,
+        external_stop_event: Option<HANDLE>,
+    ) {
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let server_pipe_cancel = Arc::new(Mutex::new(pipe.raw_handle_isize()));
+        // SAFETY: Creates unnamed manual-reset completion event for capture watchdog teardown.
+        let conn_done_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        let conn_done_raw = conn_done_event as isize;
+        let ext_stop_raw = external_stop_event.map_or(0isize, |h| h as isize);
+
+        let watchdog = {
+            let flag = Arc::clone(&shutdown_requested);
+            let cancel_slot = Arc::clone(&server_pipe_cancel);
+            std::thread::Builder::new()
+                .name("unbezel-capture-watchdog".to_owned())
+                .spawn(move || {
+                    // SAFETY: Cancels server capture pipe I/O immediately on client exit or stop.
+                    unsafe {
+                        let proc = OpenProcess(PROCESS_SYNCHRONIZE, 0, client_pid);
+                        let mut handles: [HANDLE; 3] = [ptr::null_mut(); 3];
+                        let mut count = 0u32;
+                        let done_idx = if conn_done_raw != 0 {
+                            let idx = count;
+                            handles[count as usize] = conn_done_raw as HANDLE;
+                            count += 1;
+                            Some(idx)
+                        } else {
+                            None
+                        };
+                        if !proc.is_null() {
+                            handles[count as usize] = proc;
+                            count += 1;
+                        }
+                        if ext_stop_raw != 0 {
+                            handles[count as usize] = ext_stop_raw as HANDLE;
+                            count += 1;
+                        }
+                        let mut triggered_cancel = false;
+                        if count > 0 {
+                            let wait =
+                                WaitForMultipleObjects(count, handles.as_ptr(), 0, u32::MAX);
+                            let signalled_idx = wait.wrapping_sub(WAIT_OBJECT_0);
+                            if done_idx != Some(signalled_idx) {
+                                triggered_cancel = true;
+                            }
+                        }
+                        if !proc.is_null() {
+                            CloseHandle(proc);
+                        }
+                        if triggered_cancel {
+                            flag.store(true, Ordering::Release);
+                            let guard = cancel_slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if *guard != 0 {
+                                CancelIoEx(*guard as HANDLE, ptr::null());
+                            }
+                        }
+                    }
+                })
+                .ok()
+        };
+
+        let mut dispatcher = DesktopCaptureDispatcher::new();
+        let mut resp_wire = Vec::new();
+
+        loop {
+            if shutdown_requested.load(Ordering::Acquire) {
+                break;
+            }
+            let req = {
+                let mut reader = TimeoutReader {
+                    pipe,
+                    timeout_ms: u32::MAX,
+                };
+                match read_capture_request(&mut reader) {
+                    Ok(r) => r,
+                    Err(_) => break,
+                }
+            };
+            match req {
+                ElevatedCaptureRequest::Shutdown => break,
+                ElevatedCaptureRequest::CaptureDisplay {
+                    display_index,
+                    max_width,
+                } => {
+                    let result = dispatcher.capture(display_index, max_width);
+                    if encode_capture_response(&result, &mut resp_wire).is_err() {
+                        let fallback_err: Result<ElevatedCapturedFrame, String> =
+                            Err("failed to encode captured desktop frame".to_owned());
+                        let _ = encode_capture_response(&fallback_err, &mut resp_wire);
+                    }
+                    if pipe
+                        .write_all_timeout(&resp_wire, CAPTURE_RESPONSE_TIMEOUT_MS)
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        {
+            let mut cancel_guard = server_pipe_cancel
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *cancel_guard = 0;
+        }
+        if !conn_done_event.is_null() {
+            // SAFETY: Signals watchdog thread to exit cleanly before handle close.
+            unsafe {
+                SetEvent(conn_done_event);
+            }
+        }
+        if let Some(handle) = watchdog {
+            let _ = handle.join();
+        }
+        if !conn_done_event.is_null() {
+            // SAFETY: Watchdog thread has joined; safe to close event handle.
+            unsafe {
+                CloseHandle(conn_done_event);
+            }
+        }
+        dispatcher.shutdown();
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_elevated_capture_server(session_id: u32, self_exe: &Path, stop_event_raw: isize) {
+        let stop_event = (stop_event_raw != 0).then_some(stop_event_raw as HANDLE);
+        let pipe_name = service_capture_pipe_name_for_session(session_id);
+        let pipe_w = to_wide_nul(&pipe_name);
+        let sddl_w = to_wide_nul(service_pipe_sddl());
+
+        let mut raw_pipe: HANDLE = INVALID_HANDLE_VALUE;
+        for _ in 0..20 {
+            if is_stop_event_signaled(stop_event) {
+                return;
+            }
+            // SAFETY: Creates session-scoped SDDL-restricted overlapped Named Pipe for capture.
+            let h = unsafe {
+                let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+                if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &raw mut sd,
+                    ptr::null_mut(),
+                ) == 0
+                    || sd.is_null()
+                {
+                    append_service_diag_log(
+                        "capture",
+                        "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for capture pipe",
+                    );
+                    return;
+                }
+                let sa = SECURITY_ATTRIBUTES {
+                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd,
+                    bInheritHandle: 0,
+                };
+                let created = CreateNamedPipeW(
+                    pipe_w.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    CAPTURE_PIPE_BUF_BYTES,
+                    CAPTURE_PIPE_BUF_BYTES,
+                    0,
+                    &raw const sa,
+                );
+                LocalFree(sd);
+                created
+            };
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                raw_pipe = h;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if raw_pipe == INVALID_HANDLE_VALUE || raw_pipe.is_null() {
+            append_service_diag_log(
+                "capture",
+                &format!("failed to create capture pipe {pipe_name}"),
+            );
+            return;
+        }
+
+        let Ok(mut pipe) = OverlappedPipe::new(raw_pipe) else {
+            return;
+        };
+
+        let ver_bytes = HELPER_APP_VERSION.as_bytes();
+        let ver_len = ver_bytes.len().min(64);
+        let mut ack = Vec::with_capacity(2 + ver_len);
+        ack.push(HANDSHAKE_ACK_OK);
+        ack.push(ver_len as u8);
+        ack.extend_from_slice(&ver_bytes[..ver_len]);
+
+        while !is_stop_event_signaled(stop_event) {
+            if !wait_connect_with_stop(&pipe, stop_event) {
+                if is_stop_event_signaled(stop_event) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            let client_pid = verify_service_pipe_client(pipe.handle, session_id, self_exe);
+            let mut hs = [0u8; 5];
+            let handshake_ok = client_pid.is_some()
+                && pipe
+                    .read_exact_timeout(&mut hs, HANDSHAKE_IO_TIMEOUT_MS)
+                    .is_ok()
+                && hs[0..4] == CAPTURE_HANDSHAKE_MAGIC
+                && hs[4] == SERVICE_CAPTURE_HANDSHAKE_VERSION
+                && pipe
+                    .write_all_timeout(&ack, HANDSHAKE_IO_TIMEOUT_MS)
+                    .is_ok();
+
+            if handshake_ok && let Some(pid) = client_pid {
+                serve_elevated_capture_loop(&mut pipe, pid, stop_event);
+            }
+
+            // SAFETY: Clean disconnect before accepting the next capture session.
+            unsafe {
+                DisconnectNamedPipe(pipe.handle);
+            }
+        }
+    }
+
+    /// Persistent mutually-authenticated client to the `LocalSystem` Session-N Secure Desktop
+    /// capture pipe (`\\.\pipe\unbezel-capture-service-s{sid}`).
+    pub struct ElevatedCaptureClient {
+        pipe: OverlappedPipe,
+        req_wire: Vec<u8>,
+    }
+
+    impl std::fmt::Debug for ElevatedCaptureClient {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ElevatedCaptureClient").finish_non_exhaustive()
+        }
+    }
+
+    impl ElevatedCaptureClient {
+        /// Connects to the running `LocalSystem` Session-N capture pipe, verifying SYSTEM owner,
+        /// canonical executable path, and matching application version.
+        #[allow(clippy::too_many_lines)]
+        pub fn connect_service(wait_timeout: Duration) -> Result<Self, ConnectElevatedError> {
+            let session_id = current_process_session_id().ok_or_else(|| {
+                ConnectElevatedError::Other("无法查询当前 Windows 交互会话 ID".to_owned())
+            })?;
+            let current_exe = std::env::current_exe().map_err(|e| {
+                ConnectElevatedError::Other(format!("resolve current_exe failed: {e}"))
+            })?;
+            let protected_exe = protected_helper_exe_path();
+            let pipe_name = service_capture_pipe_name_for_session(session_id);
+            let pipe_w = to_wide_nul(&pipe_name);
+            let deadline = Instant::now() + wait_timeout;
+            let mut handle: HANDLE = INVALID_HANDLE_VALUE;
+            let mut last_open_err: Option<io::Error> = None;
+
+            loop {
+                // SAFETY: Opens our session-scoped overlapped Secure Desktop capture Named Pipe.
+                let h = unsafe {
+                    CreateFileW(
+                        pipe_w.as_ptr(),
+                        GENERIC_READ | GENERIC_WRITE,
+                        0,
+                        ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                        ptr::null_mut(),
+                    )
+                };
+                if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                    handle = h;
+                    break;
+                }
+                last_open_err = Some(io::Error::last_os_error());
+                if Instant::now() >= deadline {
+                    break;
+                }
+                // SAFETY: Brief bounded wait for capture pipe availability.
+                unsafe {
+                    WaitNamedPipeW(pipe_w.as_ptr(), 40);
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                let detail = last_open_err.map_or_else(|| "unknown".to_owned(), |e| e.to_string());
+                return Err(ConnectElevatedError::Other(format!(
+                    "无法连接系统安全桌面采集服务（{detail}）"
+                )));
+            }
+
+            let mut server_pid = 0u32;
+            // SAFETY: Queries server PID on connected Named Pipe handle.
+            let pid_ok = unsafe { GetNamedPipeServerProcessId(handle, &raw mut server_pid) != 0 };
+            let pipe_is_system = is_handle_owned_by_system(handle);
+            let path_matches = query_process_image_path(server_pid).map(|p| {
+                same_executable_path(&p, &current_exe)
+                    || same_executable_path(&p, &protected_exe)
+            });
+            let server_verified = pid_ok && pipe_is_system && path_matches.unwrap_or(true);
+            if !server_verified {
+                // SAFETY: Close unverified pipe handle immediately.
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(ConnectElevatedError::Other(
+                    "系统安全桌面采集服务身份校验失败（已拒绝连接）".to_owned(),
+                ));
+            }
+
+            let mut pipe = OverlappedPipe::new(handle).map_err(|e| {
+                ConnectElevatedError::Other(format!("初始化安全桌面采集管道事件失败: {e}"))
+            })?;
+            let mut hs = [0u8; 5];
+            hs[0..4].copy_from_slice(&CAPTURE_HANDSHAKE_MAGIC);
+            hs[4] = SERVICE_CAPTURE_HANDSHAKE_VERSION;
+            if let Err(e) = pipe.write_all_timeout(&hs, HANDSHAKE_IO_TIMEOUT_MS) {
+                return Err(ConnectElevatedError::Other(format!(
+                    "发送安全桌面采集握手失败: {e}"
+                )));
+            }
+            let mut ack_hdr = [0u8; 2];
+            if let Err(e) = pipe.read_exact_timeout(&mut ack_hdr, HANDSHAKE_IO_TIMEOUT_MS) {
+                return Err(ConnectElevatedError::Outdated(format!(
+                    "系统服务协议不兼容或版本已过期（{e}），请在「系统权限」点击「更新服务」"
+                )));
+            }
+            if ack_hdr[0] != HANDSHAKE_ACK_OK {
+                return Err(ConnectElevatedError::Other(
+                    "系统安全桌面采集服务拒绝握手认证".to_owned(),
+                ));
+            }
+            let ver_len = usize::from(ack_hdr[1]);
+            if ver_len == 0 || ver_len > 64 {
+                return Err(ConnectElevatedError::Outdated(
+                    "系统服务版本信息异常，请在「系统权限」点击「更新服务」".to_owned(),
+                ));
+            }
+            let mut ver_buf = vec![0u8; ver_len];
+            if let Err(e) = pipe.read_exact_timeout(&mut ver_buf, HANDSHAKE_IO_TIMEOUT_MS) {
+                return Err(ConnectElevatedError::Other(format!(
+                    "读取系统服务版本信息失败: {e}"
+                )));
+            }
+            let server_version = String::from_utf8_lossy(&ver_buf);
+            if server_version != HELPER_APP_VERSION {
+                return Err(ConnectElevatedError::Outdated(format!(
+                    "系统服务版本已过期（服务 v{server_version}，当前应用 v{HELPER_APP_VERSION}），请在「系统权限」点击「更新服务」"
+                )));
+            }
+
+            Ok(Self {
+                pipe,
+                req_wire: Vec::with_capacity(16),
+            })
+        }
+
+        /// Requests a fresh opaque BGRA8 capture of canonical display `display_index` from the
+        /// `LocalSystem` Session-N agent bound to the active input desktop (`Winlogon` or `Default`).
+        pub fn capture_display(
+            &mut self,
+            display_index: u32,
+            max_width: u32,
+        ) -> Result<ElevatedCapturedFrame, String> {
+            encode_capture_request(
+                ElevatedCaptureRequest::CaptureDisplay {
+                    display_index,
+                    max_width,
+                },
+                &mut self.req_wire,
+            );
+            self.pipe
+                .write_all_timeout(&self.req_wire, CAPTURE_REQUEST_TIMEOUT_MS)
+                .map_err(|e| format!("write elevated capture request failed: {e}"))?;
+            let mut reader = TimeoutReader {
+                pipe: &mut self.pipe,
+                timeout_ms: CAPTURE_RESPONSE_TIMEOUT_MS,
+            };
+            read_capture_response(&mut reader)
+                .map_err(|e| format!("read elevated capture response failed: {e}"))?
+        }
+    }
+
+    impl Drop for ElevatedCaptureClient {
+        fn drop(&mut self) {
+            encode_capture_request(ElevatedCaptureRequest::Shutdown, &mut self.req_wire);
+            let _ = self.pipe.write_all_timeout(&self.req_wire, 50);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // `LocalSystem` Session-N Signed Zero-UAC Self-Update Pipe
+    // -------------------------------------------------------------------------
+
+    const UPDATE_PIPE_IO_TIMEOUT_MS: u32 = 15_000;
+
+    fn resolve_trusted_target_exe_for_update(self_exe: &Path) -> Result<PathBuf, String> {
+        let protected_exe = protected_helper_exe_path();
+        if same_executable_path(self_exe, &protected_exe) {
+            let rec = read_protected_install_record().ok_or_else(|| {
+                "无法读取受保护的安装记录 client-install.json，拒绝静默更新".to_owned()
+            })?;
+            let target = PathBuf::from(rec.client_exe_path.trim());
+            if target.as_os_str().is_empty()
+                || !target
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                || is_path_strictly_inside(&target, &protected_update_staging_root())
+            {
+                return Err("安装记录中的目标程序路径非法，拒绝静默更新".to_owned());
+            }
+            Ok(target)
+        } else if is_admin_protected_install_path(
+            &normalize_win_path(self_exe),
+            &system_drive_prefix(),
+        ) {
+            Ok(self_exe.to_path_buf())
+        } else {
+            Err("系统服务二进制位于非受信任路径，拒绝静默更新".to_owned())
+        }
+    }
+
+    fn copy_file_to_protected_staging(
+        src: &Path,
+        dst: &Path,
+        max_bytes: u64,
+    ) -> Result<(), String> {
+        let _src_guard = open_no_reparse_handle(src, READ_CONTROL, false)?;
+        let meta = std::fs::metadata(src)
+            .map_err(|e| format!("读取待验证更新文件信息失败: {e}"))?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+            return Err(format!(
+                "待验证更新文件体积非法 ({} bytes, 上限 {max_bytes})",
+                meta.len()
+            ));
+        }
+        let src_file = std::fs::File::open(src)
+            .map_err(|e| format!("打开待验证更新文件失败: {e}"))?;
+        let mut bounded = src_file.take(max_bytes.saturating_add(1));
+        let mut dst_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dst)
+            .map_err(|e| format!("创建受保护暂存文件失败: {e}"))?;
+        let copied = io::copy(&mut bounded, &mut dst_file);
+        match copied {
+            Ok(n) if n > 0 && n <= max_bytes => {}
+            Ok(n) => {
+                drop(dst_file);
+                let _ = std::fs::remove_file(dst);
+                return Err(format!("更新文件体积超过安全上限 ({n} bytes)"));
+            }
+            Err(e) => {
+                drop(dst_file);
+                let _ = std::fs::remove_file(dst);
+                return Err(format!("复制更新文件至受保护目录失败: {e}"));
+            }
+        }
+        if let Err(e) = dst_file.sync_all() {
+            drop(dst_file);
+            let _ = std::fs::remove_file(dst);
+            return Err(format!("刷新受保护暂存文件失败: {e}"));
+        }
+        let sec = apply_protected_security_to_handle(dst_file.as_raw_handle() as HANDLE);
+        drop(dst_file);
+        if let Err(e) = sec {
+            let _ = std::fs::remove_file(dst);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Re-verifies that `--apply-signed-service-update` is executing elevated from inside the
+    /// Admin+SYSTEM-only staging directory, that `job_path` and its `payload_path` live inside the
+    /// same protected staging folder (non-reparse, Admin/SYSTEM owned), and that `target_exe_path`
+    /// matches the trusted installed application path.
+    pub fn verify_protected_update_job(job_path: &Path) -> Result<ProtectedUpdateJob, String> {
+        if !is_process_elevated() {
+            return Err("静默更新进程缺少管理员/SYSTEM 权限".to_owned());
+        }
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("解析静默更新进程路径失败: {e}"))?;
+        let staging_root = protected_update_staging_root();
+        if !is_path_strictly_inside(&current_exe, &staging_root) {
+            return Err("静默更新进程未运行于受保护暂存目录内，已拒绝执行".to_owned());
+        }
+        let Some(run_dir) = current_exe.parent() else {
+            return Err("无法解析静默更新暂存目录".to_owned());
+        };
+        if !is_path_strictly_inside(job_path, run_dir) {
+            return Err("更新任务文件不在受保护暂存目录内，已拒绝执行".to_owned());
+        }
+        let job_handle = open_no_reparse_handle(job_path, READ_CONTROL, false)?;
+        if !is_file_handle_owned_by_admin_or_system(job_handle.0) {
+            return Err("更新任务文件属主非 Administrators/SYSTEM，已拒绝执行".to_owned());
+        }
+        drop(job_handle);
+
+        let raw = std::fs::read_to_string(job_path)
+            .map_err(|e| format!("读取受保护更新任务失败: {e}"))?;
+        let job: ProtectedUpdateJob = serde_json::from_str(&raw)
+            .map_err(|e| format!("解析受保护更新任务失败: {e}"))?;
+        let payload = Path::new(&job.payload_path);
+        if !is_path_strictly_inside(payload, run_dir) {
+            return Err("更新包不在受保护暂存目录内，已拒绝执行".to_owned());
+        }
+        let payload_handle = open_no_reparse_handle(payload, READ_CONTROL, false)?;
+        if !is_file_handle_owned_by_admin_or_system(payload_handle.0) {
+            return Err("更新包属主非 Administrators/SYSTEM，已拒绝执行".to_owned());
+        }
+        drop(payload_handle);
+
+        let target = Path::new(&job.target_exe_path);
+        let sys_drive = system_drive_prefix();
+        let target_trusted = is_admin_protected_install_path(&job.target_exe_path, &sys_drive)
+            || read_protected_install_record()
+                .is_some_and(|rec| same_executable_path(target, Path::new(&rec.client_exe_path)));
+        if !target_trusted || is_path_strictly_inside(target, &staging_root) {
+            return Err("更新目标路径未通过受保护安装记录校验，已拒绝执行".to_owned());
+        }
+        Ok(job)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_elevated_update_request(
+        req: &ElevatedUpdateRequest,
+        client_pid: u32,
+        session_id: u32,
+        self_exe: &Path,
+    ) -> Result<(), String> {
+        validate_elevated_update_request(req)?;
+        let target_exe = resolve_trusted_target_exe_for_update(self_exe)?;
+
+        let prog_data = program_data_dir();
+        let _pd_handle = open_no_reparse_handle(&prog_data, READ_CONTROL, true)?;
+        ensure_secure_admin_dir(&prog_data.join("Unbezel"))?;
+        ensure_secure_admin_dir(&protected_helper_dir())?;
+        let staging_root = protected_update_staging_root();
+        ensure_secure_admin_dir(&staging_root)?;
+
+        let rand = hex_encode(&random_bytes::<8>()?);
+        let run_dir = staging_root.join(format!("run-{}-{rand}", now_epoch_ms()));
+        ensure_secure_admin_dir(&run_dir)?;
+
+        let payload_path = run_dir.join(format!("payload.{}", req.archive_ext));
+        let applier_path = run_dir.join("unbezel-applier.exe");
+        let job_path = run_dir.join("job.json");
+
+        if let Err(e) = copy_file_to_protected_staging(
+            Path::new(&req.archive_path),
+            &payload_path,
+            MAX_ELEVATED_UPDATE_ARCHIVE_BYTES,
+        ) {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return Err(e);
+        }
+        if let Err(e) = copy_file_to_protected_staging(
+            self_exe,
+            &applier_path,
+            MAX_ELEVATED_UPDATE_ARCHIVE_BYTES,
+        ) {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return Err(e);
+        }
+
+        let job = ProtectedUpdateJob {
+            payload_path: normalize_win_path(&payload_path),
+            archive_ext: req.archive_ext.clone(),
+            target_exe_path: normalize_win_path(&target_exe),
+            version: req.version.trim().to_owned(),
+            platform_key: req.platform_key.clone(),
+            signature_b64: req.signature_b64.trim().to_owned(),
+            client_pid,
+            session_id,
+        };
+        let job_bytes = serde_json::to_vec(&job)
+            .map_err(|e| format!("序列化更新任务失败: {e}"))?;
+        if let Err(e) = write_protected_file_bytes(&run_dir, &job_path, &job_bytes) {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return Err(e);
+        }
+
+        // Spawn the detached `LocalSystem` applier which re-verifies the compiled-in Ed25519
+        // signature & semver monotonicity on the protected staging copy before applying anything.
+        let spawn_res = Command::new(&applier_path)
+            .args([
+                "--apply-signed-service-update",
+                "--job",
+                &job_path.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Err(e) = spawn_res {
+            let _ = std::fs::remove_dir_all(&run_dir);
+            return Err(format!("启动系统服务静默更新进程失败: {e}"));
+        }
+        append_service_diag_log(
+            "update",
+            &format!(
+                "spawned LocalSystem signed update applier version={} client_pid={} session={}",
+                job.version, client_pid, session_id
+            ),
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_elevated_update_server(session_id: u32, self_exe: &Path, stop_event_raw: isize) {
+        let stop_event = (stop_event_raw != 0).then_some(stop_event_raw as HANDLE);
+        let pipe_name = service_update_pipe_name_for_session(session_id);
+        let pipe_w = to_wide_nul(&pipe_name);
+        let sddl_w = to_wide_nul(service_pipe_sddl());
+
+        let mut raw_pipe: HANDLE = INVALID_HANDLE_VALUE;
+        for _ in 0..20 {
+            if is_stop_event_signaled(stop_event) {
+                return;
+            }
+            // SAFETY: Creates session-scoped SDDL-restricted overlapped Named Pipe for signed updates.
+            let h = unsafe {
+                let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+                if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &raw mut sd,
+                    ptr::null_mut(),
+                ) == 0
+                    || sd.is_null()
+                {
+                    append_service_diag_log(
+                        "update",
+                        "ConvertStringSecurityDescriptorToSecurityDescriptorW failed for update pipe",
+                    );
+                    return;
+                }
+                let sa = SECURITY_ATTRIBUTES {
+                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd,
+                    bInheritHandle: 0,
+                };
+                let created = CreateNamedPipeW(
+                    pipe_w.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    16_384,
+                    16_384,
+                    0,
+                    &raw const sa,
+                );
+                LocalFree(sd);
+                created
+            };
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                raw_pipe = h;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if raw_pipe == INVALID_HANDLE_VALUE || raw_pipe.is_null() {
+            append_service_diag_log("update", &format!("failed to create update pipe {pipe_name}"));
+            return;
+        }
+
+        let Ok(mut pipe) = OverlappedPipe::new(raw_pipe) else {
+            return;
+        };
+
+        let ver_bytes = HELPER_APP_VERSION.as_bytes();
+        let ver_len = ver_bytes.len().min(64);
+        let mut ack = Vec::with_capacity(2 + ver_len);
+        ack.push(HANDSHAKE_ACK_OK);
+        ack.push(ver_len as u8);
+        ack.extend_from_slice(&ver_bytes[..ver_len]);
+
+        let mut resp_wire = Vec::new();
+        while !is_stop_event_signaled(stop_event) {
+            if !wait_connect_with_stop(&pipe, stop_event) {
+                if is_stop_event_signaled(stop_event) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+
+            let client_pid = verify_service_pipe_client(pipe.handle, session_id, self_exe);
+            let mut hs = [0u8; 5];
+            let handshake_ok = client_pid.is_some()
+                && pipe
+                    .read_exact_timeout(&mut hs, HANDSHAKE_IO_TIMEOUT_MS)
+                    .is_ok()
+                && hs[0..4] == UPDATE_HANDSHAKE_MAGIC
+                && hs[4] == SERVICE_UPDATE_HANDSHAKE_VERSION
+                && pipe
+                    .write_all_timeout(&ack, HANDSHAKE_IO_TIMEOUT_MS)
+                    .is_ok();
+
+            if handshake_ok && let Some(pid) = client_pid {
+                let req_res = {
+                    let mut reader = TimeoutReader {
+                        pipe: &mut pipe,
+                        timeout_ms: UPDATE_PIPE_IO_TIMEOUT_MS,
+                    };
+                    read_update_request(&mut reader)
+                };
+                let outcome = match req_res {
+                    Ok(req) => handle_elevated_update_request(&req, pid, session_id, self_exe),
+                    Err(e) => Err(format!("读取静默更新请求失败: {e}")),
+                };
+                encode_update_response(&outcome, &mut resp_wire);
+                let _ = pipe.write_all_timeout(&resp_wire, UPDATE_PIPE_IO_TIMEOUT_MS);
+            }
+
+            // SAFETY: Clean disconnect before accepting any future update request.
+            unsafe {
+                DisconnectNamedPipe(pipe.handle);
+            }
+        }
+    }
+
+    /// Requests the running `LocalSystem` Session-N agent to stage and execute an Ed25519-signed
+    /// silent update with zero UAC prompts.
+    #[allow(clippy::too_many_lines)]
+    pub fn request_signed_service_update(
+        req: &ElevatedUpdateRequest,
+        wait_timeout: Duration,
+    ) -> Result<(), ConnectElevatedError> {
+        validate_elevated_update_request(req).map_err(ConnectElevatedError::Other)?;
+        let session_id = current_process_session_id().ok_or_else(|| {
+            ConnectElevatedError::Other("无法查询当前 Windows 交互会话 ID".to_owned())
+        })?;
+        let current_exe = std::env::current_exe().map_err(|e| {
+            ConnectElevatedError::Other(format!("resolve current_exe failed: {e}"))
+        })?;
+        let protected_exe = protected_helper_exe_path();
+        let pipe_name = service_update_pipe_name_for_session(session_id);
+        let pipe_w = to_wide_nul(&pipe_name);
+        let deadline = Instant::now() + wait_timeout;
+        let mut handle: HANDLE = INVALID_HANDLE_VALUE;
+        let mut last_open_err: Option<io::Error> = None;
+
+        loop {
+            // SAFETY: Opens our session-scoped overlapped signed-update Named Pipe.
+            let h = unsafe {
+                CreateFileW(
+                    pipe_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                    ptr::null_mut(),
+                )
+            };
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                handle = h;
+                break;
+            }
+            last_open_err = Some(io::Error::last_os_error());
+            if Instant::now() >= deadline {
+                break;
+            }
+            // SAFETY: Brief bounded wait for update pipe availability.
+            unsafe {
+                WaitNamedPipeW(pipe_w.as_ptr(), 40);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            let detail = last_open_err.map_or_else(|| "unknown".to_owned(), |e| e.to_string());
+            return Err(ConnectElevatedError::Other(format!(
+                "无法连接系统服务静默更新管道（{detail}）"
+            )));
+        }
+
+        let mut server_pid = 0u32;
+        // SAFETY: Queries server PID on connected Named Pipe handle.
+        let pid_ok = unsafe { GetNamedPipeServerProcessId(handle, &raw mut server_pid) != 0 };
+        let pipe_is_system = is_handle_owned_by_system(handle);
+        let path_matches = query_process_image_path(server_pid).map(|p| {
+            same_executable_path(&p, &current_exe) || same_executable_path(&p, &protected_exe)
+        });
+        let server_verified = pid_ok && pipe_is_system && path_matches.unwrap_or(true);
+        if !server_verified {
+            // SAFETY: Close unverified pipe handle immediately.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(ConnectElevatedError::Other(
+                "系统服务静默更新管道身份校验失败（已拒绝连接）".to_owned(),
+            ));
+        }
+
+        let mut pipe = OverlappedPipe::new(handle).map_err(|e| {
+            ConnectElevatedError::Other(format!("初始化静默更新管道事件失败: {e}"))
+        })?;
+        let mut hs = [0u8; 5];
+        hs[0..4].copy_from_slice(&UPDATE_HANDSHAKE_MAGIC);
+        hs[4] = SERVICE_UPDATE_HANDSHAKE_VERSION;
+        if let Err(e) = pipe.write_all_timeout(&hs, HANDSHAKE_IO_TIMEOUT_MS) {
+            return Err(ConnectElevatedError::Other(format!(
+                "发送静默更新握手失败: {e}"
+            )));
+        }
+        let mut ack_hdr = [0u8; 2];
+        if let Err(e) = pipe.read_exact_timeout(&mut ack_hdr, HANDSHAKE_IO_TIMEOUT_MS) {
+            return Err(ConnectElevatedError::Outdated(format!(
+                "系统服务暂不支持静默更新协议（{e}）"
+            )));
+        }
+        if ack_hdr[0] != HANDSHAKE_ACK_OK {
+            return Err(ConnectElevatedError::Other(
+                "系统服务拒绝静默更新握手认证".to_owned(),
+            ));
+        }
+        let ver_len = usize::from(ack_hdr[1]);
+        if ver_len == 0 || ver_len > 64 {
+            return Err(ConnectElevatedError::Outdated(
+                "系统服务版本信息异常".to_owned(),
+            ));
+        }
+        let mut ver_buf = vec![0u8; ver_len];
+        if let Err(e) = pipe.read_exact_timeout(&mut ver_buf, HANDSHAKE_IO_TIMEOUT_MS) {
+            return Err(ConnectElevatedError::Other(format!(
+                "读取系统服务版本信息失败: {e}"
+            )));
+        }
+        let server_version = String::from_utf8_lossy(&ver_buf);
+        if server_version != HELPER_APP_VERSION {
+            return Err(ConnectElevatedError::Outdated(format!(
+                "系统服务版本已过期（服务 v{server_version}，当前应用 v{HELPER_APP_VERSION}）"
+            )));
+        }
+
+        let mut wire = Vec::new();
+        encode_update_request(req, &mut wire).map_err(ConnectElevatedError::Other)?;
+        pipe.write_all_timeout(&wire, UPDATE_PIPE_IO_TIMEOUT_MS)
+            .map_err(|e| ConnectElevatedError::Other(format!("发送静默更新请求失败: {e}")))?;
+
+        let mut reader = TimeoutReader {
+            pipe: &mut pipe,
+            timeout_ms: UPDATE_PIPE_IO_TIMEOUT_MS,
+        };
+        let resp = read_update_response(&mut reader)
+            .map_err(|e| ConnectElevatedError::Other(format!("读取静默更新响应失败: {e}")))?;
+        resp.map_err(ConnectElevatedError::Other)
     }
 
     // -------------------------------------------------------------------------
@@ -3799,6 +5883,7 @@ mod imp {
             | SERVICE_ACCEPT_SESSIONCHANGE
             | SERVICE_ACCEPT_POWEREVENT;
         report_scm_status(SERVICE_RUNNING, controls, 0);
+        cleanup_stale_update_staging();
 
         let self_exe = std::env::current_exe().ok();
         let mut active_agent: Option<RunningSessionAgent> = None;
@@ -3904,17 +5989,27 @@ mod imp {
         u64::from(sent == 0)
     }
 
-    fn send_key_vk(vk: u16, extended: bool, key_up: bool) -> u64 {
-        let mut flags = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
-        if key_up {
-            flags |= KEYEVENTF_KEYUP;
+    /// Resolves `(wScan, dwFlags)` for a Windows virtual key via `MapVirtualKeyW` so synthetic
+    /// `KEYBDINPUT` carries the genuine hardware scan code expected by `LogonUI.exe` and Secure
+    /// Desktop credential fields.
+    pub fn resolve_keybd_scan_and_flags(vk: u16, extended: bool, key_up: bool) -> (u16, u32) {
+        // SAFETY: Read-only Win32 VK-to-scancode layout lookup.
+        let mut mapped = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+        if mapped == 0 {
+            // SAFETY: Fallback read-only Win32 VK-to-scancode lookup.
+            mapped = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) };
         }
+        build_win_keybd_scan_and_flags(mapped, extended, key_up)
+    }
+
+    fn send_key_vk(vk: u16, extended: bool, key_up: bool) -> u64 {
+        let (scan, flags) = resolve_keybd_scan_and_flags(vk, extended, key_up);
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
@@ -4382,21 +6477,24 @@ mod imp {
             self.last_desktop_check = Instant::now();
         }
 
-        fn maybe_refresh_desktop(&mut self) {
-            if self.last_desktop_check.elapsed() < Duration::from_millis(150) {
+        fn maybe_refresh_desktop(&mut self, cmd: &ElevatedCommand) {
+            if self.last_desktop_check.elapsed() < input_desktop_refresh_interval(cmd) {
                 return;
             }
             self.last_desktop_check = Instant::now();
             if let Some(active_name) = query_active_input_desktop_name()
                 && let Some(ref w) = self.worker
-                && !w.bound_desktop.is_empty()
-                && !w.bound_desktop.eq_ignore_ascii_case(&active_name)
+                && needs_input_desktop_rebind(&w.bound_desktop, &active_name)
             {
                 append_service_diag_log(
                     "input",
                     &format!(
                         "active input desktop switched ({} -> {active_name}); respawning clean input thread",
-                        w.bound_desktop
+                        if w.bound_desktop.is_empty() {
+                            "<unbound>"
+                        } else {
+                            &w.bound_desktop
+                        }
                     ),
                 );
                 self.respawn_worker();
@@ -4404,7 +6502,7 @@ mod imp {
         }
 
         fn dispatch(&mut self, cmd: ElevatedCommand) -> u64 {
-            self.maybe_refresh_desktop();
+            self.maybe_refresh_desktop(&cmd);
             if self.worker.is_none() {
                 self.respawn_worker();
             }
@@ -4462,15 +6560,18 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 pub use imp::{
-    ConnectElevatedError, ElevatedPipeClient, current_user_sid, invoke_send_sas_local,
-    is_process_elevated, is_scheduled_task_installed, protected_helper_dir,
-    protected_helper_exe_path, query_windows_service_status, relaunch_deelevated,
+    ConnectElevatedError, ElevatedCaptureClient, ElevatedPipeClient, current_user_sid,
+    invoke_send_sas_local, is_active_input_desktop_inaccessible, is_process_elevated,
+    is_scheduled_task_installed, protected_helper_dir, protected_helper_exe_path,
+    protected_update_staging_root, query_windows_service_status,
+    refresh_service_from_verified_binary, relaunch_deelevated, relaunch_deelevated_in_session,
+    request_signed_service_update, resolve_keybd_scan_and_flags,
     run_elevated_input_agent, run_elevated_input_helper, run_ensure_windows_service_cli,
     run_remove_elevated_helper_cli, run_remove_windows_service_cli, run_setup_elevated_helper_cli,
     run_windows_service, shell_execute_runas_detached, start_windows_service_and_wait,
     stop_windows_service_and_wait, trigger_ensure_windows_service_uac,
     trigger_remove_scheduled_task_uac, trigger_remove_windows_service_uac,
-    trigger_setup_scheduled_task_uac,
+    trigger_setup_scheduled_task_uac, verify_protected_update_job,
 };
 
 /// Cross-platform pure queue/coalescing state machine for the Windows elevated pipe client so
@@ -5240,5 +7341,209 @@ mod tests {
             0x8000_0000,
             false
         ));
+    }
+
+    #[test]
+    fn keybd_scan_and_flags_populates_hardware_scancode_and_extended_bits() {
+        // Normal alphanumeric key (e.g. VK_A -> scan 0x1E) down & up.
+        assert_eq!(build_win_keybd_scan_and_flags(0x001E, false, false), (0x1E, 0));
+        assert_eq!(
+            build_win_keybd_scan_and_flags(0x001E, false, true),
+            (0x1E, WIN_KEYEVENTF_KEYUP)
+        );
+        // Extended key returned by MAPVK_VK_TO_VSC_EX (e.g. VK_DELETE -> 0xE053) promotes EXTENDEDKEY.
+        assert_eq!(
+            build_win_keybd_scan_and_flags(0xE053, false, false),
+            (0x53, WIN_KEYEVENTF_EXTENDEDKEY)
+        );
+        assert_eq!(
+            build_win_keybd_scan_and_flags(0xE053, false, true),
+            (0x53, WIN_KEYEVENTF_EXTENDEDKEY | WIN_KEYEVENTF_KEYUP)
+        );
+        // Explicit extended=true preserved even when scancode lookup returns 0.
+        assert_eq!(
+            build_win_keybd_scan_and_flags(0, true, false),
+            (0, WIN_KEYEVENTF_EXTENDEDKEY)
+        );
+        // Pause key (0xE11D) keeps low scan byte without falsely setting 0xE0 extended flag.
+        assert_eq!(build_win_keybd_scan_and_flags(0xE11D, false, false), (0x1D, 0));
+    }
+
+    #[test]
+    fn input_desktop_rebind_recovers_from_empty_bind_and_uses_tight_key_cadence() {
+        assert!(needs_input_desktop_rebind("", "Winlogon"));
+        assert!(needs_input_desktop_rebind("Default", "Winlogon"));
+        assert!(needs_input_desktop_rebind("Winlogon", "Default"));
+        assert!(!needs_input_desktop_rebind("Winlogon", "winlogon"));
+        assert!(!needs_input_desktop_rebind("Default", ""));
+
+        assert_eq!(
+            input_desktop_refresh_interval(&ElevatedCommand::Key {
+                vk: 0x41,
+                extended: false,
+                key_up: false,
+            }),
+            std::time::Duration::from_millis(20)
+        );
+        assert_eq!(
+            input_desktop_refresh_interval(&ElevatedCommand::MouseButton {
+                button_code: 0,
+                button_up: false,
+            }),
+            std::time::Duration::from_millis(20)
+        );
+        assert_eq!(
+            input_desktop_refresh_interval(&ElevatedCommand::SendSas),
+            std::time::Duration::from_millis(20)
+        );
+        assert_eq!(
+            input_desktop_refresh_interval(&ElevatedCommand::MoveDelta { dx: 4, dy: -2 }),
+            std::time::Duration::from_millis(150)
+        );
+    }
+
+    #[test]
+    fn elevated_capture_pipe_framing_and_monitor_selection_roundtrip() {
+        assert_eq!(
+            service_capture_pipe_name_for_session(1),
+            r"\\.\pipe\unbezel-capture-service-s1"
+        );
+
+        let mut wire = Vec::new();
+        encode_capture_request(
+            ElevatedCaptureRequest::CaptureDisplay {
+                display_index: 1,
+                max_width: 2560,
+            },
+            &mut wire,
+        );
+        let mut req_cur = Cursor::new(wire.clone());
+        assert_eq!(
+            read_capture_request(&mut req_cur).unwrap(),
+            ElevatedCaptureRequest::CaptureDisplay {
+                display_index: 1,
+                max_width: 2560,
+            }
+        );
+
+        encode_capture_request(ElevatedCaptureRequest::Shutdown, &mut wire);
+        let mut shut_cur = Cursor::new(wire);
+        assert_eq!(
+            read_capture_request(&mut shut_cur).unwrap(),
+            ElevatedCaptureRequest::Shutdown
+        );
+
+        // Response Ok roundtrip.
+        let frame = ElevatedCapturedFrame {
+            width: 2,
+            height: 2,
+            bgra: vec![0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF, 1, 2, 3, 255, 4, 5, 6, 255],
+        };
+        let mut resp_buf = Vec::new();
+        encode_capture_response(&Ok(frame.clone()), &mut resp_buf).unwrap();
+        let mut resp_cur = Cursor::new(resp_buf);
+        assert_eq!(read_capture_response(&mut resp_cur).unwrap(), Ok(frame));
+
+        // Response Err roundtrip including multibyte UTF-8 clamping safety.
+        let long_cn = "安全桌面采集失败".repeat(200);
+        let mut err_buf = Vec::new();
+        encode_capture_response(&Err(long_cn), &mut err_buf).unwrap();
+        let mut err_cur = Cursor::new(err_buf);
+        let decoded_err = read_capture_response(&mut err_cur)
+            .unwrap()
+            .expect_err("expected Err response");
+        assert!(decoded_err.len() <= MAX_ELEVATED_CAPTURE_ERR_BYTES);
+        assert!(decoded_err.starts_with("安全桌面采集失败"));
+
+        // Invalid dimensions/length rejected cleanly.
+        let bad_frame = ElevatedCapturedFrame {
+            width: 4,
+            height: 4,
+            bgra: vec![0u8; 8],
+        };
+        assert!(encode_capture_response(&Ok(bad_frame), &mut Vec::new()).is_err());
+
+        // Canonical monitor ordering puts primary (0,0) first, then ascending (left, top).
+        let monitors = [
+            CaptureMonitorRect {
+                left: 2560,
+                top: 0,
+                width: 2560,
+                height: 1440,
+            },
+            CaptureMonitorRect {
+                left: -1920,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            },
+            CaptureMonitorRect {
+                left: 0,
+                top: 0,
+                width: 2560,
+                height: 1440,
+            },
+        ];
+        assert_eq!(select_canonical_capture_monitor(&monitors, 0), Some(monitors[2]));
+        assert_eq!(select_canonical_capture_monitor(&monitors, 1), Some(monitors[1]));
+        assert_eq!(select_canonical_capture_monitor(&monitors, 2), Some(monitors[0]));
+        assert_eq!(select_canonical_capture_monitor(&monitors, 9), Some(monitors[2]));
+
+        assert_eq!(compute_capture_scaled_dims(2560, 1440, 2560), (2560, 1440));
+        assert_eq!(compute_capture_scaled_dims(2560, 1440, 1280), (1280, 720));
+        assert_eq!(compute_capture_scaled_dims(2560, 1440, 0), (2560, 1440));
+    }
+
+    #[test]
+    fn elevated_signed_update_pipe_framing_and_validation_enforces_strict_bounds() {
+        assert_eq!(
+            service_update_pipe_name_for_session(1),
+            r"\\.\pipe\unbezel-update-service-s1"
+        );
+
+        let valid = ElevatedUpdateRequest {
+            archive_path: r"C:\Users\admin\.unbezel\updates\v0.3.1\unbezel-0.3.1.zip".to_owned(),
+            archive_ext: "zip".to_owned(),
+            version: "0.3.1".to_owned(),
+            platform_key: "windows-x86_64".to_owned(),
+            signature_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".to_owned(),
+        };
+        let mut wire = Vec::new();
+        encode_update_request(&valid, &mut wire).expect("valid update request");
+        let mut cur = Cursor::new(wire);
+        assert_eq!(read_update_request(&mut cur).unwrap(), valid);
+
+        // Reject unsupported archive formats (including .exe/.bat), non-Windows platform, empty signature, and NUL byte.
+        for unsupported in ["exe", "bat", "tar.gz"] {
+            let mut bad_ext = valid.clone();
+            bad_ext.archive_ext = unsupported.to_owned();
+            assert!(validate_elevated_update_request(&bad_ext).is_err());
+        }
+
+        let mut bad_plat = valid.clone();
+        bad_plat.platform_key = "darwin-aarch64".to_owned();
+        assert!(validate_elevated_update_request(&bad_plat).is_err());
+
+        let mut bad_sig = valid.clone();
+        bad_sig.signature_b64 = "   ".to_owned();
+        assert!(validate_elevated_update_request(&bad_sig).is_err());
+
+        let mut bad_path = valid.clone();
+        bad_path.archive_path = "C:\\evil\0.zip".to_owned();
+        assert!(validate_elevated_update_request(&bad_path).is_err());
+
+        // Response Ok and Err roundtrip.
+        let mut ok_wire = Vec::new();
+        encode_update_response(&Ok(()), &mut ok_wire);
+        assert_eq!(read_update_response(&mut Cursor::new(ok_wire)).unwrap(), Ok(()));
+
+        let mut err_wire = Vec::new();
+        let long_err = "签名校验失败".repeat(400);
+        encode_update_response(&Err(long_err), &mut err_wire);
+        let err = read_update_response(&mut Cursor::new(err_wire))
+            .unwrap()
+            .expect_err("expected Err");
+        assert!(err.len() <= MAX_ELEVATED_UPDATE_RESP_BYTES);
+        assert!(err.starts_with("签名校验失败"));
     }
 }

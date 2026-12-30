@@ -668,3 +668,45 @@ void unbezel_mac_unregister_hotkey(void *raw_ref) {
         }
     }
 }
+
+// ============================================================================
+// App Nap Prevention (NSProcessInfo beginActivityWithOptions / endActivity)
+// ============================================================================
+
+void *unbezel_mac_begin_background_activity(const char *reason_utf8) {
+    @autoreleasepool {
+        @try {
+            NSString *reason = (reason_utf8 != NULL && reason_utf8[0] != '\0')
+                ? [NSString stringWithUTF8String:reason_utf8]
+                : @"Unbezel remote reachability";
+            if (reason == nil) {
+                reason = @"Unbezel remote reachability";
+            }
+            NSActivityOptions opts = NSActivityBackground | NSActivityLatencyCritical;
+            id<NSObject> token = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:opts
+                                  reason:reason];
+            if (token == nil) {
+                return NULL;
+            }
+            return (__bridge_retained void *)token;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
+    }
+}
+
+void unbezel_mac_end_background_activity(void *raw_token) {
+    if (raw_token == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        @try {
+            id<NSObject> token = (__bridge_transfer id<NSObject>)raw_token;
+            [[NSProcessInfo processInfo] endActivity:token];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+    }
+}

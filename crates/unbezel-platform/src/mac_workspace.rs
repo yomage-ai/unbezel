@@ -18,7 +18,7 @@ use std::{
 use crate::{
     display_profile::{DisplayModeInfo, MIN_SAFE_DISPLAY_HEIGHT, MIN_SAFE_DISPLAY_WIDTH},
     keymap_mac::keycode_to_mac_cgkeycode,
-    privacy::{PrivacyEscapeCallback, next_curtain_generation},
+    privacy::{PrivacyEscapeCallback, ScreenPowerState, next_curtain_generation},
     shortcut::{
         GlobalShortcut, GlobalShortcutCallback, GlobalShortcutEvent, GlobalShortcutId,
         ShortcutModifiers, current_timestamp_ms,
@@ -35,6 +35,7 @@ type CFBooleanRef = *const c_void;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_IOPM_USER_ACTIVE_LOCAL: u32 = 0;
+const K_IOPM_ASSERTION_LEVEL_ON: u32 = 255;
 const K_CG_CONFIGURE_FOR_APP_ONLY: u32 = 0;
 const RTLD_LAZY: i32 = 0x1;
 
@@ -50,6 +51,15 @@ unsafe extern "C" {
         user_type: u32,
         assertion_id: *mut u32,
     ) -> i32;
+    fn IOPMAssertionCreateWithName(
+        assertion_type: CFStringRef,
+        assertion_level: u32,
+        assertion_name: CFStringRef,
+        assertion_id: *mut u32,
+    ) -> i32;
+    fn IOPMAssertionRelease(assertion_id: u32) -> i32;
+    fn IOPSCopyPowerSourcesInfo() -> *const c_void;
+    fn IOPSGetProvidingPowerSourceType(snapshot: *const c_void) -> CFStringRef;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -67,11 +77,13 @@ unsafe extern "C" {
         key_callbacks: *const c_void,
         value_callbacks: *const c_void,
     ) -> CFDictionaryRef;
+    fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
     fn CFStringCreateWithCString(
         alloc: *const c_void,
         c_str: *const c_char,
         encoding: u32,
     ) -> CFStringRef;
+    fn CFStringCompare(s1: CFStringRef, s2: CFStringRef, opts: usize) -> isize;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -86,6 +98,7 @@ unsafe extern "C" {
     ) -> i32;
     fn CGDisplayIsAsleep(display: CGDirectDisplayID) -> u32;
     fn CGDisplayIsOnline(display: CGDirectDisplayID) -> u32;
+    fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
     fn CGDisplayCopyDisplayMode(display: CGDirectDisplayID) -> CGDisplayModeRef;
     fn CGDisplayCopyAllDisplayModes(
         display: CGDirectDisplayID,
@@ -132,6 +145,9 @@ unsafe extern "C" {
         out_ref: *mut *mut c_void,
     ) -> i32;
     fn unbezel_mac_unregister_hotkey(raw_ref: *mut c_void);
+
+    fn unbezel_mac_begin_background_activity(reason_utf8: *const c_char) -> *mut c_void;
+    fn unbezel_mac_end_background_activity(raw_token: *mut c_void);
 }
 
 // ============================================================================
@@ -169,6 +185,164 @@ pub(crate) fn wake_display() -> Result<(), String> {
             super::pulse_non_destructive_wake_pointer();
         }
         Ok(())
+    }
+}
+
+/// Wakes the primary macOS display and waits up to `timeout` for `CGDisplayIsAsleep` to clear
+/// so `ScreenCaptureKit` / `CGWindowListCreateImage` sees an active framebuffer immediately.
+pub(crate) fn wake_display_and_wait(timeout: std::time::Duration) -> Result<(), String> {
+    wake_display()?;
+    if timeout.is_zero() {
+        return Ok(());
+    }
+    let start = std::time::Instant::now();
+    let mut repulsed = false;
+    while start.elapsed() < timeout {
+        // SAFETY: Read-only CoreGraphics display power query.
+        let asleep = unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 };
+        if !asleep {
+            return Ok(());
+        }
+        if !repulsed && start.elapsed() >= std::time::Duration::from_millis(400) {
+            repulsed = true;
+            let _ = wake_display();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Returns `true` unless the Mac is currently running on internal laptop battery power
+/// (`"Battery Power"`). Desktop Macs without batteries return `true`.
+pub(crate) fn is_on_ac_power() -> bool {
+    // SAFETY: Standard IOKit/CoreFoundation power-source query; releases `snapshot` and `battery_key`.
+    unsafe {
+        let snapshot = IOPSCopyPowerSourcesInfo();
+        if snapshot.is_null() {
+            return true;
+        }
+        let source_type = IOPSGetProvidingPowerSourceType(snapshot);
+        let on_battery = if source_type.is_null() {
+            false
+        } else {
+            let battery_key = CFStringCreateWithCString(
+                ptr::null(),
+                c"Battery Power".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if battery_key.is_null() {
+                false
+            } else {
+                let cmp = CFStringCompare(source_type, battery_key, 0);
+                CFRelease(battery_key);
+                cmp == 0
+            }
+        };
+        CFRelease(snapshot);
+        !on_battery
+    }
+}
+
+/// Queries live macOS primary display sleep and session lock state using thread-safe CoreGraphics APIs.
+pub(crate) fn local_screen_state() -> ScreenPowerState {
+    // SAFETY: Read-only CoreGraphics display/session state queries; releases returned CFDictionary.
+    unsafe {
+        let display_asleep = CGDisplayIsAsleep(CGMainDisplayID()) != 0;
+        let mut screen_locked = false;
+        let dict = CGSessionCopyCurrentDictionary();
+        if !dict.is_null() {
+            let lock_key = CFStringCreateWithCString(
+                ptr::null(),
+                c"CGSSessionScreenIsLocked".as_ptr(),
+                K_CF_STRING_ENCODING_UTF8,
+            );
+            if !lock_key.is_null() {
+                let val = CFDictionaryGetValue(dict, lock_key);
+                screen_locked = !val.is_null() && val == kCFBooleanTrue;
+                CFRelease(lock_key);
+            }
+            CFRelease(dict);
+        }
+        ScreenPowerState {
+            display_asleep,
+            screen_locked,
+        }
+    }
+}
+
+/// RAII `IOKit` power assertion + Foundation App Nap prevention guard on macOS.
+#[derive(Debug)]
+pub(crate) struct MacPowerAssertion {
+    assertion_id: u32,
+    activity_token: usize,
+}
+
+impl MacPowerAssertion {
+    fn create(assertion_type: &CStr, reason: &str) -> Result<Self, String> {
+        let reason_c = CString::new(reason)
+            .unwrap_or_else(|_| CString::new("Unbezel remote host keep-awake").expect("static cstr"));
+        // SAFETY: Standard IOKit `IOPMAssertionCreateWithName` and ARC-bridged `NSProcessInfo`
+        // activity token; both are released deterministically in `Drop`.
+        unsafe {
+            let type_cf =
+                CFStringCreateWithCString(ptr::null(), assertion_type.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+            let name_cf =
+                CFStringCreateWithCString(ptr::null(), reason_c.as_ptr(), K_CF_STRING_ENCODING_UTF8);
+            if type_cf.is_null() || name_cf.is_null() {
+                if !type_cf.is_null() {
+                    CFRelease(type_cf);
+                }
+                if !name_cf.is_null() {
+                    CFRelease(name_cf);
+                }
+                return Err("CFStringCreateWithCString failed for power assertion".to_owned());
+            }
+            let mut assertion_id = 0u32;
+            let status = IOPMAssertionCreateWithName(
+                type_cf,
+                K_IOPM_ASSERTION_LEVEL_ON,
+                name_cf,
+                &raw mut assertion_id,
+            );
+            CFRelease(type_cf);
+            CFRelease(name_cf);
+            if status != 0 {
+                return Err(format!(
+                    "IOPMAssertionCreateWithName failed with IOReturn {status:#x}"
+                ));
+            }
+            let activity_token = unbezel_mac_begin_background_activity(reason_c.as_ptr()) as usize;
+            Ok(Self {
+                assertion_id,
+                activity_token,
+            })
+        }
+    }
+
+    /// Prevents whole-machine System Sleep while allowing the display to sleep normally.
+    pub(crate) fn prevent_system_sleep(reason: &str) -> Result<Self, String> {
+        Self::create(c"PreventUserIdleSystemSleep", reason)
+    }
+
+    /// Prevents both Display Sleep and System Sleep while a remote screen stream is active.
+    pub(crate) fn prevent_display_sleep(reason: &str) -> Result<Self, String> {
+        Self::create(c"PreventUserIdleDisplaySleep", reason)
+    }
+}
+
+impl Drop for MacPowerAssertion {
+    fn drop(&mut self) {
+        // SAFETY: Releases the IOKit assertion ID and Foundation activity token owned by `self`.
+        unsafe {
+            if self.assertion_id != 0 {
+                let _ = IOPMAssertionRelease(self.assertion_id);
+                self.assertion_id = 0;
+            }
+            if self.activity_token != 0 {
+                unbezel_mac_end_background_activity(self.activity_token as *mut c_void);
+                self.activity_token = 0;
+            }
+        }
     }
 }
 

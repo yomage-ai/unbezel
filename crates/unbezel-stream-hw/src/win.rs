@@ -1884,6 +1884,7 @@ mod ffi {
             ))
         }
 
+        #[allow(clippy::too_many_lines)]
         pub(super) fn create(
             codec: VideoCodec,
             width: u32,
@@ -2766,6 +2767,7 @@ mod ffi {
             ))
         }
 
+        #[allow(clippy::too_many_lines)]
         pub(super) fn create(
             codec: VideoCodec,
             width: u32,

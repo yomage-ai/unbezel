@@ -51,11 +51,11 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-            KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-            MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-            MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-            MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
+            INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+            KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+            MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput,
         },
         Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
         WindowsAndMessaging::{
@@ -92,11 +92,12 @@ use crate::{
     },
     win_elevated::{
         AnchorSettleDecision, ConnectElevatedError, DEFAULT_TYPE_CHUNK_UTF16_UNITS,
-        ElevatedCommand, ElevatedPipeClient, WinAbsoluteCursor, WindowsElevatedInputStatus,
-        classify_windows_fullscreen, evaluate_win_anchor_settle, is_process_elevated,
-        is_scheduled_task_installed, query_windows_service_status, split_utf16_chunks,
-        start_windows_service_and_wait, trigger_ensure_windows_service_uac,
-        trigger_remove_windows_service_uac,
+        ElevatedCaptureClient, ElevatedCapturedFrame, ElevatedCommand, ElevatedPipeClient,
+        WinAbsoluteCursor, WindowsElevatedInputStatus, classify_windows_fullscreen,
+        evaluate_win_anchor_settle, is_active_input_desktop_inaccessible as elevated_desktop_inaccessible,
+        is_process_elevated, is_scheduled_task_installed, query_windows_service_status,
+        resolve_keybd_scan_and_flags, split_utf16_chunks, start_windows_service_and_wait,
+        trigger_ensure_windows_service_uac, trigger_remove_windows_service_uac,
     },
 };
 
@@ -1668,16 +1669,13 @@ impl WinInputInjector {
         }) {
             return;
         }
-        let mut flags = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
-        if key_up {
-            flags |= KEYEVENTF_KEYUP;
-        }
+        let (scan, flags) = resolve_keybd_scan_and_flags(vk, extended, key_up);
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
+                    wScan: scan,
                     dwFlags: flags,
                     time: 0,
                     dwExtraInfo: 0,
@@ -2372,6 +2370,60 @@ impl EdgeCatcher for WinEdgeCatcher {
 }
 
 /// Creates a standalone Windows screen capture backend without starting input hooks.
+/// Returns `true` when the active interactive Windows desktop (such as `WinSta0\Winlogon` Lock
+/// Screen, Login Screen, or UAC Secure Desktop) is inaccessible to the current GUI process.
+pub fn is_active_input_desktop_inaccessible() -> bool {
+    elevated_desktop_inaccessible()
+}
+
+/// Persistent session to the `LocalSystem` Session-N Secure Desktop screen capture pipe.
+#[derive(Debug)]
+pub struct ElevatedCaptureSession {
+    client: ElevatedCaptureClient,
+}
+
+impl ElevatedCaptureSession {
+    /// Connects to the `UnbezelInputService` Session-N Secure Desktop capture pipe, starting the
+    /// installed Windows service briefly if needed.
+    pub fn connect(wait_timeout: Duration) -> Result<Self, PlatformError> {
+        let (svc_installed, mut svc_running) = query_windows_service_status();
+        CACHED_SERVICE_INSTALLED.store(if svc_installed { 2 } else { 1 }, Ordering::Relaxed);
+        if !svc_installed {
+            return Err(PlatformError::PermissionDenied(
+                "远端 Windows 正处于锁屏/登录安全桌面，需在远端「系统权限」安装 Unbezel 系统服务后才能查看画面并输入密码"
+                    .to_owned(),
+            ));
+        }
+        if !svc_running {
+            svc_running = start_windows_service_and_wait(Duration::from_secs(2));
+        }
+        CACHED_SERVICE_RUNNING.store(if svc_running { 2 } else { 1 }, Ordering::Relaxed);
+        match ElevatedCaptureClient::connect_service(wait_timeout) {
+            Ok(client) => {
+                HELPER_OUTDATED.store(false, Ordering::Release);
+                Ok(Self { client })
+            }
+            Err(ConnectElevatedError::Outdated(msg)) => {
+                HELPER_OUTDATED.store(true, Ordering::Release);
+                Err(PlatformError::PermissionDenied(msg))
+            }
+            Err(ConnectElevatedError::Other(msg)) => Err(PlatformError::Os(msg)),
+        }
+    }
+
+    /// Captures canonical display `display_index` from the active desktop (`Winlogon` or `Default`)
+    /// as tightly-packed opaque BGRA8 pixels.
+    pub fn capture_display_bgra(
+        &mut self,
+        display_index: u32,
+        max_width: u32,
+    ) -> Result<ElevatedCapturedFrame, PlatformError> {
+        self.client
+            .capture_display(display_index, max_width)
+            .map_err(PlatformError::Os)
+    }
+}
+
 pub fn create_local_screen_capture() -> Arc<dyn ScreenCapture> {
     Arc::new(WinScreenCapture)
 }
@@ -2405,21 +2457,40 @@ impl ScreenCapture for WinScreenCapture {
         } else {
             (src_w, src_h)
         };
-        let rgba = capture_gdi_rgba(GdiBlitRect {
-            src_x,
-            src_y,
-            src_w,
-            src_h,
-            dst_w: out_w,
-            dst_h: out_h,
-        })?;
-        let bytes = encode_rgba_png(out_w, out_h, &rgba)?;
-        let scale_factor = (out_w as f32) / (src_w.max(1) as f32);
+        let local_res = if is_active_input_desktop_inaccessible() {
+            Err(PlatformError::PermissionDenied(
+                "active Windows desktop is Winlogon/Secure Desktop".to_owned(),
+            ))
+        } else {
+            capture_gdi_rgba(GdiBlitRect {
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                dst_w: out_w,
+                dst_h: out_h,
+            })
+        };
+        let (final_w, final_h, rgba) = match local_res {
+            Ok(rgba) => (out_w, out_h, rgba),
+            Err(local_err) => {
+                let mut elevated = ElevatedCaptureSession::connect(Duration::from_millis(250))
+                    .map_err(|_| local_err)?;
+                let mut frame = elevated.capture_display_bgra(0, req.max_width.unwrap_or(0))?;
+                for px in frame.bgra.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                    px[3] = 255;
+                }
+                (frame.width, frame.height, frame.bgra)
+            }
+        };
+        let bytes = encode_rgba_png(final_w, final_h, &rgba)?;
+        let scale_factor = (final_w as f32) / (src_w.max(1) as f32);
 
         Ok(CapturedScreen {
             request_id: req.request_id,
-            width: out_w,
-            height: out_h,
+            width: final_w,
+            height: final_h,
             logical_width: src_w,
             logical_height: src_h,
             scale_factor,

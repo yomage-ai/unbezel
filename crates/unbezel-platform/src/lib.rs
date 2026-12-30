@@ -35,8 +35,11 @@ pub use latency::{
 };
 pub use mock::MockPlatform;
 pub use privacy::{
-    DEFAULT_TRIPLE_ESC_WINDOW, PRIVACY_CURTAIN_HINT, PrivacyCurtainConfig, PrivacyCurtainGuard,
-    PrivacyEscapeCallback, TripleEscTracker, lock_screen, wake_display,
+    DEFAULT_TRIPLE_ESC_WINDOW, DisplaySleepAssertionGuard, HostSleepPolicy, HostWakeLockController,
+    PRIVACY_CURTAIN_HINT, PrivacyCurtainConfig, PrivacyCurtainGuard, PrivacyEscapeCallback,
+    ScreenPowerState, SystemSleepAssertionGuard, TripleEscTracker, is_on_ac_power,
+    local_screen_state, lock_screen, should_hold_system_sleep_assertion, wake_display,
+    wake_display_and_wait,
 };
 pub use shortcut::{
     GlobalShortcut, GlobalShortcutCallback, GlobalShortcutEvent, GlobalShortcutId,
@@ -475,6 +478,97 @@ pub fn relaunch_windows_deelevated(exe: &std::path::Path) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = exe;
+    }
+}
+
+/// Relaunches `exe` into the target interactive desktop user's Medium-IL session from `LocalSystem`
+/// (preserving the user's `USERPROFILE`/`APPDATA` environment), falling back to `explorer.exe`.
+pub fn relaunch_windows_in_user_session(exe: &std::path::Path, session_id: Option<u32>) {
+    #[cfg(target_os = "windows")]
+    {
+        win_elevated::relaunch_deelevated_in_session(exe, session_id);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (exe, session_id);
+    }
+}
+
+/// Requests the running `LocalSystem` Session-N `UnbezelInputService` agent to verify and apply
+/// an Ed25519-signed update with zero UAC prompts.
+pub fn request_windows_signed_service_update(
+    req: &win_elevated::ElevatedUpdateRequest,
+    wait_timeout: std::time::Duration,
+) -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        win_elevated::request_signed_service_update(req, wait_timeout).map_err(|err| match err {
+            win_elevated::ConnectElevatedError::Outdated(msg) => PlatformError::PermissionDenied(msg),
+            win_elevated::ConnectElevatedError::Other(msg) => PlatformError::Os(msg),
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (req, wait_timeout);
+        Err(PlatformError::Unsupported(
+            "Windows LocalSystem signed service update is only supported on Windows".to_owned(),
+        ))
+    }
+}
+
+/// Re-verifies a `ProtectedUpdateJob` descriptor inside `<ProgramData>\Unbezel\elevated\update-staging\`
+/// before `--apply-signed-service-update` verifies its Ed25519 signature and swaps binaries.
+pub fn verify_windows_protected_update_job(
+    job_path: &std::path::Path,
+) -> Result<win_elevated::ProtectedUpdateJob, PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        win_elevated::verify_protected_update_job(job_path).map_err(PlatformError::PermissionDenied)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = job_path;
+        Err(PlatformError::Unsupported(
+            "Windows protected update job verification is only supported on Windows".to_owned(),
+        ))
+    }
+}
+
+/// Refreshes and restarts `UnbezelInputService` using an already-verified binary inside Admin-only
+/// staging without ever executing a binary from a user-writable custom install directory as `LocalSystem`.
+pub fn refresh_windows_service_from_verified_binary(
+    verified_binary: &std::path::Path,
+    target_client_exe: &std::path::Path,
+    new_version: &str,
+) -> Result<(), PlatformError> {
+    #[cfg(target_os = "windows")]
+    {
+        win_elevated::refresh_service_from_verified_binary(
+            verified_binary,
+            target_client_exe,
+            new_version,
+        )
+        .map_err(PlatformError::Os)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (verified_binary, target_client_exe, new_version);
+        Err(PlatformError::Unsupported(
+            "Windows service refresh is only supported on Windows".to_owned(),
+        ))
+    }
+}
+
+/// Starts `UnbezelInputService` best-effort (used to recover after a rolled-back update on Windows).
+pub fn start_windows_input_service(timeout: std::time::Duration) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_elevated::start_windows_service_and_wait(timeout)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = timeout;
+        false
     }
 }
 

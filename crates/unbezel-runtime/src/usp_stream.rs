@@ -71,6 +71,9 @@ use crate::{
 mod worker_stop;
 use worker_stop::WorkerStop;
 
+#[cfg(any(target_os = "windows", test))]
+mod win_secure_capture;
+
 #[cfg(test)]
 mod contracts;
 #[cfg(test)]
@@ -3665,13 +3668,21 @@ fn build_and_start_capture(
             "capture start failed",
         ),
         UspCaptureMode::Native => match create_hardware_capture(cap_cfg) {
-            Ok(mut hw) => {
+            Ok(hw) => {
+                #[cfg(target_os = "windows")]
+                let mut hw: Box<dyn VideoCaptureSource> =
+                    win_secure_capture::wrap_windows_capture(hw, display_index, width);
+                #[cfg(not(target_os = "windows"))]
+                let mut hw = hw;
                 stop.admit_capture()?;
                 match hw.start() {
                     Ok(()) => Ok(hw),
                     Err(HwError::PermissionDenied(msg)) => Err(format!(
                         "missing_os_permission: 缺少系统屏幕录制权限（{msg}）"
                     )),
+                    Err(HwError::Capture(msg)) if msg.starts_with("secure_desktop_blocked:") => {
+                        Err(msg)
+                    }
                     Err(HwError::Unsupported(_)) => start_platform_capture_bridge(
                         stop,
                         screen_capture,
@@ -3809,6 +3820,21 @@ fn run_remote_sender_lifecycle<F>(
         None
     };
     let show_cursor_in_video = cursor_source.is_none();
+
+    // Hold a display+system keep-awake assertion for the active remote stream and wake a sleeping
+    // display before starting native capture (prevents macOS ScreenCaptureKit timeouts on dark screens).
+    let _stream_awake_guard = if params.capture_mode == UspCaptureMode::Native && !stop.stopped() {
+        let guard = unbezel_platform::DisplaySleepAssertionGuard::acquire(
+            "Unbezel Active Remote Screen Stream",
+        )
+        .ok();
+        if unbezel_platform::local_screen_state().display_asleep {
+            let _ = unbezel_platform::wake_display_and_wait(Duration::from_millis(1500));
+        }
+        guard
+    } else {
+        None
+    };
 
     let mut capture = match build_and_start_capture(
         stop,

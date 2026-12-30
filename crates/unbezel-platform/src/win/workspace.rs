@@ -131,6 +131,21 @@ pub(crate) fn wake_display() -> Result<(), String> {
     }
 }
 
+pub(crate) fn wake_display_and_wait(_timeout: std::time::Duration) -> Result<(), String> {
+    wake_display()
+}
+
+pub(crate) fn is_on_ac_power() -> bool {
+    true
+}
+
+pub(crate) fn local_screen_state() -> crate::privacy::ScreenPowerState {
+    crate::privacy::ScreenPowerState {
+        display_asleep: false,
+        screen_locked: crate::win_elevated::is_active_input_desktop_inaccessible(),
+    }
+}
+
 // ============================================================================
 // 2. Lock Screen (LockWorkStation)
 // ============================================================================

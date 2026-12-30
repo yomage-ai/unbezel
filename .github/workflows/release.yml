@@ -269,13 +269,12 @@ jobs:
     needs: [verify-usp, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.0（统一工作空间 P1–P3）正式发布：
+        Unbezel v0.3.1 正式发布：
 
-        • 统一工作空间与跨网可达：顶栏升级为「工作空间」，局域网在线与跨网待机设备同屏呈现，点击或推边自动静默接通，设备行视觉降噪。
-        • 同桌态 / 随身态与三态无损互切：一键切换「同桌态 / 随身态」（支持快捷键与托盘），支持「实体跨屏 ⇄ 全屏滑入 ⇄ 独立窗口」零断流互切及 `Option/Alt + 推边` 临时滑入。
-        • 2D 门户边段与全局工作区切换器：支持同边按比例切分多台滑入设备、串联离线桥接折叠与触边目标名微胶囊；新增全局工作区切换器（`Option/Alt + Space`）与跨滑屏边直接拖文件投递。
-        • 串流无缝体验升级：支持远端息屏唤醒、全屏滑入自动跟随声音、逻辑分辨率自适应（断开自动还原）与被控端捕获排除隐私黑屏（`Esc × 3` 退出并断控）及断开锁屏。
-        • 移动端与平板对齐：Android 与 iOS/iPadOS 接入跨网中继/P2P 与 `SharpDesktop` 低延迟实时串流，新增顶部「工作区切换条」、手机「虚拟触控板 + 精准放大镜 + 快捷键栏」及平板外接键鼠体验，并强化跨网 P2P 候选发现。
+        • Windows 锁屏与 UAC 远程解锁体验修复：新增 `LocalSystem` 安全桌面（`WinSta0\Winlogon`）低延迟采集管道与 DXGI 自动回退/恢复，补齐硬件扫描码（`wScan`）及跨平台标点/小键盘映射，错误状态卡片支持一键发送 `Ctrl+Alt+Del`。
+        • Ed25519 强校验与 Windows 零 UAC 静默自更新：编译期内置 Ed25519 发布公钥并防止环境变量覆盖；已安装 `UnbezelInputService` 的 Windows 设备（含自定义安装目录）在完成强签名、防降级校验与受保护暂存后，将由系统服务静默替换并降权拉回当前用户会话，告别更新弹窗。
+        • macOS 息屏远程可达与自动亮屏：插电时自动启用 `PreventUserIdleSystemSleep` 与防 App Nap 守卫（允许屏幕正常熄灭省电，拔电自动释放不耗电）；远端开流或唤醒时自动点亮屏幕并实时同步息屏/锁屏状态。
+        • 实时串流内核与可靠性增强：新增 USP 优先级发送队列、TWCC/背压拥塞控制、Opus+RED 音频抗丢包、混合 ROI 合成与 Intra-Refresh/VBV 码控，并通过 TLA+ 形式化模型检验与 10,000+ 条 Rust 重放回归验证。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -287,6 +286,7 @@ jobs:
       - name: Generate SHA256SUMS.txt and latest.json
         shell: bash
         env:
+          UNBEZEL_UPDATE_PUBKEY_B64: ${{ secrets.UNBEZEL_UPDATE_PUBKEY_B64 }}
           UNBEZEL_UPDATE_SIGNING_SEED_B64: ${{ secrets.UNBEZEL_UPDATE_SIGNING_SEED_B64 }}
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -313,10 +313,15 @@ jobs:
           for f in release-artifacts/Unbezel-*-android.apk; do
             [[ -f "$f" ]] && ARGS+=(--artifact "android-universal=$f")
           done
+          SIGN_ARGS=()
+          if [[ -n "${UNBEZEL_UPDATE_PUBKEY_B64:-}" ]]; then
+            SIGN_ARGS+=(--require-signature --expected-pubkey-b64 "${UNBEZEL_UPDATE_PUBKEY_B64}")
+          fi
           python3 scripts/generate-update-manifest.py \
             --version "${VERSION}" \
             --base-url "${BASE_URL}" \
             --notes "$RELEASE_NOTES" \
+            "${SIGN_ARGS[@]}" \
             "${ARGS[@]}" \
             --out release-artifacts/latest.json
           cat release-artifacts/latest.json
