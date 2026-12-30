@@ -228,8 +228,9 @@ Offset  Size  Field        Description
 
 ### 4.6 `PacketType::AudioFrame` (`5`)
 
-- Carries a single raw Opus packet (RFC 6716) encoded with `CodecMode::Opus` using the sample rate, channels, and frame duration negotiated in `StreamAccept::audio` (default: 48 kHz, stereo, 5 ms frames, 128 kbps).
-- Packet ordering and playout synchronization use `packet_seq` and `capture_ts_us` directly from the 16-byte USP header.
+- Carries a 12-byte Little-Endian `AudioFrameHeader` (`codec_tag`, `channels`, `sample_rate_khz`, `flags`, `frame_samples`, `seq`, `capture_ts_us`) followed by encoded audio bytes (`Opus` low-latency CELT default via pure-Rust `rusty-opus`, `ImaAdpcm`, or lossless `Pcm16`).
+- When `AUDIO_FLAG_HAS_RED` (`0x08`) is set in `AudioFrameHeader::flags`, a 6-byte LE subheader (`primary_len: u16`, `prev_len: u16`, `prev_frame_samples: u16`) precedes `[primary_bytes | prev_bytes]`, piggybacking frame `seq - 1` for 0-RTT single-drop recovery with zero extra packets.
+- Audio frames travel in the `Urgent` transmit queue with pacer bypass so video IDR bursts never delay audio playout. Packet ordering and A/V synchronization use `seq`, `packet_seq`, and `capture_ts_us`.
 
 ### 4.7 `PacketType::FeedbackAck` (`6`) — Fixed 28-Byte Binary Payload (`FEEDBACK_ACK_LEN = 28`)
 
@@ -266,6 +267,11 @@ All variants encode into a fixed 16-byte Little-Endian envelope (`kind: u8`, `su
 | `5` | `Resume` | `request_keyframe` (0/1) | `resume_epoch` (`0..=15`) | `0` | `0` | `0` |
 | `6` | `KeyEpochRotate` | `next_epoch` (`0..=15`) | `0` | `effective_frame_id` (`u24`) | `0` | `0` |
 | `7` | `ResolutionChange` | `0` | source scale × 100 (0 keeps previous) | width in pixels | height in pixels | `effective_frame_id` (`u24`) |
+| `8` | `VideoRegionRect` | `bit0=reset_regions`, `bit1=clear_all` | `x` (pixels) | `(y: u16) \| (width: u16 << 16)` | `(height: u16) \| (tile_size: u16 << 16)` | `effective_frame_id` (`u24`) |
+
+In `HybridAdaptive` mode, when sustained motion is confined to a strict sub-region of the screen, senders announce the active ROI rectangles via `ControlSync::VideoRegionRect` ahead of the hardware video frame. Receivers build an R8UI tile mask (`0` = bit-exact 4:4:4 `Compositor`, `1` = hardware video) so static text/UI stays razor-sharp alongside live video, and clear the mask once motion settles.
+
+Senders prioritize outbound datagrams across 3 strict queues (`Urgent`: `CursorShape`/`AudioFrame`/`FeedbackAck`/`ControlSync` with pacer bypass and urgent-preemptible pacing waits; `Interactive`: `BlitOp` and single-packet uncoded `DamageTile`; `Bulk`: `VideoSlice`/`FecParity`/multi-packet `DamageTile`). Congestion control calibrates `FeedbackAck::owd_gradient_us` with a sender-side TWCC transmit-timestamp table (removing encode jitter spikes) and consumes `FeedbackAck::decode_queue_depth` to throttle frame cadence when a receiver's decoder falls behind. On encoders without hardware LTR slots, loss recovery prefers gradual non-IDR `Intra-Refresh` waves with strict VBV limits before falling back to full IDR keyframes.
 
 Receivers order display changes by the wrapping 24-bit effective frame ID, breaking ties with the wrapping 16-bit packet sequence. Duplicate or older announcements cannot roll back size or DPI. On a scale-only change, the viewer can update the logical size of its last frame even if no more media arrives. A pixel resize invalidates that frame, including a round trip to the original dimensions. Receivers send immediate SACK feedback so an idle desktop can confirm the change.
 

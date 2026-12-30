@@ -61,6 +61,7 @@ mod ffi {
         DXGI_OUTDUPL_MOVE_RECT, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
     };
     use windows::Win32::Media::MediaFoundation::{
+        CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
         CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
         CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
         CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
@@ -1957,6 +1958,20 @@ mod ffi {
                     let _ = unsafe {
                         codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &raw const br_val)
                     };
+                    // Strict low-latency VBV ceiling (1.25x max bitrate + ~1.5-frame VBV buffer)
+                    // prevents post-idle bitrate excursions on AMD AMF / Intel QSV / MFT encoders.
+                    let max_br = bitrate_bps.saturating_mul(5) / 4;
+                    let max_br_val = VARIANT::from(max_br);
+                    let _ = unsafe {
+                        codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &raw const max_br_val)
+                    };
+                    let frame_bytes = ((u64::from(bitrate_bps) / 8) / u64::from(fps.max(1)))
+                        .saturating_mul(3)
+                        / 2;
+                    let vbv_val = VARIANT::from(frame_bytes.clamp(16_384, u64::from(u32::MAX)) as u32);
+                    let _ = unsafe {
+                        codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &raw const vbv_val)
+                    };
                 }
             }
 
@@ -2073,6 +2088,17 @@ mod ffi {
                 if unsafe { codec_api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &raw const val) }
                     .is_ok()
                 {
+                    let max_br = VARIANT::from(bitrate_bps.saturating_mul(5) / 4);
+                    let _ = unsafe {
+                        codec_api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &raw const max_br)
+                    };
+                    let frame_bytes = ((u64::from(bitrate_bps) / 8) / u64::from(self.fps.max(1)))
+                        .saturating_mul(3)
+                        / 2;
+                    let vbv = VARIANT::from(frame_bytes.clamp(16_384, u64::from(u32::MAX)) as u32);
+                    let _ = unsafe {
+                        codec_api.SetValue(&CODECAPI_AVEncCommonBufferSize, &raw const vbv)
+                    };
                     return Ok(());
                 }
             }
@@ -4100,6 +4126,17 @@ impl HardwareVideoEncoder for WinMfVideoEncoder {
 
     fn force_keyframe(&mut self) {
         self.force_next_keyframe = true;
+    }
+
+    fn supports_native_ltr(&self) -> bool {
+        matches!(&self.backend, WinEncoderBackend::DirectNvenc(nvenc) if nvenc.supports_ltr())
+    }
+
+    fn request_intra_refresh(&mut self, refresh_frames: u32) -> bool {
+        match &mut self.backend {
+            WinEncoderBackend::DirectNvenc(nvenc) => nvenc.request_intra_refresh(refresh_frames),
+            WinEncoderBackend::MediaFoundation(_) => false,
+        }
     }
 
     fn reconfigure_resolution(&mut self, width: u32, height: u32) -> HwResult<()> {

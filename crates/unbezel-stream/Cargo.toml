@@ -7,6 +7,7 @@ license.workspace = true
 description = "Unified end-to-end Unbezel Stream Protocol (USP v1) streaming engine composing protocol, FEC/CC/LTR/PLL core, 4:4:4 hybrid desktop codec, 0-RTT AEAD UDP transport, and hardware video backends"
 
 [dependencies]
+rusty-opus.workspace = true
 thiserror.workspace = true
 unbezel-stream-core.workspace = true
 unbezel-stream-hw.workspace = true

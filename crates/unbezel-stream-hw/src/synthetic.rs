@@ -503,6 +503,7 @@ pub struct SyntheticVideoEncoder {
     ltr_slots: [Option<Vec<u8>>; SYNTH_LTR_SLOTS],
     scratch_bgra: Vec<u8>,
     scratch_delta: Vec<u8>,
+    intra_refresh_requests: u64,
 }
 
 impl fmt::Debug for SyntheticVideoEncoder {
@@ -528,7 +529,14 @@ impl SyntheticVideoEncoder {
             ltr_slots: std::array::from_fn(|_| None),
             scratch_bgra: vec![0u8; byte_len],
             scratch_delta: Vec::new(),
+            intra_refresh_requests: 0,
         })
+    }
+
+    /// Number of gradual non-IDR intra-refresh recovery waves requested on this encoder.
+    #[inline]
+    pub const fn intra_refresh_requests(&self) -> u64 {
+        self.intra_refresh_requests
     }
 
     fn plan_frame_mode(
@@ -727,6 +735,15 @@ impl HardwareVideoEncoder for SyntheticVideoEncoder {
 
     fn force_keyframe(&mut self) {
         self.force_next_keyframe = true;
+    }
+
+    fn request_intra_refresh(&mut self, refresh_frames: u32) -> bool {
+        if self.config.intra_refresh && refresh_frames > 0 {
+            self.intra_refresh_requests = self.intra_refresh_requests.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     fn reconfigure_resolution(&mut self, width: u32, height: u32) -> HwResult<()> {

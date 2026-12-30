@@ -2988,3 +2988,195 @@ fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() 
     sender.shutdown();
     receiver.shutdown();
 }
+
+#[test]
+fn opus_audio_red_recovers_single_packet_drop_in_zero_rtt_without_plc() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let creds = test_credentials(241);
+    let placeholder = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9);
+    let tx_cipher = creds.derive_cipher(SessionRole::Initiator).unwrap();
+    let rx_cipher = creds.derive_cipher(SessionRole::Responder).unwrap();
+
+    let mut tx_udp_cfg = UdpTransportConfig::new(loopback_ephemeral(), placeholder);
+    tx_udp_cfg.pool_capacity = 256;
+    tx_udp_cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
+    let tx_udp = Arc::new(UdpMediaTransport::bind(tx_udp_cfg, tx_cipher).unwrap());
+
+    let mut rx_udp_cfg = UdpTransportConfig::new(loopback_ephemeral(), tx_udp.local_addr());
+    rx_udp_cfg.pool_capacity = 256;
+    rx_udp_cfg.pool_buf_size = LAN_JUMBO_MTU_BYTES;
+    let rx_udp = Arc::new(UdpMediaTransport::bind(rx_udp_cfg, rx_cipher).unwrap());
+    tx_udp.set_peer_addr(rx_udp.local_addr());
+
+    let chaos = Arc::new(ChaosTransport::new(
+        Arc::clone(&tx_udp) as Arc<dyn MediaDatagramTransport>,
+        ChaosDropConfig::default(),
+    ));
+
+    let mut tx_cfg = SenderConfig::new(64, 64, 60, StreamMode::SharpDesktop);
+    tx_cfg.enable_audio_red = true;
+    let rx_cfg = ReceiverConfig::new(64, 64, 60, StreamMode::SharpDesktop);
+
+    let mut sender = UspSender::with_transport(
+        tx_cfg,
+        Arc::clone(&chaos) as Arc<dyn MediaDatagramTransport>,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut receiver = UspReceiver::with_transport(
+        rx_cfg,
+        Arc::clone(&rx_udp) as Arc<dyn MediaDatagramTransport>,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(sender.audio_codec(), AudioCodecTag::Opus);
+    assert!(sender.audio_red_enabled());
+
+    let frames = AUDIO_SAMPLES_5MS as usize;
+    let mut cursor = 0usize;
+
+    // Warm up 2 clean frames (seq 0, 1).
+    for i in 0..2u32 {
+        let pcm = synth_stereo_sine_pcm(frames, cursor);
+        cursor += frames;
+        let rep = sender
+            .send_audio_frame(&pcm, 2, AUDIO_SAMPLE_RATE_HZ, 10_000 + i * 5_000)
+            .expect("send clean opus frame");
+        assert_eq!(rep.codec, AudioCodecTag::Opus);
+        let rx = receiver
+            .poll_frame(Duration::from_secs(1))
+            .unwrap()
+            .expect("clean audio frame");
+        assert!(matches!(rx, ReceivedFrame::Audio { is_plc: false, .. }));
+    }
+
+    // Drop seq 2 completely on the wire.
+    chaos.set_config(ChaosDropConfig {
+        random_loss_rate: 1.0,
+        ..ChaosDropConfig::default()
+    });
+    let dropped_pcm = synth_stereo_sine_pcm(frames, cursor);
+    cursor += frames;
+    let _ = sender
+        .send_audio_frame(&dropped_pcm, 2, AUDIO_SAMPLE_RATE_HZ, 20_000)
+        .expect("send dropped opus frame");
+
+    // Restore link and send seq 3 (which embeds seq 2 via Audio RED).
+    chaos.set_config(ChaosDropConfig::default());
+    let next_pcm = synth_stereo_sine_pcm(frames, cursor);
+    let _ = sender
+        .send_audio_frame(&next_pcm, 2, AUDIO_SAMPLE_RATE_HZ, 25_000)
+        .expect("send RED-bearing opus frame");
+
+    // Receiver must emit BOTH seq 2 (recovered via RED, is_plc == false!) and seq 3!
+    let f2 = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("seq 2 recovered via Audio RED");
+    let f3 = receiver
+        .poll_frame(Duration::from_secs(1))
+        .unwrap()
+        .expect("seq 3 decoded");
+
+    assert!(
+        matches!(f2, ReceivedFrame::Audio { seq: 2, is_plc: false, .. }),
+        "dropped seq 2 must recover cleanly via Audio RED without PLC, got {f2:?}"
+    );
+    assert!(
+        matches!(f3, ReceivedFrame::Audio { seq: 3, is_plc: false, .. }),
+        "seq 3 must decode cleanly after RED recovery, got {f3:?}"
+    );
+    assert_eq!(receiver.audio_red_recovered(), 1);
+
+    sender.shutdown();
+    receiver.shutdown();
+}
+
+#[test]
+fn hybrid_roi_video_compositing_preserves_static_sharp_tiles_during_partial_motion() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = 640u32;
+    let height = 416u32;
+    let fps = 60u32;
+    let creds = test_credentials(242);
+
+    let enc = Box::new(
+        SyntheticVideoEncoder::new(EncodeConfig::low_latency(
+            width,
+            height,
+            fps,
+            VideoCodec::Hevc,
+        ))
+        .unwrap(),
+    );
+    let dec = Box::new(
+        SyntheticVideoDecoder::new(DecodeConfig::low_latency(width, height, VideoCodec::Hevc))
+            .unwrap(),
+    );
+
+    let mut tx_cfg = SenderConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    tx_cfg.initial_mtu = 8952;
+    let mut rx_cfg = ReceiverConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    rx_cfg.max_symbol_bytes = 8952;
+
+    let (mut sender, mut receiver) =
+        bind_loopback_pair(&tx_cfg, &rx_cfg, &creds, Some(enc), Some(dec));
+
+    let mut scene = DesktopScene::new(width, height, HybridPixelFormat::Bgra8);
+    let mut saw_roi_video = false;
+    let mut saw_roi_cleared_after_settle = false;
+
+    for step in 0..=22u32 {
+        let vf = step.min(12);
+        scene.render_ide(0, 0, false, None, Some(vf));
+        let rep = sender
+            .send_desktop_frame(scene.view(), &[], 10_000 + step * 16_667)
+            .expect("send HybridAdaptive frame");
+        if rep.is_idle {
+            continue;
+        }
+        let mut got_any = false;
+        while let Some(ev) = receiver
+            .poll_frame(Duration::from_millis(if got_any { 10 } else { 400 }))
+            .unwrap()
+        {
+            got_any = true;
+            if matches!(ev, ReceivedFrame::Video { .. })
+                && let Some((mask, cols, rows, tile_size)) = receiver.hybrid_roi_mask()
+            {
+                assert_eq!(tile_size, 64);
+                let total_tiles = (cols * rows) as usize;
+                let video_tiles = mask.iter().filter(|&&m| m != 0).count();
+                let sharp_tiles = total_tiles - video_tiles;
+                assert!(
+                    video_tiles > 0 && sharp_tiles > 0,
+                    "partial video pane must keep surrounding IDE text tiles sharp (video={video_tiles}, sharp={sharp_tiles})"
+                );
+                saw_roi_video = true;
+            }
+            if step >= 13
+                && matches!(ev, ReceivedFrame::Desktop { .. })
+                && receiver.hybrid_roi_mask().is_none()
+            {
+                saw_roi_cleared_after_settle = true;
+            }
+        }
+    }
+    assert!(
+        saw_roi_video,
+        "partial-screen video pane in IDE must advertise a sub-screen hybrid ROI mask while preserving sharp UI tiles"
+    );
+    assert!(
+        saw_roi_cleared_after_settle,
+        "returning to static desktop settle must clear active hybrid ROI mask"
+    );
+
+    sender.shutdown();
+    receiver.shutdown();
+}

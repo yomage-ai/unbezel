@@ -15,8 +15,9 @@ use std::fmt;
 
 use unbezel_stream_core::seq_diff;
 pub use unbezel_stream_proto::{
-    AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT, AUDIO_FLAG_SILENCE,
-    AUDIO_FRAME_HDR_LEN, AudioCodecTag, AudioFrameHeader,
+    AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_HAS_RED, AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT,
+    AUDIO_FLAG_SILENCE, AUDIO_FRAME_HDR_LEN, AUDIO_RED_SUBHDR_LEN, AudioCodecTag, AudioFrameHeader,
+    decode_audio_red_subhdr, encode_audio_red_subhdr_into,
 };
 
 use crate::error::{StreamError, StreamResult};
@@ -473,6 +474,201 @@ impl AudioCodec for ImaAdpcmAudioCodec {
     }
 }
 
+/// Default Opus bitrate for low-latency stereo desktop/game audio (128 kbps).
+pub const DEFAULT_OPUS_BITRATE_BPS: i32 = 128_000;
+
+/// Pure-Rust RFC 6716 Opus low-latency audio codec (`Application::RestrictedLowDelay`, CELT-only,
+/// 48 kHz, mono/stereo, 2.5 ms / 5 ms / 10 ms / 20 ms frames) powered by `rusty-opus` with
+/// zero C/FFI dependencies and zero steady-state heap allocations after warmup.
+pub struct OpusAudioCodec {
+    encoder: Option<Box<rusty_opus::OpusEncoder>>,
+    decoder: Option<Box<rusty_opus::OpusDecoder>>,
+    enc_channels: u8,
+    dec_channels: u8,
+    bitrate_bps: i32,
+    f32_scratch: Vec<f32>,
+}
+
+impl fmt::Debug for OpusAudioCodec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpusAudioCodec")
+            .field("enc_channels", &self.enc_channels)
+            .field("dec_channels", &self.dec_channels)
+            .field("bitrate_bps", &self.bitrate_bps)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for OpusAudioCodec {
+    fn default() -> Self {
+        Self::new(DEFAULT_OPUS_BITRATE_BPS)
+    }
+}
+
+impl OpusAudioCodec {
+    /// Creates a lazily initialized pure-Rust Opus low-latency codec targeting `bitrate_bps`.
+    pub fn new(bitrate_bps: i32) -> Self {
+        Self {
+            encoder: None,
+            decoder: None,
+            enc_channels: 0,
+            dec_channels: 0,
+            bitrate_bps: bitrate_bps.clamp(24_000, 510_000),
+            f32_scratch: vec![0.0f32; MAX_AUDIO_PCM_LEN],
+        }
+    }
+
+    /// Updates target Opus bitrate in bits/sec (takes effect immediately if initialized).
+    pub fn set_bitrate_bps(&mut self, bitrate_bps: i32) {
+        let clamped = bitrate_bps.clamp(24_000, 510_000);
+        self.bitrate_bps = clamped;
+        if let Some(enc) = self.encoder.as_mut() {
+            enc.bitrate_bps = clamped;
+        }
+    }
+
+    fn ensure_encoder(&mut self, channels: u8) -> StreamResult<&mut rusty_opus::OpusEncoder> {
+        let ch = usize::from(channels);
+        if ch == 0 || ch > MAX_AUDIO_CHANNELS {
+            return Err(StreamError::InvalidConfig(
+                "Opus supports 1 or 2 audio channels",
+            ));
+        }
+        if self.encoder.is_none() || self.enc_channels != channels {
+            let mut enc = rusty_opus::OpusEncoder::new(
+                AUDIO_SAMPLE_RATE_HZ.cast_signed(),
+                ch,
+                rusty_opus::Application::RestrictedLowDelay,
+            )
+            .map_err(|_| StreamError::InvalidConfig("failed to initialize Opus encoder"))?;
+            enc.bitrate_bps = self.bitrate_bps;
+            enc.complexity = 5;
+            enc.use_inband_fec = true;
+            enc.packet_loss_perc = 5;
+            self.encoder = Some(Box::new(enc));
+            self.enc_channels = channels;
+        }
+        self.encoder
+            .as_deref_mut()
+            .ok_or(StreamError::InvalidConfig("Opus encoder unavailable"))
+    }
+
+    fn ensure_decoder(&mut self, channels: u8) -> StreamResult<&mut rusty_opus::OpusDecoder> {
+        let ch = usize::from(channels);
+        if ch == 0 || ch > MAX_AUDIO_CHANNELS {
+            return Err(StreamError::CorruptPayload(
+                "Opus supports 1 or 2 audio channels",
+            ));
+        }
+        if self.decoder.is_none() || self.dec_channels != channels {
+            let dec = rusty_opus::OpusDecoder::new(AUDIO_SAMPLE_RATE_HZ.cast_signed(), ch)
+                .map_err(|_| StreamError::CorruptPayload("failed to initialize Opus decoder"))?;
+            self.decoder = Some(Box::new(dec));
+            self.dec_channels = channels;
+        }
+        self.decoder
+            .as_deref_mut()
+            .ok_or(StreamError::CorruptPayload("Opus decoder unavailable"))
+    }
+}
+
+impl AudioCodec for OpusAudioCodec {
+    #[inline]
+    fn codec_tag(&self) -> AudioCodecTag {
+        AudioCodecTag::Opus
+    }
+
+    fn encode_into(
+        &mut self,
+        pcm_interleaved: &[i16],
+        channels: u8,
+        dst: &mut [u8],
+    ) -> StreamResult<usize> {
+        let ch = usize::from(channels);
+        if ch == 0 || ch > MAX_AUDIO_CHANNELS || !pcm_interleaved.len().is_multiple_of(ch) {
+            return Err(StreamError::InvalidConfig(
+                "invalid Opus channel count or sample alignment",
+            ));
+        }
+        let frame_samples = pcm_interleaved.len() / ch;
+        if !matches!(frame_samples, 120 | 240 | 480 | 960) {
+            return Err(StreamError::InvalidConfig(
+                "Opus frame_samples at 48 kHz must be 120, 240, 480, or 960",
+            ));
+        }
+        let total = pcm_interleaved.len();
+        if self.f32_scratch.len() < total {
+            self.f32_scratch.resize(total, 0.0);
+        }
+        for (dst_f, &s) in self.f32_scratch[..total]
+            .iter_mut()
+            .zip(pcm_interleaved.iter())
+        {
+            *dst_f = f32::from(s) * (1.0 / 32_768.0);
+        }
+        let _ = self.ensure_encoder(channels)?;
+        let enc = self
+            .encoder
+            .as_deref_mut()
+            .ok_or(StreamError::InvalidConfig("Opus encoder unavailable"))?;
+        enc.encode(&self.f32_scratch[..total], frame_samples, dst)
+            .map_err(|_| StreamError::InvalidConfig("Opus encode failed"))
+    }
+
+    fn decode_into(
+        &mut self,
+        src: &[u8],
+        channels: u8,
+        frame_samples: usize,
+        dst: &mut [i16],
+    ) -> StreamResult<usize> {
+        let ch = usize::from(channels);
+        if ch == 0 || ch > MAX_AUDIO_CHANNELS {
+            return Err(StreamError::CorruptPayload("invalid Opus channels"));
+        }
+        if !matches!(frame_samples, 120 | 240 | 480 | 960) {
+            return Err(StreamError::CorruptPayload(
+                "invalid Opus frame_samples (expected 120/240/480/960)",
+            ));
+        }
+        let total_samples = frame_samples.saturating_mul(ch);
+        if dst.len() < total_samples {
+            return Err(StreamError::InvalidConfig(
+                "audio decode buffer too small for Opus",
+            ));
+        }
+        if self.f32_scratch.len() < total_samples {
+            self.f32_scratch.resize(total_samples, 0.0);
+        }
+        let _ = self.ensure_decoder(channels)?;
+        let dec = self
+            .decoder
+            .as_deref_mut()
+            .ok_or(StreamError::CorruptPayload("Opus decoder unavailable"))?;
+        let decoded_per_ch = dec
+            .decode(src, frame_samples, &mut self.f32_scratch[..total_samples])
+            .map_err(|_| StreamError::CorruptPayload("invalid Opus packet"))?;
+        let written = decoded_per_ch.saturating_mul(ch).min(dst.len());
+        for (out_s, &sample_f) in dst[..written]
+            .iter_mut()
+            .zip(self.f32_scratch[..written].iter())
+        {
+            let scaled = (sample_f * 32_768.0)
+                .round()
+                .clamp(f32::from(i16::MIN), f32::from(i16::MAX));
+            *out_s = scaled as i16;
+        }
+        Ok(written)
+    }
+
+    fn reset(&mut self) {
+        self.encoder = None;
+        self.decoder = None;
+        self.enc_channels = 0;
+        self.dec_channels = 0;
+    }
+}
+
 /// Summary returned by [`crate::UspSender::send_audio_frame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendAudioReport {
@@ -708,6 +904,22 @@ impl AudioJitterBuffer {
             target_delay_frames: self.target_delay_frames,
             buffered_frames: self.buffered_count,
         }
+    }
+
+    /// Returns `true` if `seq` has not yet been played out and is not currently buffered,
+    /// meaning a redundant Audio RED copy of `seq` should be decoded and inserted.
+    #[inline]
+    pub fn needs_seq(&self, seq: u16) -> bool {
+        let Some(next_seq) = self.next_playout_seq else {
+            return false;
+        };
+        let delta = seq_diff(seq, next_seq);
+        if delta < 0 || (delta as usize) >= self.slots.len() {
+            return false;
+        }
+        let slot_idx = usize::from(seq) & self.slot_mask;
+        let slot = &self.slots[slot_idx];
+        !(slot.occupied && slot.seq == seq)
     }
 
     /// Inserts a decoded audio frame into the jitter buffer with zero heap allocations.
@@ -1364,5 +1576,51 @@ mod tests {
         assert!((snap.smoothed_skew_us - (-1_500.0)).abs() < 1.0);
         assert!(sync.is_within_budget_us(DEFAULT_AV_SYNC_BUDGET_US));
         assert_eq!(sync.recommended_audio_delay_adjust_us(), 1_500);
+    }
+
+    #[test]
+    fn opus_low_latency_codec_roundtrip_and_bitrate_advantage_over_adpcm() {
+        let mut opus = OpusAudioCodec::default();
+        let mut adpcm = ImaAdpcmAudioCodec::new();
+        let frames = AUDIO_SAMPLES_5MS as usize; // 240 samples/ch (5 ms @ 48 kHz)
+        let mut encoded = vec![0u8; 1024];
+        let mut decoded = vec![0i16; frames * 2];
+
+        let mut opus_bytes_total = 0usize;
+        let mut adpcm_bytes_total = 0usize;
+        for f in 0..8usize {
+            let mut pcm = vec![0i16; frames * 2];
+            for i in 0..frames {
+                let t = ((f * frames + i) as f64) / f64::from(AUDIO_SAMPLE_RATE_HZ);
+                let l = (t * 440.0 * std::f64::consts::TAU).sin() * 14_000.0;
+                let r = (t * 660.0 * std::f64::consts::TAU).sin() * 14_000.0;
+                pcm[i * 2] = l as i16;
+                pcm[i * 2 + 1] = r as i16;
+            }
+            let n_opus = opus.encode_into(&pcm, 2, &mut encoded).expect("opus encode");
+            opus_bytes_total += n_opus;
+            let n_dec = opus
+                .decode_into(&encoded[..n_opus], 2, frames, &mut decoded)
+                .expect("opus decode");
+            assert_eq!(n_dec, frames * 2);
+
+            let n_adpcm = adpcm
+                .encode_into(&pcm, 2, &mut encoded)
+                .expect("adpcm encode");
+            adpcm_bytes_total += n_adpcm;
+        }
+        // Opus @ 128 kbps (~80 B / 5 ms frame) is ~3x smaller than IMA-ADPCM (247 B / 5 ms frame).
+        assert!(
+            opus_bytes_total * 2 < adpcm_bytes_total,
+            "Opus ({opus_bytes_total} B) must be >2x smaller than IMA-ADPCM ({adpcm_bytes_total} B)"
+        );
+        // Verify non-silent decoded energy on final frame.
+        let rms = (decoded
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / (decoded.len() as f64))
+            .sqrt();
+        assert!(rms > 2_000.0, "Opus decoded sine must have strong energy, got rms={rms:.1}");
     }
 }

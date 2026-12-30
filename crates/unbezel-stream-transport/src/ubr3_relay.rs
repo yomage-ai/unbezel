@@ -40,8 +40,9 @@ use crate::{
     fallback::{MediaDatagramTransport, TransportKind},
     pool::{PacketBuf, PacketPool},
     udp::{
-        BoundedRing, NoopPacer, PacerHook, RX_BURST_MAX, ReceivedPacket, TelemetrySnapshot,
-        TransportTelemetry, UDP_SOCKET_BUFFER_TARGETS,
+        BoundedRing, NoopPacer, PacerHook, PriorityTxQueue, RX_BURST_MAX, ReceivedPacket,
+        TelemetrySnapshot, TransportTelemetry, UDP_SOCKET_BUFFER_TARGETS,
+        classify_usp_packet_priority, usp_packet_bypasses_pacer,
     },
 };
 
@@ -115,7 +116,7 @@ pub struct Ubr3MediaTransport {
     circuit: Circuit,
     side: u8,
     pool: PacketPool,
-    tx_queue: Arc<BoundedRing<PacketBuf>>,
+    tx_queue: Arc<PriorityTxQueue<PacketBuf>>,
     rx_queue: Arc<BoundedRing<ReceivedPacket>>,
     telemetry: Arc<TransportTelemetry>,
     keepalives_sent: Arc<AtomicU64>,
@@ -165,7 +166,7 @@ impl Ubr3MediaTransport {
 
         let circuit = ticket.circuit();
         let pool = PacketPool::new(config.pool_capacity.max(32), MAX_PACKET.max(1280));
-        let tx_queue = Arc::new(BoundedRing::<PacketBuf>::with_capacity(
+        let tx_queue = Arc::new(PriorityTxQueue::<PacketBuf>::with_capacity(
             config.tx_queue_capacity.max(16),
         ));
         let rx_queue = Arc::new(BoundedRing::<ReceivedPacket>::with_capacity(
@@ -286,7 +287,7 @@ fn tune_existing_udp_socket(socket: &UdpSocket) -> Option<UdpSocketState> {
 
 struct TxThreadArgs {
     socket: UdpSocket,
-    tx_queue: Arc<BoundedRing<PacketBuf>>,
+    tx_queue: Arc<PriorityTxQueue<PacketBuf>>,
     telemetry: Arc<TransportTelemetry>,
     keepalives_sent: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
@@ -384,23 +385,57 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                 let _ = tx_queue.try_pop_batch(&mut batch, TX_BATCH_MAX - 1);
 
                 for mut pkt in batch.drain(..) {
+                    // Preempt bulk traffic if urgent packets arrived while draining.
+                    while let Some(urgent) = tx_queue.try_pop_urgent() {
+                        send_ubr3_packet_now(
+                            &socket,
+                            relay_addr,
+                            &ticket,
+                            &tx_cipher,
+                            urgent,
+                            &mut data_seq,
+                            &mut wire,
+                            &telemetry,
+                        );
+                    }
+
                     let plain_len = pkt.len();
                     if plain_len < USP_HEADER_LEN || plain_len + USP_AEAD_TAG_LEN > UBR3_MTU {
                         telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let Some(next_seq) = data_seq.checked_add(1) else {
-                        telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    };
                     let payload_len = plain_len - USP_HEADER_LEN;
-                    // Low-nibble of USP header byte 0 is `PacketType`:
-                    // CursorShape (4), FeedbackAck (6), and ControlSync (7) are tiny latency-critical
-                    // packets that should bypass video/tile transmit pacing.
-                    let usp_pkt_type = pkt.as_slice()[0] & 0x0F;
-                    let bypass_pacer = matches!(usp_pkt_type, 4 | 6 | 7);
+                    let bypass_pacer = usp_packet_bypasses_pacer(pkt.as_slice());
                     match tx_cipher.seal_in_place(pkt.as_full_mut(), payload_len) {
                         Ok(sealed_len) => {
+                            let projected_wire_len = sealed_len + UBR3_OVERHEAD;
+                            if !bypass_pacer {
+                                let delay = pacer.pace_delay(projected_wire_len, Instant::now());
+                                if !delay.is_zero() {
+                                    let deadline = Instant::now() + delay;
+                                    while let Some(urgent) =
+                                        tx_queue.wait_urgent_or_deadline(deadline, &shutdown)
+                                    {
+                                        send_ubr3_packet_now(
+                                            &socket,
+                                            relay_addr,
+                                            &ticket,
+                                            &tx_cipher,
+                                            urgent,
+                                            &mut data_seq,
+                                            &mut wire,
+                                            &telemetry,
+                                        );
+                                    }
+                                    if shutdown.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                }
+                            }
+                            let Some(next_seq) = data_seq.checked_add(1) else {
+                                telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
                             let Some(encoded) = ticket.encode_into(
                                 data_seq,
                                 &pkt.as_full_slice()[..sealed_len],
@@ -410,15 +445,6 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                                 continue;
                             };
                             data_seq = next_seq;
-                            if !bypass_pacer {
-                                let delay = pacer.pace_delay(encoded.len(), Instant::now());
-                                if !delay.is_zero() {
-                                    pace_wait_interruptible(delay, &shutdown);
-                                    if shutdown.load(Ordering::Acquire) {
-                                        break;
-                                    }
-                                }
-                            }
                             match socket.send_to(encoded, relay_addr) {
                                 Ok(_) => {
                                     telemetry.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -443,20 +469,49 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
         })
 }
 
-fn pace_wait_interruptible(delay: Duration, shutdown: &AtomicBool) {
-    let deadline = Instant::now() + delay;
-    while !shutdown.load(Ordering::Acquire) {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
+#[allow(clippy::too_many_arguments)]
+fn send_ubr3_packet_now(
+    socket: &UdpSocket,
+    relay_addr: SocketAddr,
+    ticket: &Ticket,
+    tx_cipher: &MediaTxCipher,
+    mut pkt: PacketBuf,
+    data_seq: &mut u64,
+    wire: &mut [u8],
+    telemetry: &TransportTelemetry,
+) {
+    let plain_len = pkt.len();
+    if plain_len < USP_HEADER_LEN || plain_len + USP_AEAD_TAG_LEN > UBR3_MTU {
+        telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(next_seq) = data_seq.checked_add(1) else {
+        telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let payload_len = plain_len - USP_HEADER_LEN;
+    let Ok(sealed_len) = tx_cipher.seal_in_place(pkt.as_full_mut(), payload_len) else {
+        telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let Some(encoded) = ticket.encode_into(*data_seq, &pkt.as_full_slice()[..sealed_len], wire)
+    else {
+        telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    *data_seq = next_seq;
+    match socket.send_to(encoded, relay_addr) {
+        Ok(_) => {
+            telemetry.tx_packets.fetch_add(1, Ordering::Relaxed);
+            telemetry
+                .tx_bytes
+                .fetch_add(encoded.len() as u64, Ordering::Relaxed);
+            telemetry
+                .tx_plaintext_bytes
+                .fetch_add(payload_len as u64, Ordering::Relaxed);
         }
-        let rem = deadline.saturating_duration_since(now);
-        if rem >= Duration::from_millis(2) {
-            thread::sleep(rem.min(Duration::from_millis(2)));
-        } else if rem >= Duration::from_millis(1) {
-            thread::sleep(Duration::from_millis(1));
-        } else {
-            thread::yield_now();
+        Err(_) => {
+            telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -669,7 +724,8 @@ impl MediaDatagramTransport for Ubr3MediaTransport {
                 max: UBR3_MTU,
             });
         }
-        if self.tx_queue.try_push(packet).is_err() {
+        let priority = classify_usp_packet_priority(packet.as_slice());
+        if self.tx_queue.try_push(priority, packet).is_err() {
             self.telemetry
                 .tx_queue_drops
                 .fetch_add(1, Ordering::Relaxed);

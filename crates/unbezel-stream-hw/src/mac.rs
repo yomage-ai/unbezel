@@ -2217,6 +2217,10 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
         self.encode_frame_inner(frame, None, None)
     }
 
+    fn supports_native_ltr(&self) -> bool {
+        self.handle.is_ltr_enabled()
+    }
+
     fn encode_frame_with_ltr(
         &mut self,
         frame: &CapturedFrame,

@@ -55,6 +55,14 @@ pub const AUDIO_FLAG_SILENCE: u8 = 0x02;
 /// [`AudioFrameHeader::flags`] bit advising the receiver to apply packet loss concealment.
 pub const AUDIO_FLAG_PLC_HINT: u8 = 0x04;
 
+/// [`AudioFrameHeader::flags`] bit indicating an RFC 2198-style single-frame RED payload
+/// (`[primary_len: u16 LE | prev_len: u16 LE | prev_samples: u16 LE | primary | prev]`).
+pub const AUDIO_FLAG_HAS_RED: u8 = 0x08;
+
+/// Fixed wire size of the Audio RED subheader immediately following [`AudioFrameHeader`] when
+/// [`AUDIO_FLAG_HAS_RED`] is set (bytes).
+pub const AUDIO_RED_SUBHDR_LEN: usize = 6;
+
 /// Fixed wire size of a [`ControlSync`] payload (bytes).
 pub const CONTROL_SYNC_LEN: usize = 16;
 
@@ -970,6 +978,9 @@ pub enum ControlSyncKind {
     KeyEpochRotate = 6,
     /// Announce a mid-stream source resolution / DPI change starting at `effective_frame_id`.
     ResolutionChange = 7,
+    /// Announce a hybrid video ROI rectangle (mask = 1 for hardware video, mask = 0 for sharp 4:4:4
+    /// `Compositor` layer) effective at `effective_frame_id`.
+    VideoRegionRect = 8,
 }
 
 impl ControlSyncKind {
@@ -991,6 +1002,7 @@ impl ControlSyncKind {
             5 => Ok(Self::Resume),
             6 => Ok(Self::KeyEpochRotate),
             7 => Ok(Self::ResolutionChange),
+            8 => Ok(Self::VideoRegionRect),
             other => Err(ProtoError::UnknownControlSyncKind(other)),
         }
     }
@@ -1080,6 +1092,27 @@ pub enum ControlSync {
         /// First 24-bit `frame_id` encoded at the new `(width, height)` geometry.
         effective_frame_id: u32,
     },
+    /// Announce a sub-frame hybrid video Region-Of-Interest (ROI) rectangle so the receiver can
+    /// composite hardware-decoded video strictly inside active motion regions while preserving
+    /// bit-exact 4:4:4 `Compositor` pixels for surrounding static text and UI.
+    VideoRegionRect {
+        /// If `true`, clears previously accumulated ROI rectangles before adding this rectangle.
+        reset_regions: bool,
+        /// If `true`, clears all active ROI rectangles (returns to full-screen video or pure desktop).
+        clear_all: bool,
+        /// ROI top-left X coordinate in pixels.
+        x: u16,
+        /// ROI top-left Y coordinate in pixels.
+        y: u16,
+        /// ROI width in pixels (`0` when `clear_all == true`).
+        width: u16,
+        /// ROI height in pixels (`0` when `clear_all == true`).
+        height: u16,
+        /// Hybrid tile grid side length in pixels (e.g. `32` or `64`).
+        tile_size: u16,
+        /// 24-bit `frame_id` of the hardware video frame to which this ROI mask applies.
+        effective_frame_id: u32,
+    },
 }
 
 impl ControlSync {
@@ -1095,6 +1128,7 @@ impl ControlSync {
             Self::Resume { .. } => ControlSyncKind::Resume,
             Self::KeyEpochRotate { .. } => ControlSyncKind::KeyEpochRotate,
             Self::ResolutionChange { .. } => ControlSyncKind::ResolutionChange,
+            Self::VideoRegionRect { .. } => ControlSyncKind::VideoRegionRect,
         }
     }
 
@@ -1238,6 +1272,28 @@ const fn control_sync_to_fields(
                 mask_frame_id(effective_frame_id),
             ))
         }
+        ControlSync::VideoRegionRect {
+            reset_regions,
+            clear_all,
+            x,
+            y,
+            width,
+            height,
+            tile_size,
+            effective_frame_id,
+        } => {
+            let subflag = (reset_regions as u8) | ((clear_all as u8) << 1);
+            let p0 = (y as u32) | ((width as u32) << 16);
+            let p1 = (height as u32) | ((tile_size as u32) << 16);
+            Ok((
+                ControlSyncKind::VideoRegionRect.as_u8(),
+                subflag,
+                x,
+                p0,
+                p1,
+                mask_frame_id(effective_frame_id),
+            ))
+        }
     }
 }
 
@@ -1277,6 +1333,7 @@ const fn decode_bool_byte(raw: u8, field: &'static str) -> Result<bool, ProtoErr
 
 /// Decodes a fixed 16-byte [`ControlSync`] payload from `buf` with zero heap allocations.
 #[inline]
+#[allow(clippy::too_many_lines)]
 pub fn decode_control_sync(buf: &[u8]) -> Result<ControlSync, ProtoError> {
     if buf.len() < CONTROL_SYNC_LEN {
         return Err(ProtoError::BufferTooShort {
@@ -1371,6 +1428,25 @@ pub fn decode_control_sync(buf: &[u8]) -> Result<ControlSync, ProtoError> {
                 width: p0 as u16,
                 height: p1 as u16,
                 scale_factor_x100: aux_u16,
+                effective_frame_id: mask_frame_id(p2),
+            })
+        }
+        ControlSyncKind::VideoRegionRect => {
+            if (subflag & !0x03) != 0 {
+                return Err(ProtoError::FieldOutOfRange {
+                    field: "video_region_flags",
+                    value: u32::from(subflag),
+                    max: 0x03,
+                });
+            }
+            Ok(ControlSync::VideoRegionRect {
+                reset_regions: (subflag & 0x01) != 0,
+                clear_all: (subflag & 0x02) != 0,
+                x: aux_u16,
+                y: (p0 & 0xFFFF) as u16,
+                width: (p0 >> 16) as u16,
+                height: (p1 & 0xFFFF) as u16,
+                tile_size: (p1 >> 16) as u16,
                 effective_frame_id: mask_frame_id(p2),
             })
         }
@@ -1842,4 +1918,41 @@ pub fn decode_audio_frame_header(buf: &[u8]) -> Result<AudioFrameHeader, ProtoEr
         sample_rate_khz: b[2],
         flags: b[3],
     })
+}
+
+/// Encodes the 6-byte Audio RED subheader (`primary_len`, `prev_len`, `prev_frame_samples`) into
+/// `buf` with zero heap allocations.
+#[inline]
+pub fn encode_audio_red_subhdr_into(
+    primary_len: u16,
+    prev_len: u16,
+    prev_frame_samples: u16,
+    buf: &mut [u8],
+) -> Result<usize, ProtoError> {
+    if buf.len() < AUDIO_RED_SUBHDR_LEN {
+        return Err(ProtoError::BufferTooShort {
+            expected: AUDIO_RED_SUBHDR_LEN,
+            actual: buf.len(),
+        });
+    }
+    buf[0..2].copy_from_slice(&primary_len.to_le_bytes());
+    buf[2..4].copy_from_slice(&prev_len.to_le_bytes());
+    buf[4..6].copy_from_slice(&prev_frame_samples.to_le_bytes());
+    Ok(AUDIO_RED_SUBHDR_LEN)
+}
+
+/// Decodes the 6-byte Audio RED subheader returning `(primary_len, prev_len, prev_frame_samples)`.
+#[inline]
+pub fn decode_audio_red_subhdr(buf: &[u8]) -> Result<(u16, u16, u16), ProtoError> {
+    if buf.len() < AUDIO_RED_SUBHDR_LEN {
+        return Err(ProtoError::BufferTooShort {
+            expected: AUDIO_RED_SUBHDR_LEN,
+            actual: buf.len(),
+        });
+    }
+    Ok((
+        u16::from_le_bytes([buf[0], buf[1]]),
+        u16::from_le_bytes([buf[2], buf[3]]),
+        u16::from_le_bytes([buf[4], buf[5]]),
+    ))
 }

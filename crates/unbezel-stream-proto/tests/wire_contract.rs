@@ -484,6 +484,16 @@ fn golden_payload_codecs_cursor_control_and_fec_prefix() {
             scale_factor_x100: 200,
             effective_frame_id: 0x0012_3456,
         },
+        ControlSync::VideoRegionRect {
+            reset_regions: true,
+            clear_all: false,
+            x: 640,
+            y: 128,
+            width: 960,
+            height: 540,
+            tile_size: 64,
+            effective_frame_id: 0x0012_3457,
+        },
     ];
     let mut ctrl_buf = [0u8; CONTROL_SYNC_LEN];
     for (idx, msg) in controls.iter().enumerate() {

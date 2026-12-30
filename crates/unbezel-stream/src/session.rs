@@ -378,6 +378,9 @@ pub struct SenderConfig {
     pub bit_depth: BitDepth,
     /// Whether to advertise HDR10 / Rec.2020 PQ signaling in `StreamOffer`.
     pub hdr: bool,
+    /// Enable RFC 2198-style single-frame Audio RED (piggybacking the previous compressed audio
+    /// frame inside each audio datagram for 0-RTT single-drop recovery with zero extra packets).
+    pub enable_audio_red: bool,
     /// Set to `true` when video frames arrive already encoded as Annex-B H.264/HEVC from an
     /// external hardware pipeline (e.g. Android Enhanced Mode `MediaCodec` daemon) and are sent
     /// via [`crate::UspSender::send_preencoded_video_frame`] instead of an in-process encoder.
@@ -416,6 +419,7 @@ impl SenderConfig {
             chroma_format: ChromaFormat::Yuv420,
             bit_depth: BitDepth::Bit8,
             hdr: false,
+            enable_audio_red: false,
             external_video_encoder: false,
         }
     }

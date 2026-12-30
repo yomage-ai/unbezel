@@ -22,11 +22,12 @@ pub mod sender;
 pub mod session;
 
 pub use audio::{
-    AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT, AUDIO_FLAG_SILENCE,
-    AUDIO_FRAME_HDR_LEN, AUDIO_SAMPLE_RATE_HZ, AUDIO_SAMPLE_RATE_KHZ, AUDIO_SAMPLES_2_5MS,
-    AUDIO_SAMPLES_5MS, AudioCodec, AudioCodecTag, AudioFrameHeader, AudioJitterBuffer,
-    AudioJitterConfig, AudioJitterStats, AudioPlayoutMeta, AudioPushOutcome, AvSyncSnapshot,
-    AvSyncTracker, DEFAULT_AV_SYNC_BUDGET_US, ImaAdpcmAudioCodec, Pcm16AudioCodec, SendAudioReport,
+    AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_HAS_RED, AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT,
+    AUDIO_FLAG_SILENCE, AUDIO_FRAME_HDR_LEN, AUDIO_RED_SUBHDR_LEN, AUDIO_SAMPLE_RATE_HZ,
+    AUDIO_SAMPLE_RATE_KHZ, AUDIO_SAMPLES_2_5MS, AUDIO_SAMPLES_5MS, AudioCodec, AudioCodecTag,
+    AudioFrameHeader, AudioJitterBuffer, AudioJitterConfig, AudioJitterStats, AudioPlayoutMeta,
+    AudioPushOutcome, AvSyncSnapshot, AvSyncTracker, DEFAULT_AV_SYNC_BUDGET_US,
+    DEFAULT_OPUS_BITRATE_BPS, ImaAdpcmAudioCodec, OpusAudioCodec, Pcm16AudioCodec, SendAudioReport,
     audio_frame_duration_us, audio_frame_sample_rate_hz, decode_audio_header,
     encode_audio_header_into, synthesize_plc_waveform,
 };

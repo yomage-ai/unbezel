@@ -92,6 +92,14 @@ impl DirectNvencBackend {
         self.inner.set_bitrate(bitrate_bps)
     }
 
+    pub(super) const fn supports_ltr(&self) -> bool {
+        self.inner.ltr_enabled()
+    }
+
+    pub(super) fn request_intra_refresh(&mut self, refresh_frames: u32) -> bool {
+        self.inner.request_intra_refresh(refresh_frames)
+    }
+
     pub(super) fn invalidate_ref_frame(&mut self, timestamp_us: u64) -> HwResult<()> {
         self.inner.invalidate_ref_frame(timestamp_us)
     }
@@ -1350,10 +1358,12 @@ mod ffi {
         init_params: NvEncInitializeParams,
         encode_config: Box<NvEncConfig>,
 
-        // LTR / Reference Frame Invalidation state.
+        // LTR / Reference Frame Invalidation & Intra-Refresh state.
         ltr_enabled: bool,
         ltr_num_frames: u32,
         rfi_supported: bool,
+        intra_refresh_enabled: bool,
+        pending_intra_refresh_frames: u32,
         ltr_slot_timestamps: [Option<u64>; MAX_LTR_SLOTS],
         recent_timestamps: [u64; RECENT_TS_CAPACITY],
         recent_ts_len: usize,
@@ -1412,6 +1422,15 @@ mod ffi {
 
         pub(super) const fn ltr_enabled(&self) -> bool {
             self.ltr_enabled
+        }
+
+        pub(super) fn request_intra_refresh(&mut self, refresh_frames: u32) -> bool {
+            if self.intra_refresh_enabled && refresh_frames > 0 {
+                self.pending_intra_refresh_frames = refresh_frames.clamp(2, 30);
+                true
+            } else {
+                false
+            }
         }
 
         pub(super) const fn rfi_supported(&self) -> bool {
@@ -1710,6 +1729,8 @@ mod ffi {
                 ltr_enabled: false,
                 ltr_num_frames: 0,
                 rfi_supported: false,
+                intra_refresh_enabled: config.intra_refresh,
+                pending_intra_refresh_frames: 0,
                 ltr_slot_timestamps: [None; MAX_LTR_SLOTS],
                 recent_timestamps: [0; RECENT_TS_CAPACITY],
                 recent_ts_len: 0,
@@ -2311,6 +2332,15 @@ mod ffi {
             pic.buffer_fmt = map_params.mapped_buffer_fmt;
             pic.picture_struct = NV_ENC_PIC_STRUCT_FRAME;
 
+            let intra_refresh_cnt = if !effective_force_idr && self.pending_intra_refresh_frames > 0
+            {
+                let cnt = self.pending_intra_refresh_frames;
+                self.pending_intra_refresh_frames = 0;
+                cnt
+            } else {
+                0
+            };
+
             match self.codec {
                 VideoCodec::H264 => {
                     // SAFETY: Selecting H.264 union member for H.264 session.
@@ -2318,6 +2348,11 @@ mod ffi {
                     if self.slice_count > 1 {
                         h264.slice_mode = 3;
                         h264.slice_mode_data = u32::from(self.slice_count);
+                    }
+                    if intra_refresh_cnt > 0 {
+                        // `forceIntraRefresh` = bit 0 of `NV_ENC_PIC_PARAMS_H264` bitfields.
+                        h264.bitfields |= 1u32 << 0;
+                        h264.force_intra_refresh_with_frame_cnt = intra_refresh_cnt;
                     }
                     if let Some((_, ltr_idx)) = mark_ltr_idx {
                         h264.bitfields |= 1u32 << 2; // ltrMarkFrame (bit 2)
@@ -2334,6 +2369,11 @@ mod ffi {
                     if self.slice_count > 1 {
                         hevc.slice_mode = 3;
                         hevc.slice_mode_data = u32::from(self.slice_count);
+                    }
+                    if intra_refresh_cnt > 0 {
+                        // `forceIntraRefresh` = bit 0 of `NV_ENC_PIC_PARAMS_HEVC` bitfields.
+                        hevc.bitfields |= 1u32 << 0;
+                        hevc.force_intra_refresh_with_frame_cnt = intra_refresh_cnt;
                     }
                     if let Some((_, ltr_idx)) = mark_ltr_idx {
                         hevc.bitfields |= 1u32 << 2; // ltrMarkFrame (bit 2)

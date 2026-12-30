@@ -34,8 +34,10 @@ use unbezel_stream_transport::{
 };
 
 use crate::audio::{
-    AUDIO_FRAME_HDR_LEN, AudioCodec, AudioCodecTag, AudioJitterBuffer, AudioJitterConfig,
-    AvSyncTracker, ImaAdpcmAudioCodec, MAX_AUDIO_PCM_LEN, Pcm16AudioCodec, decode_audio_header,
+    AUDIO_FLAG_HAS_RED, AUDIO_FLAG_NONE, AUDIO_FRAME_HDR_LEN, AUDIO_RED_SUBHDR_LEN, AudioCodec,
+    AudioCodecTag, AudioFrameHeader, AudioJitterBuffer, AudioJitterConfig, AvSyncTracker,
+    ImaAdpcmAudioCodec, MAX_AUDIO_FRAME_SAMPLES, MAX_AUDIO_PCM_LEN, OpusAudioCodec,
+    Pcm16AudioCodec, decode_audio_header, decode_audio_red_subhdr,
 };
 use crate::cursor::{
     CursorPacket, DEFAULT_CURSOR_CACHE_CAPACITY, decode_cursor_packet, decompress_cursor_bgra_into,
@@ -243,6 +245,9 @@ pub struct UspReceiver {
     /// Tracks whether `compositor` has been seeded by either a hybrid keyframe or a decoded video
     /// frame (prevents applying partial `SettleRefine` tiles onto an all-black uninitialized canvas).
     compositor_has_base: bool,
+    /// Tracks whether `compositor` currently holds a valid sharp 4:4:4 base outside active hybrid
+    /// video ROI regions (cleared on resize, desync, or full-screen video replacement).
+    compositor_sharp_valid: bool,
     /// Active source DPI scale factor in hundredths (`100` = 1.0x, `200` = 2.0x).
     source_scale_x100: u16,
     /// Watermark `effective_frame_id` of the most recent resolution change; any older late-arriving
@@ -260,9 +265,18 @@ pub struct UspReceiver {
     resolution_changes_applied: u64,
     last_pixel_resize: u64,
 
+    // Region-level hybrid ROI compositing state (0 = sharp 4:4:4 Compositor, 1 = hardware Video):
+    hybrid_video_regions: Vec<HybridRect>,
+    hybrid_roi_tile_size: u32,
+    hybrid_roi_mask: Vec<u8>,
+    hybrid_roi_mask_dims: (u32, u32),
+    hybrid_roi_active: bool,
+
     // Low-latency audio track + adaptive jitter buffer + A/V sync tracker:
     audio_pcm_codec: Pcm16AudioCodec,
     audio_adpcm_codec: ImaAdpcmAudioCodec,
+    audio_opus_codec: OpusAudioCodec,
+    audio_red_recovered: u64,
     audio_jitter: AudioJitterBuffer,
     av_sync: AvSyncTracker,
     audio_pcm_scratch: Vec<i16>,
@@ -356,6 +370,7 @@ impl UspReceiver {
     }
 
     /// Constructs a [`UspReceiver`] over any pre-bound [`MediaDatagramTransport`].
+    #[allow(clippy::too_many_lines)]
     pub fn with_transport(
         config: ReceiverConfig,
         transport: Arc<dyn MediaDatagramTransport>,
@@ -414,14 +429,22 @@ impl UspReceiver {
             last_video_block_fid: None,
             pending_video_meta: VecDeque::with_capacity(8),
             compositor_has_base: false,
+            compositor_sharp_valid: false,
             source_scale_x100: 100,
             min_resolution_frame_id: None,
             last_resolution_change: None,
             awaiting_resolution_keyframe: false,
             resolution_changes_applied: 0,
             last_pixel_resize: 0,
+            hybrid_video_regions: Vec::with_capacity(8),
+            hybrid_roi_tile_size: 64,
+            hybrid_roi_mask: Vec::new(),
+            hybrid_roi_mask_dims: (0, 0),
+            hybrid_roi_active: false,
             audio_pcm_codec: Pcm16AudioCodec,
             audio_adpcm_codec: ImaAdpcmAudioCodec::new(),
+            audio_opus_codec: OpusAudioCodec::default(),
+            audio_red_recovered: 0,
             audio_jitter: AudioJitterBuffer::new(AudioJitterConfig::default()),
             av_sync: AvSyncTracker::new(),
             audio_pcm_scratch: vec![0i16; MAX_AUDIO_PCM_LEN],
@@ -502,6 +525,28 @@ impl UspReceiver {
     #[inline]
     pub fn source_scale_factor(&self) -> f32 {
         f32::from(self.source_scale_x100) / 100.0
+    }
+
+    /// Returns the currently active hybrid video ROI rectangles advertised by the sender.
+    #[inline]
+    pub fn hybrid_video_regions(&self) -> &[HybridRect] {
+        &self.hybrid_video_regions
+    }
+
+    /// Returns `(mask, cols, rows, tile_size)` for GPU/CPU region-level hybrid compositing
+    /// (`0` = bit-exact 4:4:4 `Compositor` tile, `1` = hardware decoded video tile) when a valid
+    /// compositor base exists and active video regions cover a strict subset of the display.
+    #[inline]
+    pub fn hybrid_roi_mask(&self) -> Option<(&[u8], u32, u32, u32)> {
+        if !self.compositor_sharp_valid || !self.hybrid_roi_active || self.compositor.is_none() {
+            return None;
+        }
+        let (cols, rows) = self.hybrid_roi_mask_dims;
+        let expected = (cols as usize).saturating_mul(rows as usize);
+        if expected == 0 || self.hybrid_roi_mask.len() != expected {
+            return None;
+        }
+        Some((&self.hybrid_roi_mask, cols, rows, self.hybrid_roi_tile_size))
     }
 
     /// Counts actual mid-stream changes to pixel dimensions or source DPI.
@@ -879,6 +924,28 @@ impl UspReceiver {
                 // An idle desktop may have no following media to elicit a SACK.
                 self.maybe_send_periodic_feedback(true)?;
             }
+            Ok(ControlSync::VideoRegionRect {
+                reset_regions,
+                clear_all,
+                x,
+                y,
+                width,
+                height,
+                tile_size,
+                ..
+            }) => {
+                self.packets_received += 1;
+                self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                self.apply_video_region_rect(
+                    reset_regions,
+                    clear_all,
+                    x,
+                    y,
+                    width,
+                    height,
+                    tile_size,
+                );
+            }
             _ => {}
         }
         Ok(())
@@ -916,6 +983,41 @@ impl UspReceiver {
         lost_video && !lost_desktop
     }
 
+    fn decode_audio_payload_into_scratch(
+        &mut self,
+        codec_tag: AudioCodecTag,
+        encoded: &[u8],
+        channels: u8,
+        frame_samples: usize,
+    ) -> StreamResult<usize> {
+        match codec_tag {
+            AudioCodecTag::Pcm16 => self.audio_pcm_codec.decode_into(
+                encoded,
+                channels,
+                frame_samples,
+                &mut self.audio_pcm_scratch,
+            ),
+            AudioCodecTag::ImaAdpcm => self.audio_adpcm_codec.decode_into(
+                encoded,
+                channels,
+                frame_samples,
+                &mut self.audio_pcm_scratch,
+            ),
+            AudioCodecTag::Opus => self.audio_opus_codec.decode_into(
+                encoded,
+                channels,
+                frame_samples,
+                &mut self.audio_pcm_scratch,
+            ),
+        }
+    }
+
+    /// Number of dropped audio frames recovered in 0-RTT via embedded Audio RED payloads.
+    #[inline]
+    pub const fn audio_red_recovered(&self) -> u64 {
+        self.audio_red_recovered
+    }
+
     fn handle_audio_packet(&mut self, payload: &[u8], rx_ts_us: u64) {
         let Ok(audio_hdr) = decode_audio_header(payload) else {
             return;
@@ -924,23 +1026,68 @@ impl UspReceiver {
             return;
         };
         let encoded = &payload[AUDIO_FRAME_HDR_LEN..];
-        let frame_samples = usize::from(audio_hdr.frame_samples);
-        let decoded_len = match codec_tag {
-            AudioCodecTag::Pcm16 => self.audio_pcm_codec.decode_into(
-                encoded,
-                audio_hdr.channels,
-                frame_samples,
-                &mut self.audio_pcm_scratch,
-            ),
-            AudioCodecTag::ImaAdpcm => self.audio_adpcm_codec.decode_into(
-                encoded,
-                audio_hdr.channels,
-                frame_samples,
-                &mut self.audio_pcm_scratch,
-            ),
-            AudioCodecTag::Opus => return,
+
+        let primary_slice = if (audio_hdr.flags & AUDIO_FLAG_HAS_RED) != 0 {
+            let Ok((primary_len, prev_len, prev_samples)) = decode_audio_red_subhdr(encoded) else {
+                return;
+            };
+            let primary_len = usize::from(primary_len);
+            let prev_len = usize::from(prev_len);
+            let total_needed = AUDIO_RED_SUBHDR_LEN
+                .saturating_add(primary_len)
+                .saturating_add(prev_len);
+            if total_needed > encoded.len() {
+                return;
+            }
+            let primary = &encoded[AUDIO_RED_SUBHDR_LEN..AUDIO_RED_SUBHDR_LEN + primary_len];
+            let prev_bytes = &encoded
+                [AUDIO_RED_SUBHDR_LEN + primary_len..AUDIO_RED_SUBHDR_LEN + primary_len + prev_len];
+
+            // Decode the redundant previous frame FIRST when (seq - 1) was dropped so stateful
+            // codecs (e.g. Opus MDCT overlap-add) advance smoothly N-2 -> N-1 -> N!
+            let prev_seq = audio_hdr.seq.wrapping_sub(1);
+            if prev_len > 0
+                && prev_samples > 0
+                && usize::from(prev_samples) <= MAX_AUDIO_FRAME_SAMPLES
+                && self.audio_jitter.needs_seq(prev_seq)
+                && let Ok(prev_written) = self.decode_audio_payload_into_scratch(
+                    codec_tag,
+                    prev_bytes,
+                    audio_hdr.channels,
+                    usize::from(prev_samples),
+                )
+            {
+                let khz = u32::from(audio_hdr.sample_rate_khz.max(1));
+                let prev_dur_us = (u32::from(prev_samples).saturating_mul(1_000)) / khz;
+                let prev_hdr = AudioFrameHeader::new(
+                    codec_tag,
+                    audio_hdr.channels,
+                    audio_hdr.sample_rate_khz,
+                    prev_samples,
+                    AUDIO_FLAG_NONE,
+                    prev_seq,
+                    audio_hdr.capture_ts_us.wrapping_sub(prev_dur_us),
+                );
+                if self
+                    .audio_jitter
+                    .push_frame(prev_hdr, &self.audio_pcm_scratch[..prev_written], rx_ts_us)
+                    .is_ok()
+                {
+                    self.audio_red_recovered = self.audio_red_recovered.saturating_add(1);
+                }
+            }
+            primary
+        } else {
+            encoded
         };
-        let Ok(samples_written) = decoded_len else {
+
+        let frame_samples = usize::from(audio_hdr.frame_samples);
+        let Ok(samples_written) = self.decode_audio_payload_into_scratch(
+            codec_tag,
+            primary_slice,
+            audio_hdr.channels,
+            frame_samples,
+        ) else {
             return;
         };
 
@@ -1272,9 +1419,99 @@ impl UspReceiver {
         }
     }
 
+    fn clear_hybrid_roi(&mut self) {
+        self.hybrid_video_regions.clear();
+        self.hybrid_roi_active = false;
+        self.hybrid_roi_mask.fill(0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_video_region_rect(
+        &mut self,
+        reset_regions: bool,
+        clear_all: bool,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        tile_size: u16,
+    ) {
+        if clear_all {
+            if self.deferred_video_surface.is_some() {
+                self.flush_deferred_video_to_compositor();
+            }
+            self.clear_hybrid_roi();
+            return;
+        }
+        if reset_regions {
+            self.hybrid_video_regions.clear();
+        }
+        let ts = u32::from(tile_size).clamp(16, 256);
+        self.hybrid_roi_tile_size = ts;
+        let (frame_w, frame_h) = self.resolution();
+        if width > 0 && height > 0 && frame_w > 0 && frame_h > 0 {
+            let rx = u32::from(x).min(frame_w);
+            let ry = u32::from(y).min(frame_h);
+            let rw = u32::from(width).min(frame_w.saturating_sub(rx));
+            let rh = u32::from(height).min(frame_h.saturating_sub(ry));
+            if rw > 0 && rh > 0 && self.hybrid_video_regions.len() < 16 {
+                self.hybrid_video_regions.push(HybridRect {
+                    x: rx,
+                    y: ry,
+                    width: rw,
+                    height: rh,
+                });
+            }
+        }
+        self.rebuild_hybrid_roi_mask();
+    }
+
+    fn rebuild_hybrid_roi_mask(&mut self) {
+        let (frame_w, frame_h) = self.resolution();
+        let ts = self.hybrid_roi_tile_size.max(16);
+        if frame_w == 0 || frame_h == 0 || self.hybrid_video_regions.is_empty() {
+            self.hybrid_roi_active = false;
+            return;
+        }
+        let cols = frame_w.div_ceil(ts);
+        let rows = frame_h.div_ceil(ts);
+        let total = (cols as usize).saturating_mul(rows as usize);
+        if total == 0 {
+            self.hybrid_roi_active = false;
+            return;
+        }
+        if self.hybrid_roi_mask.len() == total {
+            self.hybrid_roi_mask.fill(0);
+        } else {
+            self.hybrid_roi_mask.resize(total, 0);
+        }
+        self.hybrid_roi_mask_dims = (cols, rows);
+
+        let mut video_tiles = 0usize;
+        for rect in &self.hybrid_video_regions {
+            let tx0 = (rect.x / ts).min(cols);
+            let ty0 = (rect.y / ts).min(rows);
+            let tx1 = rect.x.saturating_add(rect.width).div_ceil(ts).min(cols);
+            let ty1 = rect.y.saturating_add(rect.height).div_ceil(ts).min(rows);
+            for ty in ty0..ty1 {
+                for tx in tx0..tx1 {
+                    let idx = (ty as usize) * (cols as usize) + (tx as usize);
+                    if self.hybrid_roi_mask[idx] == 0 {
+                        self.hybrid_roi_mask[idx] = 1;
+                        video_tiles += 1;
+                    }
+                }
+            }
+        }
+        // Only activate partial ROI compositing when video covers a strict subset of tiles.
+        self.hybrid_roi_active = video_tiles > 0 && video_tiles < total;
+    }
+
     fn mark_hybrid_desynced(&mut self) {
         let was_desynced = self.hybrid_desynced;
         self.hybrid_desynced = true;
+        self.compositor_sharp_valid = false;
+        self.clear_hybrid_roi();
         self.abort_desktop();
         self.pending_hybrid.clear();
         for slot in &mut self.slot_meta {
@@ -1417,6 +1654,8 @@ impl UspReceiver {
         self.last_ltr_frame_id = None;
         self.last_video_block_fid = None;
         self.compositor_has_base = false;
+        self.compositor_sharp_valid = false;
+        self.clear_hybrid_roi();
         self.awaiting_resolution_keyframe = true;
         self.open_progress = Some(Instant::now());
         self.hybrid_desynced = false;
@@ -1613,6 +1852,7 @@ impl UspReceiver {
         comp.commit_frame();
         self.open_progress = None;
         self.compositor_has_base = true;
+        self.compositor_sharp_valid = true;
         self.hybrid_desynced = false;
         self.awaiting_resolution_keyframe = false;
         self.note_post_resize_frame_applied(item.frame_id);
@@ -2147,6 +2387,8 @@ impl UspReceiver {
             self.resolution_changes_applied += 1;
             self.last_pixel_resize = self.resolution_changes_applied;
             self.last_resolution_change = Some((frame_id, None));
+            self.compositor_sharp_valid = false;
+            self.clear_hybrid_roi();
             // The bitstream cannot tell us the source DPI.
             self.keyframe_requested_pending = true;
         }
@@ -2166,6 +2408,9 @@ impl UspReceiver {
 
         if self.config.mode == StreamMode::HybridAdaptive && self.compositor.is_some() {
             self.compositor_has_base = false;
+            if !self.hybrid_roi_active {
+                self.compositor_sharp_valid = false;
+            }
             // Defer copying decoded video pixels into the persistent CPU compositor until an
             // actual non-keyframe desktop delta (`BlitOp`/`DamageTile`) arrives, eliminating
             // 19.8 MB/frame (~1.2 GB/s at 3440×1440@60fps) memory churn during motion.
@@ -2188,6 +2433,9 @@ impl UspReceiver {
         let Some((w, h, surface)) = self.deferred_video_surface.take() else {
             return;
         };
+        let roi_only = self.compositor_sharp_valid
+            && self.hybrid_roi_active
+            && !self.hybrid_video_regions.is_empty();
         self.compositor_has_base = false;
         let Some((comp_w, comp_h, comp_fmt)) = self
             .compositor
@@ -2218,18 +2466,46 @@ impl UspReceiver {
             }
         };
         if ok && let Some(comp) = self.compositor.as_mut() {
-            let full_rect = HybridRect {
-                x: 0,
-                y: 0,
-                width: comp_w,
-                height: comp_h,
-            };
             let stride = (w as usize) * 4;
-            if comp
-                .apply_raw_rect(full_rect, &self.video_sync_scratch, stride)
-                .is_ok()
-            {
-                self.compositor_has_base = true;
+            if roi_only {
+                let mut all_ok = true;
+                for &rect in &self.hybrid_video_regions {
+                    let rx = rect.x.min(comp_w);
+                    let ry = rect.y.min(comp_h);
+                    let rw = rect.width.min(comp_w.saturating_sub(rx));
+                    let rh = rect.height.min(comp_h.saturating_sub(ry));
+                    if rw == 0 || rh == 0 {
+                        continue;
+                    }
+                    let start = (ry as usize) * stride + (rx as usize) * 4;
+                    let clipped = HybridRect {
+                        x: rx,
+                        y: ry,
+                        width: rw,
+                        height: rh,
+                    };
+                    if comp
+                        .apply_raw_rect(clipped, &self.video_sync_scratch[start..], stride)
+                        .is_err()
+                    {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                self.compositor_has_base = all_ok;
+            } else {
+                let full_rect = HybridRect {
+                    x: 0,
+                    y: 0,
+                    width: comp_w,
+                    height: comp_h,
+                };
+                if comp
+                    .apply_raw_rect(full_rect, &self.video_sync_scratch, stride)
+                    .is_ok()
+                {
+                    self.compositor_has_base = true;
+                }
             }
         }
     }

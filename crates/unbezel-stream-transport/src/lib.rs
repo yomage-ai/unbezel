@@ -50,6 +50,7 @@ pub use ubr3_relay::{
 };
 pub use udp::{
     MicrosecondPacer, NoopPacer, PacerHook, PollMode, RX_BURST_MAX, ReceivedPacket, RttStats,
-    RttTracker, SocketBufferReport, TelemetrySnapshot, TransportTelemetry,
+    RttTracker, SocketBufferReport, TelemetrySnapshot, TransportTelemetry, TxPriority,
     UDP_SOCKET_BUFFER_TARGETS, UdpMediaTransport, UdpTransportConfig, bind_tuned_udp_socket,
+    classify_usp_packet_priority, usp_packet_bypasses_pacer,
 };

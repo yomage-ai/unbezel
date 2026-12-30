@@ -560,6 +560,170 @@ pub struct CcSnapshot {
     pub loss_rate: f64,
     /// Estimated mean burst length.
     pub mean_burst_len: f64,
+    /// Latest receiver-reported decode pipeline backlog depth (`FeedbackAck::decode_queue_depth`).
+    pub decode_queue_depth: u8,
+    /// Recommended frame-rate pacing divisor (`1` = full rate, `2..=4` = receiver decode backpressure).
+    pub decode_fps_divisor: u8,
+}
+
+const SEND_TS_RING_SIZE: usize = 1024;
+const SEND_TS_RING_MASK: usize = SEND_TS_RING_SIZE - 1;
+const SEND_DELAY_MAX_VALID_US: u32 = 500_000;
+const SEND_BASELINE_WINDOW_US: u64 = 2_000_000;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SendTimeSlot {
+    packet_seq: u16,
+    capture_ts_us: u32,
+    tx_ts_us: u64,
+    valid: bool,
+}
+
+/// Output of [`SendTimestampTracker::calibrate_feedback`], separating sender-side
+/// encode/pacer jitter from true network queuing delay (TWCC-style).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TwccCalibration {
+    /// Queuing delay after removing excess sender-side encode/pacing delay above baseline.
+    pub calibrated_queue_delay_us: f64,
+    /// Sender-side encode/pacing spike above baseline subtracted from raw OWD (microseconds).
+    pub encode_jitter_us: u32,
+    /// True transport-level network RTT (`now_us - tx_ts_us`) when the echoed packet was matched.
+    pub tx_rtt_us: Option<u64>,
+}
+
+/// Zero-allocation TWCC-style sender transmit-timestamp tracker.
+///
+/// Records `(packet_seq, capture_ts_us, tx_ts_us)` at post-encode dispatch time so `FeedbackAck`
+/// OWD measurements can be calibrated against hardware encode latency spikes (e.g., an 8 ms IDR
+/// frame vs 1.5 ms steady-state P-frames) without changing the 16-byte USP wire header.
+#[derive(Debug, Clone)]
+pub struct SendTimestampTracker {
+    slots: [SendTimeSlot; SEND_TS_RING_SIZE],
+    baseline_send_delay_us: u32,
+    window_min_send_delay_us: u32,
+    window_start_ts_us: u64,
+    initialized: bool,
+}
+
+impl Default for SendTimestampTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SendTimestampTracker {
+    /// Creates an empty zero-allocation transmit timestamp table.
+    pub fn new() -> Self {
+        Self {
+            slots: [SendTimeSlot::default(); SEND_TS_RING_SIZE],
+            baseline_send_delay_us: u32::MAX,
+            window_min_send_delay_us: u32::MAX,
+            window_start_ts_us: 0,
+            initialized: false,
+        }
+    }
+
+    /// Resets all stored sequence entries and baseline delay tracking.
+    pub fn reset(&mut self) {
+        self.slots.fill(SendTimeSlot::default());
+        self.baseline_send_delay_us = u32::MAX;
+        self.window_min_send_delay_us = u32::MAX;
+        self.window_start_ts_us = 0;
+        self.initialized = false;
+    }
+
+    /// Records transmission of a single packet at monotonic timestamp `tx_ts_us`.
+    #[inline]
+    pub fn record_send(&mut self, packet_seq: u16, capture_ts_us: u32, tx_ts_us: u64) {
+        let idx = usize::from(packet_seq) & SEND_TS_RING_MASK;
+        self.slots[idx] = SendTimeSlot {
+            packet_seq,
+            capture_ts_us,
+            tx_ts_us,
+            valid: true,
+        };
+
+        let send_delay_us = (tx_ts_us as u32).wrapping_sub(capture_ts_us);
+        if send_delay_us >= SEND_DELAY_MAX_VALID_US {
+            return;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.baseline_send_delay_us = send_delay_us;
+            self.window_min_send_delay_us = send_delay_us;
+            self.window_start_ts_us = tx_ts_us;
+            return;
+        }
+        if send_delay_us < self.baseline_send_delay_us {
+            self.baseline_send_delay_us = send_delay_us;
+        }
+        if send_delay_us < self.window_min_send_delay_us {
+            self.window_min_send_delay_us = send_delay_us;
+        }
+        if tx_ts_us.saturating_sub(self.window_start_ts_us) >= SEND_BASELINE_WINDOW_US {
+            if self.window_min_send_delay_us < u32::MAX {
+                self.baseline_send_delay_us = self.window_min_send_delay_us;
+            }
+            self.window_min_send_delay_us = send_delay_us;
+            self.window_start_ts_us = tx_ts_us;
+        }
+    }
+
+    /// Records a contiguous sequence range `[start_seq, start_seq + count)` sent together at `tx_ts_us`.
+    #[inline]
+    pub fn record_range(
+        &mut self,
+        start_seq: u16,
+        count: usize,
+        capture_ts_us: u32,
+        tx_ts_us: u64,
+    ) {
+        let clamped = count.min(SEND_TS_RING_SIZE);
+        for offset in 0..clamped {
+            self.record_send(start_seq.wrapping_add(offset as u16), capture_ts_us, tx_ts_us);
+        }
+    }
+
+    /// Calibrates receiver-reported `raw_queue_delay_us` by subtracting excess sender-side
+    /// encode/pacing delay observed for `(highest_packet_seq, echo_capture_ts_us)`.
+    #[inline]
+    pub fn calibrate_feedback(
+        &self,
+        highest_packet_seq: u16,
+        echo_capture_ts_us: u32,
+        raw_queue_delay_us: f64,
+        now_us: u64,
+    ) -> TwccCalibration {
+        let idx = usize::from(highest_packet_seq) & SEND_TS_RING_MASK;
+        let slot = self.slots[idx];
+        if !slot.valid
+            || slot.packet_seq != highest_packet_seq
+            || slot.capture_ts_us != echo_capture_ts_us
+        {
+            return TwccCalibration {
+                calibrated_queue_delay_us: raw_queue_delay_us.max(0.0),
+                encode_jitter_us: 0,
+                tx_rtt_us: None,
+            };
+        }
+
+        let tx_rtt_us = Some(now_us.saturating_sub(slot.tx_ts_us));
+        let send_delay_us = (slot.tx_ts_us as u32).wrapping_sub(slot.capture_ts_us);
+        let encode_jitter_us = if self.initialized
+            && send_delay_us < SEND_DELAY_MAX_VALID_US
+            && self.baseline_send_delay_us < SEND_DELAY_MAX_VALID_US
+        {
+            send_delay_us.saturating_sub(self.baseline_send_delay_us)
+        } else {
+            0
+        };
+        let calibrated = (raw_queue_delay_us - f64::from(encode_jitter_us)).max(0.0);
+        TwccCalibration {
+            calibrated_queue_delay_us: calibrated,
+            encode_jitter_us,
+            tx_rtt_us,
+        }
+    }
 }
 
 const TREND_WINDOW: usize = 16;
@@ -620,6 +784,12 @@ pub struct UspCc {
     rate_window_start_us: u64,
     rate_window_bytes: u64,
     delivery_rate_bps: u64,
+
+    // Receiver decode-pipeline backpressure state (`FeedbackAck::decode_queue_depth`):
+    decode_queue_depth: u8,
+    decode_backlog_streak: u8,
+    decode_clean_streak: u8,
+    decode_fps_divisor: u8,
 }
 
 impl Default for UspCc {
@@ -675,6 +845,10 @@ impl UspCc {
             rate_window_start_us: 0,
             rate_window_bytes: 0,
             delivery_rate_bps: initial_bitrate,
+            decode_queue_depth: 0,
+            decode_backlog_streak: 0,
+            decode_clean_streak: 0,
+            decode_fps_divisor: 1,
         }
     }
 
@@ -985,16 +1159,21 @@ impl UspCc {
             let max_qp_delta = if is_wan_relay { 6 } else { 12 };
             self.suggested_qp_delta = (self.suggested_qp_delta + 2).min(max_qp_delta);
         } else if underusing {
-            self.state = BandwidthState::Underusing;
-            let mult_inc =
-                (self.target_bitrate_bps as f64) * self.config.probe_gain_per_sec * dt_sec;
-            let add_inc = 500_000.0 * dt_sec; // minimum 500 kbps/s smooth additive ramp
-            let next_bps = self
-                .target_bitrate_bps
-                .saturating_add(mult_inc.max(add_inc) as u64);
-            self.target_bitrate_bps =
-                next_bps.clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
-            self.suggested_qp_delta = (self.suggested_qp_delta - 1).max(-4);
+            if self.decode_fps_divisor > 1 {
+                // Hold steady instead of probing upward while receiver decode queue is backed up.
+                self.state = BandwidthState::Normal;
+            } else {
+                self.state = BandwidthState::Underusing;
+                let mult_inc =
+                    (self.target_bitrate_bps as f64) * self.config.probe_gain_per_sec * dt_sec;
+                let add_inc = 500_000.0 * dt_sec; // minimum 500 kbps/s smooth additive ramp
+                let next_bps = self
+                    .target_bitrate_bps
+                    .saturating_add(mult_inc.max(add_inc) as u64);
+                self.target_bitrate_bps =
+                    next_bps.clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
+                self.suggested_qp_delta = (self.suggested_qp_delta - 1).max(-4);
+            }
         } else {
             self.state = BandwidthState::Normal;
             if self.suggested_qp_delta > 0 {
@@ -1027,6 +1206,59 @@ impl UspCc {
     #[inline]
     pub const fn target_bitrate_bps(&self) -> u64 {
         self.target_bitrate_bps
+    }
+
+    /// Updates receiver decode-pipeline backpressure state from `FeedbackAck::decode_queue_depth`.
+    ///
+    /// Sustained receiver backlog (`depth >= 3`) smoothly scales up `decode_fps_divisor` (`1..=4`)
+    /// so slow decoders receive paced frame drops rather than unbounded multi-frame lag, and
+    /// clears cleanly after a hysteresis window of `depth <= 1`.
+    #[inline]
+    pub fn on_decode_queue_depth(&mut self, depth: u8) {
+        self.decode_queue_depth = depth;
+        if depth >= 5 {
+            self.decode_clean_streak = 0;
+            self.decode_backlog_streak = self.decode_backlog_streak.saturating_add(1);
+            if self.decode_backlog_streak >= 2 {
+                self.decode_fps_divisor = (self.decode_fps_divisor + 1).min(4);
+                self.decode_backlog_streak = 0;
+            }
+        } else if depth >= 3 {
+            self.decode_clean_streak = 0;
+            self.decode_backlog_streak = self.decode_backlog_streak.saturating_add(1);
+            if self.decode_backlog_streak >= 3 {
+                self.decode_fps_divisor = (self.decode_fps_divisor + 1).min(3);
+                self.decode_backlog_streak = 0;
+            }
+        } else if depth <= 1 {
+            self.decode_backlog_streak = 0;
+            self.decode_clean_streak = self.decode_clean_streak.saturating_add(1);
+            if self.decode_clean_streak >= 8 && self.decode_fps_divisor > 1 {
+                self.decode_fps_divisor -= 1;
+                self.decode_clean_streak = 0;
+            }
+        } else {
+            // depth == 2: neutral hold band; prevent flapping.
+            self.decode_backlog_streak = 0;
+        }
+    }
+
+    /// Returns the most recently reported receiver decode queue depth.
+    #[inline]
+    pub const fn decode_queue_depth(&self) -> u8 {
+        self.decode_queue_depth
+    }
+
+    /// Returns the recommended frame-rate divisor (`1` = full rate, `2..=4` = backpressure pacing).
+    #[inline]
+    pub const fn recommended_fps_divisor(&self) -> u8 {
+        self.decode_fps_divisor
+    }
+
+    /// Returns `true` when receiver decode backpressure is actively throttling frame cadence.
+    #[inline]
+    pub const fn decode_backpressure_active(&self) -> bool {
+        self.decode_fps_divisor > 1
     }
 
     /// Returns current congestion detector state.
@@ -1062,6 +1294,8 @@ impl UspCc {
             delivery_rate_bps: self.delivery_rate_bps,
             loss_rate: self.loss_tracker.estimated_loss_rate(),
             mean_burst_len: self.loss_tracker.estimated_mean_burst(),
+            decode_queue_depth: self.decode_queue_depth,
+            decode_fps_divisor: self.decode_fps_divisor,
         }
     }
 }

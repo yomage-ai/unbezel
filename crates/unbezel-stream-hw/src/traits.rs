@@ -81,6 +81,21 @@ pub trait HardwareVideoEncoder: Send + fmt::Debug {
     /// Requests that the next encoded frame emit an IDR keyframe with parameter sets.
     fn force_keyframe(&mut self);
 
+    /// Returns `true` when this encoder natively manages hardware Long-Term Reference (LTR) slots
+    /// in `encode_frame_with_ltr` without falling back to full IDR frames.
+    fn supports_native_ltr(&self) -> bool {
+        false
+    }
+
+    /// Requests a gradual non-IDR intra-refresh recovery wave spanning `refresh_frames` frames
+    /// to clear visual corruption without a bandwidth-spiking IDR keyframe.
+    ///
+    /// Returns `true` if the encoder accepted the intra-refresh wave; returns `false` if
+    /// unsupported so callers can fall back to [`Self::force_keyframe`].
+    fn request_intra_refresh(&mut self, _refresh_frames: u32) -> bool {
+        false
+    }
+
     /// Dynamically reconfigures the encoder for a new source resolution mid-stream and forces a
     /// clean IDR keyframe with updated parameter sets.
     fn reconfigure_resolution(&mut self, width: u32, height: u32) -> HwResult<()> {

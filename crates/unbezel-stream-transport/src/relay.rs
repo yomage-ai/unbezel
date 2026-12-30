@@ -34,8 +34,8 @@ use crate::{
     mtu::SAFE_MIN_MTU,
     pool::{PacketBuf, PacketPool},
     udp::{
-        BoundedRing, RX_BURST_MAX, ReceivedPacket, TelemetrySnapshot, TransportTelemetry,
-        bind_tuned_udp_socket,
+        BoundedRing, PriorityTxQueue, RX_BURST_MAX, ReceivedPacket, TelemetrySnapshot,
+        TransportTelemetry, bind_tuned_udp_socket, classify_usp_packet_priority,
     },
 };
 
@@ -380,7 +380,7 @@ pub struct RelayMediaTransport {
     relay_addr: SocketAddr,
     local_addr: SocketAddr,
     pool: PacketPool,
-    tx_queue: Arc<BoundedRing<PacketBuf>>,
+    tx_queue: Arc<PriorityTxQueue<PacketBuf>>,
     rx_queue: Arc<BoundedRing<ReceivedPacket>>,
     telemetry: Arc<TransportTelemetry>,
     shutdown: Arc<AtomicBool>,
@@ -426,7 +426,7 @@ impl RelayMediaTransport {
         let _ = tx_socket.send_to(&reg_pkt, config.relay_addr);
 
         let pool = PacketPool::new(config.pool_capacity.max(32), SAFE_MIN_MTU + 64);
-        let tx_queue = Arc::new(BoundedRing::<PacketBuf>::with_capacity(
+        let tx_queue = Arc::new(PriorityTxQueue::<PacketBuf>::with_capacity(
             config.tx_queue_capacity.max(16),
         ));
         let rx_queue = Arc::new(BoundedRing::<ReceivedPacket>::with_capacity(
@@ -485,7 +485,7 @@ impl RelayMediaTransport {
 #[allow(clippy::too_many_arguments)]
 fn spawn_relay_tx_thread(
     tx_socket: UdpSocket,
-    tx_q: Arc<BoundedRing<PacketBuf>>,
+    tx_q: Arc<PriorityTxQueue<PacketBuf>>,
     tel: Arc<TransportTelemetry>,
     stop: Arc<AtomicBool>,
     tx_cipher: crate::crypto::MediaTxCipher,
@@ -654,7 +654,8 @@ impl MediaDatagramTransport for RelayMediaTransport {
                 "packet missing valid 16-byte USP v1 header".to_owned(),
             ));
         }
-        if self.tx_queue.try_push(packet).is_err() {
+        let priority = classify_usp_packet_priority(packet.as_slice());
+        if self.tx_queue.try_push(priority, packet).is_err() {
             self.telemetry
                 .tx_queue_drops
                 .fetch_add(1, Ordering::Relaxed);

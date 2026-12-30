@@ -1850,11 +1850,13 @@ static OSStatus vt_apply_bitrate_properties(
         return st;
     }
 
-    // Best-effort DataRateLimits (1.25x bytes/sec over a 1.0s window). Some low-latency
-    // hardware rate controllers return kVTPropertyNotSupportedErr, which is benign.
-    double bytes_per_sec = ((double)bitrate_bps / 8.0) * 1.25;
-    double window_sec = 1.0;
-    CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &bytes_per_sec);
+    // Best-effort tight low-latency VBV DataRateLimits (1.25x bitrate over a 0.25 s window).
+    // Tighter than a 1.0 s window so post-idle frames cannot burst 4x over the target rate and
+    // overwhelm Wi-Fi / WAN router queues. Some hardware rate controllers return
+    // kVTPropertyNotSupportedErr, which is benign.
+    double window_sec = 0.25;
+    double bytes_per_window = ((double)bitrate_bps / 8.0) * 1.25 * window_sec;
+    CFNumberRef bytes_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &bytes_per_window);
     CFNumberRef secs_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat64Type, &window_sec);
     if (bytes_num != NULL && secs_num != NULL) {
         const void *vals[2] = { bytes_num, secs_num };

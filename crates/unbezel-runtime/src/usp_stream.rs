@@ -3110,6 +3110,7 @@ fn try_create_hw_encoder(
         cfg.chroma_format = wire_to_chroma(chroma);
         cfg.bit_depth = wire_to_bit_depth(bit_depth);
         cfg.hdr = hdr;
+        cfg.intra_refresh = true;
         if let Some(bps) = initial_bitrate_bps {
             cfg.bitrate_bps = bps.max(300_000);
         }
@@ -4279,6 +4280,7 @@ fn drain_and_send_audio(
 
 fn configure_production_sender(cfg: &mut SenderConfig) {
     cfg.pool_capacity = PRODUCTION_UDP_POOL_CAPACITY;
+    cfg.enable_audio_red = true;
     if cfg.mode == StreamMode::HybridAdaptive {
         cfg.hybrid.classifier.settle_delay_frames = PRODUCTION_SETTLE_DELAY_FRAMES;
         cfg.hybrid.classifier.max_settle_tiles_per_frame = PRODUCTION_MAX_SETTLE_TILES_PER_FRAME;
@@ -4451,7 +4453,12 @@ fn run_sender_loop(
                     break;
                 }
                 match normalize_captured_frame(raw_frame, target_width, target_height) {
-                    Ok(frame) => match sender.send_captured_frame(&frame) {
+                    Ok(frame) => {
+                        if sender.should_skip_frame_for_decode_backpressure() {
+                            last_captured_frame = Some((frame, Instant::now()));
+                            continue;
+                        }
+                        match sender.send_captured_frame(&frame) {
                         Ok(report) => {
                             consecutive_send_errors = 0;
                             if !report.is_idle {
@@ -4485,7 +4492,8 @@ fn run_sender_loop(
                             last_captured_frame = Some((frame, Instant::now()));
                             std::thread::sleep(Duration::from_millis(5));
                         }
-                    },
+                    }
+                    }
                     Err(e) => {
                         consecutive_errors = consecutive_errors.saturating_add(1);
                         if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
@@ -5273,6 +5281,52 @@ fn bgra_to_rgba_opaque_in_place_chunk(buf: &mut [u8]) {
     }
 }
 
+/// Copies bit-exact sharp 4:4:4 RGBA tiles (`mask[ty * cols + tx] == 0`) from `sharp_rgba`
+/// onto `video_rgba` in-place so static UI/text outside active hardware video ROI regions stays
+/// razor-sharp on CPU / non-Metal render paths.
+#[allow(clippy::too_many_arguments)]
+fn overlay_sharp_tiles_into_rgba(
+    video_rgba: &mut [u8],
+    sharp_rgba: &[u8],
+    width: u32,
+    height: u32,
+    mask: &[u8],
+    cols: u32,
+    rows: u32,
+    tile_size: u32,
+) {
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if video_rgba.len() < expected
+        || sharp_rgba.len() < expected
+        || tile_size == 0
+        || mask.len() < (cols as usize).saturating_mul(rows as usize)
+    {
+        return;
+    }
+    let stride = (width as usize) * 4;
+    for ty in 0..rows {
+        let y0 = ty * tile_size;
+        let y1 = y0.saturating_add(tile_size).min(height);
+        for tx in 0..cols {
+            let idx = (ty as usize) * (cols as usize) + (tx as usize);
+            if mask[idx] != 0 {
+                continue;
+            }
+            let x0 = tx * tile_size;
+            let x1 = x0.saturating_add(tile_size).min(width);
+            let row_bytes = ((x1 - x0) as usize) * 4;
+            if row_bytes == 0 {
+                continue;
+            }
+            let x_byte = (x0 as usize) * 4;
+            for y in y0..y1 {
+                let off = (y as usize) * stride + x_byte;
+                video_rgba[off..off + row_bytes].copy_from_slice(&sharp_rgba[off..off + row_bytes]);
+            }
+        }
+    }
+}
+
 /// Converts tightly packed BGRA8 pixels into opaque RGBA8 directly into `dst` in a single pass.
 ///
 /// Frames with `>= 720p` (`921,600` pixels) are split into horizontal stripes and converted in
@@ -5539,6 +5593,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             };
 
             let mut last_pixels = None;
+            let mut compositor_rgba_scratch: Vec<u8> = Vec::new();
+            let mut compositor_rgba_dims: (u32, u32) = (0, 0);
             let present = |rx: &UspReceiver, pixels: &PresentedPixels, telemetry| {
                 let (logical_width, logical_height) = if rx.resolution_changes_applied() > 0 {
                     let scale = rx.source_scale_factor().max(0.5);
@@ -5588,9 +5644,14 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     if fb.len() != expected || expected == 0 {
                                         return None;
                                     }
+                                    if compositor_rgba_scratch.len() != expected {
+                                        compositor_rgba_scratch.resize(expected, 0);
+                                    }
+                                    bgra_to_rgba_opaque_into(fb, &mut compositor_rgba_scratch);
+                                    compositor_rgba_dims = (cur_w, cur_h);
                                     rgba_pool
                                         .fill_frame(expected, |dst| -> Result<(), ()> {
-                                            bgra_to_rgba_opaque_into(fb, dst);
+                                            dst.copy_from_slice(&compositor_rgba_scratch);
                                             Ok(())
                                         })
                                         .ok()
@@ -5605,6 +5666,31 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                 let decode_latency_us = decoded.decode_latency_us;
                                 let expected =
                                     (w as usize).saturating_mul(h as usize).saturating_mul(4);
+                                // Prepare sharp 4:4:4 RGBA layer + R8UI tile mask when the sender
+                                // announced partial video ROI regions alongside static UI.
+                                let roi_mask_info = receiver.hybrid_roi_mask().filter(|_| {
+                                    receiver.resolution() == (w, h)
+                                        && receiver.compositor().is_some_and(|c| {
+                                            c.framebuffer().len() == expected && expected > 0
+                                        })
+                                });
+                                if roi_mask_info.is_some()
+                                    && compositor_rgba_dims != (w, h)
+                                    && let Some(c) = receiver.compositor()
+                                {
+                                    if compositor_rgba_scratch.len() != expected {
+                                        compositor_rgba_scratch.resize(expected, 0);
+                                    }
+                                    bgra_to_rgba_opaque_into(
+                                        c.framebuffer(),
+                                        &mut compositor_rgba_scratch,
+                                    );
+                                    compositor_rgba_dims = (w, h);
+                                }
+                                let sharp_overlay = roi_mask_info
+                                    .is_some()
+                                    .then_some(compositor_rgba_scratch.as_slice());
+
                                 let rgba = if expected == 0 {
                                     None
                                 } else if let Some(cpu) =
@@ -5615,6 +5701,13 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         rgba_pool
                                             .fill_frame(expected, |dst| -> Result<(), ()> {
                                                 bgra_to_rgba_opaque_into(src, dst);
+                                                if let (Some(sharp), Some((mask, cols, rows, ts))) =
+                                                    (sharp_overlay, roi_mask_info)
+                                                {
+                                                    overlay_sharp_tiles_into_rgba(
+                                                        dst, sharp, w, h, mask, cols, rows, ts,
+                                                    );
+                                                }
                                                 Ok(())
                                             })
                                             .ok()
@@ -5624,8 +5717,9 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                 } else {
                                     // Hardware surface (macOS VideoToolbox IOSurface / Windows D3D11):
                                     // On macOS, run single-pass zero-copy Metal YUV->RGBA + FidelityFX
-                                    // CAS directly into the pooled `Arc<[u8]>` slot, falling back to
-                                    // NEON `FrameSurface::read_rgba_into` if Metal is unavailable.
+                                    // CAS (+ R8UI hybrid ROI mask when active) directly into the
+                                    // pooled `Arc<[u8]>` slot, falling back to CPU readback + tile
+                                    // overlay if Metal is unavailable.
                                     let is_gpu = decoded.surface.is_zero_copy_gpu();
                                     last_gpu_zero_copy = is_gpu;
                                     let (filled, used_cas) = {
@@ -5644,8 +5738,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                                     presenter
                                                         .compose_hybrid_cas(
                                                             &*decoded.surface,
-                                                            None,
-                                                            None,
+                                                            sharp_overlay,
+                                                            roi_mask_info,
                                                             0.28,
                                                             Some(dst),
                                                         )
@@ -5657,14 +5751,36 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                                     Ok(buf) => Some(buf),
                                                     Err(_) => rgba_pool
                                                         .fill_frame(expected, |dst| {
-                                                            decoded.surface.read_rgba_into(dst)
+                                                            decoded.surface.read_rgba_into(dst)?;
+                                                            if let (
+                                                                Some(sharp),
+                                                                Some((mask, cols, rows, ts)),
+                                                            ) = (sharp_overlay, roi_mask_info)
+                                                            {
+                                                                overlay_sharp_tiles_into_rgba(
+                                                                    dst, sharp, w, h, mask, cols,
+                                                                    rows, ts,
+                                                                );
+                                                            }
+                                                            Ok::<(), unbezel_stream_hw::HwError>(())
                                                         })
                                                         .ok(),
                                                 }
                                             } else {
                                                 rgba_pool
                                                     .fill_frame(expected, |dst| {
-                                                        decoded.surface.read_rgba_into(dst)
+                                                        decoded.surface.read_rgba_into(dst)?;
+                                                        if let (
+                                                            Some(sharp),
+                                                            Some((mask, cols, rows, ts)),
+                                                        ) = (sharp_overlay, roi_mask_info)
+                                                        {
+                                                            overlay_sharp_tiles_into_rgba(
+                                                                dst, sharp, w, h, mask, cols, rows,
+                                                                ts,
+                                                            );
+                                                        }
+                                                        Ok::<(), unbezel_stream_hw::HwError>(())
                                                     })
                                                     .ok()
                                             };
@@ -5674,7 +5790,17 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         {
                                             let buf_opt = rgba_pool
                                                 .fill_frame(expected, |dst| {
-                                                    decoded.surface.read_rgba_into(dst)
+                                                    decoded.surface.read_rgba_into(dst)?;
+                                                    if let (
+                                                        Some(sharp),
+                                                        Some((mask, cols, rows, ts)),
+                                                    ) = (sharp_overlay, roi_mask_info)
+                                                    {
+                                                        overlay_sharp_tiles_into_rgba(
+                                                            dst, sharp, w, h, mask, cols, rows, ts,
+                                                        );
+                                                    }
+                                                    Ok::<(), unbezel_stream_hw::HwError>(())
                                                 })
                                                 .ok();
                                             (buf_opt, false)

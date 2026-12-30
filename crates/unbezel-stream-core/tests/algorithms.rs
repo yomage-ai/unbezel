@@ -5,8 +5,9 @@ use unbezel_stream_core::{
     BandwidthState, BandwidthStep, ChaosConfig, ChaosNetwork, DecoderFeedback, EncodeDirective,
     FLAG_END_OF_FRAME, FLAG_END_OF_SLICE, FLAG_KEYFRAME, FRAME_ID_MASK, FecEncoder,
     FrameRingReassembler, GilbertElliottConfig, GilbertElliottTracker, IngestEvent, LinkProfile,
-    LtrConfig, LtrController, LtrSlotState, PacketMeta, ReassemblerConfig, SendOutcome, SlicePacer,
-    UspCc, UspCcConfig, VsyncPll, VsyncPllConfig, VsyncPllSample, frame_id_wrapping_add,
+    LtrConfig, LtrController, LtrSlotState, PacketMeta, ReassemblerConfig, SendOutcome,
+    SendTimestampTracker, SlicePacer, UspCc, UspCcConfig, VsyncPll, VsyncPllConfig,
+    VsyncPllSample, frame_id_wrapping_add,
 };
 
 #[test]
@@ -793,4 +794,63 @@ fn usp_cc_wan_relay_profile_tolerates_wan_jitter_and_handles_real_congestion() {
         "WanRelay QP delta must stay bounded <= 6 to prevent smeared text, got {}",
         after_spike.suggested_qp_delta
     );
+}
+
+#[test]
+fn twcc_send_timestamp_tracker_removes_idr_encode_spike_from_owd() {
+    let mut twcc = SendTimestampTracker::new();
+    // Steady-state P-frames: 1.5 ms encode delay (capture -> tx).
+    twcc.record_send(10, 100_000, 101_500);
+    twcc.record_send(11, 116_000, 117_500);
+    // Heavy IDR frame: 7.5 ms encode delay (6.0 ms spike above 1.5 ms baseline).
+    twcc.record_send(12, 132_000, 139_500);
+
+    // Receiver measured 6.2 ms raw OWD jump (6.0 ms encode spike + 0.2 ms real network queue).
+    let cal = twcc.calibrate_feedback(12, 132_000, 6_200.0, 141_000);
+    assert_eq!(cal.encode_jitter_us, 6_000);
+    assert!((cal.calibrated_queue_delay_us - 200.0).abs() < 1.0);
+    assert_eq!(cal.tx_rtt_us, Some(1_500));
+
+    // Unmatched sequence/capture_ts passes raw OWD through unchanged.
+    let miss = twcc.calibrate_feedback(99, 132_000, 4_000.0, 141_000);
+    assert_eq!(miss.encode_jitter_us, 0);
+    assert_eq!(miss.tx_rtt_us, None);
+    assert!((miss.calibrated_queue_delay_us - 4_000.0).abs() < 1.0);
+}
+
+#[test]
+fn usp_cc_decode_queue_depth_backpressure_throttles_and_recovers() {
+    let mut cc = UspCc::new(UspCcConfig {
+        profile: LinkProfile::Lan,
+        initial_bitrate_bps: 20_000_000,
+        min_bitrate_bps: 2_000_000,
+        max_bitrate_bps: 100_000_000,
+        ..UspCcConfig::default()
+    });
+    assert_eq!(cc.recommended_fps_divisor(), 1);
+    assert!(!cc.decode_backpressure_active());
+
+    // Sustained receiver decode backlog (depth = 4 for 3 ticks) ramps fps divisor -> 2.
+    for _ in 0..3 {
+        cc.on_decode_queue_depth(4);
+    }
+    assert_eq!(cc.recommended_fps_divisor(), 2);
+    assert!(cc.decode_backpressure_active());
+
+    // While decode backpressure is active, zero network queue must NOT probe bitrate upward.
+    let bps_before = cc.target_bitrate_bps();
+    cc.on_rate_feedback(500_000, 50.0, 0.0, 50_000_000);
+    assert_eq!(cc.target_bitrate_bps(), bps_before);
+
+    // Severe backlog (depth = 6) ramps higher.
+    cc.on_decode_queue_depth(6);
+    cc.on_decode_queue_depth(6);
+    assert_eq!(cc.recommended_fps_divisor(), 3);
+
+    // Clean decode queue (depth <= 1) smoothly steps back down to 1 with hysteresis.
+    for _ in 0..16 {
+        cc.on_decode_queue_depth(0);
+    }
+    assert_eq!(cc.recommended_fps_divisor(), 1);
+    assert!(!cc.decode_backpressure_active());
 }

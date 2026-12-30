@@ -2860,6 +2860,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rusty-opus"
+version = "1.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9d452eee1affa04f1a1ab04e9fc935828840df463117af591f5230b8dde57dd"
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3802,6 +3808,7 @@ dependencies = [
 name = "unbezel-stream"
 version = "0.3.0"
 dependencies = [
+ "rusty-opus",
  "thiserror 2.0.21",
  "unbezel-stream-core",
  "unbezel-stream-hw",
