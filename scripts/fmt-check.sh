@@ -93,7 +93,7 @@ if [[ "$MODE" == "full-files" ]]; then
   exit 0
 fi
 
-python3 - "$MERGE_BASE" "${FILTER_FILES[@]}" <<'PY'
+python3 - "$MERGE_BASE" ${FILTER_FILES[@]+"${FILTER_FILES[@]}"} <<'PY'
 import difflib
 import os
 import re

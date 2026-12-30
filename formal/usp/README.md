@@ -286,8 +286,8 @@ DirectWan P2P 与中继回退共用 RFC 9221 QUIC 不可靠数据报通道。Qui
 ## 本地和发布门禁
 
 - [gate.sh](../../scripts/gate.sh) 和 [gate.ps1](../../scripts/gate.ps1) 首先运行 [verify-usp.py](../../scripts/verify-usp.py)。任何预期反例消失、修复模型违反性质、重放缺失或 Rust 测试失败都会阻止后续步骤。
-- [USP 工作流](../../.github/workflows/usp.yml) 在 PR、推送到 `main`、手动触发和发布流程调用时运行。CI 以只读仓库权限执行，保存模型日志和重放表 14 天。是否强制合并前通过检查由仓库分支保护配置决定。
-- [发布工作流](../../.github/workflows/release.yml) 的 macOS、Windows、Android 构建和发布任务均依赖 USP 验证。只上传 TestFlight 时也会检查。发布任务只下载 `release-*` 构建产物。
+- [USP 工作流](../../.github/workflows/usp.yml) 由 PR 和 `main` 的 CI 统一调用，也可手动触发。CI 以只读仓库权限执行，保存模型日志和重放表 14 天。是否强制合并前通过检查由仓库分支保护配置决定。
+- [发布工作流](../../.github/workflows/release.yml) 通过 [发布检查脚本](../../scripts/release_gate.py) 核对同一提交的完整 CI 和 `verify-usp / formal` 结果，避免重复验证。单独上传 TestFlight 时若无可复用的完整 CI，则执行 `scripts/verify-usp.py`。发布任务只下载 `release-*` 构建产物。
 - [test_gates.py](test_gates.py) 检查工作流依赖，并用退出码 37 模拟验证失败。可在 macOS 或 Linux 安装 PyYAML 后执行 `python3 formal/usp/test_gates.py -v`。PowerShell 测试需要 `pwsh`，CI 会检查该命令是否存在。本地常规验证不依赖 PyYAML。
 
 查看失败时，先分辨日志中的模式名。负对照报告指定的性质违反属于预期结果，`fixed` 必须无错误。第三阶段的日志和表位于 `target/usp-verification/phase3/`，包括 `Ltr-fixed.log` 和 `Ltr.txt`。

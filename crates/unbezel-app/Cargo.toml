@@ -33,7 +33,7 @@ zip.workspace = true
 winresource = "0.1"
 
 [dev-dependencies]
-unbezel-relay = { path = "../unbezel-relay" }
+unbezel-relay = { path = "../unbezel-relay", version = "0" }
 
 [lints]
 workspace = true

@@ -1,0 +1,30 @@
+name: Android unit and contract tests
+description: Verify Robolectric SDKs before running the Kotlin tests offline for SDK resolution
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/robolectric
+        key: robolectric-${{ hashFiles('scripts/robolectric.sha512', 'android/app/build.gradle.kts') }}
+    - name: Download and verify Robolectric SDKs
+      shell: bash
+      env:
+        ROBOLECTRIC_SDK_DIR: ${{ runner.temp }}/robolectric
+      run: bash scripts/prepare-robolectric.sh
+    - name: Run unit and contract tests
+      shell: bash
+      env:
+        ROBOLECTRIC_SDK_DIR: ${{ runner.temp }}/robolectric
+      working-directory: android
+      run: |
+        echo "sdk.dir=${ANDROID_HOME}" > local.properties
+        gradle --no-daemon testDebugUnitTest
+    - uses: actions/upload-artifact@v4
+      if: failure()
+      with:
+        name: android-test-reports-${{ github.run_attempt }}
+        path: |
+          android/app/build/test-results/testDebugUnitTest/
+          android/app/build/reports/tests/testDebugUnitTest/
+        if-no-files-found: ignore

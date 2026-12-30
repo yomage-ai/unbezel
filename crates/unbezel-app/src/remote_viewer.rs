@@ -6217,6 +6217,9 @@ mod tests {
 
         // Hovering over the phone surface MUST emit RemotePointerMove so the in-device Android
         // cursor smoothly tracks the pointer, and active drags must continue transmitting motion.
+        // The right-click can also emit a warp. Model the next 60 Hz tick explicitly,
+        // independent of how quickly the offscreen renderer completes the previous frame.
+        app.viewer.last_pointer_warp_at = Instant::now().checked_sub(Duration::from_millis(16));
         app.commands.clear();
         ctx.input.pointer = Some((cx + 12.0, cy + 8.0));
         ctx.input.down = false;

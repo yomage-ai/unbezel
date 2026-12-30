@@ -34,7 +34,7 @@ rustix = { version = "1", features = ["event"] }
 ring.workspace = true
 socket2 = "0.6"
 tempfile.workspace = true
-unbezel-perf = { path = "../unbezel-perf" }
+unbezel-perf = { path = "../unbezel-perf", version = "0" }
 unbezel-platform.workspace = true
 unbezel-proto.workspace = true
 unbezel-runtime.workspace = true

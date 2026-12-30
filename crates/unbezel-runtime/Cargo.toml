@@ -34,7 +34,7 @@ rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 blake3.workspace = true
-unbezel-relay = { path = "../unbezel-relay" }
+unbezel-relay = { path = "../unbezel-relay", version = "0" }
 
 [lints]
 workspace = true

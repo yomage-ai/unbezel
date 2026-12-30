@@ -69,7 +69,7 @@ if [[ "$SKIP_RUST" -eq 0 ]]; then
   ensure_target "aarch64-apple-ios"
 
   echo "[1/4] Cross-compiling libunbezel_ios.a v${APP_VERSION} (aarch64-apple-ios)..."
-  IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release -p unbezel-ios --target aarch64-apple-ios
+  IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --profile ios-release --locked -p unbezel-ios --target aarch64-apple-ios
 
   rm -rf ios/Frameworks/UnbezelCore.xcframework
   mkdir -p ios/Frameworks
@@ -78,19 +78,19 @@ if [[ "$SKIP_RUST" -eq 0 ]]; then
     echo "[2/4] Skipping simulator slice for TestFlight upload..."
     echo "[3/4] Assembling device-only ios/Frameworks/UnbezelCore.xcframework..."
     xcodebuild -create-xcframework \
-      -library target/aarch64-apple-ios/release/libunbezel_ios.a \
+      -library target/aarch64-apple-ios/ios-release/libunbezel_ios.a \
       -headers crates/unbezel-ios/include \
       -output ios/Frameworks/UnbezelCore.xcframework
   else
     ensure_target "aarch64-apple-ios-sim"
     echo "[2/4] Cross-compiling libunbezel_ios.a (aarch64-apple-ios-sim)..."
-    IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --release -p unbezel-ios --target aarch64-apple-ios-sim
+    IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --profile ios-release --locked -p unbezel-ios --target aarch64-apple-ios-sim
 
     echo "[3/4] Assembling ios/Frameworks/UnbezelCore.xcframework..."
     xcodebuild -create-xcframework \
-      -library target/aarch64-apple-ios/release/libunbezel_ios.a \
+      -library target/aarch64-apple-ios/ios-release/libunbezel_ios.a \
       -headers crates/unbezel-ios/include \
-      -library target/aarch64-apple-ios-sim/release/libunbezel_ios.a \
+      -library target/aarch64-apple-ios-sim/ios-release/libunbezel_ios.a \
       -headers crates/unbezel-ios/include \
       -output ios/Frameworks/UnbezelCore.xcframework
   fi

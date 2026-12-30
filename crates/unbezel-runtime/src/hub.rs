@@ -14649,8 +14649,6 @@ mod tests {
             })
             .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(140)).await;
-
         let client = hub_host.client();
         client
             .set_peer_crossing_mode(dev_c.id.clone(), CrossingMode::SlideScreen)
@@ -14658,7 +14656,14 @@ mod tests {
         client
             .set_peer_crossing_mode(dev_d.id.clone(), CrossingMode::SlideScreen)
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Each ListPeers reply is a FIFO barrier after AddPeer and the mode updates.
+        tokio::time::timeout(Duration::from_secs(4), async {
+            assert_eq!(client.list_peers().await.unwrap().len(), 2);
+            assert_eq!(hub_c.client().list_peers().await.unwrap().len(), 1);
+            assert_eq!(hub_d.client().list_peers().await.unwrap().len(), 1);
+        })
+        .await
+        .expect("all three hubs must process their setup commands");
         while hub_host.notifications.try_recv().is_ok() {}
 
         // 1. Push Monitor 1 (B) right outer edge -> SlideFocusEntered(C, monitor 1, return_edge_occupied=true).
@@ -14675,7 +14680,7 @@ mod tests {
         let mut sid_c = None;
         let mut saw_c_enter = false;
         let mut saw_c_frame = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < deadline && !(saw_c_enter && saw_c_frame) {
             if let Ok(Some(note)) =
                 tokio::time::timeout(Duration::from_millis(200), hub_host.notifications.recv())
@@ -14710,12 +14715,21 @@ mod tests {
                         sid_c.get_or_insert(frame.session_id);
                         saw_c_frame = true;
                     }
+                    HubNotification::UspStreamStopped { target, reason, .. } => {
+                        panic!("stream stopped before first frame: {target:?} ({reason})");
+                    }
                     _ => {}
                 }
             }
         }
-        assert!(saw_c_enter, "expected SlideFocusEntered for Peer C on monitor 1");
-        assert!(saw_c_frame, "expected live USP frame for Peer C");
+        assert!(
+            saw_c_enter,
+            "expected SlideFocusEntered for Peer C on monitor 1"
+        );
+        assert!(
+            saw_c_frame,
+            "expected live USP frame for Peer C, session={sid_c:?}"
+        );
         let sid_c = sid_c.expect("Peer C session_id");
 
         // 2. Move across OS-internal seam (A | B) onto Monitor 0 (A) and push A's left outer edge ->
@@ -14743,7 +14757,7 @@ mod tests {
         let mut saw_d_enter = false;
         let mut saw_c_concurrent_frame = false;
         let mut saw_d_concurrent_frame = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < deadline
             && !(saw_c_return_strip
                 && saw_d_enter

@@ -134,7 +134,15 @@ unbezel/
 
 在 macOS 或 Linux 上运行 `bash scripts/gate.sh`，在 Windows 上运行 `.\scripts\gate.ps1`。先准备 Rust、Python 3 和 Java（CI 使用 Java 21）。脚本依次运行 USP 形式化验证、Clippy、工作区测试和发布性能检查。首次运行会下载并校验 TLC，离线配置见[验证说明](formal/usp/README.md)。
 
-PR、合入 `main` 和发布流程都会运行 [USP 验证工作流](.github/workflows/usp.yml)。发布构建和单独的 TestFlight 上传依赖验证成功。
+PR 和 `main` 的 [CI](.github/workflows/ci.yml) 各调用一次 [USP 验证](.github/workflows/usp.yml)。依赖审计与各平台任务并行运行。Rust 测试默认使用两个测试线程，本地可用 `RUST_TEST_THREADS` 调整。Android 测试在启动前校验 [Robolectric SDK 清单](scripts/robolectric.sha512)，切换 Robolectric 版本或测试 API 时同步更新文件名和 SHA-512。只有下载会重试，测试失败可查看 Android 测试报告。
+
+### 正式发布
+
+1. 更新工作区版本和发布说明，把候选提交推到 `main`。用 `python3 scripts/release_gate.py` 只读检查当前 HEAD 的 GitHub Actions 结果。需要 GitHub CLI 已登录。
+2. 确认发布时运行 `python3 scripts/release_gate.py --push-tag vX.Y.Z`，将示例版本替换为工作区版本。脚本要求同一提交在 `main` 的最新 CI 通过依赖审计、USP 和四个平台任务，然后在 origin 创建新标签。已有标签不会被移动。
+3. [Release](.github/workflows/release.yml) 在构建前和发布前核对远端标签、工作区版本、检出提交与 CI。直接推标签仍会触发工作流，但未通过检查的提交不会进入打包。若提前推了标签，等同一提交的 CI 通过后重跑 Release 即可。手动发布时选中已有标签，或提供指向所选提交的已有标签。只上传 TestFlight 时，缺少完整 CI 的提交会单独执行 USP 验证。
+
+发布仍须通过 Windows 和 macOS 的 Clippy 与测试。Mac mini 的整文件吞吐量先校验一次预热传输，再取三次测量的中位数。Nightly 按运行器与架构隔离性能基线。iOS 打包和体积检查共用 `ios-release` 构建配置。
 
 ## 许可、商业边界与品牌
 

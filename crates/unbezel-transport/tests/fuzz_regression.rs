@@ -65,6 +65,10 @@ fn sanitize_relative_path_rejects_traversal_absolute_and_windows_drive_escapes()
         "./docs/a.txt",
         "sub/console.txt",
         "sub/com10.txt",
+        "$bҷ", // Nightly fuzz_transport_paths_and_p2p, 2026-12-30
+        "相册/📷.jpg",
+        "abé",
+        "a图",
     ] {
         assert!(
             sanitize_relative_path(valid).is_ok(),

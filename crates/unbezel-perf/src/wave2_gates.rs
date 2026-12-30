@@ -1,7 +1,7 @@
 //! Wave-2 performance and stability gates:
 //! - `net.zero_rtt_reconnect_ms`: warm session-ticket QUIC reconnect + first Pong (median of 3 cycles)
-//! - `m3.compressible_bulk_mib_s`: 32 MiB structured JSONL log disk->QUIC->BLAKE3->disk throughput (best of 2)
-//! - `m3.large_file_64mb_mib_s`: 64 MiB incompressible xorshift64* binary disk->QUIC->BLAKE3->disk throughput (best of 2)
+//! - `m3.compressible_bulk_mib_s`: 32 MiB structured JSONL log disk->QUIC->BLAKE3->disk throughput (median of 3)
+//! - `m3.large_file_64mb_mib_s`: 64 MiB incompressible xorshift64* binary disk->QUIC->BLAKE3->disk throughput (median of 3)
 //! - `stability.chaos_loss_reorder_anomalies`: deterministic in-process UDP Chaos Proxy (3% drop, 5% reorder, 2-8ms jitter)
 //! - `stability.glare_reconnect_convergence_ms`: 3 consecutive simultaneous A<->B reconnect glare races
 //! - `platform.native_capture_ms`: real local OS screen capture (`max_width=1280`, warmup + median of 3)
@@ -44,7 +44,7 @@ const ZERO_RTT_TIMEOUT: Duration = Duration::from_secs(3);
 
 const COMPRESSIBLE_BULK_BYTES: usize = 32 * 1024 * 1024;
 const LARGE_FILE_64MB_BYTES: usize = 64 * 1024 * 1024;
-const BULK_TRANSFER_RUNS: usize = 2;
+const BULK_TRANSFER_RUNS: usize = 3;
 const BULK_TRANSFER_TIMEOUT: Duration = Duration::from_secs(20);
 
 const CHAOS_FILE_BYTES: usize = 4 * 1024 * 1024;
@@ -393,7 +393,8 @@ async fn execute_shelf_transfer_series(
     runs: usize,
 ) -> Result<Vec<Duration>, String> {
     let mut durations = Vec::with_capacity(runs);
-    for run in 0..runs {
+    // Verify the cold connection and disk path too, then measure steady state.
+    for run in 0..=runs {
         let (elapsed, notify_ok, disk_ok) = execute_shelf_transfer(
             win_handle,
             mac_handle,
@@ -410,7 +411,9 @@ async fn execute_shelf_transfer_series(
                 elapsed.as_secs_f64() * 1000.0
             ));
         }
-        durations.push(elapsed);
+        if run != 0 {
+            durations.push(elapsed);
+        }
     }
     Ok(durations)
 }
@@ -421,12 +424,10 @@ fn format_bulk_transfer_outcome(
 ) -> (u64, String) {
     match outcome {
         Ok(durations) if !durations.is_empty() => {
-            let best_elapsed = durations
-                .iter()
-                .copied()
-                .min()
-                .unwrap_or(Duration::from_secs(1));
-            let mib_s = (mib_total / best_elapsed.as_secs_f64().max(1e-9)) as u64;
+            let mut sorted = durations.clone();
+            sorted.sort_unstable();
+            let median_elapsed = sorted[sorted.len() / 2];
+            let mib_s = (mib_total / median_elapsed.as_secs_f64().max(1e-9)) as u64;
             let runs_ms = durations
                 .iter()
                 .map(|d| format!("{:.1}", d.as_secs_f64() * 1000.0))
@@ -436,8 +437,8 @@ fn format_bulk_transfer_outcome(
             (
                 mib_s,
                 format!(
-                    "{mib_total:.0} MiB disk->QUIC->disk best={:.1}ms | runs=[{runs_ms}]ms | blake3_verified={count}/{count} disk_verified={count}/{count}",
-                    best_elapsed.as_secs_f64() * 1000.0
+                    "{mib_total:.0} MiB disk->QUIC->disk median={:.1}ms | runs=[{runs_ms}]ms | blake3_verified={count}/{count} disk_verified={count}/{count}",
+                    median_elapsed.as_secs_f64() * 1000.0
                 ),
             )
         }
@@ -1926,16 +1927,16 @@ mod tests {
     }
 
     #[test]
-    fn bulk_transfer_outcome_selects_best_steady_state_throughput() {
+    fn bulk_transfer_outcome_selects_median_steady_state_throughput() {
         let durations = vec![
             Duration::from_millis(40),
             Duration::from_millis(20),
             Duration::from_millis(30),
         ];
         let (mib_s, detail) = format_bulk_transfer_outcome(32.0, Ok(durations));
-        assert_eq!(mib_s, 1_600);
+        assert_eq!(mib_s, 1_066);
         assert!(
-            detail.contains("best=20.0ms"),
+            detail.contains("median=30.0ms"),
             "unexpected detail: {detail}"
         );
         assert!(

@@ -140,3 +140,12 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
 }
+
+// CI prefetches and verifies all instrumented SDKs before launching the test JVM.
+providers.environmentVariable("ROBOLECTRIC_SDK_DIR").orNull?.let { sdkDir ->
+    tasks.withType<Test>().configureEach {
+        inputs.dir(sdkDir)
+        systemProperty("robolectric.offline", "true")
+        systemProperty("robolectric.dependency.dir", sdkDir)
+    }
+}

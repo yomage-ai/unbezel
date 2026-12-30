@@ -2479,9 +2479,10 @@ fn is_windows_reserved_device_name(stem: &str) -> bool {
                 || stem.eq_ignore_ascii_case("NUL")
         }
         4 => {
-            let prefix = &stem[..3];
+            // Four bytes need not be four characters. Compare the ASCII prefix as bytes.
+            let prefix = &bytes[..3];
             let last = bytes[3];
-            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            (prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT"))
                 && (b'1'..=b'9').contains(&last)
         }
         _ => false,

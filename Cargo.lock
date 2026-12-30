@@ -175,15 +175,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arbitrary"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
-dependencies = [
- "derive_arbitrary",
-]
-
-[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -857,17 +848,6 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-
-[[package]]
-name = "derive_arbitrary"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
 
 [[package]]
 name = "digest"
@@ -1911,6 +1891,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
  "jni-sys 0.3.1",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
 ]
 
 [[package]]
@@ -3576,6 +3568,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3600,7 +3598,7 @@ checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unbezel-android"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "curve25519-dalek",
  "jni 0.21.1",
@@ -3617,7 +3615,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-app"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.22.1",
  "cpui",
@@ -3647,7 +3645,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-cli"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.22.1",
  "serde_json",
@@ -3661,7 +3659,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3670,7 +3668,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-ios"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "serde_json",
  "tokio",
@@ -3682,7 +3680,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-mobile"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3696,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-perf"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "blake3",
  "serde",
@@ -3720,7 +3718,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-platform"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "png",
  "serde",
@@ -3734,7 +3732,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-proto"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "postcard",
  "proptest",
@@ -3746,7 +3744,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-relay"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.22.1",
  "quinn-udp",
@@ -3770,14 +3768,14 @@ dependencies = [
 
 [[package]]
 name = "unbezel-relay-proto"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ring",
 ]
 
 [[package]]
 name = "unbezel-runtime"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3807,7 +3805,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "rusty-opus",
  "thiserror 2.0.21",
@@ -3820,7 +3818,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-core"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3829,7 +3827,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-hw"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "raw-window-handle",
  "thiserror 2.0.21",
@@ -3839,7 +3837,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-hybrid"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "png",
  "proptest",
@@ -3849,7 +3847,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-proto"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "postcard",
  "proptest",
@@ -3860,7 +3858,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-stream-transport"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "bytes",
  "quinn",
@@ -3875,7 +3873,7 @@ dependencies = [
 
 [[package]]
 name = "unbezel-transport"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4695,9 +4693,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -4754,9 +4752,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -4851,6 +4849,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
@@ -4889,16 +4901,21 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "2.6.1"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dcb24d0152526ae49b9b96c1dcf71850ca1e0b882e4e28ed898a93c41334744"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
- "arbitrary",
+ "constant_time_eq",
  "crc32fast",
- "crossbeam-utils",
  "flate2",
+ "getrandom 0.4.4",
  "indexmap",
+ "libc",
  "memchr",
+ "nix",
+ "typed-path",
+ "windows-sys 0.101.0",
+ "zeroize",
  "zopfli",
 ]
 
@@ -4943,9 +4960,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "5.15.1"
+version = "5.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80bf6d6cd6a4b601acb64cfb8284cdc643fcfa75ef26ae3c46ec8aa4e8a1fbb7"
+checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
 dependencies = [
  "endi",
  "enumflags2",
@@ -4971,9 +4988,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant_utils"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -574,7 +574,7 @@ mod tests {
         let file = std::fs::File::open(&out_path).expect("open zip");
         let mut archive = zip::ZipArchive::new(file).expect("read zip");
         let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).unwrap().name().to_owned())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
             .collect();
         assert!(names.contains(&"summary.json".to_owned()));
         assert!(names.contains(&"local_diagnostics.json".to_owned()));
@@ -596,7 +596,14 @@ mod tests {
         let mut crash_archive =
             zip::ZipArchive::new(Cursor::new(zip_with_crash)).expect("open crash zip");
         let crash_names: Vec<String> = (0..crash_archive.len())
-            .map(|i| crash_archive.by_index(i).unwrap().name().to_owned())
+            .map(|i| {
+                crash_archive
+                    .by_index(i)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
             .collect();
         assert!(
             crash_names

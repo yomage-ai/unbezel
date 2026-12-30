@@ -24,7 +24,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.100"
 license = "MPL-2.0"
@@ -58,7 +58,7 @@ tar = "0.4"
 tempfile = "3"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs", "signal", "process"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -83,19 +83,19 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-unbezel-proto = { path = "crates/unbezel-proto" }
-unbezel-core = { path = "crates/unbezel-core" }
-unbezel-transport = { path = "crates/unbezel-transport" }
-unbezel-relay-proto = { path = "crates/unbezel-relay-proto" }
-unbezel-platform = { path = "crates/unbezel-platform" }
-unbezel-runtime = { path = "crates/unbezel-runtime" }
-unbezel-mobile = { path = "crates/unbezel-mobile" }
-unbezel-stream-proto = { path = "crates/unbezel-stream-proto" }
-unbezel-stream-core = { path = "crates/unbezel-stream-core" }
-unbezel-stream-hybrid = { path = "crates/unbezel-stream-hybrid" }
-unbezel-stream-transport = { path = "crates/unbezel-stream-transport" }
-unbezel-stream-hw = { path = "crates/unbezel-stream-hw" }
-unbezel-stream = { path = "crates/unbezel-stream" }
+unbezel-proto = { path = "crates/unbezel-proto", version = "0" }
+unbezel-core = { path = "crates/unbezel-core", version = "0" }
+unbezel-transport = { path = "crates/unbezel-transport", version = "0" }
+unbezel-relay-proto = { path = "crates/unbezel-relay-proto", version = "0" }
+unbezel-platform = { path = "crates/unbezel-platform", version = "0" }
+unbezel-runtime = { path = "crates/unbezel-runtime", version = "0" }
+unbezel-mobile = { path = "crates/unbezel-mobile", version = "0" }
+unbezel-stream-proto = { path = "crates/unbezel-stream-proto", version = "0" }
+unbezel-stream-core = { path = "crates/unbezel-stream-core", version = "0" }
+unbezel-stream-hybrid = { path = "crates/unbezel-stream-hybrid", version = "0" }
+unbezel-stream-transport = { path = "crates/unbezel-stream-transport", version = "0" }
+unbezel-stream-hw = { path = "crates/unbezel-stream-hw", version = "0" }
+unbezel-stream = { path = "crates/unbezel-stream", version = "0" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -119,3 +119,9 @@ module_name_repetitions = "allow"
 must_use_candidate = "allow"
 similar_names = "allow"
 struct_excessive_bools = "allow"
+
+# Keep the actual iOS shipping archive within the nightly static-library budget.
+[profile.ios-release]
+inherits = "release"
+opt-level = "s"
+codegen-units = 1

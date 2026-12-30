@@ -25,15 +25,34 @@ on:
           - macos-latest
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  RUST_TEST_THREADS: "2"
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
-  verify-usp:
+  release-ready:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
     permissions:
+      actions: read
       contents: read
-    uses: ./.github/workflows/usp.yml
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require full main CI for this commit and check the tag
+        if: "!inputs.testflight_only"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_gate.py
+      - name: Verify USP for standalone TestFlight if CI has not already verified it
+        if: inputs.testflight_only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_gate.py --testflight
 
   checks-windows:
+    needs: release-ready
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: windows-latest
     timeout-minutes: 60
@@ -52,7 +71,7 @@ jobs:
   # onto a single macOS runner so a release only acquires one macOS runner instead of four.
   # Defaults to the self-hosted Mac mini runner; workflow_dispatch can fall back to GitHub-hosted.
   build-macos:
-    needs: verify-usp
+    needs: release-ready
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'unbezel-macmini' }}
     timeout-minutes: 60
     steps:
@@ -84,8 +103,19 @@ jobs:
       - name: Verify iOS Swift MobileUiSnapshot contract
         run: ./scripts/test-ios-contract.sh
       - name: Run release performance gate
+        id: perf
         if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
-        run: cargo perf-gate
+        shell: bash
+        run: |
+          echo "Performance gate · $RUNNER_OS / $RUNNER_ARCH" >> "$GITHUB_STEP_SUMMARY"
+          cargo perf-gate | tee "$RUNNER_TEMP/perf-gate.log"
+      - name: Report failed performance checks
+        if: failure() && steps.perf.outcome == 'failure'
+        shell: bash
+        run: |
+          if [[ -s "$RUNNER_TEMP/perf-gate.log" ]]; then
+            grep ' FAIL ' "$RUNNER_TEMP/perf-gate.log" >> "$GITHUB_STEP_SUMMARY" || true
+          fi
       - name: Import Developer ID Certificate (if configured)
         if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
         env:
@@ -185,7 +215,7 @@ jobs:
           fi
 
   build-windows:
-    needs: [verify-usp, checks-windows]
+    needs: [release-ready, checks-windows]
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: windows-latest
     steps:
@@ -223,7 +253,7 @@ jobs:
             dist/Unbezel-*-windows-x86_64.zip
 
   build-android:
-    needs: [verify-usp, checks-windows]
+    needs: [release-ready, checks-windows]
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: ubuntu-latest
     steps:
@@ -247,10 +277,7 @@ jobs:
             echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/unbezel-release.jks"
             echo "ANDROID_KEYSTORE_PATH=${RUNNER_TEMP}/unbezel-release.jks" >> "$GITHUB_ENV"
           fi
-      - name: Run Android Kotlin unit & contract tests
-        run: |
-          echo "sdk.dir=${ANDROID_HOME}" > android/local.properties
-          (cd android && gradle --no-daemon testDebugUnitTest)
+      - uses: ./.github/actions/android-tests
       - name: Build & Package Android APK
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -265,18 +292,27 @@ jobs:
           path: dist/Unbezel-*-android.apk
 
   publish:
+    permissions:
+      actions: read
+      contents: write
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
-    needs: [verify-usp, checks-windows, build-macos, build-windows, build-android]
+    needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.3 正式发布：
+        Unbezel v0.3.4
 
-        • 跨网 QUIC 串流限速防卡顿与打字无损清晰度修复：将 Quinn 不可靠数据报发送缓冲区由 64 KiB 扩容至 2 MiB，新增微秒限速器、有界优先队列、`send_buffer_space` 余量守卫与真实背压（经 `QuicPacing.tla` 模型检验与 428 条 Rust 重放验证）；修复打字/光标闪烁等稀疏编辑饿死静止图块 4:4:4 渐进无损修复的问题，限制单帧 `SettleRefine` 字节预算并在低动态静止帧退出有损 GPU 快路径。
-        • 多显示器邻屏退出光带与跨屏交互优化：鼠标滑入相邻物理屏时在边缘呈现 3 秒钴蓝退出光带（靠近高亮暂停倒计时，点击一键收起远程画面并还原源屏），移除顶部微胶囊回落与 `Ctrl/Cmd+Shift+S` 全局快捷键，统一以 `Esc × 2` 退出；对齐 macOS 跨屏滚轮阻尼（`36.0 pt/unit`），兼顾 Windows 滚轮与 macOS 触控板手感。
-        • 被控端断开清理与边缘预热诊断增强：被控端主动断开时立即清空残留远程定格画面并收回键鼠焦点；在性能分析日志、Flight Recorder、15s 延迟追踪与导出诊断包中新增边缘预热重置归因、UI 蓝条窗口重建监测与连发重入统计。
+        - 优化跨网 QUIC 串流的发送节奏和缓冲，减少大帧卡顿。打字或光标闪烁时，静止区域也能逐步恢复无损清晰度。
+        - 多显示器下，鼠标移入相邻屏幕时会显示 3 秒蓝色光带。点击光带或连按两次 Esc 可退出远程画面。移除了顶部退出按钮和 Ctrl/Cmd+Shift+S 快捷键，并调整了 macOS 的跨屏滚动手感。
+        - 被控端断开后立即清除定格画面并释放键鼠焦点。诊断包增加了跨屏预热和窗口重建记录。
+        - 修复文件传输时部分含多字节字符的文件名可能引发崩溃的问题。
+        - 更新依赖，缩小 iOS 构建体积，并加强跨平台测试和发布前校验。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Recheck the remote tag and CI before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_gate.py
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -288,10 +324,7 @@ jobs:
           UNBEZEL_UPDATE_PUBKEY_B64: ${{ secrets.UNBEZEL_UPDATE_PUBKEY_B64 }}
           UNBEZEL_UPDATE_SIGNING_SEED_B64: ${{ secrets.UNBEZEL_UPDATE_SIGNING_SEED_B64 }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
-            TAG="${{ inputs.tag }}"
-          fi
+          TAG="$RELEASE_TAG"
           VERSION="${TAG#v}"
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           (cd release-artifacts && sha256sum Unbezel-* > SHA256SUMS.txt)
@@ -327,8 +360,8 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref_name }}
-          name: Unbezel ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Unbezel ${{ env.RELEASE_TAG }}
           body: ${{ env.RELEASE_NOTES }}
           generate_release_notes: true
           make_latest: true
