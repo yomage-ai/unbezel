@@ -120,6 +120,13 @@ must_use_candidate = "allow"
 similar_names = "allow"
 struct_excessive_bools = "allow"
 
+# Keep dev/test artifacts compact while preserving file:line backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Keep the actual iOS shipping archive within the nightly static-library budget.
 [profile.ios-release]
 inherits = "release"

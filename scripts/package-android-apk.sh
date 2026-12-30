@@ -4,6 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 BUILD_RELEASE="${UNBEZEL_ANDROID_RELEASE:-0}"
+CLEAN_TARGET="${UNBEZEL_CLEAN_TARGET:-0}"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release)
@@ -14,8 +16,12 @@ while [[ $# -gt 0 ]]; do
       BUILD_RELEASE="0"
       shift
       ;;
+    --clean-target)
+      CLEAN_TARGET="1"
+      shift
+      ;;
     *)
-      echo "Usage: $0 [--release|--debug]" >&2
+      echo "Usage: $0 [--release|--debug] [--clean-target]" >&2
       exit 1
       ;;
   esac
@@ -88,8 +94,8 @@ cargo build --release -p unbezel-android --target x86_64-linux-android
 
 echo "[3/4] Staging stripped JNI libraries..."
 mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/jniLibs/x86_64
-cp target/aarch64-linux-android/release/libunbezel_android.so android/app/src/main/jniLibs/arm64-v8a/
-cp target/x86_64-linux-android/release/libunbezel_android.so android/app/src/main/jniLibs/x86_64/
+cp "${TARGET_DIR}/aarch64-linux-android/release/libunbezel_android.so" android/app/src/main/jniLibs/arm64-v8a/
+cp "${TARGET_DIR}/x86_64-linux-android/release/libunbezel_android.so" android/app/src/main/jniLibs/x86_64/
 "${LLVM_BIN}/llvm-strip" android/app/src/main/jniLibs/arm64-v8a/libunbezel_android.so
 "${LLVM_BIN}/llvm-strip" android/app/src/main/jniLibs/x86_64/libunbezel_android.so
 
@@ -131,4 +137,9 @@ else
   echo ""
   echo "Packaged Debug APK successfully: $(pwd)/dist/Unbezel-android.apk"
   ls -lh dist/Unbezel-android.apk android/app/src/main/jniLibs/*/libunbezel_android.so
+fi
+
+if [[ "${CLEAN_TARGET}" == "1" ]]; then
+  echo "Cleaning Android Rust cross-compilation targets in ${TARGET_DIR}..."
+  cargo clean --target-dir "${TARGET_DIR}" --target aarch64-linux-android --target x86_64-linux-android
 fi

@@ -14,6 +14,8 @@ BUILD_SIM=0
 INSTALL_DEVICE=""
 SKIP_RUST=0
 UPLOAD_TESTFLIGHT=0
+CLEAN_TARGET="${UNBEZEL_CLEAN_TARGET:-0}"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -42,8 +44,12 @@ while [[ $# -gt 0 ]]; do
       EXPORT_METHOD="app-store-connect"
       shift
       ;;
+    --clean-target)
+      CLEAN_TARGET="1"
+      shift
+      ;;
     *)
-      echo "Usage: $0 [--sim] [--install <UDID>] [--team <TEAM_ID>] [--method debugging|ad-hoc|app-store-connect] [--upload-testflight] [--skip-rust]" >&2
+      echo "Usage: $0 [--sim] [--install <UDID>] [--team <TEAM_ID>] [--method debugging|ad-hoc|app-store-connect] [--upload-testflight] [--skip-rust] [--clean-target]" >&2
       exit 1
       ;;
   esac
@@ -78,9 +84,13 @@ if [[ "$SKIP_RUST" -eq 0 ]]; then
     echo "[2/4] Skipping simulator slice for TestFlight upload..."
     echo "[3/4] Assembling device-only ios/Frameworks/UnbezelCore.xcframework..."
     xcodebuild -create-xcframework \
-      -library target/aarch64-apple-ios/ios-release/libunbezel_ios.a \
+      -library "${TARGET_DIR}/aarch64-apple-ios/ios-release/libunbezel_ios.a" \
       -headers crates/unbezel-ios/include \
       -output ios/Frameworks/UnbezelCore.xcframework
+    if [[ "${CLEAN_TARGET}" == "1" ]]; then
+      echo "Cleaning iOS Rust cross-compilation target in ${TARGET_DIR}..."
+      cargo clean --target-dir "${TARGET_DIR}" --profile ios-release --target aarch64-apple-ios
+    fi
   else
     ensure_target "aarch64-apple-ios-sim"
     echo "[2/4] Cross-compiling libunbezel_ios.a (aarch64-apple-ios-sim)..."
@@ -88,11 +98,15 @@ if [[ "$SKIP_RUST" -eq 0 ]]; then
 
     echo "[3/4] Assembling ios/Frameworks/UnbezelCore.xcframework..."
     xcodebuild -create-xcframework \
-      -library target/aarch64-apple-ios/ios-release/libunbezel_ios.a \
+      -library "${TARGET_DIR}/aarch64-apple-ios/ios-release/libunbezel_ios.a" \
       -headers crates/unbezel-ios/include \
-      -library target/aarch64-apple-ios-sim/ios-release/libunbezel_ios.a \
+      -library "${TARGET_DIR}/aarch64-apple-ios-sim/ios-release/libunbezel_ios.a" \
       -headers crates/unbezel-ios/include \
       -output ios/Frameworks/UnbezelCore.xcframework
+    if [[ "${CLEAN_TARGET}" == "1" ]]; then
+      echo "Cleaning iOS Rust cross-compilation targets in ${TARGET_DIR}..."
+      cargo clean --target-dir "${TARGET_DIR}" --profile ios-release --target aarch64-apple-ios --target aarch64-apple-ios-sim
+    fi
   fi
 fi
 

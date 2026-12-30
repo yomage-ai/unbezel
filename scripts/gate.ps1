@@ -26,6 +26,25 @@ try {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "`nAll quality and performance gates PASSED." -ForegroundColor Green
+
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+    $warnGib = 25
+    if ($env:UNBEZEL_TARGET_WARN_GIB -and [int]::TryParse($env:UNBEZEL_TARGET_WARN_GIB, [ref]$warnGib)) {
+        # Parsed custom threshold
+    }
+    if ($warnGib -gt 0 -and (Test-Path -LiteralPath $targetDir -PathType Container)) {
+        try {
+            $bytes = (Get-ChildItem -LiteralPath $targetDir -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+            if ($bytes -and $bytes -gt ($warnGib * 1GB)) {
+                $gib = [math]::Ceiling($bytes / 1GB)
+                Write-Host "`nWarning: $targetDir is ~${gib} GiB (threshold: ${warnGib} GiB)." -ForegroundColor Yellow
+                Write-Host "  Reset dev profile: cargo clean --profile dev" -ForegroundColor Yellow
+                Write-Host "  Or clean all:      cargo clean" -ForegroundColor Yellow
+            }
+        } catch {
+            # Non-blocking warning only
+        }
+    }
 } finally {
     $env:RUST_TEST_THREADS = $previousTestThreads
     Pop-Location

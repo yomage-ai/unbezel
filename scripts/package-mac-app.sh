@@ -37,9 +37,10 @@ APP_VERSION="$(awk '/^\[workspace\.package\]/{flag=1;next}/^\[/{flag=0}flag && /
 APP_VERSION="${APP_VERSION:-0.1.0}"
 BUILD_NUM="${UNBEZEL_BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 if [[ -n "${RUST_TARGET}" ]]; then
   CARGO_ARGS=(build --release --target "${RUST_TARGET}" -p unbezel-app -p unbezel-cli)
-  BIN_DIR="target/${RUST_TARGET}/release"
+  BIN_DIR="${TARGET_DIR}/${RUST_TARGET}/release"
   if [[ "${RUST_TARGET}" == aarch64-* ]]; then
     PLATFORM_ARCH="aarch64"
   else
@@ -47,7 +48,7 @@ if [[ -n "${RUST_TARGET}" ]]; then
   fi
 else
   CARGO_ARGS=(build --release -p unbezel-app -p unbezel-cli)
-  BIN_DIR="target/release"
+  BIN_DIR="${TARGET_DIR}/release"
   ARCH_RAW="$(uname -m)"
   if [[ "${ARCH_RAW}" == "arm64" ]]; then
     PLATFORM_ARCH="aarch64"
