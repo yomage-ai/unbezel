@@ -269,12 +269,11 @@ jobs:
     needs: [verify-usp, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.1 正式发布：
+        Unbezel v0.3.2 正式发布：
 
-        • Windows 锁屏与 UAC 远程解锁体验修复：新增 `LocalSystem` 安全桌面（`WinSta0\Winlogon`）低延迟采集管道与 DXGI 自动回退/恢复，补齐硬件扫描码（`wScan`）及跨平台标点/小键盘映射，错误状态卡片支持一键发送 `Ctrl+Alt+Del`。
-        • Ed25519 强校验与 Windows 零 UAC 静默自更新：编译期内置 Ed25519 发布公钥并防止环境变量覆盖；已安装 `UnbezelInputService` 的 Windows 设备（含自定义安装目录）在完成强签名、防降级校验与受保护暂存后，将由系统服务静默替换并降权拉回当前用户会话，告别更新弹窗。
-        • macOS 息屏远程可达与自动亮屏：插电时自动启用 `PreventUserIdleSystemSleep` 与防 App Nap 守卫（允许屏幕正常熄灭省电，拔电自动释放不耗电）；远端开流或唤醒时自动点亮屏幕并实时同步息屏/锁屏状态。
-        • 实时串流内核与可靠性增强：新增 USP 优先级发送队列、TWCC/背压拥塞控制、Opus+RED 音频抗丢包、混合 ROI 合成与 Intra-Refresh/VBV 码控，并通过 TLA+ 形式化模型检验与 10,000+ 条 Rust 重放回归验证。
+        • 跨端剪贴板同步防回声与重复覆写修复：针对 Android 国产 ROM / 输入法抹除 `ClipDescription.extras` 或延迟重复回调导致的死循环，新增基于摘要队列、时间戳与生命周期失效的防回声守卫；移动端区分自动回调与手动推送，桌面/移动端 Runtime 增加在途轮询、Windows 事件及异步拉取 worker 竞态校验与 5 秒重复自动同步去重。
+        • 多显示器统一槽位与并发滑入视口：支持多屏独立滑入栈与边缘路由、已占用返回边一键切回与顶部微胶囊提示、单焦点/音频自动跟随，以及 `Ctrl/Cmd+Shift+S` 快速恢复与跨屏空闲轮询退避。
+        • 实时串流内核与稳定性加固：升级 `UspStreamManager` 并发多观看器管理与隔离预热/保活机制，强化 Media Foundation LTR / GSO / 混合 NACK 恢复；新增脱敏崩溃日志落盘、`MainThreadWatchdog` 主线程卡顿监测与全仓锁序/静态不变量门禁。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
