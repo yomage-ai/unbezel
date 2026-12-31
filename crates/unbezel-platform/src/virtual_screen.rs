@@ -33,7 +33,9 @@ pub struct VirtualScreen {
 impl VirtualScreen {
     /// Call on the main thread of the desktop application.
     pub fn start(side: Side) -> Result<Self, String> {
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(windows)]
+        return Self::start_with_diagnostics(side, |_| {});
+        #[cfg(target_os = "macos")]
         {
             native::Session::start(side).map(|inner| Self { inner })
         }
@@ -42,6 +44,15 @@ impl VirtualScreen {
             let _ = side;
             Err("此平台暂不支持虚拟屏幕".into())
         }
+    }
+
+    /// The worker reports fixed event names, never window titles or input data.
+    #[cfg(windows)]
+    pub fn start_with_diagnostics(
+        side: Side,
+        report: impl Fn(&'static str) + Send + 'static,
+    ) -> Result<Self, String> {
+        native::Session::start(side, report).map(|inner| Self { inner })
     }
 
     pub fn status(&self) -> Status {

@@ -41,7 +41,11 @@ impl LocalScreen {
         }
     }
 
-    pub(super) fn dialog(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn dialog(
+        &mut self,
+        ui: &mut Ui<'_>,
+        backend: &crate::tokio_mpsc::UnboundedSender<crate::UiCommand>,
+    ) {
         if std::mem::take(&mut self.open) {
             ui.open_dialog(DIALOG);
         }
@@ -115,7 +119,7 @@ impl LocalScreen {
                         }
                     } else if ui.button("开启虚拟屏幕").primary().clicked() {
                         self.error = None;
-                        match VirtualScreen::start(self.side) {
+                        match start_session(self.side, backend) {
                             Ok(session) => self.session = Some(session),
                             Err(error) => self.error = Some(error),
                         }
@@ -124,6 +128,33 @@ impl LocalScreen {
                 });
             });
         });
+    }
+}
+
+fn start_session(
+    side: Side,
+    backend: &crate::tokio_mpsc::UnboundedSender<crate::UiCommand>,
+) -> Result<VirtualScreen, String> {
+    #[cfg(windows)]
+    {
+        let tx = backend.clone();
+        VirtualScreen::start_with_diagnostics(side, move |event| {
+            let level = if event == "window-move-failed" {
+                "warn"
+            } else {
+                "info"
+            };
+            let _ = tx.send(crate::UiCommand::RecordDiagnosticLog {
+                level: level.into(),
+                subsystem: "virtual-screen".into(),
+                message: format!("virtual screen side={side:?} event={event}"),
+            });
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = backend;
+        VirtualScreen::start(side)
     }
 }
 

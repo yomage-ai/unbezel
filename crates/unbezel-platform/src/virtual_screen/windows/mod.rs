@@ -22,6 +22,7 @@ use windows::Win32::{
 };
 
 mod capture;
+mod placement;
 mod topology;
 
 const WORKER: &str = "--local-screen-worker";
@@ -34,11 +35,22 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn start(side: Side) -> Result<Self, String> {
-        Self::spawn(side, &std::env::current_exe().map_err(|e| e.to_string())?)
+    pub(super) fn start(
+        side: Side,
+        report: impl Fn(&'static str) + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::spawn(
+            side,
+            &std::env::current_exe().map_err(|e| e.to_string())?,
+            report,
+        )
     }
 
-    fn spawn(side: Side, executable: &std::path::Path) -> Result<Self, String> {
+    fn spawn(
+        side: Side,
+        executable: &std::path::Path,
+        report: impl Fn(&'static str) + Send + 'static,
+    ) -> Result<Self, String> {
         let recover = topology::Layout::backup(side)?;
         let mut child = Command::new(executable)
             .arg(WORKER)
@@ -57,10 +69,17 @@ impl Session {
                 for message in BufReader::new(pipe).lines().map_while(Result::ok) {
                     match message.as_str() {
                         "attached" => attached = true,
-                        "restored" => attached = false,
+                        "restored" => {
+                            attached = false;
+                            report("restored");
+                        }
                         "ready" => {
+                            report("ready");
                             let _ = tx.send(Status::Ready);
                         }
+                        "window-on-target" => report("window-on-target"),
+                        "window-moved" => report("window-moved"),
+                        "window-move-failed" => report("window-move-failed"),
                         _ => {
                             let _ = tx.send(Status::Failed(message));
                         }
@@ -231,6 +250,7 @@ fn mirror(layout: &topology::Layout, stop: &mpsc::Receiver<()>) -> windows::core
         capture::View::new(layout, || stop.try_recv() != Err(mpsc::TryRecvError::Empty))?;
     let mut ready = false;
     let mut gesture = ReturnGesture::default();
+    let mut placement = placement::Placement::default();
     let started = Instant::now();
     let mut last_check = started;
     let mut pointer = POINT::default();
@@ -285,6 +305,9 @@ fn mirror(layout: &topology::Layout, stop: &mpsc::Receiver<()>) -> windows::core
         }
         pointer = current;
         view.visible(ready && inside)?;
+        if let Some(event) = placement.update(ready && inside, target) {
+            let _ = writeln!(std::io::stdout(), "{event}");
+        }
         if stop.recv_timeout(Duration::from_millis(if inside { 4 } else { 10 }))
             != Err(mpsc::RecvTimeoutError::Timeout)
         {

@@ -8,6 +8,10 @@
 
 ## Windows
 
+在虚拟屏里点击启动应用、按 Windows + I 打开「设置」或按回车启动搜索结果时，请让指针留在虚拟屏上。若新出现的前台主窗口开在实体屏，Unbezel 会尝试将它移到虚拟屏，保留最大化状态。切回实体屏会取消尚未执行的移动。这个过程不会更换 Windows 主显示器。
+
+如果应用只是激活进入虚拟屏前就已显示的窗口，窗口会留在原处。可以拖动标题栏跨屏。工具窗口、从属弹窗以及权限更高或自行重设位置的应用可能不会跟随。
+
 需要 Windows 10 2004（内部版本 19041）或更高版本，才能使用[带指针的屏幕采集](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.iscursorcaptureenabled)。
 
 需要单独安装 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases)。请按上游说明使用签名包，安装时需要管理员权限。Unbezel 不内置驱动，也不会自动下载、安装或卸载它。
@@ -23,6 +27,14 @@
 需要 macOS 14 或更高版本。在「系统设置 → 隐私与安全性」中允许 Unbezel 录制屏幕，按系统提示重新打开应用。虚拟显示器使用非公开的 `CGVirtualDisplay` 接口，系统升级可能影响可用性。虚拟屏画面通过 ScreenCaptureKit 在本机显示。
 
 ## 开发验证
+
+在 Windows 上可单独测试窗口落点。主屏左侧或右侧需有一块顶边对齐的扩展屏。以下命令只在独立桌面上创建测试窗口，不切换用户桌面，也不改动显示配置。
+
+```powershell
+cargo test --locked -p unbezel-platform window_placement_on_private_desktop -- --ignored --nocapture
+```
+
+排查时查看 `virtual-screen` 日志。事件 `window-on-target` 表示窗口已在虚拟屏，`window-moved` 表示移动后已核对落点，`window-move-failed` 表示移动失败或未能在检查时确认落点。日志不包含窗口标题或输入内容。
 
 常规测试不会主动改变显示布局。下列测试只在有一块空闲 MttVDD 的 Windows 交互桌面上手动运行。先停掉隔离实例，构建后串行执行。测试会短暂显示虚拟屏画面，并验证正常关闭与显示进程被强制结束时的恢复。
 
