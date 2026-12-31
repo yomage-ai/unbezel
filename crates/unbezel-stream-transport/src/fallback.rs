@@ -533,6 +533,7 @@ impl<B: QuicDatagramBackend> QuicDatagramFallback<B> {
             let t_wait_ring = Arc::clone(&tx_wait_ring);
             let t_cipher = cipher.clone();
             let t_pacer = Arc::clone(&tx_config.pacer);
+            let t_pacer_ctrl = tx_config.pacer_controller.clone();
             let t_telemetry = Arc::clone(&telemetry);
             let t_closed = Arc::clone(&closed);
             let t_max_space = Arc::clone(&max_observed_space);
@@ -547,6 +548,7 @@ impl<B: QuicDatagramBackend> QuicDatagramFallback<B> {
                         &t_wait_ring,
                         t_cipher.as_deref(),
                         t_pacer.as_ref(),
+                        t_pacer_ctrl.as_deref(),
                         reserve,
                         max_buffered,
                         &t_max_space,
@@ -591,6 +593,7 @@ impl<B: QuicDatagramBackend> QuicDatagramFallback<B> {
             &paced.tx_wait_ring,
             self.cipher.as_deref(),
             paced.pacer.as_ref(),
+            paced.pacer_controller.as_deref(),
             paced.headroom_reserve_bytes,
             paced.max_quinn_buffered_bytes,
             &paced.max_observed_space,
@@ -806,6 +809,29 @@ fn send_packet_direct<B: QuicDatagramBackend>(
     }
 }
 
+/// Computes the effective per-packet QUIC send-buffer cap for non-urgent media.
+///
+/// When a live [`MicrosecondPacer`] is attached, scales the cap to ~10 ms of the active pacing
+/// rate (clamped to `[min(4 KiB, max_quinn_buffered_bytes), max_quinn_buffered_bytes]`) so low
+/// WAN bitrates (e.g. 2 Mbps) never accumulate tens of kilobytes (~200 ms) of unmeasured backlog
+/// inside Quinn after `TxQueueWaitRing::record_depart()`.
+#[inline]
+fn effective_max_quinn_buffered_bytes(
+    max_quinn_buffered_bytes: usize,
+    pacer_controller: Option<&MicrosecondPacer>,
+) -> usize {
+    if max_quinn_buffered_bytes == 0 {
+        return 0;
+    }
+    let Some(ctrl) = pacer_controller else {
+        return max_quinn_buffered_bytes;
+    };
+    let target_10ms =
+        usize::try_from((ctrl.target_bps() / 8) / 100).unwrap_or(max_quinn_buffered_bytes);
+    let floor = (4 * 1024).min(max_quinn_buffered_bytes);
+    target_10ms.clamp(floor, max_quinn_buffered_bytes)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pump_one_tx_packet_inner<B: QuicDatagramBackend>(
     backend: &B,
@@ -813,6 +839,7 @@ fn pump_one_tx_packet_inner<B: QuicDatagramBackend>(
     tx_wait_ring: &TxQueueWaitRing,
     cipher: Option<&Mutex<MediaCipher>>,
     pacer: &dyn PacerHook,
+    pacer_controller: Option<&MicrosecondPacer>,
     headroom_reserve_bytes: usize,
     max_quinn_buffered_bytes: usize,
     max_observed_space: &AtomicUsize,
@@ -827,6 +854,8 @@ fn pump_one_tx_packet_inner<B: QuicDatagramBackend>(
     } else {
         0
     };
+    let effective_max_buffered =
+        effective_max_quinn_buffered_bytes(max_quinn_buffered_bytes, pacer_controller);
     // Query QUIC send buffer space outside the TX queue lock to avoid lock nesting.
     let space = backend.send_buffer_space();
     let observed_max = space.map(|avail| {
@@ -850,13 +879,13 @@ fn pump_one_tx_packet_inner<B: QuicDatagramBackend>(
                 return false;
             }
             if priority != TxPriority::Urgent
-                && max_quinn_buffered_bytes > 0
+                && effective_max_buffered > 0
                 && let Some(max_space) = observed_max
-                && max_space > max_quinn_buffered_bytes.saturating_add(reserve)
+                && max_space > effective_max_buffered.saturating_add(reserve)
             {
                 let quinn_queued = max_space.saturating_sub(avail);
                 if quinn_queued > 0
-                    && quinn_queued.saturating_add(wire_len) > max_quinn_buffered_bytes
+                    && quinn_queued.saturating_add(wire_len) > effective_max_buffered
                 {
                     blocked = Some(QuicTxPumpOutcome::Backpressured(priority));
                     return false;
@@ -897,6 +926,7 @@ fn run_quic_tx_loop<B: QuicDatagramBackend>(
     tx_wait_ring: &TxQueueWaitRing,
     cipher: Option<&Mutex<MediaCipher>>,
     pacer: &dyn PacerHook,
+    pacer_controller: Option<&MicrosecondPacer>,
     headroom_reserve_bytes: usize,
     max_quinn_buffered_bytes: usize,
     max_observed_space: &AtomicUsize,
@@ -910,6 +940,7 @@ fn run_quic_tx_loop<B: QuicDatagramBackend>(
             tx_wait_ring,
             cipher,
             pacer,
+            pacer_controller,
             headroom_reserve_bytes,
             max_quinn_buffered_bytes,
             max_observed_space,
@@ -1572,5 +1603,35 @@ mod tests {
         assert_eq!(tx.try_pump_one_tx_packet(), QuicTxPumpOutcome::Sent);
         assert_eq!(tx.try_pump_one_tx_packet(), QuicTxPumpOutcome::Sent);
         assert_eq!(tx.tx_queue_len(), 0);
+    }
+
+    #[test]
+    fn dynamic_max_quinn_buffered_bytes_scales_with_live_pacer_bitrate() {
+        let pacer = Arc::new(MicrosecondPacer::new(2_000_000, 4_000));
+        // 2 Mbps => 2500 B / 10ms, clamped to 4 KiB floor so low WAN bitrate never queues 64 KiB.
+        assert_eq!(
+            effective_max_quinn_buffered_bytes(64 * 1024, Some(&pacer)),
+            4 * 1024
+        );
+        // 16 Mbps => 20_000 B / 10ms.
+        pacer.set_target_bps(16_000_000);
+        assert_eq!(
+            effective_max_quinn_buffered_bytes(64 * 1024, Some(&pacer)),
+            20_000
+        );
+        // 80 Mbps => capped at configured 64 KiB ceiling.
+        pacer.set_target_bps(80_000_000);
+        assert_eq!(
+            effective_max_quinn_buffered_bytes(64 * 1024, Some(&pacer)),
+            64 * 1024
+        );
+        // Configured ceiling smaller than 4 KiB never panics.
+        pacer.set_target_bps(2_000_000);
+        assert_eq!(
+            effective_max_quinn_buffered_bytes(2048, Some(&pacer)),
+            2048
+        );
+        // Unbounded (0) remains 0.
+        assert_eq!(effective_max_quinn_buffered_bytes(0, Some(&pacer)), 0);
     }
 }

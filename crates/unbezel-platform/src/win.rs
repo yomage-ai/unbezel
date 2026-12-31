@@ -94,7 +94,8 @@ use crate::{
         AnchorSettleDecision, ConnectElevatedError, DEFAULT_TYPE_CHUNK_UTF16_UNITS,
         ElevatedCaptureClient, ElevatedCapturedFrame, ElevatedCommand, ElevatedPipeClient,
         WinAbsoluteCursor, WindowsElevatedInputStatus, classify_windows_fullscreen,
-        evaluate_win_anchor_settle, is_active_input_desktop_inaccessible as elevated_desktop_inaccessible,
+        compute_win_unlocked_pointer_delta, evaluate_win_anchor_settle,
+        is_active_input_desktop_inaccessible as elevated_desktop_inaccessible,
         is_process_elevated, is_scheduled_task_installed, query_windows_service_status,
         resolve_keybd_scan_and_flags, split_utf16_chunks, start_windows_service_and_wait,
         trigger_ensure_windows_service_uac, trigger_remove_windows_service_uac,
@@ -329,6 +330,8 @@ struct HookRuntimeGlobals {
     shutdown: AtomicBool,
     virt_x: AtomicI32,
     virt_y: AtomicI32,
+    virt_w: AtomicI32,
+    virt_h: AtomicI32,
     anchor_x: AtomicI32,
     anchor_y: AtomicI32,
     settle_radius: AtomicI32,
@@ -821,6 +824,8 @@ pub fn start_windows_platform() -> Result<PlatformBundle, PlatformError> {
         shutdown: AtomicBool::new(false),
         virt_x: AtomicI32::new(virt_x),
         virt_y: AtomicI32::new(virt_y),
+        virt_w: AtomicI32::new(virt_w as i32),
+        virt_h: AtomicI32::new(virt_h as i32),
         anchor_x: AtomicI32::new((prim_w / 2) as i32),
         anchor_y: AtomicI32::new((prim_h / 2) as i32),
         settle_radius: AtomicI32::new(settle_radius),
@@ -1083,21 +1088,33 @@ unsafe extern "system" fn low_level_mouse_proc(
                         }
                         return 1;
                     }
-                    let x = raw_x - g.virt_x.load(Ordering::Relaxed);
-                    let y = raw_y - g.virt_y.load(Ordering::Relaxed);
-                    let (dx, dy) = if g.has_last.swap(true, Ordering::Relaxed) {
-                        let px = g.last_x.swap(x, Ordering::Relaxed);
-                        let py = g.last_y.swap(y, Ordering::Relaxed);
-                        ((x - px) as f32, (y - py) as f32)
-                    } else {
-                        g.last_x.store(x, Ordering::Relaxed);
-                        g.last_y.store(y, Ordering::Relaxed);
-                        (0.0, 0.0)
+                    let vx = g.virt_x.load(Ordering::Relaxed);
+                    let vy = g.virt_y.load(Ordering::Relaxed);
+                    let vw = g.virt_w.load(Ordering::Relaxed);
+                    let vh = g.virt_h.load(Ordering::Relaxed);
+                    let x = raw_x - vx;
+                    let y = raw_y - vy;
+                    let mut cur = POINT { x: 0, y: 0 };
+                    // SAFETY: Read-only Win32 query for the pre-move OS-clamped cursor position.
+                    let cur_rel = unsafe {
+                        (GetCursorPos(&raw mut cur) != 0).then_some((cur.x - vx, cur.y - vy))
                     };
+                    let prev_last = if g.has_last.swap(true, Ordering::Relaxed) {
+                        Some((
+                            g.last_x.load(Ordering::Relaxed),
+                            g.last_y.load(Ordering::Relaxed),
+                        ))
+                    } else {
+                        None
+                    };
+                    let ((dx, dy), (clamped_x, clamped_y)) =
+                        compute_win_unlocked_pointer_delta(x, y, cur_rel, prev_last, vw, vh);
+                    g.last_x.store(clamped_x, Ordering::Relaxed);
+                    g.last_y.store(clamped_y, Ordering::Relaxed);
                     g.pointer_move_events.fetch_add(1, Ordering::Relaxed);
                     g.dispatcher.dispatch_unmeasured(PlatformEvent::PointerMove {
-                        x_px: x as f32,
-                        y_px: y as f32,
+                        x_px: clamped_x as f32,
+                        y_px: clamped_y as f32,
                         dx_px: dx,
                         dy_px: dy,
                         now_ms,
@@ -1108,8 +1125,12 @@ unsafe extern "system" fn low_level_mouse_proc(
                     // Anchor the first delta at the press, even when there was no
                     // preceding WM_MOUSEMOVE (or the first move reaches the edge).
                     if msg == WM_LBUTTONDOWN && !locked {
-                        let x = info.pt.x - g.virt_x.load(Ordering::Relaxed);
-                        let y = info.pt.y - g.virt_y.load(Ordering::Relaxed);
+                        let vw = g.virt_w.load(Ordering::Relaxed);
+                        let vh = g.virt_h.load(Ordering::Relaxed);
+                        let x = (info.pt.x - g.virt_x.load(Ordering::Relaxed))
+                            .clamp(0, vw.saturating_sub(1).max(0));
+                        let y = (info.pt.y - g.virt_y.load(Ordering::Relaxed))
+                            .clamp(0, vh.saturating_sub(1).max(0));
                         g.last_x.store(x, Ordering::Relaxed);
                         g.last_y.store(y, Ordering::Relaxed);
                         g.has_last.store(true, Ordering::Relaxed);
@@ -1418,12 +1439,14 @@ impl Drop for WinInputCapture {
 impl InputCapture for WinInputCapture {
     fn set_capture_locked(&self, locked: bool) -> Result<(), PlatformError> {
         if locked {
-            let (vx, vy, _vw, _vh, prim_w, prim_h) = query_virtual_desktop_metrics();
+            let (vx, vy, vw, vh, prim_w, prim_h) = query_virtual_desktop_metrics();
             let ax = (prim_w / 2) as i32;
             let ay = (prim_h / 2) as i32;
             let radius = ((prim_w.min(prim_h) as i32) / 6).clamp(96, 200);
             self.globals.virt_x.store(vx, Ordering::Relaxed);
             self.globals.virt_y.store(vy, Ordering::Relaxed);
+            self.globals.virt_w.store(vw as i32, Ordering::Relaxed);
+            self.globals.virt_h.store(vh as i32, Ordering::Relaxed);
             self.globals.anchor_x.store(ax, Ordering::Relaxed);
             self.globals.anchor_y.store(ay, Ordering::Relaxed);
             self.globals.settle_radius.store(radius, Ordering::Relaxed);
@@ -1458,8 +1481,10 @@ impl InputCapture for WinInputCapture {
         self.globals.awaiting_anchor.store(false, Ordering::Release);
         self.globals.kb_passthrough.store(false, Ordering::Release);
         self.globals.locked.store(false, Ordering::Release);
-        let nx = x_px.round() as i32;
-        let ny = y_px.round() as i32;
+        let vw = self.globals.virt_w.load(Ordering::Relaxed);
+        let vh = self.globals.virt_h.load(Ordering::Relaxed);
+        let nx = (x_px.round() as i32).clamp(0, vw.saturating_sub(1).max(0));
+        let ny = (y_px.round() as i32).clamp(0, vh.saturating_sub(1).max(0));
         self.globals.last_x.store(nx, Ordering::Relaxed);
         self.globals.last_y.store(ny, Ordering::Relaxed);
         self.globals.has_last.store(true, Ordering::Relaxed);
@@ -1490,9 +1515,11 @@ impl InputCapture for WinInputCapture {
     }
 
     fn update_display_bounds(&self, _display: DisplaySpec) {
-        let (vx, vy, _vw, _vh, prim_w, prim_h) = query_virtual_desktop_metrics();
+        let (vx, vy, vw, vh, prim_w, prim_h) = query_virtual_desktop_metrics();
         self.globals.virt_x.store(vx, Ordering::Relaxed);
         self.globals.virt_y.store(vy, Ordering::Relaxed);
+        self.globals.virt_w.store(vw as i32, Ordering::Relaxed);
+        self.globals.virt_h.store(vh as i32, Ordering::Relaxed);
         self.globals
             .anchor_x
             .store((prim_w / 2) as i32, Ordering::Relaxed);

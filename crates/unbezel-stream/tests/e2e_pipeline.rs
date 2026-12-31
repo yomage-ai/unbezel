@@ -3214,3 +3214,138 @@ fn hybrid_roi_video_compositing_preserves_static_sharp_tiles_during_partial_moti
     sender.shutdown();
     receiver.shutdown();
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn hybrid_roi_to_fullscreen_video_and_back_to_desktop_has_zero_pixel_errors() {
+    let _guard = E2E_BENCH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let width = 640u32;
+    let height = 416u32;
+    let fps = 60u32;
+    let creds = test_credentials(243);
+
+    let enc = Box::new(
+        SyntheticVideoEncoder::new(EncodeConfig::low_latency(
+            width,
+            height,
+            fps,
+            VideoCodec::Hevc,
+        ))
+        .unwrap(),
+    );
+    let dec = Box::new(
+        SyntheticVideoDecoder::new(DecodeConfig::low_latency(width, height, VideoCodec::Hevc))
+            .unwrap(),
+    );
+
+    let mut tx_cfg = SenderConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    tx_cfg.initial_mtu = 8952;
+    let mut rx_cfg = ReceiverConfig::new(width, height, fps, StreamMode::HybridAdaptive);
+    rx_cfg.max_symbol_bytes = 8952;
+
+    let (mut sender, mut receiver) =
+        bind_loopback_pair(&tx_cfg, &rx_cfg, &creds, Some(enc), Some(dec));
+
+    let mut scene = DesktopScene::new(width, height, HybridPixelFormat::Bgra8);
+    let mut saw_roi_video = false;
+    let mut saw_fullscreen_video_cleared_roi = false;
+
+    // Phase 1 (steps 0..=8): partial-screen video pane triggers Hybrid ROI mask.
+    for step in 0..=8u32 {
+        scene.render_ide(0, 0, false, None, Some(step));
+        let rep = sender
+            .send_desktop_frame(scene.view(), &[], 10_000 + step * 16_667)
+            .unwrap();
+        if rep.is_idle {
+            continue;
+        }
+        let mut got_any = false;
+        while let Some(ev) = receiver
+            .poll_frame(Duration::from_millis(if got_any { 10 } else { 400 }))
+            .unwrap()
+        {
+            got_any = true;
+            if matches!(ev, ReceivedFrame::Video { .. }) && receiver.hybrid_roi_mask().is_some() {
+                saw_roi_video = true;
+            }
+        }
+    }
+    assert!(saw_roi_video, "phase 1 must engage partial hybrid ROI");
+
+    // Phase 2 (steps 9..=11): full-screen high-entropy motion forces full-screen video (no ROI).
+    // Receiver MUST clear `hybrid_roi_mask()` immediately on the full-screen video frame!
+    let mut full_motion = vec![0u8; (width * height * 4) as usize];
+    for step in 9..=11u32 {
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let off = (y * width as usize + x) * 4;
+                let seed = ((x as u32)
+                    .wrapping_mul(2_654_435_761)
+                    ^ (y as u32).wrapping_mul(2_246_822_519)
+                    ^ step.wrapping_mul(3_266_489_917))
+                    .rotate_left(7);
+                full_motion[off] = (seed & 0xFF) as u8;
+                full_motion[off + 1] = ((seed >> 8) & 0xFF) as u8;
+                full_motion[off + 2] = ((seed >> 16) & 0xFF) as u8;
+                full_motion[off + 3] = 255;
+            }
+        }
+        let view = unbezel_stream::HybridFrameView {
+            pixels: &full_motion,
+            width,
+            height,
+            stride: (width as usize) * 4,
+            format: HybridPixelFormat::Bgra8,
+        };
+        let rep = sender
+            .send_desktop_frame(view, &[], 10_000 + step * 16_667)
+            .unwrap();
+        if rep.is_idle {
+            continue;
+        }
+        let mut got_any = false;
+        while let Some(ev) = receiver
+            .poll_frame(Duration::from_millis(if got_any { 10 } else { 400 }))
+            .unwrap()
+        {
+            got_any = true;
+            if matches!(ev, ReceivedFrame::Video { .. }) && receiver.hybrid_roi_mask().is_none() {
+                saw_fullscreen_video_cleared_roi = true;
+            }
+        }
+    }
+    assert!(
+        saw_fullscreen_video_cleared_roi,
+        "full-screen motion after ROI must clear hybrid_roi_mask immediately"
+    );
+
+    // Phase 3 (steps 12..=26): stop motion and let SettleRefine + sparse edits return to Desktop.
+    // Final receiver compositor framebuffer MUST match sender pixels with 0 pixel errors!
+    scene.render_ide(80, 6, false, None, Some(11));
+    for step in 12..=26u32 {
+        let rep = sender
+            .send_desktop_frame(scene.view(), &[], 10_000 + step * 16_667)
+            .unwrap();
+        if rep.is_idle {
+            continue;
+        }
+        let mut got_any = false;
+        while let Some(_ev) = receiver
+            .poll_frame(Duration::from_millis(if got_any { 10 } else { 400 }))
+            .unwrap()
+        {
+            got_any = true;
+        }
+    }
+    let rx_fb = receiver.compositor().unwrap().framebuffer();
+    assert_eq!(
+        rx_fb,
+        scene.pixels(),
+        "compositor after ROI -> full-screen video -> desktop settle must match ground truth bit-for-bit"
+    );
+
+    sender.shutdown();
+    receiver.shutdown();
+}

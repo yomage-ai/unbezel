@@ -442,6 +442,7 @@ mod ffi {
             out_bgra_buf: *mut u8,
             out_bgra_cap: usize,
         ) -> u8;
+        fn unbezel_vt_monotonic_now_us() -> u64;
         fn unbezel_sck_stream_next_frame(
             handle: *mut c_void,
             timeout_ms: u32,
@@ -1583,9 +1584,19 @@ mod ffi {
             for rect in &raw.dirty_rects[..count] {
                 dirty_rects.push(DirtyRect::new(rect.x, rect.y, rect.width, rect.height));
             }
+            // Re-anchor SCK's `CLOCK_UPTIME_RAW` timestamp into the process-local
+            // `monotonic_now_us()` clock domain used by `UspSender` (`SettleRefine`,
+            // `HybridFrameView`, and `SendTimestampTracker`).
+            // SAFETY: Pure read-only monotonic clock query with no pointers or side effects.
+            let sck_now_us = unsafe { unbezel_vt_monotonic_now_us() };
+            let capture_ts_us = super::sck_uptime_ts_to_monotonic_us(
+                raw.capture_ts_us,
+                sck_now_us,
+                crate::monotonic_now_us(),
+            );
             Ok(SckRawFrame {
                 pixel_buffer,
-                capture_ts_us: raw.capture_ts_us,
+                capture_ts_us,
                 width: raw.width,
                 height: raw.height,
                 dirty_rects,
@@ -2638,12 +2649,29 @@ impl VtLtrTracker {
     }
 }
 
+/// Re-anchors a `ScreenCaptureKit` `CLOCK_UPTIME_RAW` microsecond timestamp into the process-local
+/// [`monotonic_now_us`] clock domain used by `UspSender` (`SettleRefine`, `HybridFrameView`, and
+/// `SendTimestampTracker`). Clamps queue age to `500 ms` so sleep/wake discontinuities cannot
+/// inject multi-second OWD spikes.
+fn sck_uptime_ts_to_monotonic_us(
+    sck_capture_ts_us: u64,
+    sck_now_us: u64,
+    rust_now_us: u64,
+) -> u64 {
+    const MAX_SCK_QUEUE_AGE_US: u64 = 500_000;
+    let queue_age_us = sck_now_us
+        .saturating_sub(sck_capture_ts_us)
+        .min(MAX_SCK_QUEUE_AGE_US);
+    rust_now_us.saturating_sub(queue_age_us)
+}
+
 /// Real Apple Silicon / macOS hardware low-latency video encoder (`VTCompressionSession`).
 pub struct MacVideoToolboxEncoder {
     config: EncodeConfig,
     handle: ffi::VtEncoderHandle,
     frame_counter: u64,
     force_next_keyframe: bool,
+    last_clean_rate_control_drop: bool,
     scratch_bgra: Vec<u8>,
     ltr: VtLtrTracker,
 }
@@ -2707,6 +2735,7 @@ impl MacVideoToolboxEncoder {
             handle,
             frame_counter: 0,
             force_next_keyframe: true,
+            last_clean_rate_control_drop: false,
             scratch_bgra: Vec::new(),
             ltr: VtLtrTracker::new(),
         })
@@ -2804,6 +2833,7 @@ impl MacVideoToolboxEncoder {
         mark_ltr_slot: Option<u8>,
         recover_ltr_slot: Option<u8>,
     ) -> HwResult<Vec<EncodedSlice>> {
+        self.last_clean_rate_control_drop = false;
         if mark_ltr_slot.is_some() {
             self.maybe_upgrade_to_hardware_ltr();
         }
@@ -2849,6 +2879,17 @@ impl MacVideoToolboxEncoder {
             ack_ltr_token,
         )?;
         if raw.frame_dropped || raw.avcc_data.is_empty() {
+            // A clean rate-control drop (`kVTEncodeInfo_FrameDropped`) on a normal non-IDR,
+            // non-recovery frame leaves the VideoToolbox DPB and LTR reference slots intact.
+            // If an IDR was forced (or IDR verification is pending), keep `force_next_keyframe`
+            // armed and report `last_clean_rate_control_drop = false` so the sender escalates.
+            if force_idr {
+                self.force_next_keyframe = true;
+            }
+            self.last_clean_rate_control_drop = raw.frame_dropped
+                && !force_idr
+                && recover_ltr_slot.is_none()
+                && !self.ltr.requires_verified_idr();
             return Ok(Vec::new());
         }
 
@@ -2987,6 +3028,7 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
         self.config = next_config;
         self.frame_counter = 0;
         self.force_next_keyframe = true;
+        self.last_clean_rate_control_drop = false;
         self.scratch_bgra.clear();
         self.ltr.clear();
         Ok(())
@@ -3017,10 +3059,15 @@ impl HardwareVideoEncoder for MacVideoToolboxEncoder {
         self.encode_frame_inner(frame, mark_ltr_slot, recover_ltr_slot)
     }
 
+    fn last_encode_dropped_cleanly(&self) -> bool {
+        self.last_clean_rate_control_drop
+    }
+
     fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
         self.handle.flush();
         self.ltr.clear();
         self.force_next_keyframe = true;
+        self.last_clean_rate_control_drop = false;
         Ok(Vec::new())
     }
 }
@@ -3796,5 +3843,97 @@ mod tests {
         let (_, idr_ok_final) = tracker.commit_output(true, true, None, true, None);
         assert!(idr_ok_final);
         assert!(!tracker.requires_verified_idr());
+    }
+
+    #[test]
+    fn sck_uptime_timestamp_reanchors_into_rust_monotonic_clock_domain() {
+        // Simulate a Mac that has been up for 3.5 days (~302 billion us) while the Rust process
+        // started 12 seconds ago (12_000_000 us), with a 4.5 ms SCK ring queue age.
+        let uptime_now = 302_400_000_000u64;
+        let sck_cap = uptime_now - 4_500;
+        let rust_now = 12_000_000u64;
+        assert_eq!(
+            sck_uptime_ts_to_monotonic_us(sck_cap, uptime_now, rust_now),
+            rust_now - 4_500
+        );
+
+        // Extreme stale queue age (e.g. system wake discontinuity) clamps cleanly to 500 ms.
+        assert_eq!(
+            sck_uptime_ts_to_monotonic_us(uptime_now - 5_000_000, uptime_now, rust_now),
+            rust_now - 500_000
+        );
+
+        // Future timestamp (clock skew) saturates queue age to 0 instead of underflowing.
+        assert_eq!(
+            sck_uptime_ts_to_monotonic_us(uptime_now + 10_000, uptime_now, rust_now),
+            rust_now
+        );
+    }
+
+    #[test]
+    fn hardware_ltr_low_bitrate_does_not_drop_clean_scrolling_frames_into_idr_spiral() {
+        let cfg = EncodeConfig {
+            codec: VideoCodec::H264,
+            width: 2560,
+            height: 1654,
+            fps: 60,
+            bitrate_bps: 2_000_000,
+            low_latency: true,
+            max_keyframe_interval: 0,
+            chroma_format: ChromaFormat::Yuv420,
+            bit_depth: BitDepth::Bit8,
+            hdr: false,
+            slice_count: 1,
+            intra_refresh: false,
+        };
+        let Ok(mut enc) = MacVideoToolboxEncoder::new_with_hardware_ltr(cfg) else {
+            return;
+        };
+        let mut bgra = vec![24u8; 2560 * 1654 * 4];
+        let mut emitted = 0usize;
+        let mut clean_drops = 0usize;
+        let mut unexpected_empty = 0usize;
+        for idx in 0u64..30 {
+            let y0 = 120 + (idx as usize * 8) % 600;
+            for y in y0..(y0 + 160).min(1654) {
+                let row = &mut bgra[y * 2560 * 4..(y + 1) * 2560 * 4];
+                for x in 400..1600 {
+                    let v = (((x + y + idx as usize * 5) % 29) * 8) as u8;
+                    row[x * 4] = v;
+                    row[x * 4 + 1] = v;
+                    row[x * 4 + 2] = v;
+                    row[x * 4 + 3] = 255;
+                }
+            }
+            let frame = CapturedFrame {
+                frame_id: idx,
+                capture_ts_us: monotonic_now_us(),
+                width: 2560,
+                height: 1654,
+                pixel_format: PixelFormat::Bgra8,
+                dirty_rects: Vec::new(),
+                move_rects: Vec::new(),
+                surface: Arc::new(
+                    crate::CpuFrameSurface::from_bgra(2560, 1654, bgra.clone()).unwrap(),
+                ),
+                is_idle: false,
+            };
+            let slices = enc.encode_frame(&frame).unwrap();
+            if slices.is_empty() {
+                if enc.last_encode_dropped_cleanly() {
+                    clean_drops += 1;
+                } else {
+                    unexpected_empty += 1;
+                }
+            } else {
+                assert!(!enc.last_encode_dropped_cleanly());
+                emitted += 1;
+            }
+        }
+        assert_eq!(unexpected_empty, 0, "unexpected non-VBV empty encode outputs");
+        assert!(
+            emitted >= 24,
+            "LLRC at 2560x1654@2Mbps must keep smooth FPS (emitted={emitted}, clean_drops={clean_drops})"
+        );
     }
 }

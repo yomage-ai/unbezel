@@ -6876,6 +6876,39 @@ pub fn evaluate_win_anchor_settle(
     }
 }
 
+/// Computes unlocked `WH_MOUSE_LL` pointer `(dx, dy)` and the next clamped `(last_x, last_y)`
+/// in virtual-desktop-relative coordinates.
+///
+/// Windows `WH_MOUSE_LL` delivers the unclamped tentative cursor coordinate (`info.pt`) BEFORE
+/// `win32k` clips it against the outer display border. Diffing against the raw unclamped previous
+/// `info.pt` causes consecutive outward pushes against an outer edge (e.g. `y = -4` then `y = -2`)
+/// to invert sign (`dy = -2 - (-4) = +2.0`), spuriously cancelling edge dwell with `inward_delta`.
+///
+/// Using the pre-move OS-clamped cursor position (`cur_rel` from `GetCursorPos`) whenever it
+/// differs from `(x, y)` handles both virtual-desktop edges and concave L-shaped monitor borders;
+/// falling back to a clamped `last_rel` keeps delta signs non-inverting even when `GetCursorPos`
+/// is unavailable or already reflects `(x, y)`.
+pub fn compute_win_unlocked_pointer_delta(
+    x: i32,
+    y: i32,
+    cur_rel: Option<(i32, i32)>,
+    last_rel: Option<(i32, i32)>,
+    virt_w: i32,
+    virt_h: i32,
+) -> ((f32, f32), (i32, i32)) {
+    let clamped_x = x.clamp(0, virt_w.saturating_sub(1).max(0));
+    let clamped_y = y.clamp(0, virt_h.saturating_sub(1).max(0));
+    let base = match cur_rel {
+        Some(cur) if cur != (x, y) => Some(cur),
+        _ => last_rel,
+    };
+    let delta = match base {
+        Some((bx, by)) => ((x - bx) as f32, (y - by) as f32),
+        None => (0.0, 0.0),
+    };
+    (delta, (clamped_x, clamped_y))
+}
+
 /// Win32 `WS_CAPTION` style bit (`0x00C0_0000`) mirrored here for cross-platform unit testing.
 pub const WIN_STYLE_CAPTION: u32 = 0x00C0_0000;
 
@@ -7067,6 +7100,90 @@ mod tests {
             evaluate_win_anchor_settle(&mut awaiting, false, 1600, 720, 1280, 720, 180),
             AnchorSettleDecision::EmitDelta { dx: 320, dy: 0 }
         );
+    }
+
+    #[test]
+    fn win_unlocked_pointer_delta_never_inverts_sign_on_edge_overshoot() {
+        let (vw, vh) = (1920, 1080);
+
+        // Top-edge overshoot with GetCursorPos clamped at y = 0:
+        // Pushing UP with raw tentative y = -4, then -2, then -1 must ALWAYS report negative dy.
+        let mut last = Some((960, 0));
+        for &(raw_y, expected_dy) in &[(-4, -4.0), (-2, -2.0), (-1, -1.0), (0, 0.0)] {
+            let ((dx, dy), next_last) = compute_win_unlocked_pointer_delta(
+                960,
+                raw_y,
+                Some((960, 0)),
+                last,
+                vw,
+                vh,
+            );
+            assert_eq!(dx, 0.0);
+            assert_eq!(dy, expected_dy, "raw_y={raw_y} must preserve outward sign");
+            assert_eq!(next_last, (960, 0));
+            last = Some(next_last);
+        }
+
+        // Same sequence when GetCursorPos is unavailable (cur_rel = None): clamped `last` still
+        // prevents `-2 - (-4) = +2` sign inversion across all four outer edges.
+        let mut last_top = Some((960, 0));
+        for &(raw_y, expected_dy) in &[(-44, -44.0), (-2, -2.0), (-1, -1.0)] {
+            let ((_, dy), next_last) =
+                compute_win_unlocked_pointer_delta(960, raw_y, None, last_top, vw, vh);
+            assert_eq!(dy, expected_dy);
+            assert_eq!(next_last, (960, 0));
+            last_top = Some(next_last);
+        }
+
+        // Right-edge overshoot (`x > vw - 1`): x = 1928 then 1921 must both emit positive dx.
+        let ((dx1, _), last_r) =
+            compute_win_unlocked_pointer_delta(1928, 540, Some((1919, 540)), Some((1919, 540)), vw, vh);
+        assert_eq!(dx1, 9.0);
+        assert_eq!(last_r, (1919, 540));
+        let ((dx2, _), last_r2) =
+            compute_win_unlocked_pointer_delta(1921, 540, None, Some(last_r), vw, vh);
+        assert_eq!(dx2, 2.0);
+        assert_eq!(last_r2, (1919, 540));
+
+        // Concave L-shaped multi-monitor outer edge (Monitor 1 top starts at y = 360 inside a
+        // 3840x1440 virtual desktop): GetCursorPos stays clamped at y = 360 while tentative y = 356, 358.
+        let ((_, dy_l1), _) = compute_win_unlocked_pointer_delta(
+            2880,
+            356,
+            Some((2880, 360)),
+            Some((2880, 360)),
+            3840,
+            1440,
+        );
+        let ((_, dy_l2), _) = compute_win_unlocked_pointer_delta(
+            2880,
+            358,
+            Some((2880, 360)),
+            Some((2880, 356)),
+            3840,
+            1440,
+        );
+        assert_eq!(dy_l1, -4.0);
+        assert_eq!(dy_l2, -2.0);
+
+        // Genuine inward retreat from top edge (y = 0 -> y = 3) immediately reports positive dy.
+        let ((_, dy_retreat), next_retreat) =
+            compute_win_unlocked_pointer_delta(960, 3, Some((960, 0)), Some((960, 0)), vw, vh);
+        assert_eq!(dy_retreat, 3.0);
+        assert_eq!(next_retreat, (960, 3));
+
+        // When OS already updated GetCursorPos to (x, y) before hook (e.g. RDP/touch), fall back
+        // to `last_rel` so interior movement delta is not lost.
+        let ((dx_rdp, dy_rdp), next_rdp) = compute_win_unlocked_pointer_delta(
+            512,
+            408,
+            Some((512, 408)),
+            Some((500, 400)),
+            vw,
+            vh,
+        );
+        assert_eq!((dx_rdp, dy_rdp), (12.0, 8.0));
+        assert_eq!(next_rdp, (512, 408));
     }
 
     #[test]

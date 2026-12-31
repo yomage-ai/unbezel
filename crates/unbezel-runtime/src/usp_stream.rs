@@ -8055,6 +8055,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut last_pixels: Option<PresentedPixels> = None;
             let mut compositor_rgba_scratch: Arc<Vec<u8>> = Arc::new(Vec::new());
             let mut compositor_rgba_dims: (u32, u32) = (0, 0);
+            let mut compositor_rgba_gen: u64 = u64::MAX;
             let mut video_src_rgba_scratch: Arc<Vec<u8>> = Arc::new(Vec::new());
             let mut scale_scratch = RgbaScaleScratch::new();
             let target_px_override = args.target_px_override;
@@ -8167,6 +8168,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                             // cached RGBA dims so any later hybrid ROI video frame
                                             // refreshes `compositor_rgba_scratch` lazily.
                                             compositor_rgba_dims = (0, 0);
+                                            compositor_rgba_gen = u64::MAX;
                                             desktop_gpu_surface = Some(Arc::new(out_surf));
                                         }
                                     }
@@ -8197,6 +8199,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                                 bgra_to_rgba_opaque_into(fb, scratch);
                                             }
                                             compositor_rgba_dims = (cur_w, cur_h);
+                                            compositor_rgba_gen = receiver.compositor_generation();
                                             if let Some((dst_w, dst_h)) = scale_target {
                                                 let dst_len = (dst_w as usize)
                                                     .saturating_mul(dst_h as usize)
@@ -8272,8 +8275,10 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                             c.framebuffer().len() == expected && expected > 0
                                         })
                                 });
+                                let comp_gen = receiver.compositor_generation();
                                 if roi_mask_info.is_some()
-                                    && compositor_rgba_dims != (w, h)
+                                    && (compositor_rgba_dims != (w, h)
+                                        || compositor_rgba_gen != comp_gen)
                                     && let Some(c) = receiver.compositor()
                                 {
                                     let scratch = Arc::make_mut(&mut compositor_rgba_scratch);
@@ -8282,6 +8287,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     }
                                     bgra_to_rgba_opaque_into(c.framebuffer(), scratch);
                                     compositor_rgba_dims = (w, h);
+                                    compositor_rgba_gen = comp_gen;
                                 }
                                 let sharp_overlay = roi_mask_info
                                     .is_some()

@@ -1736,6 +1736,11 @@ impl BackendState {
                     cfg.workspace_mode = self.config.workspace_mode.to_runtime();
                     cfg.allow_privacy_curtain = self.config.allow_privacy_curtain;
                     cfg.lock_on_remote_disconnect = self.config.lock_on_remote_disconnect;
+                    if std::env::var_os("UNBEZEL_SYNTHETIC_CAPTURE")
+                        .is_some_and(|v| !v.is_empty() && v != "0")
+                    {
+                        cfg.usp_capture_mode = unbezel_runtime::UspCaptureMode::Synthetic;
+                    }
                     match DeskHubRuntime::spawn(self.local_device.clone(), services, rx, cfg) {
                         Ok(mut handle) => {
                             let client = handle.client();

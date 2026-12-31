@@ -313,6 +313,7 @@ pub struct UspSender {
     hybrid_dirty_rects_buf: Vec<HybridRect>,
     hybrid_retx_cache: HybridRetransmitCache,
     active_hybrid_roi_sent: bool,
+    last_video_clean_vbv_drop: bool,
     bgra_scratch: Vec<u8>,
     rx_batch: Vec<ReceivedPacket>,
     video_block_ranges: Vec<(usize, usize)>,
@@ -508,6 +509,7 @@ impl UspSender {
             hybrid_dirty_rects_buf: Vec::with_capacity(16),
             hybrid_retx_cache: HybridRetransmitCache::new(HYBRID_RETX_CACHE_SLOTS, max_sym_bytes),
             active_hybrid_roi_sent: false,
+            last_video_clean_vbv_drop: false,
             bgra_scratch: Vec::new(),
             rx_batch: Vec::with_capacity(64),
             video_block_ranges: Vec::with_capacity(8),
@@ -1173,6 +1175,7 @@ impl UspSender {
             self.hybrid_prev_stale = false;
             self.settled_bgra_valid = false;
             self.settle_idle_ticks = 0;
+            self.active_hybrid_roi_sent = false;
             self.small_dirty_while_stale = 0;
             self.hybrid_retx_cache.clear();
         }
@@ -1617,6 +1620,9 @@ impl UspSender {
         }
 
         if self.config.mode == StreamMode::UltraLowLatencyVideo {
+            if self.active_hybrid_roi_sent {
+                self.clear_video_region_roi(self.next_frame_id, capture_ts_us);
+            }
             return match captured_gpu {
                 Some(c) => self.send_video_captured_frame(c),
                 None => self.send_view_as_video(frame, capture_ts_us),
@@ -1643,6 +1649,9 @@ impl UspSender {
                     is_idle: true,
                     ..SendFrameReport::default()
                 });
+            }
+            if self.active_hybrid_roi_sent {
+                self.clear_video_region_roi(self.next_frame_id, capture_ts_us);
             }
             let video_rep = match captured_gpu {
                 Some(c) => self.send_video_captured_frame(c)?,
@@ -2111,6 +2120,9 @@ impl UspSender {
             return Ok(None);
         }
 
+        if self.active_hybrid_roi_sent {
+            self.clear_video_region_roi(self.next_frame_id, frame.capture_ts_us as u32);
+        }
         let video_rep = self.send_video_captured_frame(frame)?;
         if video_rep.packets_sent == 0 {
             // Frame was deferred under WAN backpressure: never clear pending keyframe state or
@@ -2381,7 +2393,9 @@ impl UspSender {
     ) -> StreamResult<SendFrameReport> {
         let previous = self.ltr.clone();
         let recovery = self.last_ltr_recovery;
+        self.last_video_clean_vbv_drop = false;
         let result = send(self);
+        let clean_vbv_drop = std::mem::take(&mut self.last_video_clean_vbv_drop);
         if let Ok(report) = &result
             && report.packets_sent > 0
         {
@@ -2392,6 +2406,13 @@ impl UspSender {
                     hybrid.reset_tile_history();
                 }
             }
+        } else if result.is_ok() && clean_vbv_drop {
+            // Hardware rate control cleanly skipped a non-IDR, non-recovery P-frame without
+            // corrupting the encoder/decoder DPB or LTR slots. Restore LTR scheduling state and
+            // defer cleanly until the next capture instead of forcing an all-IDR keyframe storm.
+            self.ltr = previous;
+            self.last_ltr_recovery = recovery;
+            self.deferred_capture = true;
         } else {
             self.ltr = previous;
             // A desktop keyframe may satisfy the viewer before the next video
@@ -2477,7 +2498,10 @@ impl UspSender {
         let must_start = matches!(directive, EncodeDirective::ForceIdr { .. })
             || (is_ltr_recovery && !self.ltr_native_recovery && !used_intra_refresh)
             || (native_dropped && recover_ltr_slot.is_some());
+        let clean_vbv_drop =
+            !has_data && !must_start && !native_dropped && encoder.last_encode_dropped_cleanly();
         if !has_data || (must_start && !is_keyframe) {
+            self.last_video_clean_vbv_drop = clean_vbv_drop;
             return Ok(SendFrameReport {
                 is_idle: true,
                 encode_us,
@@ -5886,6 +5910,117 @@ mod tests {
             sender.cc.target_bitrate_bps(),
             bitrate_after_media,
             "audio-only idle ACKs repeating frozen receiver CC metrics must never cut WAN bitrate"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clean_rate_control_vbv_drop_does_not_trigger_forced_idr_spiral() {
+        use unbezel_stream_hw::{EncodeConfig, VideoCodec};
+        use unbezel_stream_transport::{
+            InMemoryQuicDatagramPair, QuicDatagramConfig, QuicDatagramFallback,
+        };
+
+        #[derive(Debug)]
+        struct DropFrameOneEncoder {
+            cfg: EncodeConfig,
+            force_kf: bool,
+            last_clean_drop: bool,
+        }
+        impl HardwareVideoEncoder for DropFrameOneEncoder {
+            fn config(&self) -> &EncodeConfig {
+                &self.cfg
+            }
+            fn is_hardware_accelerated(&self) -> bool {
+                true
+            }
+            fn set_bitrate(&mut self, bitrate_bps: u32) -> unbezel_stream_hw::HwResult<()> {
+                self.cfg.bitrate_bps = bitrate_bps;
+                Ok(())
+            }
+            fn force_keyframe(&mut self) {
+                self.force_kf = true;
+            }
+            fn encode_frame(
+                &mut self,
+                frame: &CapturedFrame,
+            ) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+                self.last_clean_drop = false;
+                if frame.frame_id == 1 && !self.force_kf {
+                    self.last_clean_drop = true;
+                    return Ok(Vec::new());
+                }
+                let is_kf = std::mem::take(&mut self.force_kf);
+                Ok(vec![unbezel_stream_hw::EncodedSlice {
+                    frame_id: frame.frame_id,
+                    slice_id: 0,
+                    slice_count: 1,
+                    codec: self.cfg.codec,
+                    format: unbezel_stream_hw::BitstreamFormat::AnnexB,
+                    is_keyframe: is_kf,
+                    is_ltr: false,
+                    capture_ts_us: frame.capture_ts_us,
+                    encode_done_ts_us: frame.capture_ts_us + 500,
+                    encode_latency_us: 500,
+                    payload: vec![0x00, 0x00, 0x00, 0x01, if is_kf { 0x65 } else { 0x41 }, 0xAA],
+                    parameter_sets: None,
+                }])
+            }
+            fn last_encode_dropped_cleanly(&self) -> bool {
+                self.last_clean_drop
+            }
+            fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let make_frame = |id: u64| CapturedFrame {
+            frame_id: id,
+            capture_ts_us: monotonic_now_us(),
+            width: 320,
+            height: 180,
+            pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+            dirty_rects: Vec::new(),
+            move_rects: Vec::new(),
+            surface: Arc::new(
+                unbezel_stream_hw::CpuFrameSurface::from_bgra(320, 180, vec![0u8; 320 * 180 * 4])
+                    .unwrap(),
+            ),
+            is_idle: false,
+        };
+
+        let (tx_pair, _rx_pair) = InMemoryQuicDatagramPair::connected(128, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            tx_pair,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut sender = UspSender::with_transport(
+            SenderConfig::new(320, 180, 60, StreamMode::UltraLowLatencyVideo),
+            transport as Arc<dyn MediaDatagramTransport>,
+            None,
+            Some(Box::new(DropFrameOneEncoder {
+                cfg: EncodeConfig::low_latency(320, 180, 60, VideoCodec::H264),
+                force_kf: true,
+                last_clean_drop: false,
+            })),
+        )
+        .unwrap();
+
+        let f0 = sender.send_video_captured_frame(&make_frame(0)).unwrap();
+        assert!(f0.is_keyframe && f0.packets_sent > 0);
+        let f1 = sender.send_video_captured_frame(&make_frame(1)).unwrap();
+        assert_eq!(f1.packets_sent, 0);
+        assert!(sender.deferred_capture, "clean VBV skip must arm deferred_capture");
+        assert!(
+            !sender.pending_hybrid_keyframe,
+            "clean VBV skip must NOT force pending_hybrid_keyframe"
+        );
+        let f2 = sender.send_video_captured_frame(&make_frame(2)).unwrap();
+        assert!(f2.packets_sent > 0);
+        assert!(
+            !f2.is_keyframe,
+            "frame after clean VBV skip must encode as normal P-frame, not IDR spiral"
         );
     }
 }

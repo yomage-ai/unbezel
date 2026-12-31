@@ -200,6 +200,10 @@ static uint64_t monotonic_now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
+uint64_t unbezel_vt_monotonic_now_us(void) {
+    return monotonic_now_ns() / 1000ULL;
+}
+
 static OSType pixfmt_to_cv_type(uint32_t fmt) {
     switch (fmt) {
         case UNBEZEL_PIXFMT_NV12:
@@ -1838,8 +1842,44 @@ static void vt_set_int_property(
     }
 }
 
+static uint32_t vt_effective_expected_fps(
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    uint32_t bitrate_bps,
+    bool low_latency_rc
+) {
+    if (!low_latency_rc || fps <= 15u || width == 0u || height == 0u) {
+        return fps;
+    }
+    // Apple Silicon `EnableLowLatencyRateControl` runs a strict per-frame VBV leaky bucket sized
+    // from `AverageBitRate / ExpectedFrameRate`. At high desktop resolutions (e.g. 2560x1654) and
+    // low WAN bitrates (2-5 Mbps), a single 16-40 KB IDR fills 7-10 frames of bucket depth at
+    // 60 fps and triggers multi-frame post-IDR drops even when actual bitrate is < 1 Mbps.
+    // Scaling `ExpectedFrameRate` smoothly so per-frame budget stays >= ~0.024 bpp (clamped to
+    // [15, fps]) while preserving true CMTime PTS pacing prevents multi-frame post-IDR stalls
+    // without inflating bitrate.
+    uint64_t pixels = (uint64_t)width * (uint64_t)height;
+    uint64_t denom = pixels * 24ULL;
+    if (denom == 0ULL) {
+        return fps;
+    }
+    uint64_t eff = ((uint64_t)bitrate_bps * 1000ULL) / denom;
+    if (eff < 15ULL) {
+        eff = 15ULL;
+    }
+    if (eff > (uint64_t)fps) {
+        eff = (uint64_t)fps;
+    }
+    return (uint32_t)eff;
+}
+
 static OSStatus vt_apply_bitrate_properties(
     VTCompressionSessionRef session,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    bool low_latency_rc,
     uint32_t bitrate_bps,
     bool *out_data_rate_limits_applied
 ) {
@@ -1853,6 +1893,11 @@ static OSStatus vt_apply_bitrate_properties(
     }
     OSStatus st = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, avg_num);
     CFRelease(avg_num);
+
+    if (low_latency_rc) {
+        uint32_t eff_fps = vt_effective_expected_fps(width, height, fps, bitrate_bps, true);
+        vt_set_int_property(session, kVTCompressionPropertyKey_ExpectedFrameRate, (int32_t)eff_fps);
+    }
 
     // Attempt relaxed low-latency VBV DataRateLimits (2.0x bitrate over a 0.5 s window) across
     // both standard and low-latency rate-control sessions. Encoders whose rate controller manages
@@ -2100,9 +2145,16 @@ static OSStatus configure_and_prepare_encoder_session(
         }
     }
 
-    (void)enable_low_latency_rc;
     bool drl_applied = false;
-    (void)vt_apply_bitrate_properties(session, enc->bitrate_bps, &drl_applied);
+    (void)vt_apply_bitrate_properties(
+        session,
+        enc->width,
+        enc->height,
+        enc->fps,
+        enable_low_latency_rc,
+        enc->bitrate_bps,
+        &drl_applied
+    );
     enc->data_rate_limits_applied = drl_applied;
     return VTCompressionSessionPrepareToEncodeFrames(session);
 }
@@ -2433,7 +2485,15 @@ int32_t unbezel_vt_encoder_set_bitrate(
         return UNBEZEL_VT_INVALID_ARG;
     }
     bool drl_applied = false;
-    OSStatus st = vt_apply_bitrate_properties(enc->session, bitrate_bps, &drl_applied);
+    OSStatus st = vt_apply_bitrate_properties(
+        enc->session,
+        enc->width,
+        enc->height,
+        enc->fps,
+        enc->low_latency_rc,
+        bitrate_bps,
+        &drl_applied
+    );
     if (st != noErr) {
         write_osstatus_err(err_buf, err_buf_len, "AverageBitRate update failed", st);
         return UNBEZEL_VT_CODEC_ERROR;

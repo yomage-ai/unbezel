@@ -238,6 +238,14 @@ enum VideoFeedOutcome {
     RecoveredError,
 }
 
+#[derive(Debug, Clone)]
+struct PendingRoiBatch {
+    effective_frame_id: u32,
+    clear_all: bool,
+    tile_size: u32,
+    regions: Vec<HybridRect>,
+}
+
 /// Unified USP v1 media receiver supporting `HybridAdaptive`, `UltraLowLatencyVideo`, and
 /// `SharpDesktop` modes with 0-RTT Cauchy RS FEC recovery and continuous `FeedbackAck` loop.
 pub struct UspReceiver {
@@ -309,6 +317,8 @@ pub struct UspReceiver {
     hybrid_roi_mask: Vec<u8>,
     hybrid_roi_mask_dims: (u32, u32),
     hybrid_roi_active: bool,
+    pending_roi_batches: Vec<PendingRoiBatch>,
+    compositor_generation: u64,
 
     // Low-latency audio track + adaptive jitter buffer + A/V sync tracker:
     audio_pcm_codec: Pcm16AudioCodec,
@@ -500,6 +510,8 @@ impl UspReceiver {
             hybrid_roi_mask: Vec::new(),
             hybrid_roi_mask_dims: (0, 0),
             hybrid_roi_active: false,
+            pending_roi_batches: Vec::with_capacity(8),
+            compositor_generation: 0,
             audio_pcm_codec: Pcm16AudioCodec,
             audio_adpcm_codec: ImaAdpcmAudioCodec::new(),
             audio_opus_codec: OpusAudioCodec::default(),
@@ -597,6 +609,14 @@ impl UspReceiver {
     #[inline]
     pub fn hybrid_video_regions(&self) -> &[HybridRect] {
         &self.hybrid_video_regions
+    }
+
+    /// Monotonically incremented whenever the persistent CPU `Compositor` framebuffer is mutated
+    /// (desktop commit, deferred video flush, or resize) so presentation scratch buffers never
+    /// reuse stale sharp-layer pixels.
+    #[inline]
+    pub const fn compositor_generation(&self) -> u64 {
+        self.compositor_generation
     }
 
     /// Returns `(mask, cols, rows, tile_size)` for GPU/CPU region-level hybrid compositing
@@ -1107,11 +1127,12 @@ impl UspReceiver {
                 width,
                 height,
                 tile_size,
-                ..
+                effective_frame_id,
             }) => {
                 self.packets_received += 1;
                 let _ = self.record_urgent_packet_seq(hdr.packet_seq, rx_ts_us);
-                self.apply_video_region_rect(
+                self.stage_video_region_rect(
+                    effective_frame_id,
                     reset_regions,
                     clear_all,
                     x,
@@ -1640,8 +1661,9 @@ impl UspReceiver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_video_region_rect(
+    fn stage_video_region_rect(
         &mut self,
+        effective_frame_id: u32,
         reset_regions: bool,
         clear_all: bool,
         x: u16,
@@ -1650,34 +1672,106 @@ impl UspReceiver {
         height: u16,
         tile_size: u16,
     ) {
-        if clear_all {
-            if self.deferred_video_surface.is_some() {
-                self.flush_deferred_video_to_compositor();
+        // Priority-0 `ControlSync::VideoRegionRect` packets routinely overtake bulk media packets.
+        // Stage them by `effective_frame_id` instead of mutating live `hybrid_video_regions`
+        // immediately, so an incoming ROI change never clobbers the active mask needed to flush
+        // the previous deferred video frame into `compositor`.
+        if self.desktop.stale(effective_frame_id) {
+            if clear_all {
+                if self.deferred_video_surface.is_some() {
+                    self.flush_deferred_video_to_compositor();
+                }
+                self.clear_hybrid_roi();
             }
-            self.clear_hybrid_roi();
             return;
         }
-        if reset_regions {
-            self.hybrid_video_regions.clear();
-        }
         let ts = u32::from(tile_size).clamp(16, 256);
-        self.hybrid_roi_tile_size = ts;
         let (frame_w, frame_h) = self.resolution();
-        if width > 0 && height > 0 && frame_w > 0 && frame_h > 0 {
+        let rect = if !clear_all && width > 0 && height > 0 && frame_w > 0 && frame_h > 0 {
             let rx = u32::from(x).min(frame_w);
             let ry = u32::from(y).min(frame_h);
             let rw = u32::from(width).min(frame_w.saturating_sub(rx));
             let rh = u32::from(height).min(frame_h.saturating_sub(ry));
-            if rw > 0 && rh > 0 && self.hybrid_video_regions.len() < 16 {
-                self.hybrid_video_regions.push(HybridRect {
-                    x: rx,
-                    y: ry,
-                    width: rw,
-                    height: rh,
-                });
+            (rw > 0 && rh > 0).then_some(HybridRect {
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+            })
+        } else {
+            None
+        };
+
+        if let Some(batch) = self
+            .pending_roi_batches
+            .iter_mut()
+            .find(|b| b.effective_frame_id == effective_frame_id)
+        {
+            batch.tile_size = ts;
+            if clear_all {
+                batch.clear_all = true;
+                batch.regions.clear();
+            } else {
+                if reset_regions {
+                    batch.clear_all = false;
+                    batch.regions.clear();
+                }
+                if let Some(r) = rect
+                    && batch.regions.len() < 16
+                {
+                    batch.regions.push(r);
+                }
+            }
+            return;
+        }
+
+        if self.pending_roi_batches.len() >= 16 {
+            // Evict the oldest staged batch by modular `frame_id`.
+            let oldest_idx = self
+                .pending_roi_batches
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    frame_id_diff(a.effective_frame_id, b.effective_frame_id).cmp(&0)
+                })
+                .map_or(0, |(i, _)| i);
+            self.pending_roi_batches.swap_remove(oldest_idx);
+        }
+        let mut regions = Vec::with_capacity(4);
+        if let Some(r) = rect {
+            regions.push(r);
+        }
+        self.pending_roi_batches.push(PendingRoiBatch {
+            effective_frame_id,
+            clear_all,
+            tile_size: ts,
+            regions,
+        });
+    }
+
+    fn take_pending_roi_batch(&mut self, frame_id: u32) -> Option<PendingRoiBatch> {
+        let mut matched = None;
+        let mut i = 0;
+        while i < self.pending_roi_batches.len() {
+            let cmp = frame_id_diff(self.pending_roi_batches[i].effective_frame_id, frame_id);
+            match cmp.cmp(&0) {
+                std::cmp::Ordering::Equal => {
+                    matched = Some(self.pending_roi_batches.swap_remove(i));
+                }
+                std::cmp::Ordering::Less => {
+                    self.pending_roi_batches.swap_remove(i);
+                }
+                std::cmp::Ordering::Greater => {
+                    i += 1;
+                }
             }
         }
-        self.rebuild_hybrid_roi_mask();
+        matched
+    }
+
+    fn prune_pending_roi_batches_up_to(&mut self, frame_id: u32) {
+        self.pending_roi_batches
+            .retain(|b| frame_id_diff(b.effective_frame_id, frame_id) > 0);
     }
 
     fn rebuild_hybrid_roi_mask(&mut self) {
@@ -1726,6 +1820,7 @@ impl UspReceiver {
         self.hybrid_desynced = true;
         self.compositor_sharp_valid = false;
         self.clear_hybrid_roi();
+        self.pending_roi_batches.clear();
         self.abort_desktop();
         self.pending_hybrid.clear();
         for slot in &mut self.slot_meta {
@@ -1855,6 +1950,7 @@ impl UspReceiver {
         self.discard_old_visual_frames();
         if let Some(comp) = self.compositor.as_mut() {
             comp.resize(width, height)?;
+            self.compositor_generation = self.compositor_generation.wrapping_add(1);
         }
         self.config.width = width;
         self.config.height = height;
@@ -1871,6 +1967,7 @@ impl UspReceiver {
         self.compositor_has_base = false;
         self.compositor_sharp_valid = false;
         self.clear_hybrid_roi();
+        self.pending_roi_batches.clear();
         self.awaiting_resolution_keyframe = true;
         self.open_progress = Some(Instant::now());
         self.hybrid_desynced = false;
@@ -2329,11 +2426,17 @@ impl UspReceiver {
             return;
         }
         comp.commit_frame();
+        self.compositor_generation = self.compositor_generation.wrapping_add(1);
         self.open_progress = None;
         self.compositor_has_base = true;
         self.compositor_sharp_valid = true;
         self.hybrid_desynced = false;
         self.awaiting_resolution_keyframe = false;
+        // Any deferred video frame was already flushed above (using the prior ROI mask) on
+        // `Admission::Start`; a committed sharp desktop frame never presents with a video ROI
+        // mask (subsequent partial-motion video frames carry their own staged ROI batch).
+        self.clear_hybrid_roi();
+        self.prune_pending_roi_batches_up_to(item.frame_id);
         self.note_post_resize_frame_applied(item.frame_id);
         self.hybrid_frames_applied += 1;
         self.av_sync
@@ -2815,6 +2918,43 @@ impl UspReceiver {
         Ok(drained)
     }
 
+    fn apply_video_frame_roi_transition(
+        &mut self,
+        roi_batch: Option<PendingRoiBatch>,
+        had_clean_sharp_base: bool,
+    ) {
+        self.compositor_has_base = false;
+        match roi_batch {
+            Some(batch) if had_clean_sharp_base && !batch.clear_all && !batch.regions.is_empty() => {
+                // If the active ROI rectangle set changed since the previous deferred video frame,
+                // flush the previous video frame using its OLD ROI mask BEFORE switching to the
+                // new ROI set so newly uncovered tiles receive fresh pixels.
+                if self.deferred_video_surface.is_some()
+                    && self.hybrid_roi_active
+                    && (self.hybrid_video_regions != batch.regions
+                        || self.hybrid_roi_tile_size != batch.tile_size)
+                {
+                    self.flush_deferred_video_to_compositor();
+                    self.compositor_has_base = false;
+                }
+                self.hybrid_video_regions = batch.regions;
+                self.hybrid_roi_tile_size = batch.tile_size;
+                self.rebuild_hybrid_roi_mask();
+                if !self.hybrid_roi_active {
+                    self.compositor_sharp_valid = false;
+                }
+            }
+            _ => {
+                // Full-screen video frame (no matching ROI batch, explicit `clear_all`, or
+                // stale/skipped sharp compositor): clear ROI immediately so full-screen motion
+                // presents zero-copy without stale overlay blocks and returning desktop deltas
+                // flush the entire video framebuffer (`roi_only = false`).
+                self.clear_hybrid_roi();
+                self.compositor_sharp_valid = false;
+            }
+        }
+    }
+
     fn finish_decoded_video_frame(&mut self, meta: VideoMeta, decoded: DecodedFrame) {
         let VideoMeta {
             frame_id,
@@ -2860,6 +3000,9 @@ impl UspReceiver {
                 self.mark_hybrid_desynced();
                 return;
             }
+            if self.compositor.is_some() {
+                self.compositor_generation = self.compositor_generation.wrapping_add(1);
+            }
             self.discard_old_visual_frames();
             self.config.width = decoded.width;
             self.config.height = decoded.height;
@@ -2868,9 +3011,28 @@ impl UspReceiver {
             self.last_resolution_change = Some((frame_id, None));
             self.compositor_sharp_valid = false;
             self.clear_hybrid_roi();
+            self.pending_roi_batches.clear();
             // The bitstream cannot tell us the source DPI.
             self.keyframe_requested_pending = true;
         }
+        // Detect whether advancing the desktop watermark past this video frame skips any unapplied
+        // intermediate desktop frame (e.g. a delayed/dropped `H` frame). If so, `compositor` is
+        // missing those static edits and MUST NOT be overlaid outside ROI!
+        let skipped_desktop = self.desktop.open.is_some()
+            || self
+                .desktop
+                .next
+                .is_some_and(|next| frame_id_diff(frame_id, next) > 0)
+            || self
+                .pending_hybrid
+                .iter()
+                .any(|f| frame_id_diff(end_fid, f.frame_id) >= 0);
+        let had_clean_sharp_base = self.compositor_sharp_valid
+            && !self.hybrid_desynced
+            && !self.awaiting_resolution_keyframe
+            && !skipped_desktop;
+        let roi_batch = self.take_pending_roi_batch(frame_id);
+
         self.advance_hybrid_watermark_after_video(end_fid);
         if is_ltr_anchor {
             self.last_ltr_frame_id = Some(frame_id);
@@ -2886,10 +3048,7 @@ impl UspReceiver {
         self.note_post_resize_frame_applied(frame_id);
 
         if self.config.mode == StreamMode::HybridAdaptive && self.compositor.is_some() {
-            self.compositor_has_base = false;
-            if !self.hybrid_roi_active {
-                self.compositor_sharp_valid = false;
-            }
+            self.apply_video_frame_roi_transition(roi_batch, had_clean_sharp_base);
             // Defer copying decoded video pixels into the persistent CPU compositor until an
             // actual non-keyframe desktop delta (`BlitOp`/`DamageTile`) arrives, eliminating
             // 19.8 MB/frame (~1.2 GB/s at 3440×1440@60fps) memory churn during motion.
@@ -2972,6 +3131,9 @@ impl UspReceiver {
                     }
                 }
                 self.compositor_has_base = all_ok;
+                if all_ok {
+                    self.compositor_generation = self.compositor_generation.wrapping_add(1);
+                }
             } else {
                 let full_rect = HybridRect {
                     x: 0,
@@ -2984,6 +3146,7 @@ impl UspReceiver {
                     .is_ok()
                 {
                     self.compositor_has_base = true;
+                    self.compositor_generation = self.compositor_generation.wrapping_add(1);
                 }
             }
         }
@@ -6055,5 +6218,183 @@ mod tests {
             1,
             "sender must still observe the single lost audio packet after control TX saturation clears"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn hybrid_roi_clears_on_fullscreen_video_skips_and_flushes_old_roi_before_switching() {
+        let (w, h) = (256u32, 128u32);
+        let (rx_pair, _peer) = InMemoryQuicDatagramPair::connected(128, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            rx_pair,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut rx = UspReceiver::with_transport(
+            ReceiverConfig::new(w, h, 60, StreamMode::HybridAdaptive),
+            transport as Arc<dyn MediaDatagramTransport>,
+            None,
+        )
+        .unwrap();
+
+        let make_solid_decoded = |b: u8, g: u8, r: u8| -> DecodedFrame {
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = 255;
+            }
+            DecodedFrame {
+                frame_id: 0,
+                width: w,
+                height: h,
+                pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+                capture_ts_us: 0,
+                decode_done_ts_us: 0,
+                decode_latency_us: 100,
+                surface: Arc::new(
+                    unbezel_stream_hw::CpuFrameSurface::from_bgra(w, h, pixels).unwrap(),
+                ),
+            }
+        };
+
+        // Seed compositor with solid blue [200, 10, 10, 255] at fid=0 (`desktop.next = Some(1)`).
+        let seed_bgra = {
+            let mut p = vec![0u8; (w * h * 4) as usize];
+            for px in p.as_chunks_mut::<4>().0 {
+                px[0] = 200;
+                px[1] = 10;
+                px[2] = 10;
+                px[3] = 255;
+            }
+            p
+        };
+        rx.compositor
+            .as_mut()
+            .unwrap()
+            .apply_raw_rect(
+                HybridRect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                },
+                &seed_bgra,
+                (w * 4) as usize,
+            )
+            .unwrap();
+        rx.desktop.decoded(0, 0, true, true);
+        rx.compositor_has_base = true;
+        rx.compositor_sharp_valid = true;
+        let gen0 = rx.compositor_generation();
+
+        // 1. Stage Priority-0 ROI for fid=1 (left half [0..128]) AND preemptive ROI for fid=2
+        //    (right half [128..256]) BEFORE fid=1 even finishes decoding!
+        rx.stage_video_region_rect(1, true, false, 0, 0, 128, 128, 64);
+        rx.stage_video_region_rect(2, true, false, 128, 0, 128, 128, 64);
+        assert!(rx.hybrid_roi_mask().is_none());
+
+        // Decode video fid=1 (solid green [10, 220, 10]) -> activates fid=1 ROI [0..128] only!
+        rx.finish_decoded_video_frame(
+            VideoMeta {
+                frame_id: 1,
+                end_fid: 1,
+                capture_ts_us: 1000,
+                recovered_symbols: 0,
+                is_keyframe: true,
+                is_ltr_anchor: false,
+            },
+            make_solid_decoded(10, 220, 10),
+        );
+        assert_eq!(
+            rx.hybrid_video_regions(),
+            &[HybridRect {
+                x: 0,
+                y: 0,
+                width: 128,
+                height: 128,
+            }]
+        );
+        assert!(rx.hybrid_roi_mask().is_some());
+
+        // 2. Decode video fid=2 (solid red [10, 10, 230]) with shifted ROI [128..256]:
+        //    must flush fid=1 (green) into compositor's OLD ROI [0..128] BEFORE switching!
+        rx.finish_decoded_video_frame(
+            VideoMeta {
+                frame_id: 2,
+                end_fid: 2,
+                capture_ts_us: 2000,
+                recovered_symbols: 0,
+                is_keyframe: false,
+                is_ltr_anchor: false,
+            },
+            make_solid_decoded(10, 10, 230),
+        );
+        assert_eq!(
+            rx.hybrid_video_regions(),
+            &[HybridRect {
+                x: 128,
+                y: 0,
+                width: 128,
+                height: 128,
+            }]
+        );
+        assert!(
+            rx.compositor_generation() > gen0,
+            "flushing old ROI before ROI switch must bump compositor_generation"
+        );
+        let fb = rx.compositor().unwrap().framebuffer();
+        let p_left = (10 * w as usize + 10) * 4;
+        assert_eq!(&fb[p_left..p_left + 3], &[10, 220, 10]);
+        let p_right = (10 * w as usize + 200) * 4;
+        assert_eq!(&fb[p_right..p_right + 3], &[200, 10, 10]);
+
+        // 3. Full-screen video fid=3 arrives WITHOUT any matching VideoRegionRect (even if
+        //    `clear_video_region_roi` was lost on the wire!): ROI must clear immediately AND
+        //    subsequent flush must overwrite the entire compositor (`roi_only = false`).
+        rx.finish_decoded_video_frame(
+            VideoMeta {
+                frame_id: 3,
+                end_fid: 3,
+                capture_ts_us: 3000,
+                recovered_symbols: 0,
+                is_keyframe: false,
+                is_ltr_anchor: false,
+            },
+            make_solid_decoded(90, 90, 90),
+        );
+        assert!(
+            rx.hybrid_roi_mask().is_none(),
+            "full-screen video without matching ROI batch must clear hybrid_roi_mask immediately"
+        );
+        assert!(!rx.compositor_sharp_valid);
+        rx.flush_deferred_video_to_compositor();
+        let fb_after = rx.compositor().unwrap().framebuffer();
+        assert_eq!(&fb_after[p_left..p_left + 3], &[90, 90, 90]);
+        assert_eq!(&fb_after[p_right..p_right + 3], &[90, 90, 90]);
+
+        // 4. Re-arm sharp compositor at fid=4 (`desktop.next = Some(5)`), then skip fid=5 (e.g.
+        //    dropped intermediate Desktop frame) and deliver ROI video fid=6: skipped desktop must
+        //    invalidate `compositor_sharp_valid` and refuse to overlay stale sharp tiles!
+        rx.desktop.decoded(4, 4000, true, true);
+        rx.compositor_sharp_valid = true;
+        rx.stage_video_region_rect(6, true, false, 0, 0, 128, 128, 64);
+        rx.finish_decoded_video_frame(
+            VideoMeta {
+                frame_id: 6,
+                end_fid: 6,
+                capture_ts_us: 6000,
+                recovered_symbols: 0,
+                is_keyframe: false,
+                is_ltr_anchor: false,
+            },
+            make_solid_decoded(40, 40, 200),
+        );
+        assert!(
+            rx.hybrid_roi_mask().is_none(),
+            "video frame skipping an unapplied desktop frame must not overlay stale compositor ROI"
+        );
+        assert!(!rx.compositor_sharp_valid);
     }
 }

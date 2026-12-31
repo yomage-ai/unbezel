@@ -155,6 +155,17 @@ pub trait HardwareVideoEncoder: Send + fmt::Debug {
         self.encode_frame(frame)
     }
 
+    /// Returns `true` when the immediately preceding [`Self::encode_frame`] or
+    /// [`Self::encode_frame_with_ltr`] returned an empty slice list strictly because the
+    /// hardware rate controller cleanly skipped a non-keyframe frame (e.g. `VideoToolbox`
+    /// `kVTEncodeInfo_FrameDropped`) without corrupting the encoder/decoder DPB reference chain.
+    ///
+    /// Callers may safely skip transmitting that frame and retry on the next capture without
+    /// resetting LTR state or forcing an IDR keyframe.
+    fn last_encode_dropped_cleanly(&self) -> bool {
+        false
+    }
+
     /// Flushes any remaining in-flight frames from the encoder pipeline.
     fn flush(&mut self) -> HwResult<Vec<EncodedSlice>>;
 }
