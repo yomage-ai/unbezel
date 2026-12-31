@@ -7360,7 +7360,7 @@ impl UnbezelApp {
 
         self.render_recipient_dialog(ui);
         self.render_inbound_dialog(ui);
-        self.local_screen.dialog(ui);
+        self.local_screen.dialog(ui, &self.backend_tx);
         self.render_add_device_dialog(ui);
         self.render_pair_confirm_dialog(ui);
         self.render_create_circle_dialog(ui);

@@ -359,7 +359,8 @@ mod tests {
             std::env::var_os("UNBEZEL_TEST_APP").expect("path to isolated unbezel-app.exe");
         let before = describe(&query(QDC_ONLY_ACTIVE_PATHS).unwrap());
         for crash in [false, true] {
-            let mut owner = Session::spawn(Side::Right, std::path::Path::new(&binary)).unwrap();
+            let mut owner =
+                Session::spawn(Side::Right, std::path::Path::new(&binary), |_| {}).unwrap();
             let start = Instant::now();
             loop {
                 match owner.status() {
