@@ -284,6 +284,9 @@ impl UnbezelApp {
                         .muted()
                         .text_sm();
                         ui.spacer();
+                        if !connected && !self.snap.personal_joined {
+                            self.local_screen.button(ui);
+                        }
                         if !connected
                             && !self.snap.personal_joined
                             && ui
@@ -389,6 +392,7 @@ impl UnbezelApp {
         .muted()
         .text_sm();
         ui.spacer();
+        self.local_screen.button(ui);
         if ui
             .button("添加设备")
             .icon(IconName::Plus)
@@ -424,6 +428,7 @@ impl UnbezelApp {
                     if has_screens && !self.remote_focus_active() {
                         ui.text("连按两次 Esc 收回键鼠").muted().text_sm();
                     }
+                    self.local_screen.button(ui);
                     if ui
                         .button("添加设备")
                         .icon(IconName::Plus)

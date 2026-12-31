@@ -7,6 +7,7 @@ mod config;
 mod control_banner;
 mod delivery;
 mod desk;
+mod local_screen;
 mod otp_hud;
 mod remote_viewer;
 mod slide_viewport;
@@ -212,6 +213,7 @@ struct UnbezelApp {
     show_table_members: bool,
     selected_peer_id: Option<String>,
     stage_drag: StageDragState,
+    local_screen: local_screen::LocalScreen,
     visibility_choice: String,
 
     // Dedicated independent Remote Screen Viewer window & per-monitor borderless Edge Slide-In Viewports
@@ -366,6 +368,7 @@ impl UnbezelApp {
             show_table_members: false,
             selected_peer_id: None,
             stage_drag: StageDragState::default(),
+            local_screen: local_screen::LocalScreen::default(),
             visibility_choice: "discoverable".to_owned(),
             viewer: RemoteViewerState::default(),
             viewer_window_open: false,
@@ -6761,8 +6764,8 @@ impl UnbezelApp {
                     ui.separator();
                     render_perm_row(
                         ui,
-                        "2. 屏幕录制（看屏 / AI 截屏需要）",
-                        "用于远端查看本机画面或 AI 截屏；若只需跨屏键鼠可暂不开启。",
+                        "2. 屏幕录制",
+                        "用于本机虚拟屏幕、远端查看本机画面或 AI 截屏。只用跨屏键鼠时可以不开启。",
                         self.snap.permissions.screen_recording,
                         || {
                             self.send(UiCommand::RequestPermission {
@@ -7344,6 +7347,7 @@ impl UnbezelApp {
 
         self.render_recipient_dialog(ui);
         self.render_inbound_dialog(ui);
+        self.local_screen.dialog(ui);
         self.render_add_device_dialog(ui);
         self.render_pair_confirm_dialog(ui);
         self.render_create_circle_dialog(ui);
@@ -8872,12 +8876,10 @@ impl App for UnbezelApp {
         self.sync_slide_viewport_windows(app);
         self.sync_viewer_window(app);
 
-        if self.quit_requested {
+        if self.quit_requested || (app.windows().is_empty() && self.tray.is_none()) {
+            self.local_screen.stop();
             unbezel_platform::disconnect_windows_elevated_input();
             self.tray = None;
-            app.quit();
-        } else if app.windows().is_empty() && self.tray.is_none() {
-            unbezel_platform::disconnect_windows_elevated_input();
             app.quit();
         }
     }
@@ -9548,6 +9550,10 @@ fn acquire_single_instance_lock_at(
 
 fn main() {
     unbezel_runtime::install_panic_hook("unbezel-app");
+    #[cfg(windows)]
+    if let Some(code) = unbezel_platform::virtual_screen::run_screen_worker() {
+        std::process::exit(code);
+    }
     if let Some(code) = updater::maybe_run_cli_mode() {
         std::process::exit(code);
     }

@@ -14,6 +14,7 @@ pub mod mock;
 pub mod privacy;
 pub mod shortcut;
 pub mod traits;
+pub mod virtual_screen;
 pub mod win_elevated;
 
 #[cfg(target_os = "windows")]
