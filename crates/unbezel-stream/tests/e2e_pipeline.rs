@@ -3281,11 +3281,10 @@ fn hybrid_roi_to_fullscreen_video_and_back_to_desktop_has_zero_pixel_errors() {
         for y in 0..height as usize {
             for x in 0..width as usize {
                 let off = (y * width as usize + x) * 4;
-                let seed = ((x as u32)
-                    .wrapping_mul(2_654_435_761)
+                let seed = ((x as u32).wrapping_mul(2_654_435_761)
                     ^ (y as u32).wrapping_mul(2_246_822_519)
                     ^ step.wrapping_mul(3_266_489_917))
-                    .rotate_left(7);
+                .rotate_left(7);
                 full_motion[off] = (seed & 0xFF) as u8;
                 full_motion[off + 1] = ((seed >> 8) & 0xFF) as u8;
                 full_motion[off + 2] = ((seed >> 16) & 0xFF) as u8;

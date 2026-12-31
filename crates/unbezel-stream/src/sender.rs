@@ -5962,14 +5962,23 @@ mod tests {
                     capture_ts_us: frame.capture_ts_us,
                     encode_done_ts_us: frame.capture_ts_us + 500,
                     encode_latency_us: 500,
-                    payload: vec![0x00, 0x00, 0x00, 0x01, if is_kf { 0x65 } else { 0x41 }, 0xAA],
+                    payload: vec![
+                        0x00,
+                        0x00,
+                        0x00,
+                        0x01,
+                        if is_kf { 0x65 } else { 0x41 },
+                        0xAA,
+                    ],
                     parameter_sets: None,
                 }])
             }
             fn last_encode_dropped_cleanly(&self) -> bool {
                 self.last_clean_drop
             }
-            fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
+            fn flush(
+                &mut self,
+            ) -> unbezel_stream_hw::HwResult<Vec<unbezel_stream_hw::EncodedSlice>> {
                 Ok(Vec::new())
             }
         }
@@ -6011,7 +6020,10 @@ mod tests {
         assert!(f0.is_keyframe && f0.packets_sent > 0);
         let f1 = sender.send_video_captured_frame(&make_frame(1)).unwrap();
         assert_eq!(f1.packets_sent, 0);
-        assert!(sender.deferred_capture, "clean VBV skip must arm deferred_capture");
+        assert!(
+            sender.deferred_capture,
+            "clean VBV skip must arm deferred_capture"
+        );
         assert!(
             !sender.pending_hybrid_keyframe,
             "clean VBV skip must NOT force pending_hybrid_keyframe"

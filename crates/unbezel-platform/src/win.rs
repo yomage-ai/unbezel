@@ -95,10 +95,10 @@ use crate::{
         ElevatedCaptureClient, ElevatedCapturedFrame, ElevatedCommand, ElevatedPipeClient,
         WinAbsoluteCursor, WindowsElevatedInputStatus, classify_windows_fullscreen,
         compute_win_unlocked_pointer_delta, evaluate_win_anchor_settle,
-        is_active_input_desktop_inaccessible as elevated_desktop_inaccessible,
-        is_process_elevated, is_scheduled_task_installed, query_windows_service_status,
-        resolve_keybd_scan_and_flags, split_utf16_chunks, start_windows_service_and_wait,
-        trigger_ensure_windows_service_uac, trigger_remove_windows_service_uac,
+        is_active_input_desktop_inaccessible as elevated_desktop_inaccessible, is_process_elevated,
+        is_scheduled_task_installed, query_windows_service_status, resolve_keybd_scan_and_flags,
+        split_utf16_chunks, start_windows_service_and_wait, trigger_ensure_windows_service_uac,
+        trigger_remove_windows_service_uac,
     },
 };
 
@@ -1112,13 +1112,14 @@ unsafe extern "system" fn low_level_mouse_proc(
                     g.last_x.store(clamped_x, Ordering::Relaxed);
                     g.last_y.store(clamped_y, Ordering::Relaxed);
                     g.pointer_move_events.fetch_add(1, Ordering::Relaxed);
-                    g.dispatcher.dispatch_unmeasured(PlatformEvent::PointerMove {
-                        x_px: clamped_x as f32,
-                        y_px: clamped_y as f32,
-                        dx_px: dx,
-                        dy_px: dy,
-                        now_ms,
-                    });
+                    g.dispatcher
+                        .dispatch_unmeasured(PlatformEvent::PointerMove {
+                            x_px: clamped_x as f32,
+                            y_px: clamped_y as f32,
+                            dx_px: dx,
+                            dy_px: dy,
+                            now_ms,
+                        });
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
                 | WM_MBUTTONUP => {

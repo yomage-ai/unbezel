@@ -1627,10 +1627,7 @@ mod tests {
         );
         // Configured ceiling smaller than 4 KiB never panics.
         pacer.set_target_bps(2_000_000);
-        assert_eq!(
-            effective_max_quinn_buffered_bytes(2048, Some(&pacer)),
-            2048
-        );
+        assert_eq!(effective_max_quinn_buffered_bytes(2048, Some(&pacer)), 2048);
         // Unbounded (0) remains 0.
         assert_eq!(effective_max_quinn_buffered_bytes(0, Some(&pacer)), 0);
     }

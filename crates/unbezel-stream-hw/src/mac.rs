@@ -2653,11 +2653,7 @@ impl VtLtrTracker {
 /// [`monotonic_now_us`] clock domain used by `UspSender` (`SettleRefine`, `HybridFrameView`, and
 /// `SendTimestampTracker`). Clamps queue age to `500 ms` so sleep/wake discontinuities cannot
 /// inject multi-second OWD spikes.
-fn sck_uptime_ts_to_monotonic_us(
-    sck_capture_ts_us: u64,
-    sck_now_us: u64,
-    rust_now_us: u64,
-) -> u64 {
+fn sck_uptime_ts_to_monotonic_us(sck_capture_ts_us: u64, sck_now_us: u64, rust_now_us: u64) -> u64 {
     const MAX_SCK_QUEUE_AGE_US: u64 = 500_000;
     let queue_age_us = sck_now_us
         .saturating_sub(sck_capture_ts_us)
@@ -3930,7 +3926,10 @@ mod tests {
                 emitted += 1;
             }
         }
-        assert_eq!(unexpected_empty, 0, "unexpected non-VBV empty encode outputs");
+        assert_eq!(
+            unexpected_empty, 0,
+            "unexpected non-VBV empty encode outputs"
+        );
         assert!(
             emitted >= 24,
             "LLRC at 2560x1654@2Mbps must keep smooth FPS (emitted={emitted}, clean_drops={clean_drops})"

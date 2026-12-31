@@ -2925,7 +2925,9 @@ impl UspReceiver {
     ) {
         self.compositor_has_base = false;
         match roi_batch {
-            Some(batch) if had_clean_sharp_base && !batch.clear_all && !batch.regions.is_empty() => {
+            Some(batch)
+                if had_clean_sharp_base && !batch.clear_all && !batch.regions.is_empty() =>
+            {
                 // If the active ROI rectangle set changed since the previous deferred video frame,
                 // flush the previous video frame using its OLD ROI mask BEFORE switching to the
                 // new ROI set so newly uncovered tiles receive fresh pixels.

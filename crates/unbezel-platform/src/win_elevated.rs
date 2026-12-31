@@ -7110,14 +7110,8 @@ mod tests {
         // Pushing UP with raw tentative y = -4, then -2, then -1 must ALWAYS report negative dy.
         let mut last = Some((960, 0));
         for &(raw_y, expected_dy) in &[(-4, -4.0), (-2, -2.0), (-1, -1.0), (0, 0.0)] {
-            let ((dx, dy), next_last) = compute_win_unlocked_pointer_delta(
-                960,
-                raw_y,
-                Some((960, 0)),
-                last,
-                vw,
-                vh,
-            );
+            let ((dx, dy), next_last) =
+                compute_win_unlocked_pointer_delta(960, raw_y, Some((960, 0)), last, vw, vh);
             assert_eq!(dx, 0.0);
             assert_eq!(dy, expected_dy, "raw_y={raw_y} must preserve outward sign");
             assert_eq!(next_last, (960, 0));
@@ -7136,8 +7130,14 @@ mod tests {
         }
 
         // Right-edge overshoot (`x > vw - 1`): x = 1928 then 1921 must both emit positive dx.
-        let ((dx1, _), last_r) =
-            compute_win_unlocked_pointer_delta(1928, 540, Some((1919, 540)), Some((1919, 540)), vw, vh);
+        let ((dx1, _), last_r) = compute_win_unlocked_pointer_delta(
+            1928,
+            540,
+            Some((1919, 540)),
+            Some((1919, 540)),
+            vw,
+            vh,
+        );
         assert_eq!(dx1, 9.0);
         assert_eq!(last_r, (1919, 540));
         let ((dx2, _), last_r2) =
