@@ -1,6 +1,8 @@
 //! Multi-peer live Desk Space hub runtime supporting simultaneous connections across
 //! Windows, macOS, Linux, and Android with live 2D millimeter layout updates.
 
+mod file_clipboard;
+mod file_drag;
 mod heartbeat;
 pub(crate) use heartbeat::IDLE_TIMEOUT_MS;
 mod screens;
@@ -10,7 +12,7 @@ mod workspace;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -274,6 +276,8 @@ const MAX_TABLE_DEPTH: usize = 16;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubPeerSnapshot {
     #[serde(default)]
+    pub native_file_drag: bool,
+    #[serde(default)]
     pub generation: u64,
     #[serde(default)]
     pub layout_conflict: bool,
@@ -377,6 +381,7 @@ pub struct HubConfig {
     pub default_edge: Edge,
     pub inbox_dir: PathBuf,
     pub poll_local_clipboard: bool,
+    pub file_clipboard: bool,
     /// Automatically materialize incoming `Personal` clipboard offers up to this byte limit (`0` = manual/lazy only).
     pub auto_materialize_clipboard_max_bytes: u64,
     pub allow_agent: bool,
@@ -425,6 +430,7 @@ impl HubConfig {
             default_edge,
             inbox_dir,
             poll_local_clipboard: true,
+            file_clipboard: true,
             auto_materialize_clipboard_max_bytes: 0,
             allow_agent: true,
             permission_policy: PermissionPolicy::from_allow_agent(true),
@@ -578,6 +584,9 @@ pub enum HubCommand {
     PublishLocalClipboardIfSequence {
         sequence: u64,
     },
+    SetFileClipboard {
+        enabled: bool,
+    },
     /// Live-updates the byte ceiling for seamless personal clipboard auto-materialization (`0` = manual only).
     SetAutoMaterializeClipboard {
         max_bytes: u64,
@@ -602,6 +611,19 @@ pub enum HubCommand {
         /// Optional reply receiving full hex fingerprints of peers that acknowledged receipt
         /// on the ordered control stream within the bounded ack window.
         ack_reply: Option<oneshot::Sender<Vec<String>>>,
+    },
+    DragEdge {
+        target: DeviceId,
+        edge: Edge,
+    },
+    DropOnViewer {
+        target: DeviceId,
+        paths: Vec<PathBuf>,
+        x_px: f32,
+        y_px: f32,
+    },
+    DragOutOfViewer {
+        target: DeviceId,
     },
     RequestRemoteClipboardPaste {
         mime_type: String,
@@ -1091,8 +1113,15 @@ pub enum HubNotification {
         materialized: bool,
     },
     ShelfParked(ShelfItem),
+    ShelfFoldersCreated {
+        source: DeviceId,
+        conn_gen: u64,
+        payload_id: PayloadId,
+        folders: Vec<String>,
+    },
     ShelfFileReceived {
         source: DeviceId,
+        conn_gen: u64,
         payload_id: PayloadId,
         relative_path: String,
         saved_path: PathBuf,
@@ -1250,7 +1279,8 @@ impl DeskHubClient {
         &self.local_device
     }
 
-    pub(crate) fn for_connection(mut self, id: DeviceId, generation: u64) -> Self {
+    #[must_use]
+    pub fn for_connection(mut self, id: DeviceId, generation: u64) -> Self {
         self.pin = Some((id, generation));
         self
     }
@@ -2122,7 +2152,18 @@ impl DeskHubHandle {
     }
 }
 
+type FileBatch = (Vec<FileEntry>, Vec<(String, PathBuf)>);
+
 enum PeerWireEvent {
+    DirectFilesReady {
+        target: DeviceId,
+        generation: u64,
+        edge: Edge,
+        batch: Result<FileBatch, String>,
+        reply: oneshot::Sender<Result<usize, String>>,
+    },
+    FileDrag(file_drag::Event),
+    FileClipboard(file_clipboard::Event),
     Datagram {
         peer_id: DeviceId,
         conn_gen: u64,
@@ -2225,6 +2266,9 @@ struct ConnectedPeer {
     supports_space_sync: bool,
     supports_layout_sync: bool,
     supports_clipboard_inline: bool,
+    supports_drag: bool,
+    supports_file_clipboard: bool,
+    empty_folders: BTreeMap<PayloadId, Vec<String>>,
     supports_screen_state: bool,
     supports_monitors: bool,
     supports_usp_stream: bool,
@@ -2350,7 +2394,7 @@ struct PendingInlineClipboard {
 
 #[derive(Clone)]
 struct StagedOffer {
-    allowed_recipient: Option<DeviceId>,
+    allowed_recipient: Option<(DeviceId, u64)>,
     files: Vec<(String, PathBuf)>,
 }
 
@@ -2466,6 +2510,8 @@ pub struct DeskHubRuntime {
     shared_inbox_dir: Arc<OrderedMutex<PathBuf>>,
     origin: Instant,
     datagram_seq: u32,
+    drag: file_drag::State,
+    file_clipboard: file_clipboard::State,
     last_clipboard_seq: u64,
     clipboard_write_epoch: u64,
     clipboard_sampled_through: u64,
@@ -2720,6 +2766,8 @@ impl DeskHubRuntime {
             config,
             origin: now,
             datagram_seq: 0,
+            drag: file_drag::State::default(),
+            file_clipboard: file_clipboard::State::default(),
             last_clipboard_seq: 0,
             clipboard_write_epoch: 0,
             clipboard_sampled_through: 0,
@@ -2949,6 +2997,7 @@ impl DeskHubRuntime {
                     }
                 }
                 _ = cb_tick.tick(), if self.config.poll_local_clipboard && self.config.device_mode != DeviceMode::Shared && !self.peers.is_empty() => {
+                    self.poll_file_clipboard();
                     if cb_inflight
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
@@ -3194,6 +3243,9 @@ impl DeskHubRuntime {
                 supports_space_sync: false,
                 supports_layout_sync: false,
                 supports_clipboard_inline: false,
+                supports_drag: false,
+                supports_file_clipboard: false,
+                empty_folders: BTreeMap::new(),
                 supports_screen_state: false,
                 supports_monitors: false,
                 supports_usp_stream: false,
@@ -3315,6 +3367,23 @@ impl DeskHubRuntime {
                 circle_id: LAYOUT_SYNC_CAP_PROBE.to_owned(),
             },
         );
+        if matches!(
+            self.local_device.platform,
+            Platform::MacOs | Platform::Windows
+        ) {
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: file_drag::PROBE.to_owned(),
+                },
+            );
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: file_clipboard::PROBE.to_owned(),
+                },
+            );
+        }
         let _ = self.enqueue_control(
             &peer_id,
             ControlMessage::TableSyncRequest {
@@ -3456,6 +3525,8 @@ impl DeskHubRuntime {
         reason: &str,
         release_inputs: bool,
     ) {
+        self.revoke_drag(peer_id);
+        self.revoke_file_clipboard(Some(peer_id));
         if let Some(prev) = self.peers.remove(peer_id) {
             prev.abort_all();
             prev.session.close(reason);
@@ -3679,6 +3750,8 @@ impl DeskHubRuntime {
     }
 
     fn remove_peer_internal(&mut self, peer_id: &DeviceId, reason: &str, close_quic: bool) {
+        self.revoke_drag(peer_id);
+        self.revoke_file_clipboard(Some(peer_id));
         if let Some(entry) = self.peers.remove(peer_id) {
             entry.quic_media_inbox.close_permanently();
             entry.abort_all();
@@ -3920,6 +3993,21 @@ impl DeskHubRuntime {
     #[allow(clippy::too_many_lines)]
     async fn handle_wire_event(&mut self, ev: PeerWireEvent) {
         match ev {
+            PeerWireEvent::DirectFilesReady {
+                target,
+                generation,
+                edge,
+                batch,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let result = batch
+                        .and_then(|batch| self.send_direct_batch(&target, generation, edge, batch));
+                    let _ = reply.send(result);
+                }
+            }
+            PeerWireEvent::FileDrag(event) => self.on_drag_event(event),
+            PeerWireEvent::FileClipboard(event) => self.handle_file_clipboard(event),
             PeerWireEvent::Datagram {
                 peer_id,
                 conn_gen,
@@ -4181,8 +4269,8 @@ impl DeskHubRuntime {
                     #[cfg(windows)]
                     self.drag_start_px.get_or_insert((x_px - dx_px, y_px - dy_px));
                     self.handle_drag_drawer_move(x_px, y_px, now_ms, false);
-                    if self.drag_confirmed_os_drag && self.has_any_active_or_reachable_peer() {
-                        self.update_drag_edge_approach(x_px, y_px, dx_px, dy_px);
+                    if self.has_any_active_or_reachable_peer() {
+                        self.probe_drag_edge(x_px, y_px, dx_px, dy_px);
                     }
                     // Never trigger cross-screen focus switch while dragging locally (e.g. Finder).
                     return;
@@ -4285,8 +4373,11 @@ impl DeskHubRuntime {
                     }
                 }
                 if code == KeyCode::Escape && state == KeyState::Down {
+                    self.cancel_drag_gesture();
                     if self.local_left_down
-                        && (self.table_drawer_open || self.pending_drag_probe.is_some())
+                        && (self.drag_confirmed_os_drag
+                            || self.table_drawer_open
+                            || self.pending_drag_probe.is_some())
                     {
                         self.drawer_gesture.cancelled = true;
                         self.pending_drag_probe = None;
@@ -4320,6 +4411,9 @@ impl DeskHubRuntime {
                 }
             }
             PlatformEvent::MouseButton { button, state } => {
+                if button == MouseButton::Left && self.drag_button(state) {
+                    return;
+                }
                 if self.engine.focus().is_remote() {
                     self.dispatch_engine(EngineInput::LocalMouseButton { button, state });
                 } else {
@@ -4394,6 +4488,7 @@ impl DeskHubRuntime {
             }
             PlatformEvent::ExternalDragStarted => {
                 self.handle_pending_drag_probe(false);
+                self.probe_ole_seam();
             }
         }
     }
@@ -4555,6 +4650,12 @@ impl DeskHubRuntime {
                 let shared_table = policy.shared_table;
                 let allows_clip_fetch = policy.allows_clipboard_fetch();
                 self.peer_policies.insert(device_id.clone(), policy);
+                if !self.drag_allowed(&device_id) {
+                    self.revoke_drag(&device_id);
+                }
+                if !self.file_clipboard_allowed(&device_id) {
+                    self.revoke_file_clipboard(Some(&device_id));
+                }
                 if !self.effective_agent_policy_for(&device_id).command_exec
                     && let Some(peer) = self.peers.get(&device_id)
                 {
@@ -4788,6 +4889,25 @@ impl DeskHubRuntime {
                 }
                 self.config.table_drawer_edge = edge;
             }
+            HubCommand::DragEdge { target, edge } => self.drag_edge(target, edge),
+            HubCommand::DropOnViewer {
+                target,
+                paths,
+                x_px,
+                y_px,
+            } => {
+                self.viewer_drop(target, paths, x_px, y_px);
+            }
+            HubCommand::DragOutOfViewer { target } => {
+                if self.engine.remote_window_target() == Some(&target)
+                    && self
+                        .engine
+                        .remote_window_held_buttons()
+                        .contains(&MouseButton::Left)
+                {
+                    self.pull_drag(&target);
+                }
+            }
             HubCommand::FocusDevice { target } => {
                 self.dispatch_engine(EngineInput::FocusDevice { target, now_ms });
             }
@@ -4821,8 +4941,17 @@ impl DeskHubRuntime {
                     );
                 }
             }
+            HubCommand::SetFileClipboard { enabled } => {
+                self.config.file_clipboard = enabled;
+                if !enabled {
+                    self.revoke_file_clipboard(None);
+                }
+            }
             HubCommand::SetAutoMaterializeClipboard { max_bytes } => {
                 self.config.auto_materialize_clipboard_max_bytes = max_bytes;
+                if max_bytes == 0 {
+                    self.revoke_file_clipboard(None);
+                }
             }
             HubCommand::WriteLocalSensitiveClipboard {
                 text,
@@ -4890,15 +5019,59 @@ impl DeskHubRuntime {
                 paths,
                 reply,
             } => {
-                let res = self
-                    .stage_and_send_files_to_peer(&target, edge, paths, now_ms)
-                    .await;
-                let _ = reply.send(res);
+                let Some(peer) = self.peers.get(&target) else {
+                    let _ = reply.send(Err("接收设备已断开".into()));
+                    return false;
+                };
+                let generation = peer.conn_gen;
+                let include_dirs = peer.supports_file_clipboard;
+                let tx = self.wire_tx.clone();
+                tokio::spawn(async move {
+                    let batch = collect_transfer_files(&paths, include_dirs).await;
+                    let _ = tx.send(PeerWireEvent::DirectFilesReady {
+                        target,
+                        generation,
+                        edge,
+                        batch,
+                        reply,
+                    });
+                });
             }
             HubCommand::TakeShelfItem { payload_id, from } => {
                 let target = self.local_device.id.clone();
                 let msg = ControlMessage::ShelfTake { payload_id, target };
                 if let Some(peer_id) = from {
+                    if let Some(peer) = self.peers.get(&peer_id)
+                        && let Some(folders) = peer.empty_folders.get(&payload_id)
+                    {
+                        let inbox = self
+                            .shared_inbox_dir
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        for folder in folders {
+                            let Ok(path) = unbezel_transport::sanitize_relative_path(folder) else {
+                                return false;
+                            };
+                            if let Err(e) =
+                                unbezel_transport::bulk::create_shelf_directory(&inbox, &path).await
+                            {
+                                let _ = self.notify_tx.send(HubNotification::BulkReceiveFailed {
+                                    source: peer_id,
+                                    conn_gen: peer.conn_gen,
+                                    payload_id: Some(payload_id),
+                                    error: e.to_string(),
+                                });
+                                return false;
+                            }
+                        }
+                        let _ = self.notify_tx.send(HubNotification::ShelfFoldersCreated {
+                            source: peer_id.clone(),
+                            conn_gen: peer.conn_gen,
+                            payload_id,
+                            folders: folders.clone(),
+                        });
+                    }
                     let _ = self.enqueue_control(&peer_id, msg);
                 } else {
                     self.broadcast_control(&msg);
@@ -6071,6 +6244,7 @@ impl DeskHubRuntime {
                 // Physical/slide handoffs clear held inputs on the same lease.
                 // FocusLeave ends the lease separately.
                 if self.controlling_peer.as_ref() == Some(peer_id) {
+                    self.end_control_drag();
                     let _ = self.injector.release_all();
                 }
             }
@@ -6099,6 +6273,7 @@ impl DeskHubRuntime {
                 if !self.authorize_input_event(peer_id, state == ButtonState::Down) {
                     return;
                 }
+                self.observe_drag_button(peer_id, button, state);
                 let _ = self.injector.mouse_button(button, state);
             }
             ControlMessage::MouseButtonAt {
@@ -6135,6 +6310,7 @@ impl DeskHubRuntime {
                 }
                 let restore_cursor = (was_behind_active && state == ButtonState::Up)
                     .then(|| self.injector.cursor_position());
+                self.observe_drag_button(peer_id, button, state);
                 self.mouse_button_desktop_at(x_px, y_px, button, state);
                 if let Some((rx, ry)) = restore_cursor
                     && self.injector.held_buttons().is_empty()
@@ -6142,6 +6318,7 @@ impl DeskHubRuntime {
                     let _ = self.injector.warp_absolute(rx, ry);
                 }
             }
+            ControlMessage::FileDrag(msg) => self.on_drag_message(peer_id, conn_gen, *msg),
             ControlMessage::ForegroundAppChanged { device, app_name } => {
                 self.dispatch_engine(EngineInput::SetForegroundApp { device, app_name });
             }
@@ -6152,6 +6329,10 @@ impl DeskHubRuntime {
                     || !self.engine.clipboard().is_fresh(&offer)
                     || !self.effective_peer_policy(peer_id).allows_clipboard_auto_sync()
                 {
+                    return;
+                }
+                if matches!(offer.kind, PayloadKind::Files { .. }) {
+                    self.receive_file_clipboard(peer_id, conn_gen, offer);
                     return;
                 }
                 self.pending_inline_clipboard = None;
@@ -6199,9 +6380,48 @@ impl DeskHubRuntime {
                 offer_id,
                 mime_type,
             } => {
+                if mime_type == file_clipboard::UNAVAILABLE && offer_id.is_clipboard_files() {
+                    if let Some(peer) = self.peers.get(peer_id) {
+                        peer.table_drops
+                            .fail(offer_id, "源文件已变化或授权已失效，请重新复制".into());
+                    }
+                    return;
+                }
+                if mime_type == file_clipboard::MIME {
+                    self.serve_file_clipboard(peer_id, conn_gen, offer_id);
+                    return;
+                }
                 self.serve_clipboard_fetch(peer_id, conn_gen, offer_id, mime_type);
             }
             ControlMessage::ShelfPark(item) => {
+                if item.offer.source != *peer_id {
+                    return;
+                }
+                let PayloadKind::Files { entries } = &item.offer.kind else {
+                    return;
+                };
+                if entries.is_empty()
+                    || entries.len() > MAX_TABLE_FILES
+                    || entries.iter().any(|e| {
+                        unbezel_transport::sanitize_relative_path(&e.relative_path).is_err()
+                    })
+                {
+                    return;
+                }
+                if let Some(peer) = self.peers.get_mut(peer_id) {
+                    peer.empty_folders.remove(&item.offer.id);
+                    let folders: Vec<_> = entries
+                        .iter()
+                        .filter(|e| e.is_dir)
+                        .map(|e| e.relative_path.clone())
+                        .collect();
+                    if !folders.is_empty() {
+                        if peer.empty_folders.len() >= 32 {
+                            peer.empty_folders.pop_first();
+                        }
+                        peer.empty_folders.insert(item.offer.id, folders);
+                    }
+                }
                 self.shelf_count = self.shelf_count.saturating_add(1);
                 let _ = self
                     .edge_catcher
@@ -6655,6 +6875,18 @@ impl DeskHubRuntime {
                     }
                     return;
                 }
+                if circle_id == file_drag::PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_drag = true;
+                    }
+                    return;
+                }
+                if circle_id == file_clipboard::PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_file_clipboard = true;
+                    }
+                    return;
+                }
                 if circle_id == CLIPBOARD_INLINE_CAP_PROBE {
                     if let Some(peer) = self.peers.get_mut(peer_id) {
                         peer.supports_clipboard_inline = true;
@@ -7016,6 +7248,7 @@ impl DeskHubRuntime {
                 let _ = self.edge_catcher.set_active_edge(None, self.shelf_count);
                 let _ = self.notify_tx.send(HubNotification::ShelfFileReceived {
                     source: peer_id.clone(),
+                    conn_gen,
                     payload_id,
                     relative_path,
                     saved_path,
@@ -7135,6 +7368,7 @@ impl DeskHubRuntime {
         );
         let (seam_edge, is_bridged) = self.peer_seam_info(id);
         Some(HubPeerSnapshot {
+            native_file_drag: self.drag_allowed(id),
             generation: entry.conn_gen,
             layout_conflict: self.screen_conflict(id),
             screen_off: self.engine.layout().is_asleep(id),
@@ -7180,6 +7414,7 @@ impl DeskHubRuntime {
             );
             let (seam_edge, is_bridged) = self.peer_seam_info(id);
             out.push(HubPeerSnapshot {
+                native_file_drag: false,
                 generation: 0,
                 layout_conflict: self.screen_conflict(id),
                 screen_off: self.engine.layout().is_asleep(id),
@@ -8134,6 +8369,7 @@ impl DeskHubRuntime {
 
     #[allow(clippy::too_many_lines)]
     fn handle_heartbeat_tick(&mut self) {
+        self.sweep_drags();
         self.poll_mobile();
         let now_ms = self.now_ms();
         let now = Instant::now();
@@ -8824,32 +9060,9 @@ impl DeskHubRuntime {
     }
 
     async fn stage_and_park_files(&mut self, edge: Edge, paths: Vec<PathBuf>, now_ms: u64) {
-        let mut entries = Vec::new();
-        let mut staged = Vec::new();
-
-        for path in paths {
-            let Ok(meta) = tokio::fs::metadata(&path).await else {
-                continue;
-            };
-            if meta.is_dir() {
-                continue;
-            }
-            let rel_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file.bin")
-                .to_owned();
-            entries.push(FileEntry {
-                relative_path: rel_name.clone(),
-                size_bytes: meta.len(),
-                is_dir: false,
-            });
-            staged.push((rel_name, path));
-        }
-
-        if entries.is_empty() {
+        let Ok((entries, staged)) = collect_transfer_files(&paths, false).await else {
             return;
-        }
+        };
 
         self.engine.handle_into(
             EngineInput::EdgeShelfDrop {
@@ -8882,42 +9095,29 @@ impl DeskHubRuntime {
         }
     }
 
-    async fn stage_and_send_files_to_peer(
+    fn send_direct_batch(
         &mut self,
         target: &DeviceId,
+        generation: u64,
         edge: Edge,
-        paths: Vec<PathBuf>,
-        now_ms: u64,
+        (mut entries, staged): FileBatch,
     ) -> Result<usize, String> {
-        if !self.peers.contains_key(target) {
-            return Err(format!("设备 `{target}` 当前未连接"));
-        }
-
-        let mut entries = Vec::new();
-        let mut staged = Vec::new();
-
-        for path in paths {
-            let Ok(meta) = tokio::fs::metadata(&path).await else {
-                continue;
-            };
-            if meta.is_dir() {
-                continue;
-            }
-            let rel_name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file.bin")
-                .to_owned();
-            entries.push(FileEntry {
-                relative_path: rel_name.clone(),
-                size_bytes: meta.len(),
-                is_dir: false,
-            });
-            staged.push((rel_name, path));
-        }
-
-        if entries.is_empty() {
-            return Err("未找到可发送的文件（暂不支持直接发送文件夹）".to_owned());
+        let Some(peer) = self
+            .peers
+            .get(target)
+            .filter(|p| p.conn_gen == generation && !p.session.is_closed())
+        else {
+            return Err("接收设备连接已变化，请重新发送".into());
+        };
+        let now_ms = self.now_ms();
+        let include_dirs = peer.supports_file_clipboard;
+        // Non-empty parents are implicit in the existing shelf wire format.
+        if include_dirs {
+            let parents: HashSet<_> = entries
+                .iter()
+                .filter_map(|e| e.relative_path.rsplit_once('/').map(|(p, _)| p.to_owned()))
+                .collect();
+            entries.retain(|e| !e.is_dir || !parents.contains(&e.relative_path));
         }
         let count = entries.len();
 
@@ -8944,7 +9144,7 @@ impl DeskHubRuntime {
                 self.staged_files.insert(
                     item.offer.id,
                     StagedOffer {
-                        allowed_recipient: Some(target.clone()),
+                        allowed_recipient: Some((target.clone(), self.peers[target].conn_gen)),
                         files: staged.clone(),
                     },
                 );
@@ -9120,11 +9320,23 @@ impl DeskHubRuntime {
             return;
         };
         // Enforce recipient authorization for directed offers so other peers cannot pull them.
-        if let Some(ref allowed) = offer.allowed_recipient
-            && allowed != peer_id
+        if let Some((ref allowed, generation)) = offer.allowed_recipient
+            && (allowed != peer_id || generation != peer.conn_gen)
         {
             return;
         }
+        self.send_file_batch(peer_id, payload_id, offer.files);
+    }
+
+    fn send_file_batch(
+        &self,
+        peer_id: &DeviceId,
+        payload_id: PayloadId,
+        files: Vec<(String, PathBuf)>,
+    ) {
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
         let key = (peer_id.clone(), payload_id);
         {
             let mut active = self.active_shelf_sends.lock().expect("active shelf lock");
@@ -9134,21 +9346,39 @@ impl DeskHubRuntime {
             }
         }
         let active_sends = Arc::clone(&self.active_shelf_sends);
+        let control = peer.control.clone();
         let session = peer.session.clone();
         let notify = self.notify_tx.clone();
         let bulk_tx_counter = self.flight.bulk_bytes_tx_counter();
         tokio::spawn(async move {
-            for (rel_path, src_path) in offer.files {
-                let file_len = tokio::fs::metadata(&src_path).await.map_or(0, |m| m.len());
-                if let Err(e) = session
-                    .send_shelf_file_bulk(payload_id, rel_path, &src_path)
-                    .await
+            for (rel_path, src_path) in files {
+                let meta = tokio::fs::symlink_metadata(&src_path).await;
+                let result = if let Ok(meta) = meta
+                    && meta.is_file()
                 {
-                    let _ = notify.send(HubNotification::Warning(format!(
-                        "shelf file send failed: {e}"
-                    )));
+                    session
+                        .send_shelf_file_bulk(payload_id, rel_path, &src_path)
+                        .await
+                        .map(|sent| sent.bytes_transferred)
+                        .map_err(|e| e.to_string())
                 } else {
-                    bulk_tx_counter.fetch_add(file_len, Ordering::Relaxed);
+                    Err("源文件已移动或类型变化".into())
+                };
+                match result {
+                    Ok(size) => {
+                        bulk_tx_counter.fetch_add(size, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        let _ = notify.send(HubNotification::Warning(format!("文件发送失败：{e}")));
+                        if payload_id.is_drag_files() {
+                            let _ = control.try_send(file_drag::cancel(payload_id));
+                            break;
+                        }
+                        if payload_id.is_clipboard_files() {
+                            let _ = control.try_send(file_clipboard::unavailable(payload_id));
+                            break;
+                        }
+                    }
                 }
             }
             active_sends.lock().expect("active shelf lock").remove(&key);
@@ -9275,6 +9505,7 @@ impl DeskHubRuntime {
         teardown_workspace: bool,
         allow_lock_on_disconnect: bool,
     ) {
+        self.end_control_drag();
         let prev_holder = self.controlling_peer.take();
         if let Some(peer) = prev_holder.as_ref().and_then(|id| self.peers.get_mut(id)) {
             peer.entry_warp.retire_active();
@@ -9515,6 +9746,7 @@ impl DeskHubRuntime {
         {
             self.clear_drag_edge_approach();
         }
+        self.remember_edge(&target, union_x, union_y);
         self.active_drag_edge_approach =
             Some((target.clone(), edge, start_ratio, end_ratio, monitor_index));
         let device_name = self.peer_display_name(&target);
@@ -10206,6 +10438,7 @@ impl DeskHubRuntime {
                 }
             }
             EngineEffect::SendControl { target, message } => {
+                self.before_drag_release(&target, &message);
                 if let ControlMessage::WakeDisplay(ref req) = message
                     && !self
                         .peers
@@ -10272,6 +10505,7 @@ impl DeskHubRuntime {
                 }
             },
             EngineEffect::FocusChanged(state) => {
+                self.drag_focus_changed(&state.active_device);
                 if state.is_remote() {
                     self.set_drawer_inside(false);
                     self.clear_transient_slide_override();
@@ -11354,28 +11588,44 @@ fn sanitize_table_component(raw: &str) -> String {
     }
 }
 
-pub(crate) async fn collect_table_files(
-    paths: &[PathBuf],
-) -> Result<(Vec<FileEntry>, Vec<(String, PathBuf)>), String> {
+pub(crate) async fn collect_table_files(paths: &[PathBuf]) -> Result<FileBatch, String> {
+    collect_transfer_files(paths, false).await
+}
+
+async fn collect_transfer_files(paths: &[PathBuf], directories: bool) -> Result<FileBatch, String> {
     let mut entries = Vec::new();
     let mut staged = Vec::new();
     let mut stack: Vec<(PathBuf, String, usize)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut budget = 900_000usize;
 
     for path in paths.iter().rev() {
         let base_name = path
             .file_name()
             .and_then(|s| s.to_str())
-            .map_or_else(|| "file.bin".to_owned(), sanitize_table_component);
+            .map(sanitize_table_component)
+            .ok_or("无法传输磁盘根目录或无效文件名")?;
         stack.push((path.clone(), base_name, 0));
     }
 
     while let Some((curr_path, rel_path, depth)) = stack.pop() {
-        if entries.len() >= MAX_TABLE_FILES {
-            return Err(format!("单次放到共享茶几的文件数不能超过 {MAX_TABLE_FILES} 个"));
+        if seen.len() >= MAX_TABLE_FILES {
+            return Err(format!("单次传输不能超过 {MAX_TABLE_FILES} 项"));
         }
-        let Ok(meta) = tokio::fs::symlink_metadata(&curr_path).await else {
+        let meta = tokio::fs::symlink_metadata(&curr_path)
+            .await
+            .map_err(|e| e.to_string())?;
+        unbezel_transport::sanitize_relative_path(&rel_path).map_err(|e| e.to_string())?;
+        budget = budget
+            .checked_sub(rel_path.len() + 24)
+            .ok_or("文件列表过长，请分批发送")?;
+        if !seen.insert(rel_path.to_lowercase()) {
+            return Err("存在同名项目，请分批发送".into());
+        }
+        #[cfg(windows)]
+        if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
             continue;
-        };
+        }
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -11388,13 +11638,23 @@ pub(crate) async fn collect_table_files(
             staged.push((rel_path, curr_path));
         } else if meta.is_dir() {
             if depth >= MAX_TABLE_DEPTH {
-                continue;
+                return Err("文件夹层级过深".into());
             }
-            let Ok(mut rd) = tokio::fs::read_dir(&curr_path).await else {
-                continue;
-            };
+            if directories {
+                entries.push(FileEntry {
+                    relative_path: rel_path.clone(),
+                    size_bytes: 0,
+                    is_dir: true,
+                });
+            }
+            let mut rd = tokio::fs::read_dir(&curr_path)
+                .await
+                .map_err(|e| e.to_string())?;
             let mut children = Vec::new();
-            while let Ok(Some(entry)) = rd.next_entry().await {
+            while let Some(entry) = rd.next_entry().await.map_err(|e| e.to_string())? {
+                if seen.len() + stack.len() + children.len() >= MAX_TABLE_FILES {
+                    return Err(format!("单次传输不能超过 {MAX_TABLE_FILES} 项"));
+                }
                 let child_path = entry.path();
                 let child_name = entry
                     .file_name()
@@ -11409,7 +11669,13 @@ pub(crate) async fn collect_table_files(
         }
     }
 
-    let _ = Path::new("");
+    if entries.is_empty() {
+        return Err("未找到可传输的文件".into());
+    }
+    entries
+        .iter()
+        .try_fold(0u64, |n, e| n.checked_add(e.size_bytes))
+        .ok_or("文件总大小超出范围")?;
     Ok((entries, staged))
 }
 
@@ -11538,52 +11804,68 @@ fn spawn_peer_bulk_reader(
                         let mut meter = None;
                         let mut shelf_payload_id: Option<PayloadId> = None;
                         let mut progress_task: Option<JoinHandle<()>> = None;
-                        let result = stream.receive_with_shelf_dir(&dir, |id, name| {
-                            meter = drops.meter(id);
-                            if let Some(meter) = &meter { meter.started.get_or_init(Instant::now); }
-                            staged = drops.route(id, name)?.map(|dir| (id, dir));
-                            let received_counter = if let Some(m) = &meter {
-                                Some(m.bytes.clone())
-                            } else if staged.is_none() {
-                                shelf_payload_id = Some(id);
-                                let counter = Arc::new(AtomicU64::new(0));
-                                let watch_counter = Arc::clone(&counter);
-                                let watch_tx = tx.clone();
-                                let watch_pid = pid.clone();
-                                progress_task = Some(tokio::spawn(async move {
-                                    let mut last = 0u64;
-                                    let mut interval = tokio::time::interval(Duration::from_secs(2));
-                                    interval.tick().await;
-                                    loop {
+                        let result = stream
+                            .receive_with_shelf_dir(&dir, |id, name| {
+                                meter = drops.meter(id);
+                                if let Some(meter) = &meter {
+                                    meter.started.get_or_init(Instant::now);
+                                }
+                                staged = drops.route(id, name)?.map(|dir| (id, dir));
+                                if staged.is_none() && id.is_private_files() {
+                                    return Err(unbezel_transport::TransportError::Handshake(
+                                        "expired private file request".into(),
+                                    ));
+                                }
+                                let received_counter = if let Some(m) = &meter {
+                                    Some(m.bytes.clone())
+                                } else if staged.is_none() {
+                                    shelf_payload_id = Some(id);
+                                    let counter = Arc::new(AtomicU64::new(0));
+                                    let watch_counter = Arc::clone(&counter);
+                                    let watch_tx = tx.clone();
+                                    let watch_pid = pid.clone();
+                                    progress_task = Some(tokio::spawn(async move {
+                                        let mut last = 0u64;
+                                        let mut interval =
+                                            tokio::time::interval(Duration::from_secs(2));
                                         interval.tick().await;
-                                        let cur = watch_counter.load(Ordering::Relaxed);
-                                        if cur > last {
-                                            last = cur;
-                                            let _ = watch_tx.send(PeerWireEvent::ShelfProgress {
-                                                peer_id: watch_pid.clone(),
-                                                conn_gen,
-                                                payload_id: id,
-                                                bytes: cur,
-                                            });
+                                        loop {
+                                            interval.tick().await;
+                                            let cur = watch_counter.load(Ordering::Relaxed);
+                                            if cur > last {
+                                                last = cur;
+                                                let _ =
+                                                    watch_tx.send(PeerWireEvent::ShelfProgress {
+                                                        peer_id: watch_pid.clone(),
+                                                        conn_gen,
+                                                        payload_id: id,
+                                                        bytes: cur,
+                                                    });
+                                            }
                                         }
-                                    }
-                                }));
-                                Some(counter)
-                            } else {
-                                None
-                            };
-                            Ok(unbezel_transport::bulk::ShelfDestination {
-                                directory: staged.as_ref().map(|(_, temp)| temp.path().to_owned()),
-                                received: received_counter,
+                                    }));
+                                    Some(counter)
+                                } else {
+                                    None
+                                };
+                                Ok(unbezel_transport::bulk::ShelfDestination {
+                                    directory: staged
+                                        .as_ref()
+                                        .map(|(_, temp)| temp.path().to_owned()),
+                                    received: received_counter,
+                                })
                             })
-                        }).await;
+                            .await;
                         if let Some(task) = progress_task {
                             task.abort();
                         }
                         if let Some(meter) = meter {
                             if result.is_ok() {
                                 if let Some(start) = meter.started.get() {
-                                    meter.elapsed_micros.fetch_max(start.elapsed().as_micros() as u64, Ordering::Relaxed);
+                                    meter.elapsed_micros.fetch_max(
+                                        start.elapsed().as_micros() as u64,
+                                        Ordering::Relaxed,
+                                    );
                                 }
                                 meter.completed.fetch_add(1, Ordering::Release);
                             } else {

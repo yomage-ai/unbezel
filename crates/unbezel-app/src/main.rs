@@ -3720,6 +3720,11 @@ impl UnbezelApp {
                 if ui.menu_item(remote_label).clicked() {
                     self.enter_remote_workspace(id, personal_fp.clone(), true);
                 }
+                if let Some(recipient) = self.snap.file_recipient(id)
+                    && ui.menu_item("发文件夹").clicked()
+                {
+                    self.send(UiCommand::PickAndSendFolder { recipient });
+                }
                 if is_connected && ui.menu_item("打开终端").clicked() {
                     if !self.exec_running && self.exec_target_choice != id {
                         self.exec_cmd_input.clear();
@@ -3959,6 +3964,12 @@ impl UnbezelApp {
             .last_offer
             .as_ref()
             .is_some_and(|offer| offer.retained_inline);
+        let has_files = self.snap.last_offer.as_ref().is_some_and(|offer| {
+            offer
+                .mime_types
+                .iter()
+                .any(|m| m == unbezel_proto::payload::FILE_CLIPBOARD_MIME)
+        });
         ui.column()
             .w_fill()
             .p(18)
@@ -3988,7 +3999,11 @@ impl UnbezelApp {
                             ui.text(format!(
                                 "最近来自 {} · {} · {}",
                                 offer.source,
-                                mime_types_label(&offer.mime_types),
+                                if has_files {
+                                    "文件 · 在访达或文件资源管理器中粘贴".to_owned()
+                                } else {
+                                    mime_types_label(&offer.mime_types)
+                                },
                                 format_bytes(offer.total_bytes)
                             ))
                             .muted()
@@ -4009,7 +4024,7 @@ impl UnbezelApp {
                             .button("手动拉取远端剪贴板")
                             .outline()
                             .small()
-                            .disabled(self.snap.connected_peers.is_empty() && !has_retained_inline)
+                            .disabled(has_files || (self.snap.connected_peers.is_empty() && !has_retained_inline))
                             .clicked()
                         {
                             self.send(UiCommand::PasteRemoteClipboard);
@@ -6648,6 +6663,20 @@ impl UnbezelApp {
                 }
 
                 ui.separator();
+
+                if self.snap.auto_sync_clipboard {
+                    let mut files = self.snap.file_clipboard;
+                    if render_pref_switch(
+                        ui,
+                        "跨设备复制文件和文件夹",
+                        "仅限局域网内的个人电脑。复制时共享文件清单，应用读取时才传输内容。源文件始终保留。",
+                        &mut files,
+                    ) {
+                        self.snap.file_clipboard = files;
+                        self.send(UiCommand::SetFileClipboard { enabled: files });
+                    }
+                    ui.separator();
+                }
 
                 let mut hide_otp = self.snap.otp_hud_hide_digits;
                 if render_pref_switch(

@@ -37,6 +37,13 @@ pub enum InjectedAction {
     SendSas,
 }
 
+struct MockProvider(crate::PrepareDroppedFile);
+impl std::fmt::Debug for MockProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MockProvider")
+    }
+}
+
 #[derive(Debug, Default)]
 struct MockState {
     injected: Vec<InjectedAction>,
@@ -44,11 +51,16 @@ struct MockState {
     held_buttons: Vec<MouseButton>,
     cursor: (f32, f32),
     last_warp: Option<(f32, f32)>,
+    drag_paths: Vec<std::path::PathBuf>,
+    peer_drag: Option<(MockProvider, crate::DragControl, bool)>,
     drag_token: u64,
     drag_pasteboard_disabled: bool,
     drag_has_files: bool,
     external_drag_candidate: bool,
     clipboard_seq: u64,
+    file_paths: Vec<std::path::PathBuf>,
+    file_polls: usize,
+    file_provider: Option<MockProvider>,
     clipboard_data: HashMap<String, Vec<u8>>,
     remote_lazy_offers: Vec<PayloadOffer>,
     clipboard_reads: usize,
@@ -89,6 +101,17 @@ impl MockPlatform {
         (handle, bundle)
     }
 
+    pub fn begin_file_drag(&self, paths: Vec<std::path::PathBuf>) {
+        self.state.lock().expect("lock").drag_paths = paths;
+        self.begin_drag(true);
+    }
+
+    pub fn peer_drag(&self) -> Option<(crate::PrepareDroppedFile, crate::DragControl, bool)> {
+        let state = self.state.lock().expect("lock");
+        let (prepare, control, local) = state.peer_drag.as_ref()?;
+        Some((prepare.0.clone(), control.clone(), *local))
+    }
+
     /// Simulate Finder starting a drag without changing the system pasteboard.
     pub fn begin_drag(&self, has_files: bool) {
         let mut state = self.state.lock().expect("lock");
@@ -126,8 +149,31 @@ impl MockPlatform {
         self.state.lock().expect("lock").held_keys.clone()
     }
 
+    pub fn copy_files(&self, paths: Vec<std::path::PathBuf>) {
+        let mut state = self.state.lock().expect("lock");
+        state.clipboard_seq += 1;
+        state.clipboard_data.clear();
+        state.file_provider = None;
+        state.file_paths = paths;
+    }
+
+    pub fn file_poll_count(&self) -> usize {
+        self.state.lock().expect("lock").file_polls
+    }
+
+    pub fn file_provider(&self) -> Option<crate::PrepareDroppedFile> {
+        self.state
+            .lock()
+            .expect("lock")
+            .file_provider
+            .as_ref()
+            .map(|p| p.0.clone())
+    }
+
     pub fn set_local_clipboard(&self, mime_type: &str, bytes: Vec<u8>) {
         let mut guard = self.state.lock().expect("lock");
+        guard.file_paths.clear();
+        guard.file_provider = None;
         guard.clipboard_seq += 1;
         guard.clipboard_data.clear();
         guard.clipboard_data.insert(mime_type.to_owned(), bytes);
@@ -167,6 +213,22 @@ impl InputCapture for MockPlatform {
 
     fn drag_has_files(&self) -> bool {
         self.state.lock().expect("lock").drag_has_files
+    }
+
+    fn drag_paths(&self) -> Vec<std::path::PathBuf> {
+        self.state.lock().expect("lock").drag_paths.clone()
+    }
+
+    fn start_peer_drag(
+        &self,
+        _: Vec<(std::path::PathBuf, bool)>,
+        prepare: crate::PrepareDroppedFile,
+        control: crate::DragControl,
+        local_mouse: bool,
+    ) -> Result<(), PlatformError> {
+        self.state.lock().expect("lock").peer_drag =
+            Some((MockProvider(prepare), control, local_mouse));
+        Ok(())
     }
 
     fn prepare_drag_probe(&self) {}
@@ -328,6 +390,27 @@ impl ScreenCapture for MockPlatform {
 }
 
 impl ClipboardBackend for MockPlatform {
+    fn file_clipboard_sequence(&self) -> Option<u64> {
+        let mut state = self.state.lock().expect("lock");
+        state.file_polls += 1;
+        Some(state.clipboard_seq)
+    }
+    fn read_local_files(&self) -> Result<Vec<std::path::PathBuf>, PlatformError> {
+        Ok(self.state.lock().expect("lock").file_paths.clone())
+    }
+    fn install_file_clipboard(
+        &self,
+        _: &[(std::path::PathBuf, bool)],
+        prepare: crate::PrepareDroppedFile,
+    ) -> Result<(), PlatformError> {
+        let mut state = self.state.lock().expect("lock");
+        state.clipboard_seq += 1;
+        state.file_paths.clear();
+        state.clipboard_data.clear();
+        state.file_provider = Some(MockProvider(prepare));
+        Ok(())
+    }
+
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
         let guard = self.state.lock().expect("lock");
         if guard.clipboard_data.is_empty() {
@@ -363,6 +446,8 @@ impl ClipboardBackend for MockPlatform {
 
     fn write_local_bytes(&self, mime_type: &str, bytes: &[u8]) -> Result<(), PlatformError> {
         let mut guard = self.state.lock().expect("lock");
+        guard.file_paths.clear();
+        guard.file_provider = None;
         guard.clipboard_seq += 1;
         guard.clipboard_writes += 1;
         guard

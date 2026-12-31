@@ -1018,6 +1018,35 @@ impl DeskEngine {
         Some((crossing.target_device, edge, segment, target_is_asleep))
     }
 
+    /// Complete a file drag after the UI dwell. Re-resolve the seam so a
+    /// layout edit cannot silently redirect the drag to another screen.
+    pub fn cross_drag_edge(
+        &mut self,
+        target: &DeviceId,
+        edge: Edge,
+        cursor: (f32, f32),
+        now_ms: u64,
+    ) -> Vec<EngineEffect> {
+        let mut effects = Vec::new();
+        if !self.focus.is_remote()
+            && self.effective_crossing_mode(target, true) == CrossingMode::Physical
+            && let Some((crossing, _, false)) =
+                self.resolve_local_edge_crossing_at(edge, cursor.0, cursor.1)
+            && crossing.target_device == *target
+        {
+            self.pending_edge_crossing = None;
+            self.transition_focus(
+                target,
+                crossing.entry_x_px,
+                crossing.entry_y_px,
+                FocusReason::EdgeCross(edge),
+                now_ms,
+                &mut effects,
+            );
+        }
+        effects
+    }
+
     /// Returns the active top `(target, dock_edge)` on local physical monitor `monitor_index`,
     /// or `None` when that monitor is displaying `LocalNative`.
     pub fn active_slide_on(&self, monitor_index: usize) -> Option<(&DeviceId, Edge)> {
@@ -1621,8 +1650,10 @@ impl DeskEngine {
                 entries,
                 now_ms,
             } => {
-                let source = self.focus.active_device.clone();
-                let item = self.shelf.park_files(source, edge, entries, now_ms);
+                // The local process owns the staged paths even when input focus is remote.
+                let item = self
+                    .shelf
+                    .park_files(self.local_device.clone(), edge, entries, now_ms);
                 effects.push(EngineEffect::BroadcastControl {
                     message: ControlMessage::ShelfPark(item),
                 });

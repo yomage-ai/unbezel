@@ -83,7 +83,8 @@ impl PeerControlTx {
 pub(crate) const fn is_high_priority(msg: &ControlMessage) -> bool {
     matches!(
         msg,
-        ControlMessage::Key { .. }
+        ControlMessage::FileDrag(_)
+            | ControlMessage::Key { .. }
             | ControlMessage::MouseButton { .. }
             | ControlMessage::MouseButtonAt { .. }
             | ControlMessage::FocusEnter { .. }

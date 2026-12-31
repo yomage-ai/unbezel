@@ -88,6 +88,21 @@ pub trait InputCapture: Send + Sync + std::fmt::Debug {
         crate::os_drag_pasteboard_token()
     }
 
+    /// Called only after a verified, fresh system drag on a handoff boundary.
+    fn drag_paths(&self) -> Vec<std::path::PathBuf> {
+        crate::file_drag::read_drag()
+    }
+
+    fn start_peer_drag(
+        &self,
+        entries: Vec<(std::path::PathBuf, bool)>,
+        prepare: crate::PrepareDroppedFile,
+        control: crate::DragControl,
+        local_mouse: bool,
+    ) -> Result<(), PlatformError> {
+        crate::file_drag::start(entries, prepare, control, local_mouse)
+    }
+
     fn drag_has_files(&self) -> bool {
         crate::os_drag_has_files()
     }
@@ -310,6 +325,25 @@ pub trait ScreenCapture: Send + Sync + std::fmt::Debug {
 
 /// Lazy universal clipboard backend (metadata inspection + on-demand byte read/write).
 pub trait ClipboardBackend: Send + Sync + std::fmt::Debug {
+    /// Native change token, independent of text/image echo suppression.
+    fn file_clipboard_sequence(&self) -> Option<u64> {
+        None
+    }
+
+    /// Only real local file copies. Never parse plain text as a path.
+    fn read_local_files(&self) -> Result<Vec<std::path::PathBuf>, PlatformError> {
+        Ok(Vec::new())
+    }
+
+    /// Entries are relative, in parent-first order. Resolve contents on OS demand.
+    fn install_file_clipboard(
+        &self,
+        _entries: &[(std::path::PathBuf, bool)],
+        _prepare: crate::PrepareDroppedFile,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("file clipboard".into()))
+    }
+
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError>;
     fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError>;
     fn advertise_remote_lazy(&self, offer: &PayloadOffer) -> Result<(), PlatformError>;

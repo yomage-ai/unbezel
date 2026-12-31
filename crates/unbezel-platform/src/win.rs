@@ -2153,7 +2153,63 @@ unsafe fn utf16_clipboard_utf8_len(h: *mut c_void) -> u64 {
     }
 }
 
+unsafe fn hdrop_paths(drop: HDROP) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    // SAFETY: the caller keeps the HDROP alive for the entire read.
+    unsafe {
+        if !drop.is_null() {
+            let count = DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0);
+            if count <= 2000 {
+                for idx in 0..count {
+                    let len = DragQueryFileW(drop, idx, ptr::null_mut(), 0);
+                    if len == 0 || len > 32767 {
+                        paths.clear();
+                        break;
+                    }
+                    let mut buf = vec![0; len as usize + 1];
+                    if DragQueryFileW(drop, idx, buf.as_mut_ptr(), len + 1) != len {
+                        paths.clear();
+                        break;
+                    }
+                    paths.push(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
+                }
+            }
+        }
+    }
+    paths
+}
+
 impl ClipboardBackend for WinClipboardBackend {
+    fn file_clipboard_sequence(&self) -> Option<u64> {
+        // SAFETY: no parameters or owned handles.
+        Some(u64::from(unsafe { GetClipboardSequenceNumber() }))
+    }
+
+    fn read_local_files(&self) -> Result<Vec<PathBuf>, PlatformError> {
+        let mut paths = Vec::new();
+        // SAFETY: the clipboard owns the HDROP. Borrow only while open, never DragFinish it.
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+                return Ok(paths);
+            }
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Err(PlatformError::Clipboard("clipboard busy".into()));
+            }
+            let drop = GetClipboardData(CF_HDROP) as HDROP;
+            paths = hdrop_paths(drop);
+            CloseClipboard();
+        }
+        Ok(paths)
+    }
+
+    fn install_file_clipboard(
+        &self,
+        entries: &[(PathBuf, bool)],
+        prepare: crate::PrepareDroppedFile,
+    ) -> Result<(), PlatformError> {
+        drag::install_clipboard(entries, &prepare)
+    }
+
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
         let mut cache = self
             .state

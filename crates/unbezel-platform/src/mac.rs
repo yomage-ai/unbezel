@@ -488,14 +488,98 @@ extern "C" fn prepare_promise(context: *mut c_void, success: *mut bool) -> *cons
 
 extern "C" fn release_promise(context: *mut c_void) {
     // SAFETY: Called exactly once from the owning delegate's dealloc.
-    unsafe { drop(Box::from_raw(context.cast::<FilePromise>())) };
+    let _ =
+        std::panic::catch_unwind(|| unsafe { drop(Box::from_raw(context.cast::<FilePromise>())) });
+}
+
+pub(crate) fn read_drag() -> Vec<std::path::PathBuf> {
+    let Ok(objc) = PasteboardObjc::get() else {
+        return Vec::new();
+    };
+    let _pool = AutoreleasePool::push();
+    let mut paths = Vec::new();
+    // SAFETY: same synchronous file URL reader as the clipboard, on the drag pasteboard.
+    unsafe {
+        let sel = sel_registerName(c"pasteboardWithName:".as_ptr());
+        let pb = objc_send_id_id(objc.cls_pasteboard.0, sel, NSPasteboardNameDrag);
+        if !pb.is_null() && unbezel_clip_read(pb, (&raw mut paths).cast(), append_clip_path) {
+            return paths;
+        }
+    }
+    Vec::new()
+}
+
+struct PeerDrag {
+    roots: Vec<(std::path::PathBuf, bool)>,
+    prepare: crate::PrepareDroppedFile,
+    control: crate::DragControl,
+}
+
+unsafe extern "C" {
+    fn unbezel_peer_drag(
+        context: *mut c_void,
+        local: bool,
+        step: extern "C" fn(*mut c_void, ObjcId) -> i32,
+        finish: extern "C" fn(*mut c_void),
+    );
+}
+
+extern "C" fn peer_drag_step(ctx: *mut c_void, panel: ObjcId) -> i32 {
+    std::panic::catch_unwind(|| {
+        // SAFETY: the main queue owns ctx until the timer has been invalidated.
+        let drag = unsafe { &*ctx.cast::<PeerDrag>() };
+        if !panel.is_null() {
+            if drag.control.cancelled()
+                || is_outbound_drag_active()
+                || start_drag(&drag.roots, Some(&drag.prepare), panel).is_err()
+            {
+                drag.control.cancel();
+                return 2;
+            }
+        } else if !is_outbound_drag_active() {
+            return 3;
+        }
+        if drag.control.cancelled() {
+            2
+        } else {
+            i32::from(drag.control.released())
+        }
+    })
+    .unwrap_or(2)
+}
+
+extern "C" fn peer_drag_finish(ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the bridge calls finish exactly once on failure or timer invalidation.
+        unsafe { drop(Box::from_raw(ctx.cast::<PeerDrag>())) };
+    });
+}
+
+pub(crate) fn start_peer_drag(
+    mut roots: Vec<(std::path::PathBuf, bool)>,
+    prepare: crate::PrepareDroppedFile,
+    control: crate::DragControl,
+    local: bool,
+) -> Result<(), PlatformError> {
+    roots.retain(|(p, _)| p.components().count() == 1);
+    if roots.is_empty() || is_outbound_drag_active() {
+        return Err(PlatformError::Os("无法开始文件拖放".into()));
+    }
+    let ctx = Box::into_raw(Box::new(PeerDrag {
+        roots,
+        prepare,
+        control,
+    }));
+    // SAFETY: ownership passes to the main-queue bridge, including on failure.
+    unsafe { unbezel_peer_drag(ctx.cast(), local, peer_drag_step, peer_drag_finish) };
+    Ok(())
 }
 
 pub(crate) fn start_promised_drag(
     roots: &[(std::path::PathBuf, bool)],
     prepare: &crate::PrepareDroppedFile,
 ) -> Result<(), PlatformError> {
-    start_drag(roots, Some(prepare))
+    start_drag(roots, Some(prepare), ptr::null_mut())
 }
 
 pub fn start_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError> {
@@ -504,13 +588,14 @@ pub fn start_file_drag(paths: &[std::path::PathBuf]) -> Result<(), PlatformError
         .filter(|p| p.exists())
         .map(|p| (p.clone(), false))
         .collect();
-    start_drag(&existing, None)
+    start_drag(&existing, None, ptr::null_mut())
 }
 
 #[allow(clippy::too_many_lines)]
 fn start_drag(
     roots: &[(std::path::PathBuf, bool)],
     prepare: Option<&crate::PrepareDroppedFile>,
+    panel: ObjcId,
 ) -> Result<(), PlatformError> {
     if roots.is_empty() {
         return Err(PlatformError::Os("没有可拖出的文件".into()));
@@ -556,8 +641,8 @@ fn start_drag(
         let screen_pt = objc_send_point(cls_event, sel_registerName(c"mouseLocation".as_ptr()));
         let cur_event = objc_send_id(app, sel_registerName(c"currentEvent".as_ptr()));
 
-        let mut win: ObjcId = ptr::null_mut();
-        if !cur_event.is_null() {
+        let mut win = panel;
+        if win.is_null() && !cur_event.is_null() {
             win = objc_send_id(cur_event, sel_registerName(c"window".as_ptr()));
         }
         if win.is_null() {
@@ -2986,8 +3071,22 @@ unsafe fn objc_send_mouse_event(
     }
 }
 
+// AppKit releases each data provider immediately after resolving its URL.
+// Keep the staged files alive until ownership changes so Finder can open them.
+struct FileClipboardLease {
+    change_count: isize,
+    _prepare: crate::PrepareDroppedFile,
+}
+
+impl std::fmt::Debug for FileClipboardLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileClipboardLease")
+    }
+}
+
 #[derive(Debug)]
 struct MacClipboardBackend {
+    file_lease: Mutex<Option<FileClipboardLease>>,
     seq: AtomicU64,
     last_change_count: AtomicIsize,
     pasteboard_lock: Mutex<()>,
@@ -3000,6 +3099,7 @@ impl MacClipboardBackend {
     fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
+            file_lease: Mutex::new(None),
             last_change_count: AtomicIsize::new(isize::MIN),
             pasteboard_lock: Mutex::new(()),
             pending_remote_offer: Mutex::new(None),
@@ -3025,6 +3125,7 @@ impl MacClipboardBackend {
         };
         Ok(Self {
             seq: AtomicU64::new(0),
+            file_lease: Mutex::new(None),
             last_change_count: AtomicIsize::new(isize::MIN),
             pasteboard_lock: Mutex::new(()),
             pending_remote_offer: Mutex::new(None),
@@ -3047,6 +3148,7 @@ impl MacClipboardBackend {
         }
         Ok(Self {
             seq: AtomicU64::new(0),
+            file_lease: Mutex::new(None),
             last_change_count: AtomicIsize::new(isize::MIN),
             pasteboard_lock: Mutex::new(()),
             pending_remote_offer: Mutex::new(None),
@@ -3104,7 +3206,113 @@ unsafe fn prepare_local_only_pasteboard(pb: ObjcId, objc: &PasteboardObjc) {
     }
 }
 
+unsafe extern "C" {
+    fn unbezel_clip_read(
+        pb: ObjcId,
+        ctx: *mut c_void,
+        append: extern "C" fn(*mut c_void, *const c_char),
+    ) -> bool;
+    fn unbezel_clip_write(
+        pb: ObjcId,
+        contexts: *const *mut c_void,
+        count: usize,
+        prepare: extern "C" fn(*mut c_void, *mut bool) -> *const c_char,
+        release: extern "C" fn(*mut c_void),
+    ) -> bool;
+}
+
+extern "C" fn append_clip_path(context: *mut c_void, name: *const c_char) {
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: synchronous callback with a valid fileSystemRepresentation and exclusive vector.
+        unsafe {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
+            (*context.cast::<Vec<std::path::PathBuf>>())
+                .push(std::ffi::OsStr::from_bytes(bytes).into());
+        }
+    });
+}
+
 impl ClipboardBackend for MacClipboardBackend {
+    fn file_clipboard_sequence(&self) -> Option<u64> {
+        let objc = PasteboardObjc::get().ok()?;
+        let _pool = AutoreleasePool::push();
+        // SAFETY: validated pasteboard selector, read-only change token.
+        unsafe {
+            Some(
+                objc_send_isize(self.pasteboard_handle(objc).ok()?, objc.sel_change_count.0)
+                    .cast_unsigned() as u64,
+            )
+        }
+    }
+
+    fn read_local_files(&self) -> Result<Vec<std::path::PathBuf>, PlatformError> {
+        let objc = PasteboardObjc::get()?;
+        let _pool = AutoreleasePool::push();
+        let mut paths = Vec::new();
+        // SAFETY: the bridge does not retain the borrowed vector.
+        if unsafe {
+            unbezel_clip_read(
+                self.pasteboard_handle(objc)?,
+                (&raw mut paths).cast(),
+                append_clip_path,
+            )
+        } {
+            Ok(paths)
+        } else {
+            Err(PlatformError::Clipboard("无法读取文件剪贴板".into()))
+        }
+    }
+
+    fn install_file_clipboard(
+        &self,
+        entries: &[(std::path::PathBuf, bool)],
+        prepare: crate::PrepareDroppedFile,
+    ) -> Result<(), PlatformError> {
+        let objc = PasteboardObjc::get()?;
+        let _pool = AutoreleasePool::push();
+        let _lock = self
+            .pasteboard_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: bridge takes ownership of every boxed context, including on failure.
+        let pb = unsafe { self.pasteboard_handle(objc)? };
+        let roots: Vec<*mut c_void> = entries
+            .iter()
+            .filter(|(p, _)| p.components().count() == 1)
+            .map(|(p, _)| {
+                Box::into_raw(Box::new(FilePromise {
+                    name: p.clone(),
+                    prepare: prepare.clone(),
+                    result: OnceLock::new(),
+                }))
+                .cast()
+            })
+            .collect();
+        if unsafe {
+            unbezel_clip_write(
+                pb,
+                roots.as_ptr(),
+                roots.len(),
+                prepare_promise,
+                release_promise,
+            )
+        } {
+            // SAFETY: same private or general pasteboard, still inside the autorelease pool.
+            let change_count = unsafe { objc_send_isize(pb, objc.sel_change_count.0) };
+            *self
+                .file_lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(FileClipboardLease {
+                change_count,
+                _prepare: prepare,
+            });
+            Ok(())
+        } else {
+            Err(PlatformError::Clipboard("无法写入文件剪贴板".into()))
+        }
+    }
+
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
         let objc = PasteboardObjc::get()?;
         let _lock = self
@@ -3118,6 +3326,10 @@ impl ClipboardBackend for MacClipboardBackend {
         unsafe {
             let pb = self.pasteboard_handle(objc)?;
             let change_count = objc_send_isize(pb, objc.sel_change_count.0);
+            self.file_lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_if(|lease| lease.change_count != change_count);
             if change_count == self.last_change_count.load(Ordering::Acquire) {
                 return Ok(None);
             }
@@ -3828,6 +4040,45 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_file_provider_is_lazy_and_never_echoes() {
+        let writer = MacClipboardBackend::new_unique_for_test().unwrap();
+        let reader = writer.attach_test_peer().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = calls.clone();
+        writer
+            .install_file_clipboard(
+                &[("demo.pdf".into(), false)],
+                Arc::new(move |p| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Ok(std::path::Path::new("/tmp").join(p))
+                }),
+            )
+            .unwrap();
+        assert!(reader.read_local_files().unwrap().is_empty());
+        assert!(reader.read_local_meta().unwrap().is_none());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let objc = PasteboardObjc::get().unwrap();
+        let _pool = AutoreleasePool::push();
+        // SAFETY: only the private test pasteboard is queried.
+        unsafe {
+            let pb = reader.pasteboard_handle(objc).unwrap();
+            let data = objc_send_id_id(pb, objc.sel_data_for_type.0, NSPasteboardTypeFileURL);
+            assert!(!data.is_null());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        writer.read_local_meta().unwrap();
+        assert!(
+            Arc::strong_count(&calls) > 1,
+            "Finder still needs the resolved file"
+        );
+        reader
+            .write_local_bytes("text/plain", b"next copy")
+            .unwrap();
+        writer.read_local_meta().unwrap();
+        assert!(writer.file_lease.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn clipboard_sensitive_text_sets_transient_and_concealed_markers_without_echo() {
         let writer = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
         let reader = writer.attach_test_peer().expect("attach reader");
@@ -3943,6 +4194,12 @@ mod tests {
             ),
         ] {
             write_file_and_filename(uti, payload, filename);
+            if uti == "public.file-url" {
+                assert_eq!(
+                    reader.read_local_files().unwrap(),
+                    [std::path::PathBuf::from("/tmp/demo.pdf")]
+                );
+            }
             assert_eq!(
                 reader.read_local_meta().expect("file pasteboard meta"),
                 None,

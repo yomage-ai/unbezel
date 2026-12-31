@@ -222,6 +222,7 @@ pub(crate) struct AppConfig {
     /// Automatically write incoming text, screenshots (<= 8 MiB), and SMS OTPs from `Personal`
     /// peers into the local OS clipboard so Cmd+V / Ctrl+V works seamlessly.
     pub(crate) auto_sync_clipboard: bool,
+    pub(crate) file_clipboard: bool,
     /// Hide OTP digits in the cursor-side floating HUD until hovered (for screen-sharing privacy).
     pub(crate) otp_hud_hide_digits: bool,
     /// Play a subtle OS chime when an SMS OTP arrives on desktop.
@@ -282,6 +283,7 @@ impl Default for AppConfig {
             auto_listen: true,
             minimize_to_tray: true,
             auto_sync_clipboard: true,
+            file_clipboard: true,
             otp_hud_hide_digits: false,
             otp_hud_sound: true,
             inbox_dir: None,

@@ -7,6 +7,8 @@ mod desktop;
 pub use desktop::{DesktopGeometry, query_desktop};
 pub mod display_profile;
 pub mod error;
+mod file_drag;
+pub use file_drag::DragControl;
 pub mod keymap_mac;
 pub mod keymap_win;
 pub mod latency;

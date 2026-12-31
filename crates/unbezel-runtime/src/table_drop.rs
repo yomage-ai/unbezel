@@ -36,6 +36,7 @@ pub(crate) struct TableDrops {
 struct Pending {
     dir: StagedTableFiles,
     remaining: HashSet<String>,
+    sizes: HashMap<String, u64>,
     in_flight: usize,
     deadline: Instant,
     reply: DropReply,
@@ -68,8 +69,13 @@ impl TableDrops {
             return Err("便签不能作为文件拖出".into());
         };
         let mut remaining = HashSet::new();
+        let mut directories = Vec::new();
         for entry in entries {
             let path = sanitize_relative_path(&entry.relative_path).map_err(|e| e.to_string())?;
+            if entry.is_dir && id.is_private_files() {
+                directories.push(path);
+                continue;
+            }
             if entry.is_dir
                 // Wire paths always use '/', even when PathBuf joins components with '\'.
                 || path.to_string_lossy().replace('\\', "/") != entry.relative_path
@@ -78,7 +84,7 @@ impl TableDrops {
                 return Err("文件列表包含重复或无效的路径".into());
             }
         }
-        if remaining.is_empty() {
+        if remaining.is_empty() && directories.is_empty() {
             return Err("没有可拖出的文件".into());
         }
         let dir = Arc::new(
@@ -87,6 +93,12 @@ impl TableDrops {
                 .tempdir()
                 .map_err(|e| e.to_string())?,
         );
+        for folder in directories {
+            std::fs::create_dir_all(dir.path().join(folder)).map_err(|e| e.to_string())?;
+        }
+        if remaining.is_empty() {
+            return reply.send(Ok(dir)).map_err(|_| "粘贴已取消".to_owned());
+        }
         let mut pending = self.pending.lock().expect("table drops");
         if pending.contains_key(&id) {
             return Err("该文件正在接收中，请稍后再试".into());
@@ -96,6 +108,10 @@ impl TableDrops {
             Pending {
                 dir,
                 remaining,
+                sizes: entries
+                    .iter()
+                    .map(|e| (e.relative_path.clone(), e.size_bytes))
+                    .collect(),
                 in_flight: 0,
                 deadline: Instant::now() + IDLE_TIMEOUT,
                 reply,
@@ -106,7 +122,9 @@ impl TableDrops {
 
     pub(crate) fn fail_meter(&self, id: PayloadId) {
         if let Some(meter) = self.meter(id) {
-            meter.failed.store(true, std::sync::atomic::Ordering::Release);
+            meter
+                .failed
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -115,6 +133,19 @@ impl TableDrops {
         if let Some(drop) = self.pending.lock().expect("table drops").remove(&id) {
             let _ = drop.reply.send(Err(reason));
         }
+    }
+
+    pub(crate) fn revoke_drags(&self) {
+        self.pending
+            .lock()
+            .expect("table drops")
+            .retain(|id, pending| {
+                if !id.is_drag_files() {
+                    return true;
+                }
+                let _ = pending.reply.send(Err("拖放授权已失效".into()));
+                false
+            });
     }
 
     pub(crate) fn sweep(&self, now: Instant) {
@@ -160,6 +191,15 @@ impl TableDrops {
             return;
         }
         let response = match result {
+            Ok(ReceivedBulkPayload::ShelfFile {
+                relative_path,
+                bytes_transferred,
+                ..
+            }) if id.is_private_files()
+                && drop.sizes.get(relative_path) != Some(bytes_transferred) =>
+            {
+                Err("文件大小已变化，请重新复制".to_owned())
+            }
             Ok(ReceivedBulkPayload::ShelfFile { .. }) => {
                 drop.in_flight -= 1;
                 if drop.in_flight == 0 {

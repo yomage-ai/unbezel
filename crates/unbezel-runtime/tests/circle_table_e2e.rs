@@ -1582,3 +1582,444 @@ async fn granting_input_does_not_promote_a_pocket_peer() {
         assert_eq!(peers[0].device.role, DeviceRole::Pocket);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn clipboard_files_are_lazy_private_repeatable_and_scoped_to_personal_peers() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, platform| {
+        let dev = make_dev(name, platform);
+        let node = bind_node(&dev);
+        let (mock, bundle) = MockPlatform::create();
+        let (svcs, rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, dir.path().join(name));
+        cfg.auto_materialize_clipboard_max_bytes = 8 * 1024 * 1024;
+        (
+            node,
+            DeskHubRuntime::spawn(dev, svcs, rx, cfg).unwrap(),
+            mock,
+        )
+    };
+    let (a, ha, ma) = make("sender", Platform::MacOs);
+    let (b, mut hb, mb) = make("receiver", Platform::Windows);
+    let (c, hc, mc) = make("third", Platform::MacOs);
+    let root = dir.path().join("资料");
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    std::fs::write(root.join("note.txt"), b"hello").unwrap();
+    ma.copy_files(vec![root.clone()]);
+    for (node, hub, name) in [(&b, &hb, "receiver"), (&c, &hc, "third")] {
+        ha.client()
+            .set_peer_policy(name.into(), PeerAccessPolicy::default())
+            .unwrap();
+        hub.client()
+            .set_peer_policy("sender".into(), PeerAccessPolicy::default())
+            .unwrap();
+        let (out, incoming) = connect_pair(&a, node).await;
+        for (target, session) in [(&ha, out), (hub, incoming)] {
+            target
+                .client()
+                .send(HubCommand::AddPeer {
+                    session,
+                    preferred_edge: None,
+                    origin_mm: None,
+                })
+                .unwrap();
+        }
+    }
+    peers(&ha, 2).await;
+    eventually("clipboard capability baseline", || {
+        ma.file_poll_count() >= 6 && mb.file_poll_count() >= 4 && mc.file_poll_count() >= 4
+    })
+    .await;
+    assert!(mb.file_provider().is_none() && mc.file_provider().is_none());
+    ma.copy_files(vec![root.clone()]);
+    eventually("both peers see file manifest", || {
+        mb.file_provider().is_some() && mc.file_provider().is_some()
+    })
+    .await;
+    assert!(!dir.path().join("receiver/资料/note.txt").exists());
+    let paste = mb.file_provider().unwrap();
+    let first = tokio::task::spawn_blocking(move || paste("资料".as_ref()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(first.join("note.txt")).unwrap(), b"hello");
+    assert!(first.join("empty").is_dir());
+    assert!(!first.starts_with(dir.path().join("receiver")));
+    assert_eq!(mb.file_provider().unwrap()("资料".as_ref()).unwrap(), first);
+    let other = mc.file_provider().unwrap();
+    let second = tokio::task::spawn_blocking(move || other("资料".as_ref()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read(second.join("note.txt")).unwrap(), b"hello");
+    assert!(ma.file_provider().is_none());
+    ha.client()
+        .send_files_to_peer("receiver".into(), Edge::Left, vec![root])
+        .await
+        .unwrap();
+    let HubNotification::ShelfParked(item) = recv_until(&mut hb, PATIENCE, |n| {
+        matches!(n, HubNotification::ShelfParked(_))
+    })
+    .await
+    .unwrap() else {
+        unreachable!()
+    };
+    hb.client()
+        .send(HubCommand::TakeShelfItem {
+            payload_id: item.offer.id,
+            from: Some("sender".into()),
+        })
+        .unwrap();
+    eventually("direct folder transfer", || {
+        dir.path().join("receiver/资料/note.txt").is_file()
+    })
+    .await;
+    assert!(dir.path().join("receiver/资料/empty").is_dir());
+    let old = mb.file_provider().unwrap();
+    ha.client()
+        .set_peer_policy(
+            "third".into(),
+            PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+        )
+        .unwrap();
+    ha.client().list_peers().await.unwrap();
+    let old_third = mc.file_provider().unwrap();
+    ma.copy_files(vec![dir.path().join("资料/note.txt")]);
+    eventually("new copy", || {
+        mb.file_provider()
+            .is_some_and(|p| !std::sync::Arc::ptr_eq(&p, &old))
+    })
+    .await;
+    hb.client()
+        .set_peer_policy(
+            "sender".into(),
+            PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+        )
+        .unwrap();
+    hb.client().list_peers().await.unwrap();
+    let revoked = mb.file_provider().unwrap();
+    assert!(
+        tokio::task::spawn_blocking(move || revoked("note.txt".as_ref()))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        &mc.file_provider().unwrap(),
+        &old_third
+    ));
+    // Reverse direction, multi-root and disabled receiver.
+    hc.client()
+        .send(HubCommand::SetFileClipboard { enabled: false })
+        .unwrap();
+    hc.client().list_peers().await.unwrap();
+    hb.client()
+        .set_peer_policy("sender".into(), PeerAccessPolicy::default())
+        .unwrap();
+    let baseline = mb.file_poll_count();
+    eventually("fresh baseline after reauthorization", || {
+        mb.file_poll_count() >= baseline + 4
+    })
+    .await;
+    let large = dir.path().join("large.bin");
+    std::fs::write(&large, vec![0x4b; 17 * 1024 * 1024]).unwrap();
+    mb.copy_files(vec![large, dir.path().join("资料")]);
+    eventually("reverse copy", || ma.file_provider().is_some()).await;
+    let reverse = ma.file_provider().unwrap();
+    let (big, folder) = tokio::task::spawn_blocking(move || {
+        (
+            reverse("large.bin".as_ref()).unwrap(),
+            reverse("资料".as_ref()).unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(std::fs::metadata(big).unwrap().len(), 17 * 1024 * 1024);
+    assert!(folder.join("empty").is_dir());
+    assert_eq!(std::fs::read(folder.join("note.txt")).unwrap(), b"hello");
+    let old_reverse = ma.file_provider().unwrap();
+    mb.copy_files(vec![dir.path().join("资料/note.txt")]);
+    eventually("next file offer", || {
+        ma.file_provider()
+            .is_some_and(|p| !std::sync::Arc::ptr_eq(&p, &old_reverse))
+    })
+    .await;
+    let stale = ma.file_provider().unwrap();
+    mb.set_local_clipboard("text/plain", b"replacement".to_vec());
+    assert!(
+        tokio::task::spawn_blocking(move || stale("note.txt".as_ref()))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    ha.shutdown().await.unwrap();
+    hb.shutdown().await.unwrap();
+    hc.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn native_file_drag_viewer_return_and_physical_handoff() {
+    use unbezel_proto::{ButtonState, MouseButton};
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, platform| {
+        let dev = make_dev(name, platform);
+        let node = bind_node(&dev);
+        let (mock, bundle) = MockPlatform::create();
+        if platform == Platform::Windows {
+            mock.set_drag_pasteboard_supported(false);
+        }
+        let (svcs, rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, dir.path().join(name));
+        cfg.poll_local_clipboard = false;
+        (
+            node,
+            DeskHubRuntime::spawn(dev, svcs, rx, cfg).unwrap(),
+            mock,
+        )
+    };
+    let (a, mut ha, ma) = make("local", Platform::Windows);
+    let (b, hb, mb) = make("remote", Platform::MacOs);
+    let root = dir.path().join("资料");
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    std::fs::write(root.join("note.txt"), b"hello").unwrap();
+    let (out, incoming) = connect_pair(&a, &b).await;
+    for (hub, session, name, edge) in [
+        (&ha, out, "remote", Edge::Right),
+        (&hb, incoming, "local", Edge::Left),
+    ] {
+        hub.client()
+            .set_peer_policy(name.into(), PeerAccessPolicy::default())
+            .unwrap();
+        hub.client()
+            .send(HubCommand::AddPeer {
+                session,
+                preferred_edge: Some(edge),
+                origin_mm: None,
+            })
+            .unwrap();
+    }
+    for hub in [&ha, &hb] {
+        timeout(PATIENCE, async {
+            while !hub
+                .client()
+                .list_peers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.native_file_drag)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("negotiated drag");
+    }
+    let client = ha.client();
+    let target: DeviceId = "remote".into();
+    client
+        .send(HubCommand::DropOnViewer {
+            target: target.clone(),
+            paths: vec![root.clone()],
+            x_px: 555.,
+            y_px: 343.,
+        })
+        .unwrap();
+    eventually("viewer drop", || mb.peer_drag().is_some()).await;
+    let (prepare, ctrl, local_mouse) = mb.peer_drag().unwrap();
+    assert!(!local_mouse && ctrl.released());
+    assert!(
+        mb.injected_actions()
+            .contains(&InjectedAction::WarpAbsolute(555., 343.))
+    );
+    assert!(!dir.path().join("remote/资料").exists());
+    let copy = tokio::task::spawn_blocking(move || prepare("资料".as_ref()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(copy.join("note.txt")).unwrap(), b"hello");
+    assert!(copy.join("empty").is_dir());
+    assert!(!copy.starts_with(dir.path().join("remote")));
+    client
+        .remote_window_mouse_button(
+            target.clone(),
+            300.,
+            340.,
+            MouseButton::Left,
+            ButtonState::Down,
+        )
+        .unwrap();
+    eventually("remote press", || {
+        mb.injected_actions().contains(&InjectedAction::MouseButton(
+            MouseButton::Left,
+            ButtonState::Down,
+        ))
+    })
+    .await;
+    mb.begin_file_drag(vec![root.clone()]);
+    client
+        .send(HubCommand::DragOutOfViewer {
+            target: target.clone(),
+        })
+        .unwrap();
+    eventually("return to controller", || ma.peer_drag().is_some()).await;
+    let (take, _, local_mouse) = ma.peer_drag().unwrap();
+    assert!(local_mouse);
+    assert!(
+        mb.injected_actions()
+            .contains(&InjectedAction::Key(KeyCode::Escape, KeyState::Down))
+    );
+    client
+        .remote_window_mouse_button(
+            target.clone(),
+            300.,
+            340.,
+            MouseButton::Left,
+            ButtonState::Up,
+        )
+        .unwrap();
+    let returned = tokio::task::spawn_blocking(move || take("资料".as_ref()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(returned.join("note.txt")).unwrap(), b"hello");
+    client.send(HubCommand::FocusLocal).unwrap();
+    client
+        .set_peer_crossing_mode(target.clone(), unbezel_runtime::CrossingMode::Physical)
+        .unwrap();
+    let _ = client.list_peers().await.unwrap();
+    let button = |state| {
+        ma.emit_event(PlatformEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+        });
+    };
+    for commit in [false, true] {
+        // OLE source without a drag pasteboard or drawer on the crossing edge.
+        ma.set_external_drag_candidate(true);
+        button(ButtonState::Down);
+        ma.emit_event(PlatformEvent::PointerMove {
+            x_px: 1050.,
+            y_px: 540.,
+            dx_px: 10.,
+            dy_px: 0.,
+            now_ms: 10,
+        });
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        ma.begin_file_drag(vec![root.clone()]);
+        ma.emit_event(PlatformEvent::PointerMove {
+            x_px: 1919.,
+            y_px: 540.,
+            dx_px: 60.,
+            dy_px: 0.,
+            now_ms: 100,
+        });
+        recv_until(&mut ha, Duration::from_secs(3), |n| {
+            matches!(
+                n,
+                HubNotification::EdgeApproach {
+                    file_drag: true,
+                    ..
+                }
+            )
+        })
+        .await
+        .expect("confirmed drag on seam");
+        client
+            .send(HubCommand::DragEdge {
+                target: target.clone(),
+                edge: Edge::Right,
+            })
+            .unwrap();
+        eventually("physical drag", || {
+            mb.peer_drag()
+                .is_some_and(|(_, c, _)| !c.released() && !c.cancelled())
+        })
+        .await;
+        let (provide, control, _) = mb.peer_drag().unwrap();
+        if !commit {
+            ma.emit_event(PlatformEvent::Key {
+                code: KeyCode::Escape,
+                state: KeyState::Down,
+                now_ms: 150,
+            });
+            ma.emit_event(PlatformEvent::Key {
+                code: KeyCode::Escape,
+                state: KeyState::Up,
+                now_ms: 160,
+            });
+            eventually("drag cancelled", || control.cancelled()).await;
+        }
+        button(ButtonState::Up);
+        if commit {
+            eventually("physical release", || control.released()).await;
+        }
+        let result = tokio::task::spawn_blocking(move || provide("资料".as_ref()))
+            .await
+            .unwrap();
+        if commit {
+            assert_eq!(
+                std::fs::read(result.unwrap().join("note.txt")).unwrap(),
+                b"hello"
+            );
+        } else {
+            assert!(result.is_err());
+        }
+        client.send(HubCommand::FocusLocal).unwrap();
+        let _ = client.list_peers().await.unwrap();
+    }
+    // Returning over a physical seam sends Pull before the ordinary Up/FocusLeave.
+    let old = ma.peer_drag().unwrap().0;
+    let presses = || {
+        mb.injected_actions()
+            .iter()
+            .filter(|action| {
+                **action == InjectedAction::MouseButton(MouseButton::Left, ButtonState::Down)
+            })
+            .count()
+    };
+    let before = presses();
+    client
+        .send(HubCommand::FocusDevice {
+            target: target.clone(),
+        })
+        .unwrap();
+    eventually("physical control", || ma.is_capture_locked()).await;
+    button(ButtonState::Down);
+    eventually("physical remote press", || presses() > before).await;
+    mb.begin_file_drag(vec![root.clone()]);
+    for now_ms in [10_000, 10_300, 10_600] {
+        ma.emit_event(PlatformEvent::PointerDelta {
+            dx_px: -2300.,
+            dy_px: 0.,
+            now_ms,
+        });
+    }
+    eventually("physical return", || {
+        ma.peer_drag()
+            .is_some_and(|(p, _, local)| local && !std::sync::Arc::ptr_eq(&old, &p))
+    })
+    .await;
+    assert!(!ma.is_capture_locked());
+    button(ButtonState::Up);
+    let (expired, _, _) = ma.peer_drag().unwrap();
+    client
+        .set_peer_policy(
+            target,
+            PeerAccessPolicy::for_relation(PeerRelation::CircleMember),
+        )
+        .unwrap();
+    assert!(!client.list_peers().await.unwrap()[0].native_file_drag);
+    assert!(
+        tokio::task::spawn_blocking(move || expired("资料".as_ref()))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(ma.file_provider().is_none() && mb.file_provider().is_none());
+    assert!(root.join("note.txt").is_file());
+    ha.shutdown().await.unwrap();
+    hb.shutdown().await.unwrap();
+}

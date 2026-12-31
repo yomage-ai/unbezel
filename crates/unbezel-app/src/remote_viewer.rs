@@ -1001,6 +1001,8 @@ pub(crate) struct RemoteViewerState {
     pub(crate) kb_passthrough_target: Option<UiTarget>,
     pub(crate) pending_control_release: Vec<UiCommand>,
     pub(crate) drag_left_down: bool,
+    drag_out_requested: bool,
+    drop_peer: Option<(crate::state::FileRecipient, u64, bool)>,
     pub(crate) drag_middle_down: bool,
     pub(crate) last_pointer_warp_at: Option<Instant>,
     pub(crate) last_pointer_warp_pos: Option<(f32, f32)>,
@@ -1104,6 +1106,8 @@ impl Default for RemoteViewerState {
             kb_passthrough_target: None,
             pending_control_release: Vec::new(),
             drag_left_down: false,
+            drag_out_requested: false,
+            drop_peer: None,
             drag_middle_down: false,
             last_pointer_warp_at: None,
             last_pointer_warp_pos: None,
@@ -2354,32 +2358,42 @@ pub(crate) fn handle_remote_file_drop(
     now: Instant,
     commands: &mut Vec<UiCommand>,
 ) -> bool {
-    let dropped_paths: Vec<String> = ui
-        .dropped_files()
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    let drop_recipient = match &viewer.target {
-        Some(UiTarget::Peer(peer_id)) => snap.file_recipient(peer_id),
+    let dragging = ui.input().file_hover || !ui.dropped_files().is_empty();
+    let current = match &viewer.target {
+        Some(UiTarget::Peer(id)) if dragging => snap.file_recipient(id).and_then(|recipient| {
+            let p = snap.peer_by_id(id)?;
+            let native = viewer.is_live_control_active() && p.native_file_drag;
+            Some((recipient, p.generation, native))
+        }),
         _ => None,
     };
-    if !dropped_paths.is_empty()
-        && let Some(recipient) = drop_recipient.clone()
-    {
-        let count = dropped_paths.len();
-        let label = UiTarget::Peer(recipient.id.clone())
-            .display_label(snap.local_id())
-            .to_owned();
-        commands.push(UiCommand::SendFiles {
-            recipient,
-            paths: dropped_paths,
-        });
-        let feedback = if count == 1 {
-            format!("已发给 {label}")
+    if !dragging {
+        viewer.drop_peer = None;
+    } else if viewer.drop_peer.is_none() {
+        viewer.drop_peer.clone_from(&current);
+    }
+    let eligible = current.is_some() && viewer.drop_peer == current;
+    if !ui.dropped_files().is_empty() {
+        if !eligible {
+            viewer.drop_peer = None;
+            viewer.drop_feedback = Some(("设备连接或控制模式已变化，拖放已取消".into(), now));
+        } else if let Some((recipient, _, false)) = current {
+            let label = UiTarget::Peer(recipient.id.clone())
+                .display_label(snap.local_id())
+                .to_owned();
+            let paths = ui
+                .dropped_files()
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            commands.push(UiCommand::SendFiles { recipient, paths });
+            viewer.drop_feedback = Some((format!("正在发送到 {label} 的收件箱"), now));
+            viewer.drop_peer = None;
         } else {
-            format!("已发给 {label}（{count} 个文件）")
-        };
-        viewer.drop_feedback = Some((feedback, now));
+            // The frame hit test below replaces this feedback only for an
+            // actual canvas drop. Never redirect a missed drop to the inbox.
+            viewer.drop_feedback = Some(("拖放已取消，请拖到实时画面内".into(), now));
+        }
     }
     if let Some((_, at)) = viewer.drop_feedback {
         if now.saturating_duration_since(at) > Duration::from_millis(2500) {
@@ -2388,7 +2402,7 @@ pub(crate) fn handle_remote_file_drop(
             ui.request_repaint_after(Duration::from_millis(250));
         }
     }
-    ui.input().file_hover && drop_recipient.is_some()
+    ui.input().file_hover && eligible
 }
 
 pub(crate) fn is_host_revoked_error(reason: &str) -> bool {
@@ -3828,10 +3842,15 @@ pub(crate) fn render_stage_top_banners(
                     .truncate();
             });
         overlay_rects.push(resp.rect());
-    } else if file_hover_remote
-        && let Some(ref target) = viewer.target
-    {
-        let tip = format!("松手发送文件到 {}", target.display_label(snap.local_id()));
+    } else if file_hover_remote && let Some(ref target) = viewer.target {
+        let name = target.display_label(snap.local_id());
+        let tip = if viewer.is_live_control_active()
+            && matches!(target, UiTarget::Peer(id) if snap.peer_by_id(id).is_some_and(|p| p.native_file_drag))
+        {
+            format!("拖到 {name} 的文件夹或应用，松手复制")
+        } else {
+            format!("松手发送到 {name} 的收件箱")
+        };
         let ((), resp) = ui
             .row()
             .absolute()
@@ -4312,6 +4331,7 @@ fn emit_mouse_buttons_and_scroll(
     // the same CPUI frame emits BOTH Down and Up instead of leaving the remote button stuck down.
     if hovered && snap.pressed && !viewer.drag_left_down {
         viewer.drag_left_down = true;
+        viewer.drag_out_requested = false;
         viewer.bottom_input_focused = false;
         if let Some((_, _, lx, ly)) = mapped {
             viewer.last_click_feedback = Some((lx, ly, now));
@@ -4415,6 +4435,9 @@ fn handle_frame_surface_pointer(
     now: Instant,
     commands: &mut Vec<UiCommand>,
 ) {
+    if !ui.dropped_files().is_empty() || ui.input().file_hover {
+        return;
+    }
     let snap = SurfacePointerSnapshot::from_ui(ui);
     let active_drag = viewer.drag_left_down || viewer.drag_middle_down;
     let hovered = !pointer_blocked && resp.hovered();
@@ -4502,6 +4525,64 @@ fn handle_frame_surface_pointer(
     }
 }
 
+fn route_native_drag(
+    ui: &Ui<'_>,
+    snap: &AppSnapshot,
+    viewer: &mut RemoteViewerState,
+    frame: &DecodedRemoteFrame,
+    rect: Rect,
+    scale: f32,
+    commands: &mut Vec<UiCommand>,
+) {
+    let UiTarget::Peer(id) = &frame.target else {
+        return;
+    };
+    if viewer.target.as_ref() != Some(&frame.target) {
+        return;
+    }
+    let Some(peer) = snap
+        .peer_by_id(id)
+        .filter(|p| p.native_file_drag && p.connected)
+    else {
+        return;
+    };
+    let inside = ui
+        .pointer()
+        .filter(|&(x, y)| x >= rect.x && y >= rect.y && x < rect.x + rect.w && y < rect.y + rect.h);
+    let generation = peer.generation;
+    if !ui.dropped_files().is_empty() {
+        let Some((recipient, pinned, true)) = viewer.drop_peer.take() else {
+            return;
+        };
+        if pinned == generation
+            && snap.file_recipient(id).as_ref() == Some(&recipient)
+            && let Some((x_px, y_px, ..)) =
+                inside.and_then(|pos| map_frame_pointer_to_desktop(pos, rect, scale, frame))
+        {
+            commands.push(UiCommand::DropOnViewer {
+                recipient,
+                generation,
+                paths: ui.dropped_files().to_vec(),
+                x_px,
+                y_px,
+            });
+            viewer.drop_feedback = Some(("已请求在远端落点复制".into(), Instant::now()));
+        }
+    } else if viewer.drag_left_down
+        && ui.input().down
+        && !ui.input().cancel
+        && inside.is_none()
+        && !viewer.drag_out_requested
+        && let Some(recipient) = snap.file_recipient(id)
+    {
+        viewer.drag_out_requested = true;
+        commands.push(UiCommand::DragOutOfViewer {
+            recipient,
+            generation,
+        });
+    }
+}
+
 /// Shared interactive remote frame stack: draws the decoded remote frame (or leaves a transparent
 /// punch-through when presented by the native macOS `CALayer`), renders optional hardware cursor
 /// overlay (suppressing synthetic cursor clutter when active), and routes pointer/scroll events.
@@ -4584,6 +4665,17 @@ pub(crate) fn render_remote_frame_stack(
     let is_phone = is_phone_target(snap, Some(&frame.target));
     let video_rect = overlay_resp.as_ref().map(cpui::Response::rect);
     if let Some(resp) = overlay_resp {
+        if !pointer_blocked && !is_phone && viewer.is_live_control_active() {
+            route_native_drag(
+                ui,
+                snap,
+                viewer,
+                frame,
+                resp.rect(),
+                subtree_scale,
+                commands,
+            );
+        }
         handle_frame_surface_pointer(
             ui,
             &resp,
@@ -5933,6 +6025,64 @@ mod tests {
                     && !recipient.fingerprint.is_empty()
                     && *paths == ["/tmp/demo-report.pdf"]
         )));
+
+        app.commands.clear();
+        app.snap.connected_peers[0].native_file_drag = true;
+        app.snap.connected_peers[0].generation = 7;
+        ctx.input.pointer = Some((575., 385.));
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.file_hover = false;
+        ctx.input.dropped = vec!["/tmp/drag.pdf".into()];
+        ctx.frame(&mut surface, &mut app);
+        assert!(app.commands.iter().any(|c| matches!(c,
+            UiCommand::DropOnViewer { recipient, generation: 7, x_px, y_px, .. }
+                if recipient.id == "win-peer" && *x_px > 0. && *y_px > 0.
+        )));
+        assert!(
+            !app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::SendFiles { .. }))
+        );
+
+        app.commands.clear();
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surface, &mut app);
+        app.snap.connected_peers[0].generation = 8;
+        ctx.input.file_hover = false;
+        ctx.input.dropped = vec!["/tmp/stale.pdf".into()];
+        ctx.frame(&mut surface, &mut app);
+        assert!(!app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::SendFiles { .. } | UiCommand::DropOnViewer { .. }
+        )));
+        ctx.input.file_hover = true;
+        ctx.frame(&mut surface, &mut app);
+        app.snap.connected_peers[0].native_file_drag = false;
+        ctx.input.file_hover = false;
+        ctx.input.dropped = vec!["/tmp/revoked.pdf".into()];
+        ctx.frame(&mut surface, &mut app);
+        assert!(!app.commands.iter().any(|c| matches!(
+            c,
+            UiCommand::SendFiles { .. } | UiCommand::DropOnViewer { .. }
+        )));
+        app.snap.connected_peers[0].native_file_drag = true;
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.pressed = false;
+        ctx.input.pointer = Some((-1., 230.));
+        for _ in 0..2 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        assert_eq!(
+            app.commands
+                .iter()
+                .filter(|cmd| matches!(cmd, UiCommand::DragOutOfViewer { generation: 8, .. }))
+                .count(),
+            1
+        );
     }
 
     #[test]

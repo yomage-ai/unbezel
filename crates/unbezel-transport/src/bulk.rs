@@ -2353,6 +2353,35 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result
     Ok(())
 }
 
+/// Create only normal directory components. Never follow an existing symlink
+/// or junction underneath the user-selected inbox.
+pub async fn create_shelf_directory(inbox: &Path, relative: &Path) -> Result<(), TransportError> {
+    tokio::fs::create_dir_all(inbox).await?;
+    let mut current = inbox.to_owned();
+    for part in relative.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(TransportError::Handshake("invalid folder component".into()));
+        };
+        current.push(name);
+        if let Err(e) = tokio::fs::create_dir(&current).await {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.into());
+            }
+            let meta = tokio::fs::symlink_metadata(&current).await?;
+            #[cfg(windows)]
+            let link = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+            #[cfg(not(windows))]
+            let link = meta.is_symlink();
+            if link || !meta.is_dir() {
+                return Err(TransportError::Handshake(
+                    "unsafe inbox subdirectory".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn prepare_shelf_paths(
     inbox_dir: &Path,
     payload_id: PayloadId,
@@ -2360,9 +2389,7 @@ async fn prepare_shelf_paths(
 ) -> Result<(PathBuf, PathBuf), TransportError> {
     let safe_rel = sanitize_relative_path(relative_path)?;
     let final_path = inbox_dir.join(&safe_rel);
-    if let Some(parent) = final_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
+    create_shelf_directory(inbox_dir, safe_rel.parent().unwrap_or(Path::new(""))).await?;
     let seq = PART_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         ".{}.{}.{seq}.unbezel.part",
@@ -2492,6 +2519,20 @@ fn is_windows_reserved_device_name(stem: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn folder_transfer_rejects_links_below_inbox() {
+        let inbox = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), inbox.path().join("alias")).unwrap();
+        assert!(
+            create_shelf_directory(inbox.path(), Path::new("alias/escaped"))
+                .await
+                .is_err()
+        );
+        assert!(!outside.path().join("escaped").exists());
+    }
 
     #[test]
     fn sanitize_relative_path_rejects_colon_ads_reserved_and_accepts_valid_paths() {

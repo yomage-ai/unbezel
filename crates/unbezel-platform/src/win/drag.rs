@@ -59,6 +59,148 @@ pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
 
+// An external OLE drag exposes its data object only to a registered target.
+// Briefly probe the cursor on a private STA. Never accept a move or a drop.
+use windows::Win32::{
+    Foundation::POINTL,
+    System::Ole::{
+        DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl, RegisterDragDrop, ReleaseStgMedium,
+        RevokeDragDrop,
+    },
+};
+
+#[implement(IDropTarget)]
+struct Probe(std::sync::mpsc::SyncSender<Vec<PathBuf>>);
+
+impl IDropTarget_Impl for Probe_Impl {
+    fn DragEnter(
+        &self,
+        data: Ref<'_, IDataObject>,
+        _: MODIFIERKEYS_FLAGS,
+        _: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> WinResult<()> {
+        // SAFETY: OLE supplies an effect pointer valid throughout DragEnter.
+        unsafe { *effect = DROPEFFECT_NONE };
+        let _ = self
+            .0
+            .try_send(data.as_ref().map_or_else(Vec::new, read_hdrop));
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        _: MODIFIERKEYS_FLAGS,
+        _: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> WinResult<()> {
+        // SAFETY: valid in/out parameter supplied by OLE.
+        unsafe { *effect = DROPEFFECT_NONE };
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> WinResult<()> {
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        _: Ref<'_, IDataObject>,
+        keys: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> WinResult<()> {
+        self.DragOver(keys, pt, effect)
+    }
+}
+
+fn read_hdrop(object: &IDataObject) -> Vec<PathBuf> {
+    let fmt = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+        ..Default::default()
+    };
+    // SAFETY: the medium owns the HDROP for the duration of the bounded read.
+    unsafe {
+        let Ok(mut medium) = object.GetData(&raw const fmt) else {
+            return Vec::new();
+        };
+        let result = if medium.tymed == fmt.tymed {
+            super::hdrop_paths(medium.u.hGlobal.0)
+        } else {
+            Vec::new()
+        };
+        ReleaseStgMedium(&raw mut medium);
+        result
+    }
+}
+
+pub(crate) fn read_drag() -> Vec<PathBuf> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
+        SW_SHOWNOACTIVATE, SetLayeredWindowAttributes, ShowWindow, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let _ = std::thread::Builder::new()
+        .name("unbezel-ole-probe".into())
+        .spawn(move || {
+            // SAFETY: all window, COM and message operations belong to this private STA.
+            unsafe {
+                let mut pt = POINT { x: 0, y: 0 };
+                if GetCursorPos(&raw mut pt) == 0 || OleInitialize(None).is_err() {
+                    return;
+                }
+                let hwnd = CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    windows_core::w!("STATIC").0,
+                    ptr::null(),
+                    WS_POPUP,
+                    pt.x - 12,
+                    pt.y - 12,
+                    25,
+                    25,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                );
+                if !hwnd.is_null() {
+                    let window = windows::Win32::Foundation::HWND(hwnd);
+                    let target: IDropTarget = Probe(tx).into();
+                    if RegisterDragDrop(window, &target).is_ok() {
+                        SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        let start = Instant::now();
+                        let mut msg: MSG = std::mem::zeroed();
+                        while !stopped.load(Ordering::Acquire)
+                            && start.elapsed() < Duration::from_millis(120)
+                        {
+                            if PeekMessageW(&raw mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                                DispatchMessageW(&raw const msg);
+                            } else {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                        let _ = RevokeDragDrop(window);
+                    }
+                    DestroyWindow(hwnd);
+                }
+                OleUninitialize();
+            }
+        });
+    let paths = rx
+        .recv_timeout(Duration::from_millis(140))
+        .unwrap_or_default();
+    stop.store(true, Ordering::Release);
+    paths
+}
+
 enum Files {
     Local(Vec<u16>),
     Virtual {
@@ -79,14 +221,14 @@ pub(crate) fn start_local(paths: &[PathBuf]) -> Result<(), PlatformError> {
         return Err(PlatformError::Os("没有可拖出的文件".into()));
     }
     names.push(0);
-    start(Files::Local(names))
+    start(Files::Local(names), None)
 }
 
 pub(crate) fn start_promised(
     entries: &[(PathBuf, bool)],
     prepare: &PrepareDroppedFile,
 ) -> Result<(), PlatformError> {
-    start(virtual_files(entries, prepare)?)
+    start(virtual_files(entries, prepare)?, None)
 }
 
 fn virtual_files(
@@ -131,7 +273,54 @@ fn virtual_files(
     })
 }
 
-fn start(files: Files) -> Result<(), PlatformError> {
+pub(crate) fn start_peer_drag(
+    entries: &[(PathBuf, bool)],
+    prepare: &PrepareDroppedFile,
+    control: crate::DragControl,
+    local_mouse: bool,
+) -> Result<(), PlatformError> {
+    start(
+        virtual_files(entries, prepare)?,
+        Some((control, local_mouse)),
+    )
+}
+
+// A network drop has no physical WM_LBUTTONUP. Wake the OLE tracking
+// loop at the cursor without injecting a click into the target application.
+fn wake_tracking_loop(worker: u32, ctrl: &crate::DragControl, local: bool, done: &AtomicBool) {
+    use windows_sys::Win32::{
+        Graphics::Gdi::ScreenToClient,
+        UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo, WM_MOUSEMOVE},
+    };
+    let started = std::time::Instant::now();
+    while !done.load(Ordering::Acquire) {
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        if started.elapsed().as_secs() > 120 {
+            ctrl.cancel();
+        }
+        if local && !ctrl.cancelled() {
+            continue;
+        }
+        // SAFETY: the initialized buffers live through each Win32 call. Only
+        // post to this STA's capture window while DoDragDrop is on the stack.
+        unsafe {
+            let mut info: GUITHREADINFO = std::mem::zeroed();
+            info.cbSize = size_of_val(&info) as u32;
+            let mut point = POINT { x: 0, y: 0 };
+            if GetGUIThreadInfo(worker, &raw mut info) != 0
+                && !info.hwndCapture.is_null()
+                && GetCursorPos(&raw mut point) != 0
+                && ScreenToClient(info.hwndCapture, &raw mut point) != 0
+                && !done.load(Ordering::Acquire)
+            {
+                let xy = (point.x & 0xffff) | (point.y << 16);
+                PostMessageW(info.hwndCapture, WM_MOUSEMOVE, 0, xy as isize);
+            }
+        }
+    }
+}
+
+fn start(files: Files, peer: Option<(crate::DragControl, bool)>) -> Result<(), PlatformError> {
     if ACTIVE.swap(true, Ordering::AcqRel) {
         return Err(PlatformError::Os("另一个拖放尚未结束".into()));
     }
@@ -155,14 +344,25 @@ fn start(files: Files) -> Result<(), PlatformError> {
                     let _ = ready.send(Err(error.to_string()));
                 } else {
                     if let Ok(data) = FileData::new(files) {
-                        let source: IDropSource = Source(data.released.clone()).into();
+                        let source: IDropSource =
+                            Source(data.released.clone(), peer.clone(), AtomicBool::new(false))
+                                .into();
                         let object: IDataObject = data.into();
                         let _ = ready.send(Ok(()));
                         // The UI must be pumping messages before the queues are attached.
                         let worker = GetCurrentThreadId();
-                        let attached = AttachThreadInput(worker, ui_thread, 1) != 0;
+                        let attached =
+                            peer.is_none() && AttachThreadInput(worker, ui_thread, 1) != 0;
+                        let done = Arc::new(AtomicBool::new(false));
+                        if let Some((ctrl, local)) = peer {
+                            let finished = done.clone();
+                            std::thread::spawn(move || {
+                                wake_tracking_loop(worker, &ctrl, local, &finished);
+                            });
+                        }
                         let mut effect = DROPEFFECT::default();
                         let _ = DoDragDrop(&object, &source, DROPEFFECT_COPY, &raw mut effect);
+                        done.store(true, Ordering::Release);
                         if attached {
                             AttachThreadInput(worker, ui_thread, 0);
                         }
@@ -189,14 +389,26 @@ fn start(files: Files) -> Result<(), PlatformError> {
 }
 
 #[implement(IDropSource)]
-struct Source(Arc<AtomicBool>);
+struct Source(
+    Arc<AtomicBool>,
+    Option<(crate::DragControl, bool)>,
+    AtomicBool,
+);
 
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
         if escape.as_bool() {
             return DRAGDROP_S_CANCEL;
         }
-        if keys.contains(MK_LBUTTON) {
+        if let Some((control, local)) = &self.1 {
+            if control.cancelled() {
+                return DRAGDROP_S_CANCEL;
+            }
+            if !local && (!control.released() || !self.2.load(Ordering::Acquire)) {
+                return S_OK;
+            }
+        }
+        if self.1.as_ref().is_none_or(|(_, local)| *local) && keys.contains(MK_LBUTTON) {
             return S_OK;
         }
         // Returning a card to our own window must never publish it a second time.
@@ -211,11 +423,15 @@ impl IDropSource_Impl for Source_Impl {
         if pid == std::process::id() {
             return DRAGDROP_S_CANCEL;
         }
+        if let Some((control, _)) = &self.1 {
+            control.release();
+        }
         self.0.store(true, Ordering::Release);
         DRAGDROP_S_DROP
     }
 
     fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+        self.2.store(true, Ordering::Release);
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
@@ -382,10 +598,76 @@ impl IDataObject_Impl for FileData_Impl {
     }
 }
 
+/// OLE requires the owner STA to dispatch messages for delayed `GetData` calls.
+pub(crate) fn install_clipboard(
+    entries: &[(PathBuf, bool)],
+    prepare: &PrepareDroppedFile,
+) -> Result<(), PlatformError> {
+    // OleIsCurrentClipboard returns S_FALSE on ownership loss. The high-level
+    // windows wrapper maps both S_OK and S_FALSE to Ok(()).
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn OleIsCurrentClipboard(object: *mut std::ffi::c_void) -> i32;
+    }
+    use windows::Win32::System::Ole::OleSetClipboard;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+    let files = virtual_files(entries, prepare)?;
+    let (ready, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("unbezel-file-clipboard".into())
+        .spawn(move || {
+            // SAFETY: all COM handles stay on this dedicated apartment until ownership changes.
+            unsafe {
+                if let Err(e) = OleInitialize(None) {
+                    let _ = ready.send(Err(e.to_string()));
+                    return;
+                }
+                let result = FileData::new(files).and_then(|data| {
+                    data.released.store(true, Ordering::Release);
+                    let object: IDataObject = data.into();
+                    OleSetClipboard(&object)?;
+                    let _ = ready.send(Ok(()));
+                    let mut msg: MSG = std::mem::zeroed();
+                    while OleIsCurrentClipboard(windows_core::Interface::as_raw(&object)) == 0 {
+                        while PeekMessageW(&raw mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                            TranslateMessage(&raw const msg);
+                            DispatchMessageW(&raw const msg);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Ok(())
+                });
+                if let Err(e) = result {
+                    let _ = ready.send(Err(e.to_string()));
+                }
+                OleUninitialize();
+            }
+        })
+        .map_err(|e| PlatformError::Clipboard(e.to_string()))?;
+    rx.recv()
+        .map_err(|e| PlatformError::Clipboard(e.to_string()))?
+        .map_err(PlatformError::Clipboard)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::System::Ole::ReleaseStgMedium;
+
+    #[test]
+    fn peer_probe_reads_real_hdrop_and_rejects_non_file_data() {
+        let path = std::env::current_exe().unwrap();
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.extend([0, 0]);
+        let obj: IDataObject = FileData::new(Files::Local(wide)).unwrap().into();
+        assert_eq!(read_hdrop(&obj), vec![path]);
+        let prepare: PrepareDroppedFile = Arc::new(|_| panic!("must not fetch contents on hover"));
+        let virtuals = virtual_files(&[(PathBuf::from("virtual.txt"), false)], &prepare).unwrap();
+        let obj: IDataObject = FileData::new(virtuals).unwrap().into();
+        assert!(read_hdrop(&obj).is_empty());
+    }
 
     #[test]
     fn explorer_can_probe_names_but_cannot_fetch_contents_before_drop() {
@@ -470,8 +752,18 @@ mod tests {
                 OleInitialize(None).unwrap();
                 let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
                 let window = CreateWindowExW(
-                    0, class.as_ptr(), ptr::null(), 0, 0, 0, 10, 10,
-                    ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), ptr::null(),
+                    0,
+                    class.as_ptr(),
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    10,
+                    10,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
                 );
                 assert!(!window.is_null());
                 SetCapture(window);

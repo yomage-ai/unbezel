@@ -400,6 +400,9 @@ pub(crate) enum UiCommand {
     SetWinElevatedInput {
         enabled: bool,
     },
+    SetFileClipboard {
+        enabled: bool,
+    },
     SetAutoSyncClipboard {
         enabled: bool,
     },
@@ -699,9 +702,23 @@ pub(crate) enum UiCommand {
     },
     PublishLocalClipboard,
     PasteRemoteClipboard,
+    DropOnViewer {
+        recipient: crate::state::FileRecipient,
+        generation: u64,
+        paths: Vec<PathBuf>,
+        x_px: f32,
+        y_px: f32,
+    },
+    DragOutOfViewer {
+        recipient: crate::state::FileRecipient,
+        generation: u64,
+    },
     SendFiles {
         recipient: crate::state::FileRecipient,
         paths: Vec<String>,
+    },
+    PickAndSendFolder {
+        recipient: crate::state::FileRecipient,
     },
     PickAndSendFiles {
         recipient: crate::state::FileRecipient,
@@ -854,7 +871,12 @@ struct ShelfLandingDto {
 
 #[derive(Debug, Clone, Serialize)]
 struct ParkedShelfDto {
+    // UI handles are local. Payload numbers are only unique within a sender session.
     id: u64,
+    #[serde(skip)]
+    payload: PayloadId,
+    #[serde(skip)]
+    generation: u64,
     source: String,
     total_bytes: u64,
     files: Vec<String>,
@@ -865,6 +887,12 @@ struct ParkedShelfDto {
     error: Option<String>,
     #[serde(skip)]
     started_at_ms: Option<u64>,
+}
+
+impl ParkedShelfDto {
+    fn matches(&self, source: &DeviceId, generation: u64, payload: PayloadId) -> bool {
+        self.source == source.as_str() && self.generation == generation && self.payload == payload
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1766,6 +1794,7 @@ impl BackendState {
                     let default_inbox = default_inbox_dir();
                     let mut cfg = HubConfig::new(self.peer_side, default_inbox.clone());
                     cfg.personal_space = Some(self.personal.clone());
+                    cfg.file_clipboard = self.config.file_clipboard;
                     cfg.auto_materialize_clipboard_max_bytes = if self.config.auto_sync_clipboard {
                         DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES
                     } else {
@@ -2504,6 +2533,7 @@ impl BackendState {
             "auto_listen": self.config.auto_listen,
             "minimize_to_tray": self.config.minimize_to_tray,
             "auto_sync_clipboard": self.config.auto_sync_clipboard,
+            "file_clipboard": self.config.file_clipboard,
             "otp_hud_hide_digits": self.config.otp_hud_hide_digits,
             "otp_hud_sound": self.config.otp_hud_sound,
             "ctl_port": self.ctl_port,
@@ -2985,6 +3015,14 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     result,
                 });
             });
+        }
+        UiCommand::SetFileClipboard { enabled } => {
+            st.config.file_clipboard = enabled;
+            st.persist_config();
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.send(HubCommand::SetFileClipboard { enabled });
+            }
+            st.push_state();
         }
         UiCommand::SetAutoSyncClipboard { enabled } => {
             st.config.auto_sync_clipboard = enabled;
@@ -4627,6 +4665,38 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 );
             }
         }
+        UiCommand::DropOnViewer {
+            recipient,
+            generation,
+            paths,
+            x_px,
+            y_px,
+        } => {
+            let target = DeviceId::new(recipient.id.as_str());
+            send_viewer_drag(
+                st,
+                &recipient,
+                generation,
+                HubCommand::DropOnViewer {
+                    target,
+                    paths,
+                    x_px,
+                    y_px,
+                },
+            );
+        }
+        UiCommand::DragOutOfViewer {
+            recipient,
+            generation,
+        } => {
+            let target = DeviceId::new(recipient.id.as_str());
+            send_viewer_drag(
+                st,
+                &recipient,
+                generation,
+                HubCommand::DragOutOfViewer { target },
+            );
+        }
         UiCommand::SendFiles { recipient, paths } => {
             let paths = paths
                 .into_iter()
@@ -4636,6 +4706,19 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             if let Some(dial_fp) = send_files_to_pinned_peer(st, recipient, paths) {
                 st.connect_peer_via_relay(dial_fp, None, true).await;
             }
+        }
+        UiCommand::PickAndSendFolder { recipient } => {
+            let tx = st.internal_tx.clone();
+            tokio::spawn(async move {
+                if let Some(handles) = rfd::AsyncFileDialog::new()
+                    .set_title(format!("发送文件夹给「{}」", recipient.id))
+                    .pick_folders()
+                    .await
+                {
+                    let paths = handles.into_iter().map(|h| h.path().to_owned()).collect();
+                    let _ = tx.send(InternalEvent::FilesPicked { recipient, paths });
+                }
+            });
         }
         UiCommand::PickAndSendFiles { recipient } => {
             let tx = st.internal_tx.clone();
@@ -4665,56 +4748,38 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 );
                 return;
             };
-            if st
-                .parked_shelf
-                .iter()
-                .find(|i| i.id == payload_id)
-                .is_some_and(|i| i.status == "expired")
-            {
-                st.push_toast(
-                    "warn",
-                    "该传输任务已失效",
-                    "发送方此前已断开，请让对方重新发送。",
-                    Some("share"),
-                );
+            let Some(item) = st.parked_shelf.iter_mut().find(|i| i.id == payload_id) else {
+                return;
+            };
+            if from.as_ref().is_some_and(|id| id != &item.source) || item.status == "receiving" {
                 return;
             }
-            let source_peer = from.filter(|s| !s.trim().is_empty()).or_else(|| {
-                st.parked_shelf
-                    .iter()
-                    .find(|item| item.id == payload_id)
-                    .map(|item| item.source.clone())
+            let current = st.connected_peers.iter().any(|p| {
+                p.connected
+                    && p.device.id.as_str() == item.source
+                    && p.generation == item.generation
             });
-            let source_connected = source_peer.as_deref().is_some_and(|src| {
-                st.connected_peers
-                    .iter()
-                    .any(|p| p.device.id.as_str() == src)
-            });
-            if !source_connected {
-                if let Some(item) = st.parked_shelf.iter_mut().find(|i| i.id == payload_id) {
-                    "expired".clone_into(&mut item.status);
-                    item.error = Some("发送方设备已断开，请在发送端重新发送".to_owned());
-                    item.started_at_ms = None;
-                }
-                st.push_toast(
-                    "error",
-                    "无法接收文件",
-                    "发送方设备已离线，请让对方重新发送。",
-                    Some("share"),
-                );
+            if !current || item.status == "expired" {
+                "expired".clone_into(&mut item.status);
+                item.error = Some("发送方连接已变化，请让对方重新发送".to_owned());
                 st.push_state();
                 return;
             }
-            let from_id = source_peer.map(|s| DeviceId::new(s.as_str()));
-            let _ = hub.send(HubCommand::TakeShelfItem {
-                payload_id: PayloadId(payload_id),
-                from: from_id,
-            });
-            if let Some(item) = st.parked_shelf.iter_mut().find(|i| i.id == payload_id) {
-                "receiving".clone_into(&mut item.status);
-                item.error = None;
-                item.started_at_ms = Some(now_epoch_ms());
+            let source = DeviceId::new(item.source.as_str());
+            if hub
+                .clone()
+                .for_connection(source.clone(), item.generation)
+                .send(HubCommand::TakeShelfItem {
+                    payload_id: item.payload,
+                    from: Some(source),
+                })
+                .is_err()
+            {
+                return;
             }
+            "receiving".clone_into(&mut item.status);
+            item.error = None;
+            item.started_at_ms = Some(now_epoch_ms());
             st.push_log("info", &format!("正在接收中转架文件 #{payload_id}..."));
             st.push_toast(
                 "info",
@@ -5098,25 +5163,47 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 if let Some(p) = peer {
                     if !p.connected && p.reachable {
                         let fp = p.fingerprint.to_ascii_lowercase();
-                        st.pending_wan_slide.insert(
-                            fp.clone(),
-                            (device_id.clone(), false, time::Instant::now()),
-                        );
+                        st.pending_wan_slide
+                            .insert(fp.clone(), (device_id.clone(), false, time::Instant::now()));
                         st.connect_peer_via_relay(fp, None, true).await;
                     } else if p.screen_off {
                         let _ = hub.wake_remote_display(DeviceId::new(device_id.as_str()), true);
                     } else {
-                        let _ = hub.set_slide_override_active(true);
-                        let _ = hub.send(HubCommand::FocusDevice {
-                            target: DeviceId::new(device_id.as_str()),
-                        });
-                        let _ = hub.set_slide_override_active(false);
+                        let target = DeviceId::new(device_id.as_str());
+                        let _ = hub
+                            .clone()
+                            .for_connection(target.clone(), p.generation)
+                            .send(HubCommand::DragEdge { target, edge });
                     }
-                    let _ = edge;
                 }
             }
         }
     }
+}
+
+fn send_viewer_drag(
+    st: &mut BackendState,
+    recipient: &crate::state::FileRecipient,
+    generation: u64,
+    command: HubCommand,
+) {
+    if let Some(hub) = &st.hub_client
+        && st.connected_peers.iter().any(|p| {
+            p.connected
+                && p.native_file_drag
+                && p.device.id.as_str() == recipient.id
+                && p.generation == generation
+                && p.fingerprint.eq_ignore_ascii_case(&recipient.fingerprint)
+        })
+        && hub
+            .clone()
+            .for_connection(DeviceId::new(recipient.id.as_str()), generation)
+            .send(command)
+            .is_ok()
+    {
+        return;
+    }
+    st.push_toast("warn", "拖放已取消", "设备连接或权限已变化。", None);
 }
 
 fn send_files_to_pinned_peer(
@@ -5128,14 +5215,9 @@ fn send_files_to_pinned_peer(
         id: target_id,
         fingerprint: expected_fp,
     } = recipient;
-    let valid_files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+    let valid_files = paths;
     if valid_files.is_empty() {
-        st.push_toast(
-            "warn",
-            "暂不支持直接发送文件夹",
-            "请选择单个或多个文件进行传输。",
-            None,
-        );
+        st.push_toast("warn", "未选择文件", "请选择文件或文件夹进行传输。", None);
         return None;
     }
     let still_connected_peer = st.connected_peers.iter().any(|p| {
@@ -5150,12 +5232,16 @@ fn send_files_to_pinned_peer(
         let expected_lower = expected_fp.trim().to_ascii_lowercase();
         let dormant_match = !expected_lower.is_empty()
             && !st.personal.is_blocked()
-            && st.personal.devices().into_iter().any(|d| {
-                !d.paused && d.fingerprint.eq_ignore_ascii_case(&expected_lower)
-            })
-            && st.relay.wan_peers.get(&expected_lower).is_some_and(|w| {
-                matches!(w.status.as_str(), "reachable" | "connecting")
-            });
+            && st
+                .personal
+                .devices()
+                .into_iter()
+                .any(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&expected_lower))
+            && st
+                .relay
+                .wan_peers
+                .get(&expected_lower)
+                .is_some_and(|w| matches!(w.status.as_str(), "reachable" | "connecting"));
         if dormant_match {
             st.pending_wan_files
                 .entry(expected_lower.clone())
@@ -5194,6 +5280,12 @@ fn send_files_to_pinned_peer(
         return None;
     };
 
+    let generation = st
+        .connected_peers
+        .iter()
+        .find(|p| p.connected && p.device.id.as_str() == target_id)?
+        .generation;
+    let hub = hub.for_connection(DeviceId::new(target_id.as_str()), generation);
     let edge = st.peer_side;
     let first_name = valid_files[0]
         .file_name()
@@ -6745,7 +6837,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let mime_types = match offer.kind {
                     PayloadKind::Clipboard { mime_types } => mime_types,
                     PayloadKind::TextSnippet { .. } => vec!["text/plain".to_owned()],
-                    PayloadKind::Files { .. } => Vec::new(),
+                    PayloadKind::Files { .. } => {
+                        vec![unbezel_proto::payload::FILE_CLIPBOARD_MIME.to_owned()]
+                    }
                 };
                 let dto = ClipboardOfferDto {
                     id: offer.id.0,
@@ -6757,6 +6851,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     expires_at_ms: None,
                 };
                 let will_auto = st.config.auto_sync_clipboard
+                    && !offer.id.is_clipboard_files()
                     && dto.total_bytes > 0
                     && dto.total_bytes <= DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES;
                 st.push_log(
@@ -6899,8 +6994,20 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         .collect::<Vec<_>>(),
                     _ => Vec::new(),
                 };
+                let Some(generation) = st
+                    .connected_peers
+                    .iter()
+                    .find(|p| p.connected && p.device.id == item.offer.source)
+                    .map(|p| p.generation)
+                else {
+                    return;
+                };
+                let id = st.next_shelf_file_id;
+                st.next_shelf_file_id = id.saturating_add(1);
                 let dto = ParkedShelfDto {
-                    id: item.offer.id.0,
+                    id,
+                    generation,
+                    payload: item.offer.id,
                     source: item.offer.source.as_str().to_owned(),
                     total_bytes: item.offer.total_bytes,
                     files: files.clone(),
@@ -6934,13 +7041,35 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 };
                 st.push_log("info", &format!("待接收文件：{label}"));
                 st.push_toast("info", "收到待接收文件", &label, Some("share"));
-                st.parked_shelf.retain(|p| p.id != dto.id);
+                st.parked_shelf
+                    .retain(|p| !p.matches(&item.offer.source, generation, item.offer.id));
                 st.parked_shelf.insert(0, dto);
                 st.parked_shelf.truncate(12);
                 st.push_state();
             }
+            HubNotification::ShelfFoldersCreated {
+                source,
+                conn_gen,
+                payload_id,
+                folders,
+            } => {
+                let mut finished = false;
+                st.parked_shelf.retain_mut(|item| {
+                    if item.matches(&source, conn_gen, payload_id) {
+                        item.remaining_files.retain(|name| !folders.contains(name));
+                        finished = item.remaining_files.is_empty();
+                        return !finished;
+                    }
+                    true
+                });
+                if finished && let Some(folder) = folders.first() {
+                    st.push_toast("ok", "文件夹已保存到收件箱", folder, Some("share"));
+                }
+                st.push_state();
+            }
             HubNotification::ShelfFileReceived {
-                source: _,
+                source,
+                conn_gen,
                 payload_id,
                 relative_path,
                 saved_path,
@@ -6961,26 +7090,17 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     ts_ms: now_epoch_ms(),
                 };
                 // Track batch completion per file so partial batches retain retry controls.
-                let mut remove_offer = false;
-                if let Some(offer) = st.parked_shelf.iter_mut().find(|p| p.id == payload_id.0) {
-                    if let Some(pos) = offer
-                        .remaining_files
-                        .iter()
-                        .position(|name| name == &relative_path)
+                st.parked_shelf.retain_mut(|p| {
+                    if p.matches(&source, conn_gen, payload_id)
+                        && let Some(pos) =
+                            p.remaining_files.iter().position(|n| n == &relative_path)
                     {
-                        offer.remaining_files.remove(pos);
-                    } else if !offer.remaining_files.is_empty() {
-                        offer.remaining_files.remove(0);
+                        p.remaining_files.remove(pos);
+                        p.started_at_ms = Some(now_epoch_ms());
+                        return !p.remaining_files.is_empty();
                     }
-                    if offer.remaining_files.is_empty() {
-                        remove_offer = true;
-                    } else {
-                        offer.started_at_ms = Some(now_epoch_ms());
-                    }
-                }
-                if remove_offer {
-                    st.parked_shelf.retain(|p| p.id != payload_id.0);
-                }
+                    true
+                });
                 st.push_log(
                     "ok",
                     &format!(
@@ -7063,9 +7183,39 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             | HubNotification::SpaceSyncReady { .. }
             | HubNotification::SpaceSyncReceived { .. }
             | HubNotification::LayoutSyncReady { .. }
-            | HubNotification::DeskLayoutSyncReceived { .. }
-            | HubNotification::BulkReceiveFailed { .. }
-            | HubNotification::ShelfReceiveProgress { .. } => {}
+            | HubNotification::DeskLayoutSyncReceived { .. } => {}
+            HubNotification::BulkReceiveFailed {
+                source,
+                conn_gen,
+                payload_id,
+                error,
+            } => {
+                if let Some(id) = payload_id
+                    && let Some(item) = st
+                        .parked_shelf
+                        .iter_mut()
+                        .find(|p| p.matches(&source, conn_gen, id))
+                {
+                    "failed".clone_into(&mut item.status);
+                    item.error = Some(error);
+                    item.started_at_ms = None;
+                    st.push_state();
+                }
+            }
+            HubNotification::ShelfReceiveProgress {
+                source,
+                conn_gen,
+                payload_id,
+                ..
+            } => {
+                if let Some(item) = st
+                    .parked_shelf
+                    .iter_mut()
+                    .find(|p| p.matches(&source, conn_gen, payload_id))
+                {
+                    item.started_at_ms = Some(now_epoch_ms());
+                }
+            }
             HubNotification::WanP2pReady {
                 full_fingerprint_hex,
                 ..
@@ -7318,16 +7468,6 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 });
             }
             HubNotification::Warning(w) => {
-                if w.contains("bulk") || w.contains("shelf") {
-                    for item in &mut st.parked_shelf {
-                        if item.status == "receiving" {
-                            "failed".clone_into(&mut item.status);
-                            item.error = Some(w.clone());
-                            item.started_at_ms = None;
-                        }
-                    }
-                    st.push_state();
-                }
                 st.push_log("warn", &w);
                 st.push_toast("warn", "运行提醒", &w, None);
             }
@@ -8202,9 +8342,33 @@ mod tests {
     }
 
     #[test]
+    fn same_file_number_from_two_sources_or_sessions_stays_distinct() {
+        let task = ParkedShelfDto {
+            id: 7,
+            payload: PayloadId(1_000_000),
+            source: "mac".into(),
+            generation: 1,
+            files: Vec::new(),
+            remaining_files: Vec::new(),
+            total_bytes: 0,
+            ts_ms: 0,
+            status: "pending".into(),
+            error: None,
+            started_at_ms: None,
+        };
+        assert!(task.matches(&"mac".into(), 1, task.payload));
+        assert!(!task.matches(&"win".into(), 1, task.payload));
+        assert!(!task.matches(&"mac".into(), 2, task.payload));
+        assert!(!task.matches(&"mac".into(), 1, PayloadId(7)));
+    }
+
+    #[test]
     fn received_files_are_listed_under_the_name_they_were_saved_as() {
         let saved = Path::new("inbox").join("shared").join("photo (2).jpg");
-        assert_eq!(landed_name("shared/photo.jpg", &saved), "shared/photo (2).jpg");
+        assert_eq!(
+            landed_name("shared/photo.jpg", &saved),
+            "shared/photo (2).jpg"
+        );
         assert_eq!(landed_name("photo.jpg", &saved), "photo (2).jpg");
     }
 

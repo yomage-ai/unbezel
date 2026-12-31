@@ -1624,7 +1624,8 @@ impl LivePeerRuntime {
             | ControlMessage::WanP2pSignal(_)
             | ControlMessage::DisplayProfileAck(_)
             | ControlMessage::PrivacyCurtainState(_)
-            | ControlMessage::PortalLayoutSync(_) => {}
+            | ControlMessage::PortalLayoutSync(_)
+            | ControlMessage::FileDrag(_) => {}
         }
     }
 

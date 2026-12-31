@@ -51,6 +51,20 @@ impl ClipboardCoordinator {
         offer
     }
 
+    /// Keep text and files on a single freshness timeline. File streams use a
+    /// separate ID range from ordinary shelf and table items on the bulk lane.
+    pub fn publish_files(&mut self, source: DeviceId, entries: Vec<FileEntry>) -> PayloadOffer {
+        let mut offer = self.publish_local(
+            source,
+            Vec::new(),
+            entries.iter().map(|e| e.size_bytes).sum(),
+        );
+        offer.id = PayloadId::clipboard_files(offer.id.0);
+        offer.kind = PayloadKind::Files { entries };
+        self.active_offer = Some(offer.clone());
+        offer
+    }
+
     /// Independent sources can legitimately have very different counters.
     pub fn is_fresh(&self, offer: &PayloadOffer) -> bool {
         self.received

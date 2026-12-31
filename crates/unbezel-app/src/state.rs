@@ -375,6 +375,7 @@ pub(crate) struct AppSnapshot {
     pub(crate) auto_listen: bool,
     pub(crate) minimize_to_tray: bool,
     pub(crate) auto_sync_clipboard: bool,
+    pub(crate) file_clipboard: bool,
     pub(crate) otp_hud_hide_digits: bool,
     pub(crate) otp_hud_sound: bool,
     pub(crate) ctl_port: u16,
@@ -506,6 +507,7 @@ impl Default for AppSnapshot {
             auto_listen: false,
             minimize_to_tray: true,
             auto_sync_clipboard: true,
+            file_clipboard: true,
             otp_hud_hide_digits: false,
             otp_hud_sound: true,
             ctl_port: 0,
@@ -1003,6 +1005,7 @@ pub(crate) fn test_hub_peer(
     connected: bool,
 ) -> HubPeerSnapshot {
     HubPeerSnapshot {
+        native_file_drag: false,
         generation: 0,
         layout_conflict: false,
         screen_off: false,

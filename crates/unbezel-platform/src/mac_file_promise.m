@@ -132,3 +132,171 @@ void *unbezel_file_promise(NSString *name, bool folder, void *context,
     }
     return retained_provider;
 }
+
+// Finder consumes file URLs on the general pasteboard, not drag-only file promises.
+// Each root retains the shared private download until another copy replaces it.
+static NSString *const ClipMarker = @"com.unbezel.remote-file";
+@interface UnbezelClipRoot : NSObject <NSPasteboardItemDataProvider>
+@property(nonatomic) void *context;
+@property(nonatomic) PrepareFile prepare;
+@property(nonatomic) ReleaseFile releaseContext;
+@end
+
+@implementation UnbezelClipRoot
+- (void)dealloc {
+    if (_releaseContext && _context) _releaseContext(_context);
+}
+- (void)pasteboard:(NSPasteboard *)pb item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
+    (void)pb;
+    @autoreleasepool {
+        @try {
+            // AppKit can ask on the main thread. Let the application continue to
+            // dispatch events while the provider waits for verified bulk data.
+            __block NSString *path = nil;
+            void (^resolve)(void) = ^{
+                @autoreleasepool {
+                    @try {
+                        bool ok = false;
+                        const char *value = self.prepare(self.context, &ok);
+                        if (ok && value) path = [NSString stringWithUTF8String:value];
+                    } @catch (NSException *exception) { (void)exception; }
+                }
+            };
+            if ([NSThread isMainThread]) {
+                dispatch_group_t work = dispatch_group_create();
+                dispatch_group_async(work, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), resolve);
+                while (dispatch_group_wait(work, DISPATCH_TIME_NOW) != 0) {
+                    @autoreleasepool {
+                        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
+                                               beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+                    }
+                }
+            } else {
+                resolve();
+            }
+            if (path) [item setString:[NSURL fileURLWithPath:path].absoluteString forType:type];
+        } @catch (NSException *exception) { (void)exception; }
+    }
+}
+@end
+
+bool unbezel_clip_write(NSPasteboard *pb, void *const *contexts, size_t count,
+                         PrepareFile prepare, ReleaseFile releaseContext) {
+    @autoreleasepool {
+        size_t adopted = 0;
+        @try {
+            NSMutableArray *items = [NSMutableArray array];
+            while (adopted < count) {
+                UnbezelClipRoot *root = [UnbezelClipRoot new];
+                if (!root) return false;
+                root.prepare = prepare;
+                root.releaseContext = releaseContext;
+                root.context = contexts[adopted++];
+                NSPasteboardItem *item = [NSPasteboardItem new];
+                if (![item setString:@"1" forType:ClipMarker] ||
+                    ![item setDataProvider:root forTypes:@[NSPasteboardTypeFileURL]]) return false;
+                [items addObject:item];
+            }
+            if (count == 0) return false;
+            [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+            return [pb writeObjects:items];
+        } @catch (NSException *exception) {
+            return false;
+        } @finally {
+            while (adopted < count) releaseContext(contexts[adopted++]);
+        }
+    }
+}
+
+bool unbezel_clip_read(NSPasteboard *pb, void *context, void (*append)(void *, const char *)) {
+    @autoreleasepool {
+        @try {
+            if ([pb.types containsObject:ClipMarker] || ![pb.types containsObject:NSPasteboardTypeFileURL]) return true;
+            NSArray *items = pb.pasteboardItems;
+            if (items.count > 2000) return true;
+            for (NSPasteboardItem *item in items) {
+                NSString *value = [item stringForType:NSPasteboardTypeFileURL];
+                NSURL *url = value ? [NSURL URLWithString:value] : nil;
+                if (!url.isFileURL || (url.host.length && ![url.host isEqualToString:@"localhost"]) ||
+                    !url.path.isAbsolutePath || !url.fileSystemRepresentation) return false;
+                append(context, url.fileSystemRepresentation);
+            }
+            return true;
+        } @catch (NSException *exception) { return false; }
+    }
+}
+
+// The hub has no window and runs off the AppKit thread. Keep a transparent,
+// non-activating source panel alive even when the main window is hidden.
+// Drive only our own tracking loop. Never click the application under the cursor.
+void unbezel_peer_drag(void *ctx, bool localMouse, int (*step)(void *, void *),
+                       void (*finish)(void *)) {
+    @autoreleasepool {
+        @try {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    @try {
+                        if (![NSThread isMainThread] || !NSApp ||
+                            (localMouse && !(NSEvent.pressedMouseButtons & 1))) {
+                            finish(ctx);
+                            return;
+                        }
+                        NSPoint p = NSEvent.mouseLocation;
+                        NSPanel *panel = [[NSPanel alloc]
+                            initWithContentRect:NSMakeRect(p.x, p.y, 1, 1)
+                            styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                            backing:NSBackingStoreBuffered defer:NO];
+                        panel.opaque = NO;
+                        panel.backgroundColor = NSColor.clearColor;
+                        panel.hasShadow = NO;
+                        panel.ignoresMouseEvents = YES;
+                        panel.releasedWhenClosed = NO;
+                        [panel orderFrontRegardless];
+                        if (!panel || step(ctx, (__bridge void *)panel) == 2) {
+                            [panel orderOut:nil];
+                            finish(ctx);
+                            return;
+                        }
+                        __block NSUInteger ticks = 0;
+                        __block BOOL ending = NO;
+                        NSTimer *timer = [NSTimer timerWithTimeInterval:0.012 repeats:YES
+                            block:^(NSTimer *timer) {
+                            @autoreleasepool {
+                                @try {
+                                    int phase = step(ctx, NULL);
+                                    if (phase == 3 || ticks++ > 10200) {
+                                        [timer invalidate];
+                                        [panel orderOut:nil];
+                                        finish(ctx);
+                                        return;
+                                    }
+                                    if (ending) return;
+                                    if (phase == 2 || ticks > 10000) {
+                                        ending = YES;
+                                        [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown
+                                            location:NSZeroPoint modifierFlags:0
+                                            timestamp:NSProcessInfo.processInfo.systemUptime
+                                            windowNumber:panel.windowNumber context:nil characters:@"\033"
+                                            charactersIgnoringModifiers:@"\033" isARepeat:NO keyCode:53] atStart:YES];
+                                    } else if (!localMouse) {
+                                        ending = phase == 1 && ticks > 1;
+                                        [NSApp postEvent:[NSEvent mouseEventWithType:ending ?
+                                            NSEventTypeLeftMouseUp : NSEventTypeLeftMouseDragged
+                                            location:[panel convertPointFromScreen:NSEvent.mouseLocation]
+                                            modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                                            windowNumber:panel.windowNumber context:nil eventNumber:0
+                                            clickCount:1 pressure:ending ? 0 : 1] atStart:NO];
+                                    }
+                                } @catch (NSException *ex) {
+                                    [timer invalidate];
+                                    finish(ctx);
+                                }
+                            }
+                        }];
+                        [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+                    } @catch (NSException *ex) { finish(ctx); }
+                }
+            });
+        } @catch (NSException *ex) { finish(ctx); }
+    }
+}

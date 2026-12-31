@@ -387,7 +387,12 @@ fn m0_lazy_clipboard_spatial_shelf_and_stream_lanes() {
         }]
     );
 
-    // 3. Drop files onto right edge -> parks on Spatial Shelf -> Mac takes it.
+    // 3. A local drop belongs to Windows even while the mouse is on the Mac.
+    let _ = engine.handle(EngineInput::FocusDevice {
+        target: DeviceId::new("mac"),
+        now_ms: 450,
+    });
+    assert!(engine.focus().is_remote());
     let drop_effects = engine.handle(EngineInput::EdgeShelfDrop {
         edge: Edge::Right,
         entries: vec![FileEntry {
@@ -402,7 +407,10 @@ fn m0_lazy_clipboard_spatial_shelf_and_stream_lanes() {
         .find_map(|e| match e {
             EngineEffect::BroadcastControl {
                 message: ControlMessage::ShelfPark(item),
-            } => Some(item.offer.id),
+            } => {
+                assert_eq!(item.offer.source, DeviceId::new("win"));
+                Some(item.offer.id)
+            }
             _ => None,
         })
         .expect("shelf item parked");

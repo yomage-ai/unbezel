@@ -489,4 +489,6 @@ pub enum ControlMessage {
         y_px: f32,
         generation: u64,
     },
+    /// Negotiated desktop drag, scoped to this control connection.
+    FileDrag(Box<crate::payload::FileDrag>),
 }
