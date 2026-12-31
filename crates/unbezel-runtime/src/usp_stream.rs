@@ -67,7 +67,7 @@ use crate::{
     hub::HubNotification,
     log_store::UnbezelLogStore,
     telemetry::{
-        TraceEventKind, TraceSample, UspDiagnosticsRegistry, UspSecondSample, UspStartupTiming,
+        TraceEventKind, UspDiagnosticsRegistry, UspSecondSample, UspStartupTiming,
         UspStreamDiagnostics,
     },
 };
@@ -5104,7 +5104,12 @@ fn run_remote_sender_lifecycle<F>(
         sender,
         &stop.flag,
         Some(&params.pending_resize),
-        Some((&params.diag, session_id, params.log_store.as_deref())),
+        Some((
+            &params.diag,
+            session_id,
+            params.viewer_peer.as_str(),
+            params.log_store.as_deref(),
+        )),
         Some(&move |err_reason: String| {
             diag_for_stop.mark_stream_stopped("sender", session_id, Some(err_reason.clone()));
             let _ = send_err(ControlMessage::StreamStop {
@@ -5436,7 +5441,7 @@ fn run_sender_loop(
     mut sender: UspSender,
     stop: &AtomicBool,
     pending_resize: Option<&PendingSenderResize>,
-    tx_diag: Option<(&UspDiagnosticsRegistry, u64, Option<&UnbezelLogStore>)>,
+    tx_diag: Option<(&UspDiagnosticsRegistry, u64, &str, Option<&UnbezelLogStore>)>,
     on_fatal_error: Option<&(dyn Fn(String) + Send)>,
 ) {
     let nominal_interval_us = 1_000_000.0 / f64::from(fps.max(1));
@@ -5459,7 +5464,10 @@ fn run_sender_loop(
     let mut diag_prev_wire_bytes = 0u64;
     let mut diag_prev_frames = 0u64;
     let mut diag_prev_acks = 0u64;
+    let mut diag_prev_idr_fallbacks = 0u64;
+    let mut diag_peak_cc_bps = 0u64;
     let mut diag_seconds = 0u64;
+    let mut last_tx_frame_at: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
         let pll_us = sender.vsync_capture_interval_us();
@@ -5636,11 +5644,38 @@ fn run_sender_loop(
                                 .is_none_or(|t| t.elapsed() >= STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN)
                             && let Some((ref cached_frame, _)) = last_captured_frame
                         {
+                            let send_start = Instant::now();
                             match sender.send_captured_frame(cached_frame) {
                                 Ok(report) => {
+                                    let send_us = u64::try_from(send_start.elapsed().as_micros())
+                                        .unwrap_or(u64::MAX);
                                     consecutive_send_errors = 0;
                                     last_idle_retry = Some(Instant::now());
                                     if report.packets_sent > 0 {
+                                        let tx_now = Instant::now();
+                                        let tx_interval_us = last_tx_frame_at.map_or(0, |prev| {
+                                            u64::try_from(
+                                                tx_now.saturating_duration_since(prev).as_micros(),
+                                            )
+                                            .unwrap_or(u64::MAX)
+                                        });
+                                        last_tx_frame_at = Some(tx_now);
+                                        if let Some((diag, sid, peer_id, _)) = tx_diag {
+                                            diag.trace().record_fast(
+                                                TraceEventKind::VideoTx,
+                                                sid,
+                                                Some(peer_id),
+                                                report.frame_id.unwrap_or(0),
+                                                u32::try_from(report.wire_bytes)
+                                                    .unwrap_or(u32::MAX),
+                                                report.is_keyframe,
+                                                report.encode_us,
+                                                send_us.saturating_sub(report.encode_us),
+                                                tx_interval_us,
+                                                sender.last_twcc_rtt_us().unwrap_or(0),
+                                                None,
+                                            );
+                                        }
                                         frames_since_feedback =
                                             frames_since_feedback.saturating_add(1);
                                         unacked_since.get_or_insert_with(Instant::now);
@@ -5745,9 +5780,37 @@ fn run_sender_loop(
                         }
                         last_captured_frame = Some((frame, Instant::now()));
                     } else {
+                        let send_start = Instant::now();
                         match sender.send_captured_frame(&frame) {
                             Ok(report) => {
+                                let send_us = u64::try_from(send_start.elapsed().as_micros())
+                                    .unwrap_or(u64::MAX);
                                 consecutive_send_errors = 0;
+                                if report.packets_sent > 0 && !report.is_idle {
+                                    let tx_now = Instant::now();
+                                    let tx_interval_us = last_tx_frame_at.map_or(0, |prev| {
+                                        u64::try_from(
+                                            tx_now.saturating_duration_since(prev).as_micros(),
+                                        )
+                                        .unwrap_or(u64::MAX)
+                                    });
+                                    last_tx_frame_at = Some(tx_now);
+                                    if let Some((diag, sid, peer_id, _)) = tx_diag {
+                                        diag.trace().record_fast(
+                                            TraceEventKind::VideoTx,
+                                            sid,
+                                            Some(peer_id),
+                                            report.frame_id.unwrap_or(0),
+                                            u32::try_from(report.wire_bytes).unwrap_or(u32::MAX),
+                                            report.is_keyframe,
+                                            report.encode_us,
+                                            send_us.saturating_sub(report.encode_us),
+                                            tx_interval_us,
+                                            sender.last_twcc_rtt_us().unwrap_or(0),
+                                            None,
+                                        );
+                                    }
+                                }
                                 if !report.is_idle {
                                     frames_since_feedback = frames_since_feedback.saturating_add(1);
                                     if unacked_since.is_none() {
@@ -5811,7 +5874,7 @@ fn run_sender_loop(
             &mut audio_pending,
             &mut sender,
         );
-        if let Some((diag, sid, log_store)) = tx_diag
+        if let Some((diag, sid, peer_id, log_store)) = tx_diag
             && diag_window_start.elapsed() >= Duration::from_secs(1)
         {
             let secs = diag_window_start.elapsed().as_secs_f32().max(0.001);
@@ -5824,6 +5887,9 @@ fn run_sender_loop(
             let delta_acks = s_stats
                 .feedback_acks_received
                 .saturating_sub(diag_prev_acks);
+            let delta_idr = s_stats
+                .idr_fallbacks
+                .saturating_sub(diag_prev_idr_fallbacks);
             let fps_1s = (delta_frames as f32) / secs;
             let kbps_1s =
                 (((delta_bytes as f64) * 8.0) / (f64::from(secs) * 1000.0)).round() as u32;
@@ -5831,6 +5897,48 @@ fn run_sender_loop(
                 .last_twcc_rtt_us()
                 .unwrap_or(u64::from(s_stats.transport.rtt.p50_us));
             let loss_pct = ((s_stats.cc.loss_rate * 100.0) as f32).clamp(0.0, 100.0);
+            let cur_cc_bps = s_stats.target_bitrate_bps;
+            diag_peak_cc_bps = diag_peak_cc_bps.max(cur_cc_bps);
+            let (raw_owd_us, cal_owd_us, jit_us, rx_rate_kbps, warn) = sender.last_feedback_diag();
+            if delta_frames > 0 {
+                if delta_idr >= 3 {
+                    let _ = diag.trace().trigger_anomaly(
+                        "tx_idr_storm",
+                        format!(
+                            "peer={peer_id} sid={sid} idr_fallbacks=+{delta_idr}/s loss={loss_pct:.1}% rtt={}ms",
+                            rtt_us / 1_000,
+                        ),
+                        false,
+                    );
+                } else if loss_pct >= 2.0 {
+                    let _ = diag.trace().trigger_anomaly(
+                        "tx_packet_loss",
+                        format!(
+                            "peer={peer_id} sid={sid} loss={loss_pct:.1}% rtt={}ms tx_q={} cc={}kbps",
+                            rtt_us / 1_000,
+                            sender.transport().tx_queue_len(),
+                            cur_cc_bps / 1_000,
+                        ),
+                        false,
+                    );
+                } else if warn
+                    && diag_peak_cc_bps >= 6_000_000
+                    && cur_cc_bps.saturating_mul(10) <= diag_peak_cc_bps.saturating_mul(5)
+                    && diag.trace().trigger_anomaly(
+                        "tx_congestion_drop",
+                        format!(
+                            "peer={peer_id} sid={sid} cc={}kbps (peak={}kbps) cal_owd={}ms jit={}ms rx_rate={rx_rate_kbps}kbps",
+                            cur_cc_bps / 1_000,
+                            diag_peak_cc_bps / 1_000,
+                            cal_owd_us / 1_000,
+                            jit_us / 1_000,
+                        ),
+                        false,
+                    )
+                {
+                    diag_peak_cc_bps = cur_cc_bps;
+                }
+            }
             diag.update_stream_sample(
                 "sender",
                 sid,
@@ -5860,15 +5968,13 @@ fn run_sender_loop(
                 && diag_seconds.is_multiple_of(2)
                 && (delta_bytes > 0 || delta_acks > 0)
             {
-                let (raw_owd_us, cal_owd_us, jit_us, rx_rate_kbps, warn) =
-                    sender.last_feedback_diag();
                 let pacer_kbps = sender.pacer_target_bps().unwrap_or(0) / 1_000;
                 store.record(
                     "info",
                     "usp",
                     format!(
                         "tx_diag sid={sid} fps={fps_1s:.1} wire={kbps_1s}kbps cc={}kbps pacer={pacer_kbps}kbps tx_q={} raw_owd={}ms cal_owd={}ms jit={}ms rx_rate={rx_rate_kbps}kbps warn={warn} vid={} hyb={} idle={}",
-                        s_stats.target_bitrate_bps / 1_000,
+                        cur_cc_bps / 1_000,
                         sender.transport().tx_queue_len(),
                         raw_owd_us / 1_000,
                         cal_owd_us / 1_000,
@@ -5882,6 +5988,7 @@ fn run_sender_loop(
             diag_prev_wire_bytes = s_stats.wire_bytes_sent;
             diag_prev_frames = total_frames;
             diag_prev_acks = s_stats.feedback_acks_received;
+            diag_prev_idr_fallbacks = s_stats.idr_fallbacks;
             diag_window_start = Instant::now();
         }
     }
@@ -6450,23 +6557,22 @@ fn run_external_encoded_sender_loop(
                             }
                         }
 
-                        if diag.trace().is_active() {
-                            let s_stats = sender.stats();
-                            diag.trace().record(TraceSample {
-                                ts_ms: 0,
-                                kind: TraceEventKind::VideoTx,
-                                session_id,
-                                peer_id: Some(peer_id.to_owned()),
-                                frame_id: report.frame_id.unwrap_or(total_frames_sent as u32),
-                                bytes: u32::try_from(payload_len).unwrap_or(u32::MAX),
-                                is_keyframe: frame.is_keyframe,
-                                stage1_us: encode_wait_us,
-                                stage2_us: send_us,
-                                interval_us: frame_interval_us,
-                                rtt_us: u64::from(s_stats.transport.rtt.p50_us),
-                                detail: None,
-                            });
-                        }
+                        let rtt_us = sender
+                            .last_twcc_rtt_us()
+                            .unwrap_or_else(|| u64::from(sender.stats().transport.rtt.p50_us));
+                        diag.trace().record_fast(
+                            TraceEventKind::VideoTx,
+                            session_id,
+                            Some(peer_id),
+                            report.frame_id.unwrap_or(total_frames_sent as u32),
+                            u32::try_from(payload_len).unwrap_or(u32::MAX),
+                            frame.is_keyframe,
+                            encode_wait_us,
+                            send_us,
+                            frame_interval_us,
+                            rtt_us,
+                            None,
+                        );
                     }
                     Err(e) => {
                         if stop.load(Ordering::Acquire) {
@@ -7996,6 +8102,9 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut last_muted = false;
             let mut consecutive_recv_errors = 0u32;
             let mut stop_reason: Option<String> = None;
+            let mut recent_active_rx_frames = 0u32;
+            let mut consec_slow_prep = 0u32;
+            let mut consec_slow_decode = 0u32;
 
             let build_telemetry = |rx: &UspReceiver,
                                    fps: f32,
@@ -8715,20 +8824,19 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         ),
                                     );
                                 }
-                                if args.diag.trace().is_active() {
-                                    args.diag.trace().record(TraceSample {
-                                        ts_ms: 0,
-                                        kind: TraceEventKind::StreamEvent,
-                                        session_id,
-                                        peer_id: Some(peer_label.clone()),
-                                        frame_id,
-                                        stage1_us: args.offer_to_accept_ms.saturating_mul(1_000),
-                                        stage2_us: accept_to_first_ms.saturating_mul(1_000),
-                                        interval_us: startup_first_frame_ms.saturating_mul(1_000),
-                                        detail: Some("rx_first_frame".to_owned()),
-                                        ..TraceSample::default()
-                                    });
-                                }
+                                args.diag.trace().record_fast(
+                                    TraceEventKind::StreamEvent,
+                                    session_id,
+                                    Some(&peer_label),
+                                    frame_id,
+                                    0,
+                                    false,
+                                    args.offer_to_accept_ms.saturating_mul(1_000),
+                                    accept_to_first_ms.saturating_mul(1_000),
+                                    startup_first_frame_ms.saturating_mul(1_000),
+                                    0,
+                                    Some("rx_first_frame".to_owned()),
+                                );
                             }
 
                             window_frames = window_frames.saturating_add(1);
@@ -8768,21 +8876,78 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     last_gpu_zero_copy,
                                     last_gpu_cas_active,
                                 );
-                                if args.diag.trace().is_active() {
-                                    args.diag.trace().record(TraceSample {
-                                        ts_ms: 0,
-                                        kind: TraceEventKind::VideoRx,
-                                        session_id,
-                                        peer_id: Some(peer_label.clone()),
-                                        frame_id,
-                                        bytes: u32::try_from(rgba.len()).unwrap_or(u32::MAX),
-                                        is_keyframe: false,
-                                        stage1_us: decode_us,
-                                        stage2_us: frame_prep_us,
-                                        interval_us: frame_interval_us,
-                                        rtt_us: telemetry.rtt_us,
-                                        detail: None,
-                                    });
+                                args.diag.trace().record_fast(
+                                    TraceEventKind::VideoRx,
+                                    session_id,
+                                    Some(&peer_label),
+                                    frame_id,
+                                    u32::try_from(rgba.len()).unwrap_or(u32::MAX),
+                                    false,
+                                    decode_us,
+                                    frame_prep_us,
+                                    frame_interval_us,
+                                    telemetry.rtt_us,
+                                    None,
+                                );
+                                if frame_interval_us > 0 {
+                                    if (120_000..2_000_000).contains(&frame_interval_us)
+                                        && recent_active_rx_frames >= 5
+                                    {
+                                        let _ = args.diag.trace().trigger_anomaly(
+                                            "rx_frame_stall",
+                                            format!(
+                                                "peer={peer_label} sid={session_id} frame={frame_id} gap={}ms decode={}us prep={}us rtt={}ms loss={:.1}%",
+                                                frame_interval_us / 1_000,
+                                                decode_us,
+                                                frame_prep_us,
+                                                telemetry.rtt_us / 1_000,
+                                                telemetry.loss_pct,
+                                            ),
+                                            false,
+                                        );
+                                        recent_active_rx_frames = 0;
+                                    } else if frame_interval_us <= 80_000 {
+                                        recent_active_rx_frames =
+                                            recent_active_rx_frames.saturating_add(1);
+                                    } else if frame_interval_us > 500_000 {
+                                        recent_active_rx_frames = 0;
+                                    }
+                                }
+                                if frame_prep_us >= 20_000 {
+                                    consec_slow_prep = consec_slow_prep.saturating_add(1);
+                                    if consec_slow_prep == 3 {
+                                        let _ = args.diag.trace().trigger_anomaly(
+                                            "rx_slow_prep",
+                                            format!(
+                                                "peer={peer_label} sid={session_id} frame={frame_id} prep={}ms decode={}us {}x{}->{}x{}",
+                                                frame_prep_us / 1_000,
+                                                decode_us,
+                                                width,
+                                                height,
+                                                rgba_width,
+                                                rgba_height,
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                } else {
+                                    consec_slow_prep = 0;
+                                }
+                                if decode_us >= 30_000 {
+                                    consec_slow_decode = consec_slow_decode.saturating_add(1);
+                                    if consec_slow_decode == 3 {
+                                        let _ = args.diag.trace().trigger_anomaly(
+                                            "rx_slow_decode",
+                                            format!(
+                                                "peer={peer_label} sid={session_id} frame={frame_id} decode={}ms prep={}us codec={codec_label}",
+                                                decode_us / 1_000,
+                                                frame_prep_us,
+                                            ),
+                                            false,
+                                        );
+                                    }
+                                } else {
+                                    consec_slow_decode = 0;
                                 }
                                 let push_hist = last_history_at.elapsed() >= Duration::from_secs(1);
                                 if push_hist {

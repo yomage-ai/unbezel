@@ -476,11 +476,16 @@ impl UnbezelApp {
     }
 
     pub(crate) fn slide_viewport_mut(&mut self, monitor_index: usize) -> &mut SlideViewportState {
+        let trace_status = self.trace_status.clone();
         self.slide_viewports
             .entry(monitor_index)
-            .or_insert_with(|| SlideViewportState {
-                monitor_index,
-                ..SlideViewportState::default()
+            .or_insert_with(|| {
+                let mut vp = SlideViewportState {
+                    monitor_index,
+                    ..SlideViewportState::default()
+                };
+                vp.viewer.trace_status = trace_status;
+                vp
             })
     }
 
@@ -833,12 +838,17 @@ impl UnbezelApp {
                 self.active_slide_focus_monitor = None;
             }
         }
+        let trace_status = self.trace_status.clone();
         let vp = self
             .slide_viewports
             .entry(monitor_index)
-            .or_insert_with(|| SlideViewportState {
-                monitor_index,
-                ..SlideViewportState::default()
+            .or_insert_with(|| {
+                let mut vp = SlideViewportState {
+                    monitor_index,
+                    ..SlideViewportState::default()
+                };
+                vp.viewer.trace_status = trace_status;
+                vp
             });
         let cmds = vp.handoff_from_viewer(
             &mut self.viewer,
@@ -1539,13 +1549,18 @@ impl UnbezelApp {
                         });
                     }
                     if self.viewer.target.as_ref() == Some(&target) && self.viewer.is_usp_active() {
-                        let dst_vp = self
-                            .slide_viewports
-                            .entry(monitor_index)
-                            .or_insert_with(|| SlideViewportState {
-                                monitor_index,
-                                ..SlideViewportState::default()
-                            });
+                        let trace_status = self.trace_status.clone();
+                        let dst_vp =
+                            self.slide_viewports
+                                .entry(monitor_index)
+                                .or_insert_with(|| {
+                                    let mut vp = SlideViewportState {
+                                        monitor_index,
+                                        ..SlideViewportState::default()
+                                    };
+                                    vp.viewer.trace_status = trace_status;
+                                    vp
+                                });
                         let handoff_cmds = self.viewer.handoff_stream_to(&mut dst_vp.viewer);
                         dst_vp.target = Some(target.clone());
                         for cmd in handoff_cmds {
@@ -1597,12 +1612,17 @@ impl UnbezelApp {
                         );
                     let (begin_cmds, had_prewarm_frame) = {
                         let snap_ref = &self.snap;
+                        let trace_status = self.trace_status.clone();
                         let vp = self
                             .slide_viewports
                             .entry(monitor_index)
-                            .or_insert_with(|| SlideViewportState {
-                                monitor_index,
-                                ..SlideViewportState::default()
+                            .or_insert_with(|| {
+                                let mut vp = SlideViewportState {
+                                    monitor_index,
+                                    ..SlideViewportState::default()
+                                };
+                                vp.viewer.trace_status = trace_status;
+                                vp
                             });
                         let cmds = vp.begin_slide_in_with_hub_stream_ex(
                             target.clone(),
@@ -6934,14 +6954,16 @@ impl UnbezelApp {
                             ui.text(lines.join("\n")).text_sm().mono().selectable();
                         });
                 } else {
-                    ui.text("点击右上角「运行网络自检」排查局域网与代理网卡；若出现串流卡顿或鼠标不跟手，可先点击「录制 15s 延迟追踪」复现操作，再点击「导出诊断包」一键打包双端指标与日志。")
+                    ui.text("点击右上角「运行网络自检」排查局域网与代理网卡；黑匣子已常驻低开销记录逐帧与卡顿异常并自动冻结现场，如遇轻微卡顿可点击「标记卡顿」或「录制 15s 延迟追踪」复现，再点击「导出诊断包」一键打包双端指标与日志。")
                         .text_sm()
                         .muted();
                 }
 
                 let trace_active = remote_viewer::trace_is_active(&self.trace_status);
-                if trace_active
+                if self.trace_status.always_on
+                    || trace_active
                     || self.trace_status.sample_count > 0
+                    || self.trace_status.anomaly_count > 0
                     || self.last_diag_export.is_some()
                 {
                     ui.column()
@@ -6963,36 +6985,90 @@ impl UnbezelApp {
                                                 &self.trace_status,
                                             );
                                             ui.badge(if rem > 0 {
-                                                format!("延迟追踪录制中 · {rem}s")
+                                                format!("高频追踪录制中 · {rem}s")
                                             } else {
-                                                "延迟追踪录制中".to_owned()
+                                                "高频追踪录制中".to_owned()
                                             })
                                             .primary();
+                                            let extra = if self.trace_status.anomaly_count > 0 {
+                                                format!(
+                                                    " · 已锁定 {} 份卡顿现场",
+                                                    self.trace_status.anomaly_count
+                                                )
+                                            } else {
+                                                String::new()
+                                            };
                                             ui.text(format!(
-                                                "已采集 {} 条样本（结束后点击「导出诊断包」保存）",
+                                                "已采集 {} 条样本{extra}（结束后点击「导出诊断包」保存）",
                                                 self.trace_status.sample_count
                                             ))
                                             .text_sm()
                                             .muted();
-                                        } else if self.trace_status.sample_count > 0 {
-                                            ui.badge("追踪样本就绪").success();
+                                        } else if self.trace_status.freeze_pending {
+                                            ui.badge("正在锁定卡顿现场…").primary();
                                             ui.text(format!(
-                                                "已缓存 {} 条逐帧/输入延迟样本，导出诊断包时将自动附带",
+                                                "正续录后 5 秒窗口（已缓存 {} 条样本 · 共 {} 份现场）",
+                                                self.trace_status.sample_count,
+                                                self.trace_status.anomaly_count
+                                            ))
+                                            .text_sm()
+                                            .muted();
+                                        } else if self.trace_status.anomaly_count > 0 {
+                                            ui.badge(format!(
+                                                "已锁定 {} 份卡顿现场",
+                                                self.trace_status.anomaly_count
+                                            ))
+                                            .warning();
+                                            let reason_suffix = self
+                                                .trace_status
+                                                .last_anomaly_reason
+                                                .as_deref()
+                                                .map_or_default(|r| format!("最近：{r} · "));
+                                            ui.text(format!(
+                                                "{reason_suffix}黑匣子已缓存 {} 条样本，导出诊断包时将自动附带",
+                                                self.trace_status.sample_count
+                                            ))
+                                            .text_sm()
+                                            .muted();
+                                        } else {
+                                            ui.badge("黑匣子常驻追踪中").success();
+                                            ui.text(format!(
+                                                "低开销常驻记录（已缓存 {} 条样本），掉帧/拥塞/主线程卡顿时自动冻结前 20s + 后 5s",
                                                 self.trace_status.sample_count
                                             ))
                                             .text_sm()
                                             .muted();
                                         }
                                     });
-                                    if trace_active
-                                        && ui.button("停止追踪").outline().small().clicked()
-                                    {
-                                        self.send(UiCommand::StopLatencyTrace);
-                                    }
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        if ui
+                                            .button("标记卡顿")
+                                            .outline()
+                                            .small()
+                                            .tooltip(
+                                                "立即锁定此刻前 20 秒 + 后 5 秒的卡顿现场，避免轻微体感卡顿漏抓",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.send(UiCommand::MarkLatencyAnomaly {
+                                                reason: None,
+                                            });
+                                        }
+                                        if trace_active
+                                            && ui.button("停止追踪").outline().small().clicked()
+                                        {
+                                            self.send(UiCommand::StopLatencyTrace);
+                                        }
+                                    });
                                 });
                             if let Some(ref rep) = self.last_diag_export {
+                                let anomaly_note = if rep.anomaly_count > 0 {
+                                    format!(" · {} 份卡顿现场", rep.anomaly_count)
+                                } else {
+                                    String::new()
+                                };
                                 ui.text(format!(
-                                    "最近导出：{}（{} · {} 台对端 · {} 条日志 · {} 条追踪）",
+                                    "最近导出：{}（{} · {} 台对端 · {} 条日志 · {} 条追踪{anomaly_note}）",
                                     rep.path,
                                     format_bytes(rep.bytes),
                                     rep.peer_count,

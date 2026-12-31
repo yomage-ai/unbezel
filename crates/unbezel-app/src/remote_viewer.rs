@@ -2988,72 +2988,115 @@ pub(crate) fn render_telemetry_quality_popover(
                     }
                 });
 
-                // Quick diagnostics actions: latency HUD, 15s trace, dual-side bundle export
+                // Quick diagnostics actions: latency HUD, manual stutter mark, 15s high-density trace, bundle export
                 ui.separator();
                 ui.with_theme(chip_theme, |ui| {
-                    ui.row().w_fill().gap(6).children(|ui| {
-                        let hud_btn = ui
-                            .button(if viewer.latency_hud_enabled {
-                                "隐藏延迟条"
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            let hud_btn = ui
+                                .button(if viewer.latency_hud_enabled {
+                                    "隐藏延迟条"
+                                } else {
+                                    "延迟条"
+                                })
+                                .small()
+                                .w(Sizing::FILL)
+                                .tooltip("在画面左下角显示实时分阶段延迟 HUD");
+                            let hud_btn = if viewer.latency_hud_enabled {
+                                hud_btn.primary()
                             } else {
-                                "延迟条"
-                            })
-                            .small()
-                            .w(Sizing::FILL)
-                            .tooltip("在画面左下角显示实时分阶段延迟 HUD");
-                        let hud_btn = if viewer.latency_hud_enabled {
-                            hud_btn.primary()
-                        } else {
-                            hud_btn.outline()
-                        };
-                        if hud_btn.clicked() {
-                            viewer.latency_hud_enabled = !viewer.latency_hud_enabled;
-                        }
-                        let tracing_now = trace_is_active(&viewer.trace_status);
-                        let trace_label = if tracing_now {
-                            let rem = trace_remaining_secs(&viewer.trace_status);
-                            if rem > 0 {
-                                format!("停止追踪 ({rem}s)")
-                            } else {
-                                "停止追踪".to_owned()
-                            }
-                        } else {
-                            "录 15s 追踪".to_owned()
-                        };
-                        let trace_btn = ui
-                            .button(&trace_label)
-                            .small()
-                            .w(Sizing::FILL)
-                            .tooltip(if tracing_now {
-                                "立即停止延迟追踪录制，保留已采集样本"
-                            } else {
-                                "高频记录未来 15 秒的逐帧与指针延迟样本"
-                            });
-                        let trace_btn = if tracing_now {
-                            trace_btn.primary()
-                        } else {
-                            trace_btn.outline()
-                        };
-                        if trace_btn.clicked() {
-                            if tracing_now {
-                                commands.push(UiCommand::StopLatencyTrace);
-                            } else {
-                                commands.push(UiCommand::StartLatencyTrace { duration_secs: 15 });
-                            }
-                        }
-                        if ui
-                            .button("导出诊断包")
-                            .outline()
-                            .small()
-                            .w(Sizing::FILL)
-                            .tooltip("打包本机与当前对端的网络自检、USP 指标、追踪与日志 (.zip)")
-                            .clicked()
-                        {
-                            let target_peer = match viewer.target {
-                                Some(UiTarget::Peer(ref id)) => Some(id.clone()),
-                                _ => None,
+                                hud_btn.outline()
                             };
-                            commands.push(UiCommand::ExportDiagnosticBundle { target_peer });
+                            if hud_btn.clicked() {
+                                viewer.latency_hud_enabled = !viewer.latency_hud_enabled;
+                            }
+                            let mark_label = if viewer.trace_status.anomaly_count > 0 {
+                                format!("标记卡顿 ({})", viewer.trace_status.anomaly_count)
+                            } else {
+                                "标记卡顿".to_owned()
+                            };
+                            let mark_btn = ui
+                                .button(&mark_label)
+                                .small()
+                                .w(Sizing::FILL)
+                                .tooltip(
+                                    "立即锁定此刻前 20 秒 + 后 5 秒的卡顿现场，导出诊断包时自动附带",
+                                );
+                            let mark_btn = if viewer.trace_status.freeze_pending {
+                                mark_btn.primary()
+                            } else {
+                                mark_btn.outline()
+                            };
+                            if mark_btn.clicked() {
+                                commands.push(UiCommand::MarkLatencyAnomaly { reason: None });
+                            }
+                        });
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            let tracing_now = trace_is_active(&viewer.trace_status);
+                            let trace_label = if tracing_now {
+                                let rem = trace_remaining_secs(&viewer.trace_status);
+                                if rem > 0 {
+                                    format!("停止追踪 ({rem}s)")
+                                } else {
+                                    "停止追踪".to_owned()
+                                }
+                            } else {
+                                "录 15s 追踪".to_owned()
+                            };
+                            let trace_btn = ui
+                                .button(&trace_label)
+                                .small()
+                                .w(Sizing::FILL)
+                                .tooltip(if tracing_now {
+                                    "立即停止高频延迟追踪，保留已采集样本"
+                                } else {
+                                    "高频全量记录未来 15 秒的逐帧与指针延迟样本"
+                                });
+                            let trace_btn = if tracing_now {
+                                trace_btn.primary()
+                            } else {
+                                trace_btn.outline()
+                            };
+                            if trace_btn.clicked() {
+                                if tracing_now {
+                                    commands.push(UiCommand::StopLatencyTrace);
+                                } else {
+                                    commands.push(UiCommand::StartLatencyTrace { duration_secs: 15 });
+                                }
+                            }
+                            if ui
+                                .button("导出诊断包")
+                                .outline()
+                                .small()
+                                .w(Sizing::FILL)
+                                .tooltip("打包本机与当前对端的网络自检、USP 指标、黑匣子追踪与卡顿现场 (.zip)")
+                                .clicked()
+                            {
+                                let target_peer = match viewer.target {
+                                    Some(UiTarget::Peer(ref id)) => Some(id.clone()),
+                                    _ => None,
+                                };
+                                commands.push(UiCommand::ExportDiagnosticBundle { target_peer });
+                            }
+                        });
+                        if viewer.trace_status.always_on
+                            || viewer.trace_status.anomaly_count > 0
+                            || viewer.trace_status.freeze_pending
+                        {
+                            let caption = if viewer.trace_status.freeze_pending {
+                                format!(
+                                    "黑匣子正锁定卡顿现场（续录后 5 秒，共 {} 份）",
+                                    viewer.trace_status.anomaly_count
+                                )
+                            } else if viewer.trace_status.anomaly_count > 0 {
+                                format!(
+                                    "黑匣子常驻 · 已锁定 {} 份卡顿现场（导出时自动附带）",
+                                    viewer.trace_status.anomaly_count
+                                )
+                            } else {
+                                "黑匣子常驻追踪中（卡顿时自动冻结前 20s + 后 5s）".to_owned()
+                            };
+                            ui.text(caption).text_sm().muted().truncate();
                         }
                     });
                 });
@@ -6332,6 +6375,7 @@ mod tests {
             remaining_ms: 12_500,
             sample_count: 10,
             capacity: 2400,
+            ..TraceStatus::default()
         };
         assert!(trace_is_active(&active));
         assert!(trace_remaining_secs(&active) >= 12);
@@ -6343,12 +6387,76 @@ mod tests {
             remaining_ms: 0,
             sample_count: 21,
             capacity: 2400,
+            ..TraceStatus::default()
         };
         assert!(
             !trace_is_active(&expired),
             "expired trace_status must not stay stuck active in UI"
         );
         assert_eq!(trace_remaining_secs(&expired), 0);
+
+        let always_on_only = TraceStatus {
+            active: false,
+            always_on: true,
+            sample_count: 512,
+            anomaly_count: 2,
+            ..TraceStatus::default()
+        };
+        assert!(
+            !trace_is_active(&always_on_only),
+            "always-on background ring must not mark manual 15s capture button as active"
+        );
+        assert_eq!(trace_remaining_secs(&always_on_only), 0);
+    }
+
+    #[test]
+    fn telemetry_popover_shows_always_on_blackbox_and_emits_mark_and_manual_trace() {
+        let snap = make_remote_peer_snapshot("win-trace", Platform::Windows, Vec::new());
+        let mut app = RemoteControlTestApp {
+            snap,
+            viewer: RemoteViewerState::default(),
+            commands: Vec::new(),
+        };
+        app.viewer.select_target(UiTarget::Peer("win-trace".into()));
+        app.viewer.trace_status = TraceStatus {
+            always_on: true,
+            anomaly_count: 1,
+            sample_count: 128,
+            ..TraceStatus::default()
+        };
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(960.0, 640.0, 1.0).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        click_label(&mut ctx, &mut surface, &mut app, "连接中…");
+        assert!(
+            app.viewer.popover_open,
+            "telemetry popover must open on click"
+        );
+
+        app.commands.clear();
+        click_label(&mut ctx, &mut surface, &mut app, "标记卡顿 (1)");
+        assert!(
+            app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::MarkLatencyAnomaly { reason: None })),
+            "clicking 标记卡顿 must emit UiCommand::MarkLatencyAnomaly"
+        );
+
+        // Reopen if popover closed on click, then click 录 15s 追踪.
+        if !app.viewer.popover_open {
+            click_label(&mut ctx, &mut surface, &mut app, "连接中…");
+        }
+        app.commands.clear();
+        click_label(&mut ctx, &mut surface, &mut app, "录 15s 追踪");
+        assert!(
+            app.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::StartLatencyTrace { duration_secs: 15 })),
+            "clicking 录 15s 追踪 must still emit UiCommand::StartLatencyTrace"
+        );
     }
 
     #[test]

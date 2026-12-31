@@ -417,6 +417,9 @@ pub(crate) enum UiCommand {
         duration_secs: u64,
     },
     StopLatencyTrace,
+    MarkLatencyAnomaly {
+        reason: Option<String>,
+    },
     RecordDiagnosticLog {
         level: String,
         subsystem: String,
@@ -1303,6 +1306,7 @@ struct BackendState {
     update_channel: String,
     keep_warm_deadlines: HashMap<u64, time::Instant>,
     trace_watch_gen: Arc<AtomicU64>,
+    last_pushed_trace_status: Option<TraceStatus>,
     relay: relay::RelayState,
     _shortcut_manager: Option<GlobalShortcutManager>,
     shortcut_warnings: Vec<String>,
@@ -1530,6 +1534,7 @@ async fn run_backend(
         update_channel: "stable".into(),
         keep_warm_deadlines: HashMap::new(),
         trace_watch_gen: Arc::new(AtomicU64::new(0)),
+        last_pushed_trace_status: None,
         relay: relay::RelayState::load(),
         _shortcut_manager: Some(shortcut_mgr),
         shortcut_warnings,
@@ -1686,8 +1691,12 @@ async fn run_backend(
                         last_screen_active = Some(screen_active);
                         let _ = hub.set_screen_active(screen_active);
                     }
+                    if let Ok(trace_status) = hub.trace_status().await {
+                        st.maybe_push_trace_status(trace_status);
+                    }
                 } else {
                     last_screen_active = None;
+                    st.last_pushed_trace_status = None;
                 }
             }
         }
@@ -1695,6 +1704,7 @@ async fn run_backend(
 }
 
 impl BackendState {
+    #[allow(clippy::too_many_lines)]
     async fn try_init_platform(&mut self) {
         if self.platform_ready {
             return;
@@ -1769,6 +1779,11 @@ impl BackendState {
                             self.hub_task = Some(forward);
                             self.platform_ready = true;
                             self.platform_error = None;
+                            if let Some(ref hub) = self.hub_client
+                                && let Ok(ts) = hub.trace_status().await
+                            {
+                                self.maybe_push_trace_status(ts);
+                            }
                             self.sync_all_peer_slide_modes();
                             self.sync_reachable_peers_to_hub();
                             self.push_diag_log(
@@ -2098,6 +2113,27 @@ impl BackendState {
                 "windows_elevated": win_elev,
             }),
         );
+    }
+
+    fn maybe_push_trace_status(&mut self, status: TraceStatus) {
+        let changed = self.last_pushed_trace_status.as_ref().is_none_or(|prev| {
+            status.active
+                || prev.active != status.active
+                || prev.always_on != status.always_on
+                || prev.anomaly_count != status.anomaly_count
+                || prev.freeze_pending != status.freeze_pending
+                || prev.last_anomaly_ts_ms != status.last_anomaly_ts_ms
+                || prev.last_anomaly_reason != status.last_anomaly_reason
+                || (prev.sample_count > 0) != (status.sample_count > 0)
+                || (prev.sample_count / 32) != (status.sample_count / 32)
+        });
+        if changed {
+            self.push_event(
+                "trace_status",
+                &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
+            );
+            self.last_pushed_trace_status = Some(status);
+        }
     }
 
     fn push_tray_sync(&self) {
@@ -3063,30 +3099,40 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 };
                 let dest_path = handle.path().to_path_buf();
 
-                let (local_diagnostics, mut local_logs, trace_status, trace_samples) =
-                    if let Some(ref hub) = hub_opt {
-                        let mut diag = hub
-                            .diagnostics()
-                            .await
-                            .unwrap_or_else(|_| DiagnosticsSnapshot::idle(&local_id, connected_count));
-                        let logs = hub
-                            .local_logs(500)
-                            .await
-                            .unwrap_or_else(|_| log_store.recent(500));
-                        let (ts, samples) = hub
-                            .trace_samples()
-                            .await
-                            .unwrap_or_else(|_| (diag.trace_status.clone(), Vec::new()));
-                        if diag.log_file_path.is_none() {
-                            diag.log_file_path =
-                                log_store.file_path().map(|p| p.display().to_string());
-                        }
-                        (diag, logs, ts, samples)
-                    } else {
-                        let mut diag = DiagnosticsSnapshot::idle(&local_id, connected_count);
+                let (
+                    local_diagnostics,
+                    mut local_logs,
+                    trace_status,
+                    trace_samples,
+                    trace_anomalies,
+                ) = if let Some(ref hub) = hub_opt {
+                    let mut diag = hub
+                        .diagnostics()
+                        .await
+                        .unwrap_or_else(|_| DiagnosticsSnapshot::idle(&local_id, connected_count));
+                    let logs = hub
+                        .local_logs(500)
+                        .await
+                        .unwrap_or_else(|_| log_store.recent(500));
+                    let (ts, samples, anomalies) = hub
+                        .trace_bundle()
+                        .await
+                        .unwrap_or_else(|_| (diag.trace_status.clone(), Vec::new(), Vec::new()));
+                    if diag.log_file_path.is_none() {
                         diag.log_file_path = log_store.file_path().map(|p| p.display().to_string());
-                        (diag, log_store.recent(500), TraceStatus::default(), Vec::new())
-                    };
+                    }
+                    (diag, logs, ts, samples, anomalies)
+                } else {
+                    let mut diag = DiagnosticsSnapshot::idle(&local_id, connected_count);
+                    diag.log_file_path = log_store.file_path().map(|p| p.display().to_string());
+                    (
+                        diag,
+                        log_store.recent(500),
+                        TraceStatus::default(),
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                };
                 if !relay_secret_for_scrub.trim().is_empty() {
                     for entry in &mut local_logs {
                         entry.message =
@@ -3120,6 +3166,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 let exported_at_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis() as u64);
+                let status_for_ui = trace_status.clone();
                 let input = DiagnosticBundleInput {
                     exported_at_ms,
                     local_diagnostics,
@@ -3128,6 +3175,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     peers,
                     trace_status,
                     trace_samples,
+                    trace_anomalies,
                 };
                 let write_res = tokio::task::spawn_blocking(move || {
                     write_diagnostic_bundle(&dest_path, &input)
@@ -3142,26 +3190,42 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                             "info",
                             "diag",
                             format!(
-                                "exported diagnostic bundle path={} bytes={} peers={} trace={}",
+                                "exported diagnostic bundle path={} bytes={} peers={} trace={} anomalies={}",
                                 report.path,
                                 report.bytes,
                                 report.peer_count,
-                                report.trace_sample_count
+                                report.trace_sample_count,
+                                report.anomaly_count
                             ),
+                        );
+                        emit_json(
+                            "trace_status",
+                            serde_json::to_value(&status_for_ui).unwrap_or_else(|_| json!({})),
                         );
                         emit_json(
                             "diag_export",
                             serde_json::to_value(&report).unwrap_or_else(|_| json!({})),
                         );
+                        let summary_msg = if report.anomaly_count > 0 {
+                            format!(
+                                "{}（含 {} 台对端、{} 条追踪样本与 {} 份卡顿现场）",
+                                report.path,
+                                report.peer_count,
+                                report.trace_sample_count,
+                                report.anomaly_count
+                            )
+                        } else {
+                            format!(
+                                "{}（含 {} 台对端与 {} 条追踪样本）",
+                                report.path, report.peer_count, report.trace_sample_count
+                            )
+                        };
                         emit_json(
                             "toast",
                             json!({
                                 "level": "ok",
                                 "title": "已导出网络与延迟诊断包",
-                                "message": format!(
-                                    "{}（含 {} 台对端与 {} 条追踪样本）",
-                                    report.path, report.peer_count, report.trace_sample_count
-                                ),
+                                "message": summary_msg,
                             }),
                         );
                     }
@@ -3183,15 +3247,16 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             if let Some(ref hub) = st.hub_client {
                 match hub.start_trace(duration_secs).await {
                     Ok(status) => {
+                        st.last_pushed_trace_status = Some(status.clone());
                         st.push_event(
                             "trace_status",
                             &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
                         );
                         st.push_toast(
                             "info",
-                            "已开始延迟追踪录制",
+                            "已开始高频延迟追踪",
                             &format!(
-                                "将在未来 {} 秒内高频记录逐帧与指针延迟，结束后请点击「导出诊断包」。",
+                                "将在未来 {} 秒内全量高频记录逐帧与指针样本（黑匣子原有记录保留），结束后点击「导出诊断包」。",
                                 duration_secs.clamp(1, 60)
                             ),
                             None,
@@ -3210,7 +3275,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                                 if watch_gen.load(Ordering::Acquire) != watch_id {
                                     break;
                                 }
-                                if let Ok((cur_status, _)) = hub_bg.trace_samples().await {
+                                if let Ok(cur_status) = hub_bg.trace_status().await {
                                     if watch_gen.load(Ordering::Acquire) != watch_id {
                                         break;
                                     }
@@ -3224,7 +3289,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                                             "toast",
                                             json!({
                                                 "level": "ok",
-                                                "title": "延迟追踪录制完成",
+                                                "title": "高频延迟追踪完成",
                                                 "message": format!(
                                                     "已采集 {} 条样本，点击「导出诊断包」即可保存分析。",
                                                     cur_status.sample_count
@@ -3262,21 +3327,23 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             if let Some(ref hub) = st.hub_client {
                 match hub.stop_trace().await {
                     Ok(status) => {
+                        st.last_pushed_trace_status = Some(status.clone());
                         st.push_event(
                             "trace_status",
                             &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
                         );
                         st.push_toast(
                             "ok",
-                            "已停止延迟追踪",
+                            "已停止高频延迟追踪",
                             &format!(
-                                "已采集 {} 条样本，点击「导出诊断包」即可保存分析。",
+                                "已采集 {} 条样本（黑匣子将继续低开销常驻），点击「导出诊断包」即可保存分析。",
                                 status.sample_count
                             ),
                             None,
                         );
                     }
                     Err(e) => {
+                        st.last_pushed_trace_status = None;
                         st.push_event(
                             "trace_status",
                             &serde_json::to_value(TraceStatus::default())
@@ -3286,9 +3353,56 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     }
                 }
             } else {
+                st.last_pushed_trace_status = None;
                 st.push_event(
                     "trace_status",
                     &serde_json::to_value(TraceStatus::default()).unwrap_or_else(|_| json!({})),
+                );
+            }
+        }
+        UiCommand::MarkLatencyAnomaly { reason } => {
+            if let Some(ref hub) = st.hub_client {
+                let tag = reason.unwrap_or_else(|| "manual_mark".to_owned());
+                match hub.mark_trace_anomaly(tag).await {
+                    Ok(status) => {
+                        st.last_pushed_trace_status = Some(status.clone());
+                        st.push_event(
+                            "trace_status",
+                            &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
+                        );
+                        st.push_toast(
+                            "ok",
+                            "已锁定此刻卡顿现场",
+                            &format!(
+                                "正保留前 20 秒并续录后 5 秒（当前共锁定 {} 份现场），导出诊断包时将自动附带。",
+                                status.anomaly_count
+                            ),
+                            None,
+                        );
+                        let hub_bg = hub.clone();
+                        let proxy = st.proxy.clone();
+                        tokio::spawn(async move {
+                            time::sleep(Duration::from_secs(6)).await;
+                            if let Ok(done_status) = hub_bg.trace_status().await {
+                                let msg = json!({
+                                    "type": "trace_status",
+                                    "data": serde_json::to_value(&done_status)
+                                        .unwrap_or_else(|_| json!({})),
+                                });
+                                let _ = proxy.send_event(UiPushEvent::Json(msg.to_string()));
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        st.push_toast("error", "标记卡顿现场失败", &e, None);
+                    }
+                }
+            } else {
+                st.push_toast(
+                    "warn",
+                    "无法标记卡顿现场",
+                    "尚未建立运行中的跨屏会话。",
+                    None,
                 );
             }
         }

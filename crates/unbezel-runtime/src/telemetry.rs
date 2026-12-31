@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -24,8 +24,23 @@ pub const DEFAULT_FLIGHT_RING_CAPACITY: usize = 256;
 pub const USP_HISTORY_RING_CAPACITY: usize = 60;
 /// Maximum concurrent/recent USP stream records retained in [`UspDiagnosticsRegistry`].
 pub const MAX_USP_STREAM_DIAG_ENTRIES: usize = 8;
-/// Maximum high-frequency trace samples retained during an on-demand latency trace capture.
-pub const MAX_TRACE_SAMPLES: usize = 2_400;
+/// Maximum high-frequency media/event trace samples retained in the always-on rolling ring
+/// (~68 seconds at 60 fps, or tens of minutes on mostly static desktops).
+pub const MAX_TRACE_SAMPLES: usize = 4_096;
+/// Separate bounded ring capacity for pointer/button input samples so 1000 Hz mice never evict
+/// video/stream frame waterfalls.
+pub const MAX_INPUT_TRACE_SAMPLES: usize = 1_024;
+/// Maximum number of frozen anomaly / manually marked black-box snapshots retained in memory.
+pub const MAX_TRACE_ANOMALY_SNAPSHOTS: usize = 4;
+/// Pre-trigger context captured into each frozen anomaly snapshot (20 seconds).
+pub const ANOMALY_PRE_WINDOW_MS: u64 = 20_000;
+/// Post-trigger recovery tail captured before finalizing an anomaly snapshot (5 seconds).
+pub const ANOMALY_POST_WINDOW_MS: u64 = 5_000;
+/// Minimum cooldown between automatic anomaly freezes (30 seconds); manual marks bypass this.
+pub const ANOMALY_COOLDOWN_MS: u64 = 30_000;
+/// Pointer inter-event gap threshold (15 ms) recorded in always-on mode when manual high-density
+/// capture is inactive (smooth 125–1000 Hz mouse motion incurs zero lock/alloc overhead).
+pub const ALWAYS_ON_INPUT_GAP_US: u64 = 15_000;
 
 /// Category of a structured event recorded in [`FlightRecorder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,7 +211,7 @@ pub struct UspStreamDiagnostics {
     pub history_1s: Vec<UspSecondSample>,
 }
 
-/// Event kind recorded inside an on-demand high-frequency latency trace capture.
+/// Event kind recorded inside the always-on flight recorder and manual high-density latency traces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TraceEventKind {
@@ -207,6 +222,7 @@ pub enum TraceEventKind {
     InputPointerRx,
     StreamEvent,
     EdgeApproach,
+    UiStall,
 }
 
 /// Single privacy-safe microsecond-timestamped trace entry captured during active recording.
@@ -253,16 +269,71 @@ impl Default for TraceSample {
     }
 }
 
-/// Live status of the on-demand latency trace recorder.
+/// Compact summary of one auto-frozen or manually marked anomaly snapshot (included in
+/// [`DiagnosticsSnapshot`] and diagnostic bundle `summary.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraceAnomalySummary {
+    pub id: u64,
+    pub triggered_at_ms: u64,
+    pub finalized_at_ms: u64,
+    pub reason: String,
+    pub summary: String,
+    pub manual: bool,
+    pub sample_count: usize,
+}
+
+/// Complete frozen black-box trace snapshot surrounding an intermittent stutter or manual mark
+/// (pre-trigger 20 s + trigger + post-trigger 5 s recovery window).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TraceAnomalySnapshot {
+    pub id: u64,
+    pub triggered_at_ms: u64,
+    pub finalized_at_ms: u64,
+    pub reason: String,
+    pub summary: String,
+    pub manual: bool,
+    pub sample_count: usize,
+    pub samples: Vec<TraceSample>,
+}
+
+impl TraceAnomalySnapshot {
+    pub fn to_summary(&self) -> TraceAnomalySummary {
+        TraceAnomalySummary {
+            id: self.id,
+            triggered_at_ms: self.triggered_at_ms,
+            finalized_at_ms: self.finalized_at_ms,
+            reason: self.reason.clone(),
+            summary: self.summary.clone(),
+            manual: self.manual,
+            sample_count: self.sample_count,
+        }
+    }
+}
+
+/// Live status of the always-on black-box flight recorder and optional manual high-density capture.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TraceStatus {
+    /// `true` while an explicit high-density manual capture window (`start(secs)`) is active.
     pub active: bool,
+    /// `true` when the always-on background flight recorder is armed (default `true`).
+    pub always_on: bool,
     pub started_ts_ms: u64,
     pub ends_ts_ms: u64,
     pub remaining_ms: u64,
     pub sample_count: usize,
     pub capacity: usize,
+    /// Number of frozen anomaly / manually marked black-box snapshots currently retained.
+    pub anomaly_count: usize,
+    /// Reason tag of the most recently triggered anomaly snapshot (if any).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_anomaly_reason: Option<String>,
+    /// Epoch ms timestamp of the most recently triggered anomaly snapshot.
+    pub last_anomaly_ts_ms: u64,
+    /// `true` while an anomaly snapshot is collecting its 5-second post-trigger tail.
+    pub freeze_pending: bool,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -271,12 +342,187 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Zero-overhead-when-idle bounded high-frequency trace recorder for latency waterfall exports.
+#[derive(Debug, Clone)]
+struct CompactTraceSample {
+    ts_ms: u64,
+    seq: u64,
+    kind: TraceEventKind,
+    session_id: u64,
+    peer_slot: Option<u16>,
+    frame_id: u32,
+    bytes: u32,
+    is_keyframe: bool,
+    stage1_us: u64,
+    stage2_us: u64,
+    interval_us: u64,
+    rtt_us: u64,
+    detail: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone)]
+struct PendingAnomalyFreeze {
+    id: u64,
+    triggered_at_ms: u64,
+    finalize_at_ms: u64,
+    reason: String,
+    summary: String,
+    manual: bool,
+}
+
+#[derive(Debug)]
+struct TraceRecorderState {
+    next_seq: u64,
+    next_anomaly_id: u64,
+    peer_intern: Vec<String>,
+    media_ring: VecDeque<CompactTraceSample>,
+    input_ring: VecDeque<CompactTraceSample>,
+    last_auto_trigger_ms: u64,
+    last_anomaly_ts_ms: u64,
+    last_anomaly_reason: Option<String>,
+    pending_freeze: Option<PendingAnomalyFreeze>,
+    anomalies: VecDeque<TraceAnomalySnapshot>,
+}
+
+impl TraceRecorderState {
+    fn new() -> Self {
+        Self {
+            next_seq: 0,
+            next_anomaly_id: 0,
+            peer_intern: Vec::with_capacity(8),
+            media_ring: VecDeque::with_capacity(256),
+            input_ring: VecDeque::with_capacity(128),
+            last_auto_trigger_ms: 0,
+            last_anomaly_ts_ms: 0,
+            last_anomaly_reason: None,
+            pending_freeze: None,
+            anomalies: VecDeque::with_capacity(MAX_TRACE_ANOMALY_SNAPSHOTS),
+        }
+    }
+
+    fn intern_peer(&mut self, peer_id: Option<&str>) -> Option<u16> {
+        let raw = peer_id?;
+        if let Some(idx) = self.peer_intern.iter().position(|p| p == raw) {
+            return u16::try_from(idx).ok();
+        }
+        if self.peer_intern.len() >= 64 {
+            return None;
+        }
+        let idx = self.peer_intern.len();
+        self.peer_intern.push(raw.to_owned());
+        u16::try_from(idx).ok()
+    }
+
+    fn expand_sample(&self, c: &CompactTraceSample) -> TraceSample {
+        TraceSample {
+            ts_ms: c.ts_ms,
+            kind: c.kind,
+            session_id: c.session_id,
+            peer_id: c
+                .peer_slot
+                .and_then(|idx| self.peer_intern.get(usize::from(idx)).cloned()),
+            frame_id: c.frame_id,
+            bytes: c.bytes,
+            is_keyframe: c.is_keyframe,
+            stage1_us: c.stage1_us,
+            stage2_us: c.stage2_us,
+            interval_us: c.interval_us,
+            rtt_us: c.rtt_us,
+            detail: c.detail.as_deref().map(ToOwned::to_owned),
+        }
+    }
+
+    fn merged_samples_in_window(&self, min_ts_ms: u64, max_ts_ms: Option<u64>) -> Vec<TraceSample> {
+        let mut combined: Vec<&CompactTraceSample> = self
+            .media_ring
+            .iter()
+            .chain(self.input_ring.iter())
+            .filter(|c| c.ts_ms >= min_ts_ms && max_ts_ms.is_none_or(|hi| c.ts_ms <= hi))
+            .collect();
+        combined.sort_unstable_by_key(|c| (c.ts_ms, c.seq));
+        combined
+            .into_iter()
+            .map(|c| self.expand_sample(c))
+            .collect()
+    }
+
+    fn push_sample(&mut self, mut entry: CompactTraceSample) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        entry.seq = self.next_seq;
+        let is_input = matches!(
+            entry.kind,
+            TraceEventKind::InputPointerTx
+                | TraceEventKind::InputPointerRx
+                | TraceEventKind::InputButtonTx
+        );
+        if is_input {
+            while self.input_ring.len() >= MAX_INPUT_TRACE_SAMPLES {
+                self.input_ring.pop_front();
+            }
+            self.input_ring.push_back(entry);
+        } else {
+            while self.media_ring.len() >= MAX_TRACE_SAMPLES {
+                self.media_ring.pop_front();
+            }
+            self.media_ring.push_back(entry);
+        }
+    }
+
+    fn materialize_freeze(
+        &self,
+        pending: &PendingAnomalyFreeze,
+        now_ms: u64,
+    ) -> TraceAnomalySnapshot {
+        let pre_start = pending
+            .triggered_at_ms
+            .saturating_sub(ANOMALY_PRE_WINDOW_MS);
+        let post_end = now_ms.min(pending.finalize_at_ms);
+        let samples = self.merged_samples_in_window(pre_start, Some(post_end));
+        TraceAnomalySnapshot {
+            id: pending.id,
+            triggered_at_ms: pending.triggered_at_ms,
+            finalized_at_ms: post_end,
+            reason: pending.reason.clone(),
+            summary: pending.summary.clone(),
+            manual: pending.manual,
+            sample_count: samples.len(),
+            samples,
+        }
+    }
+
+    fn maybe_finalize_pending(&mut self, now_ms: u64, force: bool) {
+        let should_finish = self
+            .pending_freeze
+            .as_ref()
+            .is_some_and(|p| force || now_ms >= p.finalize_at_ms);
+        if !should_finish {
+            return;
+        }
+        if let Some(pending) = self.pending_freeze.take() {
+            let snap = self.materialize_freeze(&pending, now_ms);
+            while self.anomalies.len() >= MAX_TRACE_ANOMALY_SNAPSHOTS {
+                self.anomalies.pop_front();
+            }
+            self.anomalies.push_back(snap);
+        }
+    }
+}
+
+/// Always-on split-lane black-box latency flight recorder with anomaly auto-freeze and optional
+/// manual high-density capture windows.
+///
+/// - Media/stream/edge/stall events are always recorded into a bounded 4,096-entry ring with zero
+///   hot-path heap allocations (`peer_id` interned once).
+/// - Input pointer events stay on a separate 1,024-entry ring and only capture slow gaps
+///   (`>= 15 ms`) unless an explicit manual capture window (`start(secs)`) is active, so 1000 Hz
+///   mice incur near-zero overhead and never evict video frames.
+/// - Intermittent stutters automatically arm a 5-second post-trigger tail and freeze a read-only
+///   snapshot (`[t - 20s .. t + 5s]`) retained across the last 4 incidents.
 #[derive(Debug)]
 pub struct StreamTraceRecorder {
+    always_on: AtomicBool,
     active_until_ms: AtomicU64,
     started_ts_ms: AtomicU64,
-    samples: OrderedMutex<VecDeque<TraceSample>>,
+    state: OrderedMutex<TraceRecorderState>,
 }
 
 impl Default for StreamTraceRecorder {
@@ -288,36 +534,43 @@ impl Default for StreamTraceRecorder {
 impl StreamTraceRecorder {
     pub fn new() -> Self {
         Self {
+            always_on: AtomicBool::new(true),
             active_until_ms: AtomicU64::new(0),
             started_ts_ms: AtomicU64::new(0),
-            samples: OrderedMutex::new(
-                VecDeque::with_capacity(256),
+            state: OrderedMutex::new(
+                TraceRecorderState::new(),
                 LockRank::TELEMETRY,
-                "StreamTraceRecorder::samples",
+                "StreamTraceRecorder::state",
             ),
         }
     }
 
-    /// Starts (or restarts) a bounded trace recording window for `duration_secs` (`1..=60`).
+    /// Returns `true` when the always-on background flight recorder is enabled.
+    #[inline]
+    pub fn is_always_on(&self) -> bool {
+        self.always_on.load(Ordering::Acquire)
+    }
+
+    /// Starts (or restarts) an explicit high-density manual capture window for `duration_secs`
+    /// (`1..=60`) while preserving prior always-on ring context and frozen anomaly snapshots.
     pub fn start(&self, duration_secs: u64) -> TraceStatus {
         let clamped = duration_secs.clamp(1, 60);
         let now = now_epoch_ms();
         let ends = now.saturating_add(clamped.saturating_mul(1_000));
-        if let Ok(mut guard) = self.samples.lock() {
-            guard.clear();
-        }
         self.started_ts_ms.store(now, Ordering::Release);
         self.active_until_ms.store(ends, Ordering::Release);
         self.status()
     }
 
-    /// Stops recording while keeping already captured samples ready for bundle export.
+    /// Stops an active manual high-density capture window while keeping all buffered samples and
+    /// frozen anomaly snapshots ready for bundle export.
     pub fn stop(&self) -> TraceStatus {
         self.active_until_ms.store(0, Ordering::Release);
         self.status()
     }
 
-    /// Fast hot-path check (1 atomic load when idle).
+    /// Fast hot-path check returning `true` while an explicit manual high-density capture window
+    /// is running (1 atomic load when inactive).
     #[inline]
     pub fn is_active(&self) -> bool {
         let until = self.active_until_ms.load(Ordering::Acquire);
@@ -332,22 +585,221 @@ impl StreamTraceRecorder {
         }
     }
 
-    /// Appends one sample when recording is active; no-op with zero lock contention when idle.
-    pub fn record(&self, mut sample: TraceSample) {
-        if !self.is_active() {
+    /// Fast hot-path filter for high-rate pointer events (`InputPointerTx` / `InputPointerRx`).
+    /// Always records during manual high-density capture; in always-on mode only records when the
+    /// inter-event gap reaches `ALWAYS_ON_INPUT_GAP_US` (15 ms) so smooth 1000 Hz mice take zero
+    /// locks and zero allocations.
+    #[inline]
+    pub fn should_record_pointer(&self, interval_us: u64) -> bool {
+        if self.is_active() {
+            return true;
+        }
+        self.is_always_on() && interval_us >= ALWAYS_ON_INPUT_GAP_US
+    }
+
+    /// Zero-allocation hot-path sample recorder (interns `peer_id` without cloning a `String` per
+    /// frame). Automatically records in always-on mode and finalizes any elapsed anomaly freeze.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_fast(
+        &self,
+        kind: TraceEventKind,
+        session_id: u64,
+        peer_id: Option<&str>,
+        frame_id: u32,
+        bytes: u32,
+        is_keyframe: bool,
+        stage1_us: u64,
+        stage2_us: u64,
+        interval_us: u64,
+        rtt_us: u64,
+        detail: Option<String>,
+    ) {
+        self.record_fast_at(
+            0,
+            kind,
+            session_id,
+            peer_id,
+            frame_id,
+            bytes,
+            is_keyframe,
+            stage1_us,
+            stage2_us,
+            interval_us,
+            rtt_us,
+            detail,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_fast_at(
+        &self,
+        ts_ms: u64,
+        kind: TraceEventKind,
+        session_id: u64,
+        peer_id: Option<&str>,
+        frame_id: u32,
+        bytes: u32,
+        is_keyframe: bool,
+        stage1_us: u64,
+        stage2_us: u64,
+        interval_us: u64,
+        rtt_us: u64,
+        detail: Option<String>,
+    ) {
+        let manual_active = self.is_active();
+        if !manual_active && !self.is_always_on() {
             return;
         }
-        if sample.ts_ms == 0 {
-            sample.ts_ms = now_epoch_ms();
+        if !manual_active
+            && matches!(
+                kind,
+                TraceEventKind::InputPointerTx | TraceEventKind::InputPointerRx
+            )
+            && interval_us < ALWAYS_ON_INPUT_GAP_US
+        {
+            return;
         }
+        let stamp_ms = if ts_ms == 0 { now_epoch_ms() } else { ts_ms };
         let mut guard = self
-            .samples
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard.len() >= MAX_TRACE_SAMPLES {
-            guard.pop_front();
+        guard.maybe_finalize_pending(stamp_ms, false);
+        let peer_slot = guard.intern_peer(peer_id);
+        guard.push_sample(CompactTraceSample {
+            ts_ms: stamp_ms,
+            seq: 0,
+            kind,
+            session_id,
+            peer_slot,
+            frame_id,
+            bytes,
+            is_keyframe,
+            stage1_us,
+            stage2_us,
+            interval_us,
+            rtt_us,
+            detail: detail.map(String::into_boxed_str),
+        });
+    }
+
+    /// Appends one sample into the appropriate split-lane ring buffer.
+    pub fn record(&self, sample: TraceSample) {
+        self.record_fast_at(
+            sample.ts_ms,
+            sample.kind,
+            sample.session_id,
+            sample.peer_id.as_deref(),
+            sample.frame_id,
+            sample.bytes,
+            sample.is_keyframe,
+            sample.stage1_us,
+            sample.stage2_us,
+            sample.interval_us,
+            sample.rtt_us,
+            sample.detail,
+        );
+    }
+
+    /// Arms a black-box anomaly snapshot (`[t - 20s .. t + 5s]`) for an intermittent stutter or
+    /// user-marked moment. Automatic triggers respect [`ANOMALY_COOLDOWN_MS`]; manual marks bypass
+    /// cooldown so users can always capture subtle perceived stutters.
+    ///
+    /// Returns `true` when a new freeze was armed.
+    pub fn trigger_anomaly(&self, reason: &str, summary: impl Into<String>, manual: bool) -> bool {
+        self.trigger_anomaly_at(now_epoch_ms(), reason, summary, manual)
+    }
+
+    fn trigger_anomaly_at(
+        &self,
+        now_ms: u64,
+        reason: &str,
+        summary: impl Into<String>,
+        manual: bool,
+    ) -> bool {
+        if !manual && !self.is_always_on() && !self.is_active() {
+            return false;
         }
-        guard.push_back(sample);
+        let summary_str = summary.into();
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.maybe_finalize_pending(now_ms, false);
+        if !manual {
+            if guard.pending_freeze.is_some() {
+                return false;
+            }
+            if guard.last_auto_trigger_ms > 0
+                && now_ms.saturating_sub(guard.last_auto_trigger_ms) < ANOMALY_COOLDOWN_MS
+            {
+                return false;
+            }
+            guard.last_auto_trigger_ms = now_ms;
+        } else if guard.pending_freeze.is_some() {
+            // Finalize any earlier pending window before opening a fresh manual mark.
+            guard.maybe_finalize_pending(now_ms, true);
+        }
+
+        guard.next_anomaly_id = guard.next_anomaly_id.saturating_add(1);
+        let id = guard.next_anomaly_id;
+        guard.last_anomaly_ts_ms = now_ms;
+        guard.last_anomaly_reason = Some(reason.to_owned());
+        guard.push_sample(CompactTraceSample {
+            ts_ms: now_ms,
+            seq: 0,
+            kind: TraceEventKind::StreamEvent,
+            session_id: 0,
+            peer_slot: None,
+            frame_id: 0,
+            bytes: 0,
+            is_keyframe: false,
+            stage1_us: 0,
+            stage2_us: 0,
+            interval_us: 0,
+            rtt_us: 0,
+            detail: Some(format!("anomaly[{reason}]: {summary_str}").into_boxed_str()),
+        });
+        guard.pending_freeze = Some(PendingAnomalyFreeze {
+            id,
+            triggered_at_ms: now_ms,
+            finalize_at_ms: now_ms.saturating_add(ANOMALY_POST_WINDOW_MS),
+            reason: reason.to_owned(),
+            summary: summary_str,
+            manual,
+        });
+        true
+    }
+
+    /// Records a main-thread UI or OS input-hook stall reported by [`crate::watchdog`] and arms
+    /// an automatic anomaly freeze.
+    pub fn record_stall(&self, component: &str, elapsed_ms: u64, ongoing: bool) {
+        let now_ms = now_epoch_ms();
+        let detail = if ongoing {
+            format!("{component} stalled in-flight {elapsed_ms}ms")
+        } else {
+            format!("{component} frame/callback {elapsed_ms}ms")
+        };
+        self.record_fast_at(
+            now_ms,
+            TraceEventKind::UiStall,
+            0,
+            None,
+            0,
+            0,
+            false,
+            elapsed_ms.saturating_mul(1_000),
+            0,
+            0,
+            0,
+            Some(detail.clone()),
+        );
+        let reason = if component == "input-hook" {
+            "input_hook_stall"
+        } else {
+            "ui_main_stall"
+        };
+        let _ = self.trigger_anomaly_at(now_ms, reason, detail, false);
     }
 
     pub fn status(&self) -> TraceStatus {
@@ -355,36 +807,105 @@ impl StreamTraceRecorder {
         let until = self.active_until_ms.load(Ordering::Acquire);
         let active = until > 0 && now <= until;
         let remaining_ms = if active { until.saturating_sub(now) } else { 0 };
-        let sample_count = self
-            .samples
+        let mut guard = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.maybe_finalize_pending(now, false);
+        let sample_count = guard
+            .media_ring
+            .len()
+            .saturating_add(guard.input_ring.len());
+        let anomaly_count = guard
+            .anomalies
+            .len()
+            .saturating_add(usize::from(guard.pending_freeze.is_some()));
         TraceStatus {
             active,
+            always_on: self.is_always_on(),
             started_ts_ms: self.started_ts_ms.load(Ordering::Acquire),
             ends_ts_ms: if until > 0 { until } else { 0 },
             remaining_ms,
             sample_count,
-            capacity: MAX_TRACE_SAMPLES,
+            capacity: MAX_TRACE_SAMPLES + MAX_INPUT_TRACE_SAMPLES,
+            anomaly_count,
+            last_anomaly_reason: guard.last_anomaly_reason.clone(),
+            last_anomaly_ts_ms: guard.last_anomaly_ts_ms,
+            freeze_pending: guard.pending_freeze.is_some(),
         }
     }
 
     pub fn snapshot_samples(&self) -> Vec<TraceSample> {
-        self.samples
+        let now = now_epoch_ms();
+        let mut guard = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.maybe_finalize_pending(now, false);
+        guard.merged_samples_in_window(0, None)
+    }
+
+    /// Returns all frozen anomaly snapshots plus an up-to-the-moment preview of any in-progress
+    /// post-trigger tail so exporting immediately after a stutter never misses the active incident.
+    pub fn snapshot_anomalies(&self) -> Vec<TraceAnomalySnapshot> {
+        self.snapshot_anomalies_at(now_epoch_ms())
+    }
+
+    fn snapshot_anomalies_at(&self, now_ms: u64) -> Vec<TraceAnomalySnapshot> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.maybe_finalize_pending(now_ms, false);
+        let mut out: Vec<TraceAnomalySnapshot> = guard.anomalies.iter().cloned().collect();
+        if let Some(ref pending) = guard.pending_freeze {
+            out.push(guard.materialize_freeze(pending, now_ms));
+        }
+        out
+    }
+
+    /// Compact summary list of frozen/pending anomalies suitable for [`DiagnosticsSnapshot`].
+    pub fn anomaly_summaries(&self) -> Vec<TraceAnomalySummary> {
+        let now = now_epoch_ms();
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.maybe_finalize_pending(now, false);
+        let mut out: Vec<TraceAnomalySummary> = guard
+            .anomalies
             .iter()
-            .cloned()
-            .collect()
+            .map(TraceAnomalySnapshot::to_summary)
+            .collect();
+        if let Some(ref pending) = guard.pending_freeze {
+            let pre_start = pending
+                .triggered_at_ms
+                .saturating_sub(ANOMALY_PRE_WINDOW_MS);
+            let count = guard
+                .media_ring
+                .iter()
+                .chain(guard.input_ring.iter())
+                .filter(|c| c.ts_ms >= pre_start)
+                .count();
+            out.push(TraceAnomalySummary {
+                id: pending.id,
+                triggered_at_ms: pending.triggered_at_ms,
+                finalized_at_ms: now,
+                reason: pending.reason.clone(),
+                summary: pending.summary.clone(),
+                manual: pending.manual,
+                sample_count: count,
+            });
+        }
+        out
     }
 }
 
-/// Shared registry collecting live/recent USP sender & receiver diagnostics plus optional trace.
+/// Shared registry collecting live/recent USP sender & receiver diagnostics plus always-on trace.
 #[derive(Debug)]
 pub struct UspDiagnosticsRegistry {
     streams: OrderedMutex<VecDeque<UspStreamDiagnostics>>,
-    trace: StreamTraceRecorder,
+    trace: Arc<StreamTraceRecorder>,
 }
 
 impl Default for UspDiagnosticsRegistry {
@@ -401,12 +922,16 @@ impl UspDiagnosticsRegistry {
                 LockRank::TELEMETRY,
                 "UspDiagnosticsRegistry::streams",
             ),
-            trace: StreamTraceRecorder::new(),
+            trace: Arc::new(StreamTraceRecorder::new()),
         }
     }
 
     pub fn trace(&self) -> &StreamTraceRecorder {
         &self.trace
+    }
+
+    pub fn trace_arc(&self) -> Arc<StreamTraceRecorder> {
+        Arc::clone(&self.trace)
     }
 
     /// Registers a new active USP stream (evicting oldest inactive entries past capacity).
@@ -554,6 +1079,8 @@ pub struct DiagnosticsSnapshot {
     pub peer_rtt: Vec<PeerRttStats>,
     pub usp_streams: Vec<UspStreamDiagnostics>,
     pub trace_status: TraceStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace_anomalies: Vec<TraceAnomalySummary>,
     pub recent_events: Vec<FlightEvent>,
 }
 
@@ -582,6 +1109,7 @@ impl DiagnosticsSnapshot {
             peer_rtt: Vec::new(),
             usp_streams: Vec::new(),
             trace_status: TraceStatus::default(),
+            trace_anomalies: Vec::new(),
             recent_events: Vec::new(),
         }
     }
@@ -996,6 +1524,7 @@ impl FlightRecorder {
             peer_rtt,
             usp_streams: Vec::new(),
             trace_status: TraceStatus::default(),
+            trace_anomalies: Vec::new(),
             recent_events: self.events.iter().cloned().collect(),
         }
     }
@@ -1091,6 +1620,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn usp_diagnostics_registry_bounds_history_and_tracks_startup_and_trace() {
         let reg = UspDiagnosticsRegistry::new();
         reg.register_stream(UspStreamDiagnostics {
@@ -1135,17 +1665,31 @@ mod tests {
         assert_eq!(streams[0].history_1s.first().unwrap().ts_ms, 21_000);
         assert_eq!(streams[0].startup.offer_to_first_frame_ms, 77);
 
-        // Trace recorder stays inactive (0 samples) until explicitly started.
+        // Always-on background flight recorder captures VideoRx immediately without manual start,
+        // while skipping smooth high-rate pointer events (< 15 ms gap) until manual capture starts.
         assert!(!reg.trace().is_active());
+        assert!(reg.trace().is_always_on());
         reg.trace().record(TraceSample {
             kind: TraceEventKind::VideoRx,
             frame_id: 1,
             ..TraceSample::default()
         });
-        assert!(reg.trace().snapshot_samples().is_empty());
+        reg.trace().record(TraceSample {
+            kind: TraceEventKind::InputPointerRx,
+            interval_us: 4_000,
+            ..TraceSample::default()
+        });
+        reg.trace().record(TraceSample {
+            kind: TraceEventKind::InputPointerRx,
+            interval_us: 25_000,
+            ..TraceSample::default()
+        });
+        assert_eq!(reg.trace().snapshot_samples().len(), 2);
 
+        // Manual high-density window preserves prior always-on samples and records smooth pointers.
         let status = reg.trace().start(15);
         assert!(status.active);
+        assert!(status.always_on);
         reg.trace().record(TraceSample {
             kind: TraceEventKind::VideoRx,
             session_id: 77,
@@ -1156,10 +1700,16 @@ mod tests {
             rtt_us: 2200,
             ..TraceSample::default()
         });
-        assert_eq!(reg.trace().snapshot_samples().len(), 1);
+        reg.trace().record(TraceSample {
+            kind: TraceEventKind::InputPointerRx,
+            interval_us: 2_000,
+            ..TraceSample::default()
+        });
+        assert_eq!(reg.trace().snapshot_samples().len(), 4);
         let stopped = reg.trace().stop();
         assert!(!stopped.active);
-        assert_eq!(stopped.sample_count, 1);
+        assert!(stopped.always_on);
+        assert_eq!(stopped.sample_count, 4);
 
         // Passing ts_ms == 0 must stamp current epoch ms on the stored history sample.
         reg.update_stream_sample(
@@ -1180,5 +1730,193 @@ mod tests {
             latest[0].history_1s.last().unwrap().ts_ms > 0,
             "history_1s sample ts_ms must be stamped automatically when 0"
         );
+    }
+
+    #[test]
+    fn trace_split_lane_isolates_media_from_input_and_interns_peer_ids() {
+        let rec = StreamTraceRecorder::new();
+        assert!(rec.is_always_on());
+        assert!(!rec.is_active());
+        assert!(!rec.should_record_pointer(ALWAYS_ON_INPUT_GAP_US - 1));
+        assert!(rec.should_record_pointer(ALWAYS_ON_INPUT_GAP_US));
+
+        for frame_id in 1..=10u32 {
+            rec.record_fast_at(
+                10_000 + u64::from(frame_id) * 16,
+                TraceEventKind::VideoRx,
+                42,
+                Some("win-desk"),
+                frame_id,
+                4_096,
+                frame_id == 1,
+                1_200,
+                300,
+                16_600,
+                2_000,
+                None,
+            );
+        }
+
+        // Flood 2,000 slow-gap pointer samples into the input lane; media frames must survive intact.
+        for i in 0..2_000u64 {
+            rec.record_fast_at(
+                20_000 + i * 20,
+                TraceEventKind::InputPointerRx,
+                0,
+                Some("win-desk"),
+                0,
+                1,
+                false,
+                0,
+                0,
+                ALWAYS_ON_INPUT_GAP_US + 5_000,
+                0,
+                None,
+            );
+        }
+
+        let samples = rec.snapshot_samples();
+        let media_count = samples
+            .iter()
+            .filter(|s| s.kind == TraceEventKind::VideoRx)
+            .count();
+        let input_count = samples
+            .iter()
+            .filter(|s| s.kind == TraceEventKind::InputPointerRx)
+            .count();
+        assert_eq!(media_count, 10, "input flood must never evict VideoRx lane");
+        assert_eq!(
+            input_count, MAX_INPUT_TRACE_SAMPLES,
+            "input lane must remain bounded at MAX_INPUT_TRACE_SAMPLES"
+        );
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.peer_id.as_deref() == Some("win-desk")),
+            "interned peer_id must round-trip accurately"
+        );
+
+        let _ = rec.start(10);
+        assert!(rec.should_record_pointer(500));
+        let _ = rec.stop();
+        assert!(!rec.should_record_pointer(500));
+    }
+
+    #[test]
+    fn trace_anomaly_freezer_captures_window_enforces_cooldown_and_bounds_slots() {
+        let rec = StreamTraceRecorder::new();
+
+        // Populate pre-window and too-old samples.
+        for (fid, ts) in [(1, 10_000u64), (2, 25_000), (3, 35_000), (4, 40_000)] {
+            rec.record_fast_at(
+                ts,
+                TraceEventKind::VideoRx,
+                7,
+                Some("peer-a"),
+                fid,
+                1000,
+                false,
+                1000,
+                200,
+                16_600,
+                1500,
+                None,
+            );
+        }
+
+        assert!(rec.trigger_anomaly_at(40_000, "rx_frame_stall", "gap=220ms", false));
+        // Second automatic trigger while post-window is still open must be ignored.
+        assert!(!rec.trigger_anomaly_at(42_000, "rx_frame_stall", "dup", false));
+
+        // Immediate preview during pending post-window still exposes the active incident.
+        rec.record_fast_at(
+            42_000,
+            TraceEventKind::VideoRx,
+            7,
+            Some("peer-a"),
+            5,
+            1000,
+            false,
+            1000,
+            200,
+            16_600,
+            1500,
+            None,
+        );
+        let preview = rec.snapshot_anomalies_at(42_500);
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].reason, "rx_frame_stall");
+        assert!(preview[0].samples.iter().any(|s| s.frame_id == 5));
+        assert!(
+            !preview[0].samples.iter().any(|s| s.frame_id == 1),
+            "sample older than t - 20s must be excluded"
+        );
+
+        // Post-window sample inside [40_000..=45_000], then a later sample at 46_000 triggers finalize.
+        rec.record_fast_at(
+            44_500,
+            TraceEventKind::VideoRx,
+            7,
+            Some("peer-a"),
+            6,
+            1000,
+            false,
+            1000,
+            200,
+            16_600,
+            1500,
+            None,
+        );
+        rec.record_fast_at(
+            46_000,
+            TraceEventKind::VideoRx,
+            7,
+            Some("peer-a"),
+            7,
+            1000,
+            false,
+            1000,
+            200,
+            16_600,
+            1500,
+            None,
+        );
+        let finalized = rec.snapshot_anomalies_at(46_000);
+        assert_eq!(finalized.len(), 1);
+        assert_eq!(finalized[0].finalized_at_ms, 45_000);
+        assert!(finalized[0].samples.iter().any(|s| s.frame_id == 6));
+        assert!(
+            !finalized[0].samples.iter().any(|s| s.frame_id == 7),
+            "sample after t + 5s post-window must be excluded"
+        );
+
+        // Auto-trigger within 30s cooldown is suppressed, while manual mark bypasses cooldown.
+        assert!(!rec.trigger_anomaly_at(65_000, "rx_slow_decode", "blocked", false));
+        assert!(rec.trigger_anomaly_at(65_000, "manual_mark", "user felt jank", true));
+
+        // Exceeding MAX_TRACE_ANOMALY_SNAPSHOTS evicts oldest incidents.
+        for idx in 0..5u64 {
+            assert!(rec.trigger_anomaly_at(
+                75_000 + idx * 10_000,
+                "manual_mark",
+                format!("mark #{idx}"),
+                true
+            ));
+        }
+        let all = rec.snapshot_anomalies_at(200_000);
+        assert_eq!(all.len(), MAX_TRACE_ANOMALY_SNAPSHOTS);
+
+        // Watchdog stall hook records UiStall and arms automatic anomaly freeze.
+        let stall_rec = StreamTraceRecorder::new();
+        stall_rec.record_stall("ui-main", 210, false);
+        let stall_samples = stall_rec.snapshot_samples();
+        assert!(
+            stall_samples
+                .iter()
+                .any(|s| s.kind == TraceEventKind::UiStall && s.stage1_us == 210_000)
+        );
+        let stall_anomalies = stall_rec.snapshot_anomalies();
+        assert_eq!(stall_anomalies.len(), 1);
+        assert_eq!(stall_anomalies[0].reason, "ui_main_stall");
     }
 }

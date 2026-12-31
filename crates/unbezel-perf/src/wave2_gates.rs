@@ -44,6 +44,9 @@ const ZERO_RTT_TIMEOUT: Duration = Duration::from_secs(3);
 
 const COMPRESSIBLE_BULK_BYTES: usize = 32 * 1024 * 1024;
 const LARGE_FILE_64MB_BYTES: usize = 64 * 1024 * 1024;
+/// Minimum striped-transfer warmup size (`16 MiB == STRIPED_MIN_BYTES`) so warmup primes the exact
+/// 4-stream striped QUIC + APFS path without burning an extra 64 MiB of SSD pSLC write cache.
+const BULK_WARMUP_BYTES: usize = 16 * 1024 * 1024;
 const BULK_TRANSFER_RUNS: usize = 3;
 const BULK_TRANSFER_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -90,9 +93,11 @@ pub fn run_wave2_gates(budget: &M0Budget, enforce_in_debug: bool) -> Vec<GateChe
     rt.block_on(async {
         let zero_rtt = measure_zero_rtt_reconnect(budget).await;
         let compressible = measure_compressible_bulk(budget).await;
-        let large_64mb = measure_large_file_64mb(budget).await;
+        // Run network-only chaos/glare gates between the 32 MiB and 64 MiB disk benchmarks so
+        // entry-level SSD writeback buffers drain naturally instead of piling 480 MiB back-to-back.
         let chaos = measure_chaos_loss_reorder(budget).await;
         let glare = measure_glare_reconnect_convergence(budget).await;
+        let large_64mb = measure_large_file_64mb(budget).await;
         let native_cap = measure_native_capture(budget).await;
 
         vec![zero_rtt, compressible, large_64mb, chaos, glare, native_cap]
@@ -315,8 +320,11 @@ async fn run_shelf_file_transfer_gate(
     target_mib_s: u64,
     min_mib_s: u64,
 ) -> GateCheckResult {
-    let temp_dir =
-        std::env::temp_dir().join(format!("unbezel-perf-{dir_tag}-{}", std::process::id()));
+    // `.noindex` keeps macOS Spotlight (`mds_stores`) from indexing 32-64 MiB temp fixtures mid-run.
+    let temp_dir = std::env::temp_dir().join(format!(
+        "unbezel-perf-{dir_tag}-{}.noindex",
+        std::process::id()
+    ));
     let win_inbox = temp_dir.join("win-inbox");
     let mac_inbox = temp_dir.join("mac-inbox");
     let _ = tokio::fs::remove_dir_all(&temp_dir).await;
@@ -333,6 +341,13 @@ async fn run_shelf_file_transfer_gate(
     tokio::fs::write(&src_path, payload)
         .await
         .expect("write bulk transfer fixture");
+    let warmup_slice = &payload[..payload.len().min(BULK_WARMUP_BYTES)];
+    let warmup_hash = blake3::hash(warmup_slice).to_hex().to_string();
+    let warmup_bytes = warmup_slice.len() as u64;
+    let warmup_path = temp_dir.join(format!("warmup_{file_name}"));
+    tokio::fs::write(&warmup_path, warmup_slice)
+        .await
+        .expect("write bulk transfer warmup fixture");
 
     let win_dev = perf_device("w2-bulk-win", Platform::Windows);
     let mac_dev = perf_device("w2-bulk-mac", Platform::MacOs);
@@ -357,9 +372,8 @@ async fn run_shelf_file_transfer_gate(
     let transfer_outcome = execute_shelf_transfer_series(
         &win_handle,
         &mut mac_handle,
-        &src_path,
-        expected_bytes,
-        &expected_hash,
+        (&warmup_path, warmup_bytes, &warmup_hash),
+        (&src_path, expected_bytes, &expected_hash),
         BULK_TRANSFER_RUNS,
     )
     .await;
@@ -387,18 +401,19 @@ async fn run_shelf_file_transfer_gate(
 async fn execute_shelf_transfer_series(
     win_handle: &unbezel_runtime::LivePeerHandle,
     mac_handle: &mut unbezel_runtime::LivePeerHandle,
-    src_path: &Path,
-    expected_bytes: u64,
-    expected_hash: &str,
+    warmup: (&Path, u64, &str),
+    measured: (&Path, u64, &str),
     runs: usize,
 ) -> Result<Vec<Duration>, String> {
     let mut durations = Vec::with_capacity(runs);
-    // Verify the cold connection and disk path too, then measure steady state.
+    // Warm up the striped QUIC + disk path with a 16 MiB transfer, then measure `runs` steady-state
+    // full transfers back-to-back so QUIC CWND and CPU frequency stay warm.
     for run in 0..=runs {
+        let (path, expected_bytes, expected_hash) = if run == 0 { warmup } else { measured };
         let (elapsed, notify_ok, disk_ok) = execute_shelf_transfer(
             win_handle,
             mac_handle,
-            src_path.to_path_buf(),
+            path.to_path_buf(),
             expected_bytes,
             expected_hash,
         )

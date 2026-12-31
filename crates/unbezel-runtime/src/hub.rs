@@ -68,8 +68,8 @@ use crate::{
     },
     table_drop::{DropReply, TableDrops},
     telemetry::{
-        ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder, TraceEventKind,
-        TraceSample, TraceStatus,
+        ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder,
+        TraceAnomalySnapshot, TraceEventKind, TraceSample, TraceStatus,
     },
     usp_stream::{
         IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PeerQuicMediaInbox,
@@ -692,8 +692,18 @@ pub enum HubCommand {
     StopTrace {
         reply: oneshot::Sender<TraceStatus>,
     },
+    GetTraceStatus {
+        reply: oneshot::Sender<TraceStatus>,
+    },
     GetTraceSamples {
         reply: oneshot::Sender<(TraceStatus, Vec<TraceSample>)>,
+    },
+    GetTraceBundle {
+        reply: oneshot::Sender<(TraceStatus, Vec<TraceSample>, Vec<TraceAnomalySnapshot>)>,
+    },
+    MarkTraceAnomaly {
+        reason: String,
+        reply: oneshot::Sender<TraceStatus>,
     },
     /// Records a UI-side edge-preheat glow lifecycle event (e.g. forced reopen or non-entry close)
     /// into `FlightRecorder`, `UnbezelLogStore`, and active `StreamTraceRecorder`.
@@ -1849,11 +1859,40 @@ impl DeskHubClient {
             .map_err(|_| "hub closed before stop_trace reply".to_owned())
     }
 
+    pub async fn trace_status(&self) -> Result<TraceStatus, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetTraceStatus { reply: tx })?;
+        rx.await
+            .map_err(|_| "hub closed before trace_status reply".to_owned())
+    }
+
     pub async fn trace_samples(&self) -> Result<(TraceStatus, Vec<TraceSample>), String> {
         let (tx, rx) = oneshot::channel();
         self.send(HubCommand::GetTraceSamples { reply: tx })?;
         rx.await
             .map_err(|_| "hub closed before trace_samples reply".to_owned())
+    }
+
+    pub async fn trace_bundle(
+        &self,
+    ) -> Result<(TraceStatus, Vec<TraceSample>, Vec<TraceAnomalySnapshot>), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetTraceBundle { reply: tx })?;
+        rx.await
+            .map_err(|_| "hub closed before trace_bundle reply".to_owned())
+    }
+
+    pub async fn mark_trace_anomaly(
+        &self,
+        reason: impl Into<String>,
+    ) -> Result<TraceStatus, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::MarkTraceAnomaly {
+            reason: reason.into(),
+            reply: tx,
+        })?;
+        rx.await
+            .map_err(|_| "hub closed before mark_trace_anomaly reply".to_owned())
     }
 
     pub fn record_edge_glow_event(&self, reopen: bool, detail: String) -> Result<(), String> {
@@ -2148,6 +2187,7 @@ struct ConnectedPeer {
     relay_offers: RelayOffers,
     entry_warp: EntryWarpTracker,
     last_pointer_rx_at: Option<Instant>,
+    last_pointer_tx_at: Option<Instant>,
     last_activity: Instant,
     tasks: [JoinHandle<()>; 4],
 }
@@ -2691,6 +2731,7 @@ impl DeskHubRuntime {
                 mgr.set_use_null_audio_sink(use_null_audio_sink);
                 mgr.set_wan_config(wan_stun_server, wan_relay_server);
                 mgr.set_log_store(log_store);
+                crate::watchdog::bind_stall_trace_recorder(Arc::downgrade(&mgr.diag().trace_arc()));
                 mgr
             },
             last_local_cursor_px: None,
@@ -3105,6 +3146,7 @@ impl DeskHubRuntime {
                 relay_offers: RelayOffers::default(),
                 entry_warp: EntryWarpTracker::default(),
                 last_pointer_rx_at: None,
+                last_pointer_tx_at: None,
                 last_activity: now,
                 tasks: [dg_task, ctrl_task, bulk_task, writer_task],
             },
@@ -3766,15 +3808,26 @@ impl DeskHubRuntime {
         };
         self.flight.inc_datagrams_rx_by(merged as u64);
         self.flight.record_pointer_rx(merged, gap_ms);
-        if self.usp_streams.diag().trace().is_active() {
-            self.usp_streams.diag().trace().record(TraceSample {
-                ts_ms: 0,
-                kind: TraceEventKind::InputPointerRx,
-                peer_id: Some(peer_id.as_str().to_owned()),
-                bytes: u32::try_from(merged).unwrap_or(u32::MAX),
-                interval_us: gap_ms.unwrap_or(0).saturating_mul(1_000),
-                ..TraceSample::default()
-            });
+        let gap_us = gap_ms.unwrap_or(0).saturating_mul(1_000);
+        if self
+            .usp_streams
+            .diag()
+            .trace()
+            .should_record_pointer(gap_us)
+        {
+            self.usp_streams.diag().trace().record_fast(
+                TraceEventKind::InputPointerRx,
+                0,
+                Some(peer_id.as_str()),
+                0,
+                u32::try_from(merged).unwrap_or(u32::MAX),
+                false,
+                0,
+                0,
+                gap_us,
+                0,
+                None,
+            );
         }
         if !allows_motion || !self.authorize_input_event(peer_id, true) {
             return;
@@ -5242,22 +5295,64 @@ impl DeskHubRuntime {
                 );
                 let _ = reply.send(status);
             }
+            HubCommand::GetTraceStatus { reply } => {
+                let _ = reply.send(self.usp_streams.diag().trace().status());
+            }
             HubCommand::GetTraceSamples { reply } => {
                 let trace = self.usp_streams.diag().trace();
                 let _ = reply.send((trace.status(), trace.snapshot_samples()));
+            }
+            HubCommand::GetTraceBundle { reply } => {
+                let trace = self.usp_streams.diag().trace();
+                let _ = reply.send((
+                    trace.status(),
+                    trace.snapshot_samples(),
+                    trace.snapshot_anomalies(),
+                ));
+            }
+            HubCommand::MarkTraceAnomaly { reason, reply } => {
+                let clean_reason = {
+                    let trimmed = reason.trim();
+                    if trimmed.is_empty() {
+                        "manual_mark".to_owned()
+                    } else {
+                        trimmed.to_owned()
+                    }
+                };
+                let trace = self.usp_streams.diag().trace();
+                let _ = trace.trigger_anomaly(
+                    &clean_reason,
+                    format!("manual stutter mark: {clean_reason}"),
+                    true,
+                );
+                let status = trace.status();
+                self.log_store.record(
+                    "info",
+                    "diag",
+                    format!(
+                        "marked latency stutter anomaly (reason={clean_reason}, anomalies={})",
+                        status.anomaly_count
+                    ),
+                );
+                let _ = reply.send(status);
             }
             HubCommand::RecordEdgeGlowEvent { reopen, detail } => {
                 let now_ms = self.now_ms();
                 self.flight.record_edge_glow_event(now_ms, reopen, detail.clone());
                 self.log_store.record("perf", "edge", detail.clone());
-                if self.usp_streams.diag().trace().is_active() {
-                    self.usp_streams.diag().trace().record(TraceSample {
-                        ts_ms: 0,
-                        kind: TraceEventKind::EdgeApproach,
-                        detail: Some(detail),
-                        ..TraceSample::default()
-                    });
-                }
+                self.usp_streams.diag().trace().record_fast(
+                    TraceEventKind::EdgeApproach,
+                    0,
+                    None,
+                    0,
+                    0,
+                    false,
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(detail),
+                );
             }
             HubCommand::GetRemoteDiagnostics {
                 target,
@@ -5705,6 +5800,27 @@ impl DeskHubRuntime {
                     return;
                 };
                 self.flight.record_pointer_rx(1, gap_ms);
+                let gap_us = gap_ms.unwrap_or(0).saturating_mul(1_000);
+                if self
+                    .usp_streams
+                    .diag()
+                    .trace()
+                    .should_record_pointer(gap_us)
+                {
+                    self.usp_streams.diag().trace().record_fast(
+                        TraceEventKind::InputPointerRx,
+                        0,
+                        Some(peer_id.as_str()),
+                        0,
+                        1,
+                        false,
+                        0,
+                        0,
+                        gap_us,
+                        0,
+                        None,
+                    );
+                }
                 if !allows_motion || !self.authorize_input_event(peer_id, true) {
                     return;
                 }
@@ -6956,7 +7072,9 @@ impl DeskHubRuntime {
             .file_path()
             .map(|p| p.display().to_string());
         snap.usp_streams = self.usp_streams.diag().snapshot_streams();
-        snap.trace_status = self.usp_streams.diag().trace().status();
+        let trace = self.usp_streams.diag().trace();
+        snap.trace_status = trace.status();
+        snap.trace_anomalies = trace.anomaly_summaries();
         snap
     }
 
@@ -9772,6 +9890,8 @@ impl DeskHubRuntime {
                         }
                         return;
                     }
+                }
+                if let Some(peer) = self.peers.get_mut(&target) {
                     let is_pointer = matches!(
                         frame,
                         DatagramFrame::PointerDelta { .. } | DatagramFrame::PointerWarp { .. }
@@ -9779,15 +9899,32 @@ impl DeskHubRuntime {
                     if peer.session.send_datagram(&frame).is_ok() {
                         self.flight.inc_datagrams_tx();
                         if is_pointer {
+                            let now = Instant::now();
+                            let tx_gap_us = peer.last_pointer_tx_at.map_or(0, |prev| {
+                                u64::try_from(now.saturating_duration_since(prev).as_micros())
+                                    .unwrap_or(u64::MAX)
+                            });
+                            peer.last_pointer_tx_at = Some(now);
                             self.flight.inc_pointer_tx();
-                            if self.usp_streams.diag().trace().is_active() {
-                                self.usp_streams.diag().trace().record(TraceSample {
-                                    ts_ms: 0,
-                                    kind: TraceEventKind::InputPointerTx,
-                                    peer_id: Some(target.as_str().to_owned()),
-                                    rtt_us: peer.session.rtt().as_micros() as u64,
-                                    ..TraceSample::default()
-                                });
+                            if self
+                                .usp_streams
+                                .diag()
+                                .trace()
+                                .should_record_pointer(tx_gap_us)
+                            {
+                                self.usp_streams.diag().trace().record_fast(
+                                    TraceEventKind::InputPointerTx,
+                                    0,
+                                    Some(target.as_str()),
+                                    0,
+                                    0,
+                                    false,
+                                    0,
+                                    0,
+                                    tx_gap_us,
+                                    peer.session.rtt().as_micros() as u64,
+                                    None,
+                                );
                             }
                         }
                     } else {
@@ -9954,15 +10091,19 @@ impl DeskHubRuntime {
                             "edge approach start mon={monitor_index} peer={target} edge={edge:?} progress={progress:.2} attempt={attempts} burst_ms={burst_ms} needs_connect={needs_connect} asleep={target_asleep} skew={skew_str}"
                         );
                         self.log_store.record("perf", "edge", msg.clone());
-                        if self.usp_streams.diag().trace().is_active() {
-                            self.usp_streams.diag().trace().record(TraceSample {
-                                ts_ms: 0,
-                                kind: TraceEventKind::EdgeApproach,
-                                peer_id: Some(target.as_str().to_owned()),
-                                detail: Some(msg),
-                                ..TraceSample::default()
-                            });
-                        }
+                        self.usp_streams.diag().trace().record_fast(
+                            TraceEventKind::EdgeApproach,
+                            0,
+                            Some(target.as_str()),
+                            0,
+                            0,
+                            false,
+                            0,
+                            0,
+                            0,
+                            0,
+                            Some(msg),
+                        );
                     }
                 } else {
                     let diag = self.engine.take_last_edge_approach_clear();
@@ -10023,15 +10164,25 @@ impl DeskHubRuntime {
                         self.log_store.record("perf", "edge", msg.clone());
                         self.flight
                             .record_edge_approach_reset(hub_ms, target.as_str(), msg.clone());
-                        if self.usp_streams.diag().trace().is_active() {
-                            self.usp_streams.diag().trace().record(TraceSample {
-                                ts_ms: 0,
-                                kind: TraceEventKind::EdgeApproach,
-                                peer_id: Some(target.as_str().to_owned()),
-                                stage1_us: dwell_ms.saturating_mul(1_000),
-                                detail: Some(msg),
-                                ..TraceSample::default()
-                            });
+                        self.usp_streams.diag().trace().record_fast(
+                            TraceEventKind::EdgeApproach,
+                            0,
+                            Some(target.as_str()),
+                            0,
+                            0,
+                            false,
+                            dwell_ms.saturating_mul(1_000),
+                            0,
+                            0,
+                            0,
+                            Some(msg.clone()),
+                        );
+                        if attempts >= 3 {
+                            let _ = self.usp_streams.diag().trace().trigger_anomaly(
+                                "edge_approach_bounce",
+                                msg,
+                                false,
+                            );
                         }
                     }
                 }
@@ -10127,17 +10278,19 @@ impl DeskHubRuntime {
                         enter_msg.clone(),
                     );
                 }
-                if self.usp_streams.diag().trace().is_active() {
-                    self.usp_streams.diag().trace().record(TraceSample {
-                        ts_ms: 0,
-                        kind: TraceEventKind::EdgeApproach,
-                        peer_id: Some(target.as_str().to_owned()),
-                        stage1_us: burst_ms.saturating_mul(1_000),
-                        stage2_us: last_dwell_ms.saturating_mul(1_000),
-                        detail: Some(enter_msg),
-                        ..TraceSample::default()
-                    });
-                }
+                self.usp_streams.diag().trace().record_fast(
+                    TraceEventKind::EdgeApproach,
+                    0,
+                    Some(target.as_str()),
+                    0,
+                    0,
+                    false,
+                    burst_ms.saturating_mul(1_000),
+                    last_dwell_ms.saturating_mul(1_000),
+                    0,
+                    0,
+                    Some(enter_msg),
+                );
                 self.clear_transient_slide_override();
                 self.usp_prewarm_retreat_deadlines.remove(&target);
                 self.usp_prewarm_sessions.remove(&target);

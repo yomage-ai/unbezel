@@ -85,8 +85,8 @@ fn print_ctl_help() {
          \x20                                                 Fetch strictly Unbezel-only diagnostic logs & perf telemetry (JSON)\n\
          \x20 export-diag [--target <id>] [--out <file.zip>] [--trace-secs <1..60>] [--limit <n>]\n\
          \x20                                                 Export dual-side network, USP latency & log diagnostic bundle (.zip)\n\
-         \x20 trace [--start|--stop|--status] [--secs <1..60>]\n\
-         \x20                                                 Record or inspect high-frequency per-frame & pointer latency traces\n\
+         \x20 trace [--start|--stop|--status|--mark] [--secs <1..60>] [--reason <text>]\n\
+         \x20                                                 Inspect always-on black-box trace, mark a stutter snapshot, or run high-density trace\n\
          \x20 discovered                                      List LAN peers discovered via mDNS + UDP beacon\n\
          \x20 capabilities [--target local|<id>|ssh:<host>]   Inspect granular capabilities & denial reasons\n\
          \x20 policy [--screenshot true|false] [--input ...] [--clipboard ...] [--file-read ...] [--file-write ...]\n\
@@ -187,12 +187,16 @@ async fn cmd_logs(args: &[String]) -> Result<(), String> {
 
 async fn cmd_trace(args: &[String]) -> Result<(), String> {
     let caller = cli_caller(args);
+    let mark = args.iter().any(|a| a == "--mark");
     let stop = args.iter().any(|a| a == "--stop");
     let status_only = args.iter().any(|a| a == "--status");
+    let reason = parse_flag(args, "--reason");
     let secs = parse_flag(args, "--secs")
         .map(|s| s.parse::<u64>().map_err(|e| format!("invalid --secs: {e}")))
         .transpose()?;
-    let cmd = if stop {
+    let cmd = if mark {
+        IpcCommand::TraceMark { reason }
+    } else if stop {
         IpcCommand::TraceStop
     } else if status_only {
         IpcCommand::TraceSnapshot

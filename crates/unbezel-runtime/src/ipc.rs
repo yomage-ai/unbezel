@@ -229,6 +229,10 @@ pub enum IpcCommand {
     },
     TraceStop,
     TraceSnapshot,
+    TraceMark {
+        #[serde(default)]
+        reason: Option<String>,
+    },
     ExportDiagnostics {
         target: Option<String>,
         out_path: Option<String>,
@@ -517,6 +521,7 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::TraceStart { .. } => "trace_start",
         IpcCommand::TraceStop => "trace_stop",
         IpcCommand::TraceSnapshot => "trace_snapshot",
+        IpcCommand::TraceMark { .. } => "trace_mark",
         IpcCommand::ExportDiagnostics { .. } => "export_diagnostics",
         IpcCommand::SetWorkspaceMode { .. } => "set_workspace_mode",
         IpcCommand::WakeDisplay { .. } => "wake_display",
@@ -1397,11 +1402,25 @@ async fn dispatch_ipc(
             let Some(hub) = state.active_hub.read().await.clone() else {
                 return Err("no active Unbezel hub runtime for trace capture".to_owned());
             };
-            let (status, samples) = hub.trace_samples().await?;
+            let (status, samples, anomalies) = hub.trace_bundle().await?;
+            let anomaly_summaries: Vec<_> = anomalies
+                .iter()
+                .map(crate::telemetry::TraceAnomalySnapshot::to_summary)
+                .collect();
             Ok(serde_json::json!({
                 "status": status,
                 "samples": samples,
+                "anomalies": anomaly_summaries,
             }))
+        }
+        IpcCommand::TraceMark { reason } => {
+            let Some(hub) = state.active_hub.read().await.clone() else {
+                return Err("no active Unbezel hub runtime for trace capture".to_owned());
+            };
+            let status = hub
+                .mark_trace_anomaly(reason.unwrap_or_else(|| "manual_mark".to_owned()))
+                .await?;
+            serde_json::to_value(status).map_err(|e| e.to_string())
         }
         IpcCommand::ExportDiagnostics {
             target,
@@ -1642,6 +1661,7 @@ async fn dispatch_ipc(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch_ipc_export_diagnostics(
     state: &DaemonControlState,
     target: Option<String>,
@@ -1651,29 +1671,33 @@ async fn dispatch_ipc_export_diagnostics(
     let cap = log_limit.unwrap_or(500).clamp(10, 512);
     let hub_opt = state.active_hub.read().await.clone();
     let store = state.log_store.read().await.clone();
-    let (local_diagnostics, local_logs, trace_status, trace_samples) = if let Some(ref hub) = hub_opt
-    {
-        let mut diag = hub.diagnostics().await?;
-        let logs = hub.local_logs(cap).await.unwrap_or_else(|_| store.recent(cap));
-        let (ts, samples) = hub
-            .trace_samples()
-            .await
-            .unwrap_or_else(|_| (diag.trace_status.clone(), Vec::new()));
-        if diag.log_file_path.is_none() {
+    let (local_diagnostics, local_logs, trace_status, trace_samples, trace_anomalies) =
+        if let Some(ref hub) = hub_opt {
+            let mut diag = hub.diagnostics().await?;
+            let logs = hub
+                .local_logs(cap)
+                .await
+                .unwrap_or_else(|_| store.recent(cap));
+            let (ts, samples, anomalies) = hub
+                .trace_bundle()
+                .await
+                .unwrap_or_else(|_| (diag.trace_status.clone(), Vec::new(), Vec::new()));
+            if diag.log_file_path.is_none() {
+                diag.log_file_path = store.file_path().map(|p| p.display().to_string());
+            }
+            (diag, logs, ts, samples, anomalies)
+        } else {
+            let local = state.local_device.read().await.clone();
+            let mut diag = DiagnosticsSnapshot::idle(local.id.as_str(), 0);
             diag.log_file_path = store.file_path().map(|p| p.display().to_string());
-        }
-        (diag, logs, ts, samples)
-    } else {
-        let local = state.local_device.read().await.clone();
-        let mut diag = DiagnosticsSnapshot::idle(local.id.as_str(), 0);
-        diag.log_file_path = store.file_path().map(|p| p.display().to_string());
-        (
-            diag,
-            store.recent(cap),
-            crate::telemetry::TraceStatus::default(),
-            Vec::new(),
-        )
-    };
+            (
+                diag,
+                store.recent(cap),
+                crate::telemetry::TraceStatus::default(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
 
     let connected_peers = if let Some(ref hub) = hub_opt {
         hub.list_peers().await.unwrap_or_default()
@@ -1741,6 +1765,7 @@ async fn dispatch_ipc_export_diagnostics(
         peers: peer_sections,
         trace_status,
         trace_samples,
+        trace_anomalies,
     };
 
     tokio::task::spawn_blocking(move || {

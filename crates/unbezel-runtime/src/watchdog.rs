@@ -8,7 +8,7 @@
 
 use std::{
     sync::{
-        Arc, Condvar, PoisonError,
+        Arc, Condvar, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -19,7 +19,7 @@ use unbezel_core::{LockRank, OrderedMutex};
 
 use crate::{
     crash::record_crash_breadcrumb,
-    telemetry::{FlightEvent, FlightEventKind},
+    telemetry::{FlightEvent, FlightEventKind, StreamTraceRecorder},
 };
 
 /// Default main-thread UI stall threshold in milliseconds.
@@ -34,6 +34,22 @@ static GLOBAL_UI_MAX_STALL_MS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_HOOK_STALL_EVENTS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_HOOK_MAX_STALL_MS: AtomicU64 = AtomicU64::new(0);
 static GLOBAL_STALL_SEQ: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_STALL_TRACE_RECORDER: OnceLock<OrderedMutex<Option<Weak<StreamTraceRecorder>>>> =
+    OnceLock::new();
+
+fn stall_trace_hook() -> &'static OrderedMutex<Option<Weak<StreamTraceRecorder>>> {
+    GLOBAL_STALL_TRACE_RECORDER
+        .get_or_init(|| OrderedMutex::new(None, LockRank::LEAF, "watchdog::stall_trace_recorder"))
+}
+
+/// Binds the active [`StreamTraceRecorder`] so main-thread UI and OS input-hook stalls
+/// automatically record a `UiStall` sample and trigger a black-box anomaly freeze.
+pub fn bind_stall_trace_recorder(recorder: Weak<StreamTraceRecorder>) {
+    let mut guard = stall_trace_hook()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = Some(recorder);
+}
 
 /// Snapshot of process-wide stall watchdog counters merged into [`crate::telemetry::TelemetryCounters`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -102,6 +118,15 @@ fn emit_stall_breadcrumb(component: &str, elapsed_ms: u64, ongoing: bool) {
         peer_id: None,
         detail,
     });
+    let bound = {
+        let guard = stall_trace_hook()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.as_ref().and_then(Weak::upgrade)
+    };
+    if let Some(recorder) = bound {
+        recorder.record_stall(component, elapsed_ms, ongoing);
+    }
 }
 
 #[derive(Debug)]

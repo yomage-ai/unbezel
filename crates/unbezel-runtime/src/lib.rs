@@ -70,10 +70,12 @@ pub use ssh::{
     ssh_pull_file, ssh_push_file, strip_ssh_prefix,
 };
 pub use telemetry::{
+    ALWAYS_ON_INPUT_GAP_US, ANOMALY_COOLDOWN_MS, ANOMALY_POST_WINDOW_MS, ANOMALY_PRE_WINDOW_MS,
     DEFAULT_FLIGHT_RING_CAPACITY, DiagnosticsSnapshot, FlightEvent, FlightEventKind,
-    FlightRecorder, PeerRttStats, StreamTraceRecorder, TelemetryCounters, TraceEventKind,
-    TraceSample, TraceStatus, USP_HISTORY_RING_CAPACITY, UspDiagnosticsRegistry, UspSecondSample,
-    UspStartupTiming, UspStreamDiagnostics,
+    FlightRecorder, MAX_INPUT_TRACE_SAMPLES, MAX_TRACE_ANOMALY_SNAPSHOTS, MAX_TRACE_SAMPLES,
+    PeerRttStats, StreamTraceRecorder, TelemetryCounters, TraceAnomalySnapshot,
+    TraceAnomalySummary, TraceEventKind, TraceSample, TraceStatus, USP_HISTORY_RING_CAPACITY,
+    UspDiagnosticsRegistry, UspSecondSample, UspStartupTiming, UspStreamDiagnostics,
 };
 pub use unbezel_core::{
     Alignment, CrossingMode, EdgeApproachClearDiag, EdgeApproachClearReason, ExtractedOtp,

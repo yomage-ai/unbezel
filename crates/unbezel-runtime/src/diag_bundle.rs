@@ -22,7 +22,9 @@ use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
     crash::{CrashReport, load_recent_crash_reports},
-    telemetry::{DiagnosticsSnapshot, TraceSample, TraceStatus},
+    telemetry::{
+        DiagnosticsSnapshot, TraceAnomalySnapshot, TraceAnomalySummary, TraceSample, TraceStatus,
+    },
 };
 
 /// Connected (or queried) remote peer diagnostics payload included in an exported bundle.
@@ -44,6 +46,7 @@ pub struct DiagnosticBundleInput {
     pub peers: Vec<PeerBundleSection>,
     pub trace_status: TraceStatus,
     pub trace_samples: Vec<TraceSample>,
+    pub trace_anomalies: Vec<TraceAnomalySnapshot>,
 }
 
 /// Summary returned after atomically writing a diagnostic `.zip` bundle to disk.
@@ -54,6 +57,8 @@ pub struct DiagnosticBundleReport {
     pub local_log_count: usize,
     pub peer_count: usize,
     pub trace_sample_count: usize,
+    #[serde(default)]
+    pub anomaly_count: usize,
     pub hints: Vec<String>,
 }
 
@@ -121,7 +126,37 @@ pub fn analyze_bundle_hints(input: &DiagnosticBundleInput) -> Vec<String> {
             for stream in &snap.usp_streams {
                 inspect_stream_hints(&format!("对端({})", peer.peer_id), stream, &mut hints);
             }
+            if !snap.trace_anomalies.is_empty() {
+                let reasons: Vec<&str> = snap
+                    .trace_anomalies
+                    .iter()
+                    .map(|a| a.reason.as_str())
+                    .collect();
+                hints.push(format!(
+                    "对端({}) 黑匣子曾锁定 {} 份卡顿现场（{}），详见 peers/{}_diagnostics.json",
+                    peer.peer_id,
+                    snap.trace_anomalies.len(),
+                    reasons.join("、"),
+                    sanitize_filename_component(&peer.peer_id)
+                ));
+            }
         }
+    }
+
+    if !input.trace_anomalies.is_empty() {
+        let reasons: Vec<String> = input
+            .trace_anomalies
+            .iter()
+            .map(|a| {
+                let tag = if a.manual { "手动" } else { "自动" };
+                format!("{}({tag})", a.reason)
+            })
+            .collect();
+        hints.push(format!(
+            "本机黑匣子已锁定 {} 份卡顿现场（{}），详见 trace_anomalies/",
+            input.trace_anomalies.len(),
+            reasons.join("、")
+        ));
     }
 
     if input.local_diagnostics.counters.pointer_rx_max_gap_ms >= 40 {
@@ -259,6 +294,12 @@ pub fn build_diagnostic_zip_bytes_with_crashes(
         })
         .collect();
 
+    let anomaly_summaries: Vec<TraceAnomalySummary> = input
+        .trace_anomalies
+        .iter()
+        .map(TraceAnomalySnapshot::to_summary)
+        .collect();
+
     let summary = json!({
         "schema_version": 1,
         "exported_at_ms": input.exported_at_ms,
@@ -294,6 +335,8 @@ pub fn build_diagnostic_zip_bytes_with_crashes(
         "peers": peer_summaries,
         "trace_status": input.trace_status,
         "trace_sample_count": input.trace_samples.len(),
+        "trace_anomaly_count": input.trace_anomalies.len(),
+        "trace_anomalies": anomaly_summaries,
         "edge_diagnostics": {
             "edge_approach_starts": input.local_diagnostics.counters.edge_approach_starts,
             "edge_approach_resets": input.local_diagnostics.counters.edge_approach_resets,
@@ -351,6 +394,27 @@ pub fn build_diagnostic_zip_bytes_with_crashes(
             write_zip_jsonl(&mut zip, opts, "trace_frames.jsonl", &input.trace_samples)?;
         }
 
+        if !input.trace_anomalies.is_empty() {
+            let mut index_entries = Vec::with_capacity(input.trace_anomalies.len());
+            for anomaly in &input.trace_anomalies {
+                let safe_reason = sanitize_filename_component(&anomaly.reason);
+                let file_name =
+                    format!("trace_anomalies/anomaly_{}_{safe_reason}.jsonl", anomaly.id);
+                write_zip_jsonl(&mut zip, opts, &file_name, &anomaly.samples)?;
+                index_entries.push(json!({
+                    "id": anomaly.id,
+                    "triggered_at_ms": anomaly.triggered_at_ms,
+                    "finalized_at_ms": anomaly.finalized_at_ms,
+                    "reason": anomaly.reason,
+                    "summary": anomaly.summary,
+                    "manual": anomaly.manual,
+                    "sample_count": anomaly.samples.len(),
+                    "file": file_name,
+                }));
+            }
+            write_zip_json(&mut zip, opts, "trace_anomalies/index.json", &index_entries)?;
+        }
+
         for (idx, crash) in crashes.iter().enumerate() {
             write_zip_json(
                 &mut zip,
@@ -381,6 +445,7 @@ pub fn write_diagnostic_bundle(
         local_log_count: input.local_logs.len(),
         peer_count: input.peers.len(),
         trace_sample_count: input.trace_samples.len(),
+        anomaly_count: input.trace_anomalies.len(),
         hints,
     })
 }
@@ -558,6 +623,7 @@ mod tests {
                 rtt_us: 25_000,
                 ..TraceSample::default()
             }],
+            trace_anomalies: Vec::new(),
         };
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -627,6 +693,7 @@ mod tests {
             peers: Vec::new(),
             trace_status: TraceStatus::default(),
             trace_samples: Vec::new(),
+            trace_anomalies: Vec::new(),
         };
 
         let hints = analyze_bundle_hints(&input);
@@ -651,5 +718,120 @@ mod tests {
         assert_eq!(summary["edge_diagnostics"]["edge_approach_starts"], 5);
         assert_eq!(summary["edge_diagnostics"]["edge_approach_resets"], 4);
         assert_eq!(summary["edge_diagnostics"]["edge_glow_reopens"], 3);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn diagnostic_bundle_exports_trace_anomalies_index_jsonl_and_dual_side_hints() {
+        use crate::telemetry::{TraceAnomalySnapshot, TraceAnomalySummary};
+
+        let local_diag = DiagnosticsSnapshot::idle("mac-local", 1);
+        let mut peer_diag = DiagnosticsSnapshot::idle("win-remote", 1);
+        peer_diag.trace_anomalies.push(TraceAnomalySummary {
+            id: 3,
+            triggered_at_ms: 1_700_000_200_000,
+            finalized_at_ms: 1_700_000_205_000,
+            reason: "tx_congestion_drop".to_owned(),
+            summary: "cc dropped >50%".to_owned(),
+            manual: false,
+            sample_count: 88,
+        });
+
+        let sample = TraceSample {
+            ts_ms: 1_700_000_200_100,
+            kind: TraceEventKind::VideoRx,
+            session_id: 5,
+            peer_id: Some("win-remote".to_owned()),
+            frame_id: 42,
+            stage1_us: 4_500,
+            stage2_us: 800,
+            interval_us: 185_000,
+            rtt_us: 14_000,
+            ..TraceSample::default()
+        };
+
+        let input = DiagnosticBundleInput {
+            exported_at_ms: 1_700_000_210_000,
+            local_diagnostics: local_diag,
+            local_logs: Vec::new(),
+            net_doctor: None,
+            peers: vec![PeerBundleSection {
+                peer_id: "win-remote".to_owned(),
+                diagnostics_json: Some(serde_json::to_string(&peer_diag).unwrap()),
+                logs: Vec::new(),
+                error: None,
+            }],
+            trace_status: TraceStatus {
+                always_on: true,
+                anomaly_count: 2,
+                sample_count: 1,
+                ..TraceStatus::default()
+            },
+            trace_samples: vec![sample.clone()],
+            trace_anomalies: vec![
+                TraceAnomalySnapshot {
+                    id: 1,
+                    triggered_at_ms: 1_700_000_200_100,
+                    finalized_at_ms: 1_700_000_205_100,
+                    reason: "rx_frame_stall".to_owned(),
+                    summary: "gap=185ms".to_owned(),
+                    manual: false,
+                    sample_count: 1,
+                    samples: vec![sample.clone()],
+                },
+                TraceAnomalySnapshot {
+                    id: 2,
+                    triggered_at_ms: 1_700_000_208_000,
+                    finalized_at_ms: 1_700_000_210_000,
+                    reason: "scroll/jank:test".to_owned(),
+                    summary: "manual mark".to_owned(),
+                    manual: true,
+                    sample_count: 1,
+                    samples: vec![sample],
+                },
+            ],
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let out_path = tmp.path().join("diag-anomalies.zip");
+        let report = write_diagnostic_bundle(&out_path, &input).expect("write bundle");
+        assert_eq!(report.anomaly_count, 2);
+        assert!(
+            report
+                .hints
+                .iter()
+                .any(|h| h.contains("本机黑匣子已锁定 2 份卡顿现场")
+                    && h.contains("rx_frame_stall(自动)")),
+            "expected local anomaly hint: {:?}",
+            report.hints
+        );
+        assert!(
+            report
+                .hints
+                .iter()
+                .any(|h| h.contains("对端(win-remote) 黑匣子曾锁定 1 份卡顿现场")
+                    && h.contains("tx_congestion_drop")),
+            "expected remote peer anomaly hint: {:?}",
+            report.hints
+        );
+
+        let file = std::fs::File::open(&out_path).expect("open zip");
+        let mut archive = zip::ZipArchive::new(file).expect("read zip");
+        let names: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
+            .collect();
+        assert!(names.contains(&"trace_anomalies/index.json".to_owned()));
+        assert!(names.contains(&"trace_anomalies/anomaly_1_rx_frame_stall.jsonl".to_owned()));
+        assert!(names.contains(&"trace_anomalies/anomaly_2_scroll_jank_test.jsonl".to_owned()));
+
+        let mut summary_raw = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("summary.json").expect("summary.json"),
+            &mut summary_raw,
+        )
+        .expect("read summary");
+        let summary: Value = serde_json::from_str(&summary_raw).expect("parse summary");
+        assert_eq!(summary["trace_anomaly_count"], 2);
+        assert_eq!(summary["trace_anomalies"].as_array().unwrap().len(), 2);
     }
 }
