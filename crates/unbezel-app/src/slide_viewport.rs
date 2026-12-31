@@ -130,6 +130,13 @@ const PHONE_DRAWER_POINTER_HALO: f32 = 14.0;
 pub(crate) const PHONE_DRAWER_ENTER_GRACE: Duration = Duration::from_millis(650);
 /// Dwell delay after pointer leaves an unpinned Phone Drawer before smoothly sliding back closed.
 pub(crate) const PHONE_DRAWER_LEAVE_GRACE: Duration = Duration::from_millis(380);
+/// Spacing between bounded macOS Fullscreen Space elevation retries (covers CPUI pre-reveal
+/// frame 0 and in-flight Space transitions without hammering `AppKit` every frame).
+#[cfg(any(target_os = "macos", test))]
+const MAC_ELEVATE_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+/// Maximum bounded macOS elevation attempts per viewport reveal / monitor geometry change (~1 s).
+#[cfg(any(target_os = "macos", test))]
+const MAC_ELEVATE_MAX_ATTEMPTS: u8 = 20;
 
 /// Visual presentation of the borderless slide-in viewport:
 /// - `FullDisplay`: full-monitor macOS-Spaces-style slide for desktop peers (`macOS` / `Windows`).
@@ -675,6 +682,10 @@ pub(crate) struct SlideViewportState {
     pub(crate) pending_edge_progress: f32,
     pub(crate) placed: bool,
     pub(crate) mac_elevated: bool,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) mac_elevate_attempts: u8,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub(crate) mac_elevate_last_attempt_at: Option<Instant>,
     /// Tracks whether P1 Auto Audio Focus Follow is managing mute state for this slide session.
     pub(crate) audio_follow_active: bool,
     /// Set during lossless `"放回原屏"` slide-out so local viewport dismissal never emits
@@ -731,6 +742,8 @@ impl Default for SlideViewportState {
             pending_edge_progress: 0.0,
             placed: false,
             mac_elevated: false,
+            mac_elevate_attempts: 0,
+            mac_elevate_last_attempt_at: None,
             audio_follow_active: false,
             demoting_to_physical: false,
             viewer: RemoteViewerState::default(),
@@ -741,6 +754,43 @@ impl Default for SlideViewportState {
 impl SlideViewportState {
     pub(crate) fn is_visible(&self) -> bool {
         self.phase != SlidePhase::Hidden
+    }
+
+    pub(crate) fn reset_mac_elevation(&mut self) {
+        self.mac_elevated = false;
+        self.mac_elevate_attempts = 0;
+        self.mac_elevate_last_attempt_at = None;
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn should_attempt_mac_elevation(&self, now: Instant) -> bool {
+        if self.mac_elevated || self.mac_elevate_attempts >= MAC_ELEVATE_MAX_ATTEMPTS {
+            return false;
+        }
+        self.mac_elevate_last_attempt_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= MAC_ELEVATE_RETRY_INTERVAL)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn record_mac_elevation_result(&mut self, succeeded: bool, now: Instant) {
+        self.mac_elevate_last_attempt_at = Some(now);
+        if succeeded {
+            self.mac_elevated = true;
+        } else {
+            self.mac_elevate_attempts = self.mac_elevate_attempts.saturating_add(1);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn mac_elevation_retry_delay(&self, now: Instant) -> Option<Duration> {
+        if self.mac_elevated || self.mac_elevate_attempts >= MAC_ELEVATE_MAX_ATTEMPTS {
+            return None;
+        }
+        let Some(prev) = self.mac_elevate_last_attempt_at else {
+            return Some(Duration::ZERO);
+        };
+        let elapsed = now.saturating_duration_since(prev);
+        Some(MAC_ELEVATE_RETRY_INTERVAL.saturating_sub(elapsed))
     }
 
     /// Active OS window bounds for the current presentation (`drawer_window_bounds` for
@@ -1153,7 +1203,7 @@ impl SlideViewportState {
         if self.phase == SlidePhase::Hidden {
             self.anim_t = 0.0;
             self.placed = false;
-            self.mac_elevated = false;
+            self.reset_mac_elevation();
         }
         self.phase = SlidePhase::SlidingIn;
         self.demoting_to_physical = false;
@@ -1249,7 +1299,7 @@ impl SlideViewportState {
         if self.phase == SlidePhase::Hidden || !same_target {
             self.anim_t = 0.0;
             self.placed = false;
-            self.mac_elevated = false;
+            self.reset_mac_elevation();
         }
         self.phase = SlidePhase::SlidingIn;
         self.demoting_to_physical = false;
@@ -1322,7 +1372,7 @@ impl SlideViewportState {
         self.pending_edge_cursor_frac = 0.5;
         self.pending_edge_progress = 0.0;
         self.placed = false;
-        self.mac_elevated = false;
+        self.reset_mac_elevation();
         self.configure_presentation(presentation, phone_aspect, anchor_frac, now);
         cmds
     }
@@ -1495,7 +1545,7 @@ impl SlideViewportState {
         self.chained_parents.clear();
         self.return_edge_occupied = false;
         self.placed = false;
-        self.mac_elevated = false;
+        self.reset_mac_elevation();
         self.audio_follow_active = false;
         self.demoting_to_physical = false;
         cmds
@@ -1539,7 +1589,7 @@ impl SlideViewportState {
         self.chained_parents.clear();
         self.return_edge_occupied = false;
         self.placed = false;
-        self.mac_elevated = false;
+        self.reset_mac_elevation();
         self.demoting_to_physical = false;
         cmds
     }
@@ -1582,7 +1632,7 @@ impl SlideViewportState {
         self.chained_parents.clear();
         self.return_edge_occupied = false;
         self.placed = false;
-        self.mac_elevated = false;
+        self.reset_mac_elevation();
         self.audio_follow_active = false;
         self.demoting_to_physical = false;
         cmds
@@ -3126,24 +3176,28 @@ pub(crate) fn render_slide_viewport_window_with_focus(
             ui.set_window_position(resolved_bounds.x, resolved_bounds.y);
         }
         state.placed = true;
-        state.mac_elevated = false;
+        state.reset_mac_elevation();
     }
     #[cfg(all(target_os = "macos", not(test)))]
     if !state.mac_elevated
         && state.monitor_bounds.w >= 320.0
         && state.monitor_bounds.h >= 240.0
     {
-        let title = slide_viewport_window_title(state.monitor_index, state.presentation);
-        if unbezel_platform::mac::elevate_window_above_dock(
-            &title,
-            (
-                state.monitor_bounds.x,
-                state.monitor_bounds.y,
-                state.monitor_bounds.w,
-                state.monitor_bounds.h,
-            ),
-        ) {
-            state.mac_elevated = true;
+        if state.should_attempt_mac_elevation(now) {
+            let title = slide_viewport_window_title(state.monitor_index, state.presentation);
+            let ok = unbezel_platform::mac::elevate_window_above_dock(
+                &title,
+                (
+                    state.monitor_bounds.x,
+                    state.monitor_bounds.y,
+                    state.monitor_bounds.w,
+                    state.monitor_bounds.h,
+                ),
+            );
+            state.record_mac_elevation_result(ok, now);
+        }
+        if let Some(delay) = state.mac_elevation_retry_delay(now) {
+            ui.request_repaint_after(delay);
         }
     }
 
@@ -7233,5 +7287,46 @@ mod tests {
         );
         assert_eq!((a_wall, w_wall), (None, None));
         assert_eq!(st.pending_edge_kind, None);
+    }
+
+    #[test]
+    fn mac_elevation_retries_are_throttled_bounded_and_reset_cleanly() {
+        let mut st = SlideViewportState::default();
+        let t0 = Instant::now();
+
+        // First attempt runs immediately (pre-reveal frame 0).
+        assert!(st.should_attempt_mac_elevation(t0));
+        st.record_mac_elevation_result(false, t0);
+        assert!(!st.mac_elevated);
+        assert_eq!(st.mac_elevate_attempts, 1);
+
+        // Throttled inside retry interval; repaint delay reports remaining wait.
+        let t_mid = t0 + Duration::from_millis(20);
+        assert!(!st.should_attempt_mac_elevation(t_mid));
+        assert_eq!(
+            st.mac_elevation_retry_delay(t_mid),
+            Some(MAC_ELEVATE_RETRY_INTERVAL.saturating_sub(Duration::from_millis(20)))
+        );
+
+        // Retries once interval elapses and stops permanently after success.
+        let t_next = t0 + MAC_ELEVATE_RETRY_INTERVAL;
+        assert!(st.should_attempt_mac_elevation(t_next));
+        st.record_mac_elevation_result(true, t_next);
+        assert!(st.mac_elevated);
+        assert!(!st.should_attempt_mac_elevation(t_next + Duration::from_secs(1)));
+        assert_eq!(st.mac_elevation_retry_delay(t_next), None);
+
+        // Reset restores full bounded retry budget and exhausts cleanly after MAX_ATTEMPTS.
+        st.reset_mac_elevation();
+        assert!(!st.mac_elevated);
+        assert_eq!(st.mac_elevate_attempts, 0);
+        let mut t = t_next + Duration::from_secs(2);
+        for _ in 0..MAC_ELEVATE_MAX_ATTEMPTS {
+            assert!(st.should_attempt_mac_elevation(t));
+            st.record_mac_elevation_result(false, t);
+            t += MAC_ELEVATE_RETRY_INTERVAL;
+        }
+        assert!(!st.should_attempt_mac_elevation(t + Duration::from_secs(5)));
+        assert_eq!(st.mac_elevation_retry_delay(t), None);
     }
 }

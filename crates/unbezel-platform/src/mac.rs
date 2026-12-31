@@ -9,6 +9,8 @@
 
 #![allow(unsafe_code)]
 
+#[path = "mac_foreground.rs"]
+mod foreground;
 #[path = "mac_workspace.rs"]
 pub(crate) mod workspace;
 
@@ -1002,22 +1004,135 @@ pub fn global_pointer_position() -> Option<(f32, f32)> {
     }
 }
 
+/// Returns whether the running macOS product major version is at least `min_major`
+/// (parsed once from `kern.osproductversion` via `sysctlbyname`, avoiding `objc_msgSend_stret`
+/// struct-return ABI pitfalls across `arm64` and `x86_64`).
+fn macos_major_version_at_least(min_major: u32) -> bool {
+    static MAJOR: OnceLock<u32> = OnceLock::new();
+    let major = *MAJOR.get_or_init(|| {
+        unsafe extern "C" {
+            fn sysctlbyname(
+                name: *const c_char,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *const c_void,
+                newlen: usize,
+            ) -> i32;
+        }
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // SAFETY: Valid NUL-terminated sysctl name and writable stack buffer with exact length.
+        let rc = unsafe {
+            sysctlbyname(
+                c"kern.osproductversion".as_ptr(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &raw mut len,
+                ptr::null(),
+                0,
+            )
+        };
+        if rc != 0 || len == 0 {
+            return 0;
+        }
+        let slice = &buf[..len.min(buf.len())];
+        let s = std::str::from_utf8(slice)
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        s.split('.')
+            .next()
+            .and_then(|p| p.parse::<u32>().ok())
+            .unwrap_or(0)
+    });
+    major >= min_major
+}
+
+/// Applies `target_behavior`, `NSStatusWindowLevel`, and `cocoa_frame` to a matched `NSWindow`
+/// on the macOS main thread, returning `true` only once the window is visible, on the active
+/// Space, and carrying `target_behavior`.
+///
+/// # Safety
+/// Must be called on the macOS main thread with a valid non-null `NSWindow *` inside an active
+/// `AutoreleasePool`.
+unsafe fn elevate_matching_ns_window(
+    win: *mut c_void,
+    target_behavior: usize,
+    cocoa_frame: CGRect,
+) -> bool {
+    const NS_STATUS_WINDOW_LEVEL: isize = 25;
+    unsafe {
+        let sel_is_visible = sel_registerName(c"isVisible".as_ptr());
+        let sel_is_on_active_space = sel_registerName(c"isOnActiveSpace".as_ptr());
+        let sel_is_key = sel_registerName(c"isKeyWindow".as_ptr());
+        let sel_behavior = sel_registerName(c"collectionBehavior".as_ptr());
+        let sel_order_out = sel_registerName(c"orderOut:".as_ptr());
+        let sel_make_key = sel_registerName(c"makeKeyAndOrderFront:".as_ptr());
+        let sel_order_front = sel_registerName(c"orderFrontRegardless".as_ptr());
+        let sel_set_level = sel_registerName(c"setLevel:".as_ptr());
+        let sel_set_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
+        let sel_set_frame = sel_registerName(c"setFrame:display:".as_ptr());
+
+        let was_visible = objc_send_bool(win, sel_is_visible);
+        if !was_visible {
+            // Pre-configure collection behavior, window level, and frame before CPUI's first
+            // `show_window` call so the window opens directly on the active Fullscreen Space,
+            // returning `false` so the caller verifies `isOnActiveSpace` after reveal.
+            objc_send_void_usize(win, sel_set_behavior, target_behavior);
+            objc_send_void_isize(win, sel_set_level, NS_STATUS_WINDOW_LEVEL);
+            objc_send_void_rect_bool(win, sel_set_frame, cocoa_frame, 0);
+            return false;
+        }
+
+        // When upgrading an already-visible window or recovering one parked on another Space,
+        // order it out briefly before re-ordering front so macOS `WindowServer` attaches it to
+        // the active native Fullscreen Space instead of leaving it behind on the Desktop Space.
+        let was_key = objc_send_bool(win, sel_is_key);
+        let cur_behavior = objc_send_usize(win, sel_behavior);
+        let on_active_before = objc_send_bool(win, sel_is_on_active_space);
+        if (cur_behavior & target_behavior) != target_behavior || !on_active_before {
+            objc_send_void_id(win, sel_order_out, ptr::null_mut());
+        }
+        objc_send_void_usize(win, sel_set_behavior, target_behavior);
+        objc_send_void_isize(win, sel_set_level, NS_STATUS_WINDOW_LEVEL);
+        objc_send_void_rect_bool(win, sel_set_frame, cocoa_frame, 1);
+        if was_key {
+            objc_send_void_id(win, sel_make_key, ptr::null_mut());
+        }
+        objc_send_void(win, sel_order_front);
+
+        let now_visible = objc_send_bool(win, sel_is_visible);
+        let on_active_now = objc_send_bool(win, sel_is_on_active_space);
+        let verified_behavior = objc_send_usize(win, sel_behavior);
+        now_visible && on_active_now && (verified_behavior & target_behavior) == target_behavior
+    }
+}
+
 /// Elevates the borderless full-display `SlideScreen` window above macOS Dock (`NSDockWindowLevel`
 /// = 20) and Menu Bar (`NSMainMenuWindowLevel` = 24) using `NSStatusWindowLevel` (25), then
 /// applies the exact edge-to-edge `CoreGraphics` monitor frame in Cocoa coordinates so `AppKit`'s
 /// `constrainFrameRect` never clips the bottom/top strips behind the Dock or Menu Bar.
 ///
-/// Must be called from the macOS main thread. Returns `true` when the matching `NSWindow` was
-/// located and elevated.
+/// Must be called from the macOS main thread. Returns `true` only once the matching `NSWindow` is
+/// visible, carries the required Space collection behavior (including `CanJoinAllApplications` on
+/// macOS 13+), and reports `isOnActiveSpace == true`; callers should perform bounded retries when
+/// the window is still hidden (e.g. during CPUI's pre-reveal first frame) or while a Space
+/// transition animation is still settling.
 pub fn elevate_window_above_dock(title: &str, bounds: (f32, f32, f32, f32)) -> bool {
-    const NS_STATUS_WINDOW_LEVEL: isize = 25;
-    // NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0) | FullScreenAuxiliary (1 << 8)
-    const COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 8);
+    // NSWindowCollectionBehaviorCanJoinAllSpaces (1 << 0) | IgnoresCycle (1 << 6)
+    // | FullScreenAuxiliary (1 << 8)
+    const BASE_COLLECTION_BEHAVIOR: usize = (1 << 0) | (1 << 6) | (1 << 8);
+    // NSWindowCollectionBehaviorCanJoinAllApplications (1 << 18, macOS 13.0+) allows overlays to
+    // join other applications' native Fullscreen Spaces.
+    const CAN_JOIN_ALL_APPLICATIONS: usize = 1 << 18;
 
     let (x, y, w, h) = bounds;
     if title.is_empty() || w < 320.0 || h < 240.0 {
         return false;
     }
+    let target_behavior = if macos_major_version_at_least(13) {
+        BASE_COLLECTION_BEHAVIOR | CAN_JOIN_ALL_APPLICATIONS
+    } else {
+        BASE_COLLECTION_BEHAVIOR
+    };
     let _pool = AutoreleasePool::push();
     // SAFETY: Main-thread AppKit window level and frame configuration using validated selectors.
     unsafe {
@@ -1043,9 +1158,6 @@ pub fn elevate_window_above_dock(title: &str, bounds: (f32, f32, f32, f32)) -> b
         let sel_obj_at = sel_registerName(c"objectAtIndex:".as_ptr());
         let sel_title = sel_registerName(c"title".as_ptr());
         let sel_utf8 = sel_registerName(c"UTF8String".as_ptr());
-        let sel_set_level = sel_registerName(c"setLevel:".as_ptr());
-        let sel_set_behavior = sel_registerName(c"setCollectionBehavior:".as_ptr());
-        let sel_set_frame = sel_registerName(c"setFrame:display:".as_ptr());
 
         let count = objc_send_usize(windows, sel_count);
         let main_h = CGDisplayBounds(CGMainDisplayID()).size.height;
@@ -1077,13 +1189,9 @@ pub fn elevate_window_above_dock(title: &str, bounds: (f32, f32, f32, f32)) -> b
             let Ok(win_title) = std::ffi::CStr::from_ptr(raw.cast::<c_char>()).to_str() else {
                 continue;
             };
-            if win_title != title {
-                continue;
+            if win_title == title && elevate_matching_ns_window(win, target_behavior, cocoa_frame) {
+                elevated = true;
             }
-            objc_send_void_isize(win, sel_set_level, NS_STATUS_WINDOW_LEVEL);
-            objc_send_void_usize(win, sel_set_behavior, COLLECTION_BEHAVIOR);
-            objc_send_void_rect_bool(win, sel_set_frame, cocoa_frame, 1);
-            elevated = true;
         }
         elevated
     }
@@ -1202,10 +1310,13 @@ pub fn start_macos_platform() -> Result<PlatformBundle, PlatformError> {
         .map_err(|_| PlatformError::Os("mac tap thread exited early".to_owned()))?
         .map_err(PlatformError::Os)?;
 
+    let foreground_poller = foreground::MacForegroundPoller::spawn(Arc::clone(&globals));
+
     Ok(PlatformBundle {
         capture: Arc::new(MacInputCapture {
             globals,
             run_loop_raw,
+            foreground_poller,
         }),
         injector: Arc::new(MacInputInjector::new(display)),
         clipboard: Arc::new(MacClipboardBackend::new()),
@@ -1771,10 +1882,12 @@ unsafe extern "C" fn mac_active_tap_callback(
 struct MacInputCapture {
     globals: Arc<MacHookGlobals>,
     run_loop_raw: usize,
+    foreground_poller: Option<foreground::MacForegroundPoller>,
 }
 
 impl Drop for MacInputCapture {
     fn drop(&mut self) {
+        self.foreground_poller = None;
         // SAFETY: Disables taps, restores cursor visibility/association, and stops the CFRunLoop thread.
         unsafe {
             let active = self.globals.active_tap_raw.load(Ordering::Acquire) as CFMachPortRef;

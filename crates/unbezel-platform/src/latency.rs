@@ -149,8 +149,20 @@ impl HookDispatcher {
     /// [`Self::record_callback_duration`] at callback exit to measure total OS hook dwell time
     /// including cursor warps and anchor checks.
     pub fn dispatch_unmeasured(&self, event: PlatformEvent) {
-        if let Err(TrySendError::Full(_)) = self.tx.try_send(event) {
-            self.tracker.record_drop();
+        let _ = self.try_dispatch_unmeasured(event);
+    }
+
+    /// Non-blocking dispatch without recording a latency sample, returning `true` only when the
+    /// event was actually enqueued. Stateful pollers (e.g. foreground fullscreen trackers) use
+    /// this to avoid advancing cached state when a momentary channel backpressure drops an update.
+    pub fn try_dispatch_unmeasured(&self, event: PlatformEvent) -> bool {
+        match self.tx.try_send(event) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.tracker.record_drop();
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
         }
     }
 
