@@ -161,6 +161,7 @@ notarize_file() {
     return 0
   fi
 
+  local tmp_dir=""
   local tmp_key=""
   local notary_args=()
   if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
@@ -168,8 +169,14 @@ notarize_file() {
   elif [[ -n "${APPLE_API_KEY_P8_PATH:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
     notary_args=(--key "${APPLE_API_KEY_P8_PATH}" --key-id "${APPLE_API_KEY_ID}" --issuer "${APPLE_API_ISSUER_ID}")
   elif [[ -n "${APPLE_API_KEY_P8_BASE64:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
-    tmp_key="$(mktemp "${TMPDIR:-/tmp}/unbezel-notary-XXXXXX.p8")"
+    # Clean up any legacy literal template file left behind by BSD mktemp before this fix.
+    rm -f "${TMPDIR:-/tmp}/unbezel-notary-XXXXXX.p8" 2>/dev/null || true
+    # BSD mktemp requires trailing XXXXXX without a suffix; place key.p8 inside a private temp dir.
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/unbezel-notary-XXXXXX")"
+    chmod 700 "${tmp_dir}"
+    tmp_key="${tmp_dir}/key.p8"
     printf '%s' "${APPLE_API_KEY_P8_BASE64}" | base64 --decode > "${tmp_key}"
+    chmod 600 "${tmp_key}"
     notary_args=(--key "${tmp_key}" --key-id "${APPLE_API_KEY_ID}" --issuer "${APPLE_API_ISSUER_ID}")
   elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
     notary_args=(--apple-id "${APPLE_ID}" --password "${APPLE_APP_SPECIFIC_PASSWORD}" --team-id "${APPLE_TEAM_ID}")
@@ -178,11 +185,26 @@ notarize_file() {
     return 0
   fi
 
-  echo "[+] Submitting ${target_file} to Apple Notary Service..."
-  xcrun notarytool submit "${target_file}" "${notary_args[@]}" --wait
-  if [[ -n "${tmp_key}" ]]; then
-    rm -f "${tmp_key}"
+  local rc=0
+  local attempt
+  for attempt in 1 2 3; do
+    echo "[+] Submitting ${target_file} to Apple Notary Service (attempt ${attempt}/3)..."
+    if xcrun notarytool submit "${target_file}" "${notary_args[@]}" --wait; then
+      rc=0
+      break
+    else
+      rc=$?
+      if (( attempt < 3 )); then
+        echo "[!] Apple Notary submission failed (exit ${rc}); retrying in 15s..." >&2
+        sleep 15
+      fi
+    fi
+  done
+
+  if [[ -n "${tmp_dir}" ]]; then
+    rm -rf "${tmp_dir}"
   fi
+  return "${rc}"
 }
 
 if [[ "${MAKE_DMG}" == "1" ]]; then

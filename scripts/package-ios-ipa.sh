@@ -143,9 +143,12 @@ EXPORT_PLIST="ios/build/ExportOptions.generated.plist"
 # Optional App Store Connect API Key authentication (enables Xcode Cloud Signing & CI TestFlight upload).
 # Bash 3.2 with nounset treats an empty array as unset. Expand it conditionally below.
 AUTH_ARGS=()
+TMP_P8_DIR=""
 TMP_P8=""
 cleanup_tmp_p8() {
-  if [[ -n "$TMP_P8" && -f "$TMP_P8" ]]; then
+  if [[ -n "$TMP_P8_DIR" && -d "$TMP_P8_DIR" ]]; then
+    rm -rf "$TMP_P8_DIR"
+  elif [[ -n "$TMP_P8" && -f "$TMP_P8" ]]; then
     rm -f "$TMP_P8"
   fi
 }
@@ -159,7 +162,10 @@ if [[ -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
       -authenticationKeyIssuerID "${APPLE_API_ISSUER_ID}"
     )
   elif [[ -n "${APPLE_API_KEY_P8_BASE64:-}" ]]; then
-    TMP_P8="$(mktemp "${TMPDIR:-/tmp}/unbezel-asc-key-XXXXXX.p8")"
+    rm -f "${TMPDIR:-/tmp}/unbezel-asc-key-XXXXXX.p8" 2>/dev/null || true
+    TMP_P8_DIR="$(mktemp -d "${TMPDIR:-/tmp}/unbezel-asc-key-XXXXXX")"
+    chmod 700 "${TMP_P8_DIR}"
+    TMP_P8="${TMP_P8_DIR}/key.p8"
     printf '%s' "${APPLE_API_KEY_P8_BASE64}" | base64 --decode > "${TMP_P8}"
     chmod 600 "${TMP_P8}"
     AUTH_ARGS=(
