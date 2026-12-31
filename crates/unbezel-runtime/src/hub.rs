@@ -10270,7 +10270,10 @@ impl DeskHubRuntime {
     }
 
     fn sync_slide_stacks_notification(&mut self) {
-        if self.engine.slide_stacks_equal(&self.last_published_slide_stacks) {
+        if self
+            .engine
+            .slide_stacks_equal(&self.last_published_slide_stacks)
+        {
             return;
         }
         let current = self.engine.slide_stacks();
@@ -10699,14 +10702,13 @@ impl DeskHubRuntime {
                     let frac = self
                         .local_cursor_edge_anchor_frac(monitor_index, edge, cx, cy)
                         .unwrap_or(0.5);
-                    let entry_display_index =
-                        self.engine.layout().select_entry_monitor_index_from(
-                            &self.local_device.id,
-                            &target,
-                            edge,
-                            (cx, cy),
-                            frac,
-                        );
+                    let entry_display_index = self.engine.layout().select_entry_monitor_index_from(
+                        &self.local_device.id,
+                        &target,
+                        edge,
+                        (cx, cy),
+                        frac,
+                    );
                     self.maybe_prewarm_usp_stream(&target, true, entry_display_index);
                 } else if progress == 0.0
                     && self.engine.focus().active_device != target
@@ -16674,7 +16676,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn slide_enter_delivers_focus_before_unsupported_stop_and_supersedes_competing_relay_offer()
-    {
+     {
         let dev_local = make_device("hub-local-order", Platform::MacOs, 1920, 1080, 16.0);
         let dev_peer = make_device("hub-peer-order", Platform::Windows, 5120, 1440, 49.0);
         let node_a = QuicNode::bind(
@@ -16801,7 +16803,10 @@ mod tests {
         let (r2, d2) = latest_usp_prewarm_request_for_peer(dev_peer.id.as_str())
             .expect("fresh pre-warm request must be published");
         assert!(r2 > r1, "expected monotonic r2 ({r2}) > r1 ({r1})");
-        assert_eq!(d2, 0, "published pre-warm display must match requested display 0");
+        assert_eq!(
+            d2, 0,
+            "published pre-warm display must match requested display 0"
+        );
 
         // 3. Retreat cleanup with BOTH an established prewarm session AND a superseded in-flight
         //    relay prewarm nonce:
@@ -16847,7 +16852,11 @@ mod tests {
         //    (b) Relay completion BEFORE retreat expiry transfers the armed retreat deadline from
         //        the old session (500) to the newly prepared replacement session so retreat stops
         //        the replacement stream instead of leaking it indefinitely.
-        let conn_gen = hub.peers.get(&dev_peer.id).expect("peer connected").conn_gen;
+        let conn_gen = hub
+            .peers
+            .get(&dev_peer.id)
+            .expect("peer connected")
+            .conn_gen;
         hub.active_usp_viewers.insert(
             dev_peer.id.clone(),
             ActiveUspViewerEntry {

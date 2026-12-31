@@ -1459,10 +1459,7 @@ fn target_opposing_edge_max_overlap_mm(
     m_end.min(t_end) - m_start.max(t_start)
 }
 
-fn monitor_bounds_mm(
-    dev: &PlacedDevice,
-    m: &unbezel_proto::MonitorRect,
-) -> (f32, f32, f32, f32) {
+fn monitor_bounds_mm(dev: &PlacedDevice, m: &unbezel_proto::MonitorRect) -> (f32, f32, f32, f32) {
     let px_per_mm_x = dev.info.display.px_per_mm_x();
     let px_per_mm_y = dev.info.display.px_per_mm_y();
     let left = dev.origin_x_mm + m.x as f32 / px_per_mm_x;
@@ -2098,9 +2095,15 @@ mod tests {
         ];
 
         let mut layout = SpaceLayout::new();
-        layout.add_device(PlacedDevice::new(mac.clone(), 0.0, 0.0)).unwrap();
         layout
-            .add_device(PlacedDevice::new(win.clone(), 0.0, mac_display.physical_height_mm))
+            .add_device(PlacedDevice::new(mac.clone(), 0.0, 0.0))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(
+                win.clone(),
+                0.0,
+                mac_display.physical_height_mm,
+            ))
             .unwrap();
         layout
             .update_desktop(&win.id, win_display, win_monitors.clone())
@@ -2109,11 +2112,23 @@ mod tests {
         // 1. Sliding Bottom from BOTH left (x=150) and right (x=1400, frac=0.93) halves of Mac
         //    projects inside [0..344.24mm] < 597mm -> MUST enter Win Monitor 0 (never Monitor 1).
         assert_eq!(
-            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (150.0, 981.0), 0.1),
+            layout.select_entry_monitor_index_from(
+                &mac.id,
+                &win.id,
+                Edge::Bottom,
+                (150.0, 981.0),
+                0.1
+            ),
             0
         );
         assert_eq!(
-            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (1400.0, 981.0), 0.93),
+            layout.select_entry_monitor_index_from(
+                &mac.id,
+                &win.id,
+                Edge::Bottom,
+                (1400.0, 981.0),
+                0.93
+            ),
             0
         );
 
@@ -2126,7 +2141,9 @@ mod tests {
         //    Monitor 1 (0 mm overlap).
         let mut flush_mac = mac.clone();
         flush_mac.display.physical_width_mm = 597.0;
-        layout.update_device_display(&mac.id, flush_mac.display).unwrap();
+        layout
+            .update_device_display(&mac.id, flush_mac.display)
+            .unwrap();
         assert!(layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
         assert!(!layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));
 
@@ -2135,11 +2152,23 @@ mod tests {
         layout.update_device_display(&mac.id, mac_display).unwrap();
         layout.set_device_position(&mac.id, 425.0, 0.0).unwrap();
         assert_eq!(
-            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (150.0, 981.0), 0.1),
+            layout.select_entry_monitor_index_from(
+                &mac.id,
+                &win.id,
+                Edge::Bottom,
+                (150.0, 981.0),
+                0.1
+            ),
             0
         );
         assert_eq!(
-            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (1350.0, 981.0), 0.89),
+            layout.select_entry_monitor_index_from(
+                &mac.id,
+                &win.id,
+                Edge::Bottom,
+                (1350.0, 981.0),
+                0.89
+            ),
             1
         );
         assert!(layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
@@ -2149,7 +2178,13 @@ mod tests {
         //    and ONLY Monitor 1 connects back on Top.
         layout.set_device_position(&mac.id, 850.0, 0.0).unwrap();
         assert_eq!(
-            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (100.0, 981.0), 0.07),
+            layout.select_entry_monitor_index_from(
+                &mac.id,
+                &win.id,
+                Edge::Bottom,
+                (100.0, 981.0),
+                0.07
+            ),
             1
         );
         assert!(!layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
@@ -2161,7 +2196,13 @@ mod tests {
             .set_portal_slot(&mac.id, &win.id, PortalSlot::full(Edge::Bottom))
             .unwrap();
         assert_eq!(
-            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (1400.0, 981.0), 0.93),
+            layout.select_entry_monitor_index_from(
+                &mac.id,
+                &win.id,
+                Edge::Bottom,
+                (1400.0, 981.0),
+                0.93
+            ),
             1
         );
         assert!(layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));

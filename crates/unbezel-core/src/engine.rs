@@ -7985,7 +7985,9 @@ mod clamped_edge_tests {
         );
 
         let mut layout = SpaceLayout::new();
-        layout.add_device(PlacedDevice::new(mac.clone(), 0.0, 0.0)).unwrap();
+        layout
+            .add_device(PlacedDevice::new(mac.clone(), 0.0, 0.0))
+            .unwrap();
         layout
             .add_device(PlacedDevice::new(
                 peer_above_m0.clone(),
@@ -7994,7 +7996,11 @@ mod clamped_edge_tests {
             ))
             .unwrap();
         layout
-            .add_device(PlacedDevice::new(win.clone(), 0.0, mac_display.physical_height_mm))
+            .add_device(PlacedDevice::new(
+                win.clone(),
+                0.0,
+                mac_display.physical_height_mm,
+            ))
             .unwrap();
         layout
             .add_device(PlacedDevice::new(

@@ -6735,17 +6735,12 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     .map(|(mon_idx, peers)| {
                         (
                             mon_idx,
-                            peers
-                                .into_iter()
-                                .map(|id| id.as_str().to_owned())
-                                .collect(),
+                            peers.into_iter().map(|id| id.as_str().to_owned()).collect(),
                         )
                     })
                     .collect();
                 st.slide_stacks = mapped.clone();
-                let _ = st
-                    .proxy
-                    .send_event(UiPushEvent::SlideStacksUpdated(mapped));
+                let _ = st.proxy.send_event(UiPushEvent::SlideStacksUpdated(mapped));
             }
             HubNotification::SlideReturnStripOffered {
                 device_id,

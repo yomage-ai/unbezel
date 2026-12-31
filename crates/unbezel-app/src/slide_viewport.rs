@@ -875,9 +875,7 @@ impl SlideViewportState {
             self.viewer.active_stream_session_id = None;
             self.target = Some(target);
         } else if self.viewer.is_usp_active()
-            && unbezel_runtime::hub::is_usp_prewarm_request_id(
-                self.viewer.active_stream_request_id,
-            )
+            && unbezel_runtime::hub::is_usp_prewarm_request_id(self.viewer.active_stream_request_id)
             && let Some((latest_req_id, latest_display)) = hub_prewarm
             && latest_req_id > self.viewer.active_stream_request_id
         {
@@ -970,7 +968,8 @@ impl SlideViewportState {
             && unbezel_runtime::hub::is_usp_prewarm_request_id(active_req);
         let reusing_current_hub_prewarm = !needs_connect
             && active_is_hub_prewarm
-            && hub_prewarm.is_some_and(|(id, disp)| id == active_req && disp == entry_display_index);
+            && hub_prewarm
+                .is_some_and(|(id, disp)| id == active_req && disp == entry_display_index);
         let hub_prewarm_superseded = !needs_connect
             && active_is_hub_prewarm
             && hub_prewarm.is_some_and(|(id, _)| id > active_req);
@@ -6802,9 +6801,12 @@ mod tests {
             now,
         );
         assert!(
-            enter_cmds_c
-                .iter()
-                .any(|c| matches!(c, UiCommand::StopUspStream { session_id: Some(2600) })),
+            enter_cmds_c.iter().any(|c| matches!(
+                c,
+                UiCommand::StopUspStream {
+                    session_id: Some(2600)
+                }
+            )),
             "superseded pre-warm session 2600 must be stopped: {enter_cmds_c:?}"
         );
         assert_eq!(st_c.viewer.display_index, 1);
@@ -6937,7 +6939,10 @@ mod tests {
             st.update_slide_edge_crossing(t_m0, Some((756.0, 1.0)), 1512.0, 982.0, &snap);
         assert_eq!(a_m0_0, None);
         assert!(w_m0_0.is_some());
-        assert_eq!(st.pending_edge_kind, Some(PendingSlideEdgeKind::NormalReturn));
+        assert_eq!(
+            st.pending_edge_kind,
+            Some(PendingSlideEdgeKind::NormalReturn)
+        );
         let (a_m0_1, _) = st.update_slide_edge_crossing(
             t_m0 + RETURN_EDGE_DWELL + Duration::from_millis(10),
             Some((756.0, 1.0)),
@@ -6988,7 +6993,12 @@ mod tests {
             true,
         );
         assert_eq!(st1.viewer.stream_status, UspStreamStatus::Idle);
-        assert!(st1.viewer.last_error.as_deref().is_some_and(|e| e.contains("platform_unsupported")));
+        assert!(
+            st1.viewer
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("platform_unsupported"))
+        );
 
         // Order 2 (defense-in-depth): UspStreamStopped arrives BEFORE SlideFocusEntered.
         let p2_id = "unsupported-peer-early-stop";
@@ -7022,7 +7032,12 @@ mod tests {
             UspStreamStatus::Idle,
             "terminal error for current entry attempt must NOT be overwritten with Starting"
         );
-        assert!(st2.viewer.last_error.as_deref().is_some_and(|e| e.contains("platform_unsupported")));
+        assert!(
+            st2.viewer
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("platform_unsupported"))
+        );
     }
 
     #[test]
@@ -7183,7 +7198,10 @@ mod tests {
             982.0,
             &snap,
         );
-        assert_eq!(st.pending_edge_kind, Some(PendingSlideEdgeKind::NormalReturn));
+        assert_eq!(
+            st.pending_edge_kind,
+            Some(PendingSlideEdgeKind::NormalReturn)
+        );
 
         // 2. Non-top parent PeerA is evicted from the stack while still connected (e.g. mounted on
         //    a sibling monitor): authoritative stack shrinks to `["win-b"]`, so Top on Monitor 1
