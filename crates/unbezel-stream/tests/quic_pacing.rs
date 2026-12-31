@@ -208,6 +208,7 @@ fn replay_row(
             pacer: Arc::new(NoopPacer),
             pacer_controller: None,
             headroom_reserve_bytes: 0,
+            max_quinn_buffered_bytes: 0,
             spawn_tx_thread: false,
         },
     );

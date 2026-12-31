@@ -113,6 +113,16 @@ impl MediaDatagramTransport for SenderTransport {
     fn pacing_controller(&self) -> Option<Arc<MicrosecondPacer>> {
         self.inner.pacing_controller()
     }
+    fn tx_queue_wait_us(&self, packet_seq: u16) -> Option<u32> {
+        self.inner.tx_queue_wait_us(packet_seq)
+    }
+    fn tx_key_epoch_generation(&self) -> u64 {
+        self.inner.tx_key_epoch_generation()
+    }
+    fn on_gso_sack_feedback(&self, stream_id: u8, highest_packet_seq: u16, sack_bitmap: u64) {
+        self.inner
+            .on_gso_sack_feedback(stream_id, highest_packet_seq, sack_bitmap);
+    }
     fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
         self.inner.try_recv_packet()
     }
@@ -134,5 +144,53 @@ impl MediaDatagramTransport for SenderTransport {
     }
     fn shutdown(&self) {
         self.inner.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unbezel_stream_transport::{
+        InMemoryQuicDatagramPair, QuicDatagramConfig, QuicDatagramFallback, QuicPacedTxConfig,
+        QuicTxPumpOutcome, USP_HEADER_LEN, USP_VERSION,
+    };
+
+    #[test]
+    fn sender_transport_forwards_tx_queue_wait_us_from_paced_quic_backend() {
+        let (tx_ep, _rx_ep) = InMemoryQuicDatagramPair::connected(32, 1500);
+        let pacer = Arc::new(MicrosecondPacer::new(10_000_000, 20_000));
+        let mut tx_cfg = QuicPacedTxConfig::with_microsecond_pacer(32, pacer, 0);
+        tx_cfg.spawn_tx_thread = false;
+        let inner = Arc::new(QuicDatagramFallback::new_paced(
+            tx_ep,
+            QuicDatagramConfig::default(),
+            None,
+            tx_cfg,
+        ));
+        let stop = Arc::new(WorkerStop::default());
+        let guarded = stop.guard_transport(Arc::clone(&inner) as Arc<dyn MediaDatagramTransport>);
+
+        let mut pkt = guarded.pool().try_acquire().expect("acquire packet");
+        let seq = 77u16;
+        let mut hdr = [0u8; USP_HEADER_LEN];
+        hdr[0] = USP_VERSION << 4; // VideoSlice (Bulk)
+        hdr[4..6].copy_from_slice(&seq.to_le_bytes());
+        pkt.as_full_mut()[..USP_HEADER_LEN].copy_from_slice(&hdr);
+        pkt.set_len(USP_HEADER_LEN + 64);
+
+        guarded.send_packet(pkt).expect("enqueue paced packet");
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(inner.try_pump_one_tx_packet(), QuicTxPumpOutcome::Sent);
+
+        let inner_wait = inner.tx_queue_wait_us(seq);
+        let guarded_wait = guarded.tx_queue_wait_us(seq);
+        assert!(
+            inner_wait.is_some_and(|w| w >= 500),
+            "expected >=500us measured queue wait on paced QUIC transport, got {inner_wait:?}"
+        );
+        assert_eq!(
+            guarded_wait, inner_wait,
+            "SenderTransport must forward tx_queue_wait_us verbatim to UspSender"
+        );
     }
 }

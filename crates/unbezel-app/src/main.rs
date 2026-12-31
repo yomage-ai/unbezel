@@ -46,9 +46,9 @@ use crate::otp_hud::{
     render_otp_hud,
 };
 use crate::remote_viewer::{
-    LiveRefreshRate, RemoteTransitionPhase, RemoteViewerState, build_target_options,
-    is_phone_platform, is_phone_target, phone_target_aspect, render_viewer_window_with_focus,
-    viewer_window, viewer_window_options,
+    LiveRefreshRate, RemoteTransitionPhase, RemoteViewerState, StreamResolutionPreset,
+    build_target_options, is_phone_platform, is_phone_target, phone_target_aspect,
+    render_viewer_window_with_focus, viewer_window, viewer_window_options,
 };
 use crate::slide_viewport::{
     EdgeGlowState, SlidePhase, SlidePresentation, SlideReturnStripState, SlideViewportState,
@@ -2277,11 +2277,57 @@ impl UnbezelApp {
                 self.relay_name_synced.clear();
             }
             "open_remote_viewer" => {
-                if let Some(device_id) = data.get("device_id").and_then(Value::as_str)
-                    && !device_id.trim().is_empty()
+                let is_local = data
+                    .get("is_local")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let device_id = data.get("device_id").and_then(Value::as_str);
+                let mode = data.get("mode").and_then(Value::as_str).and_then(|s| {
+                    match s.trim().to_ascii_lowercase().as_str() {
+                        "hybrid" | "hybrid_adaptive" => {
+                            Some(unbezel_runtime::UspStreamMode::HybridAdaptive)
+                        }
+                        "video" | "ultra_low_latency_video" => {
+                            Some(unbezel_runtime::UspStreamMode::UltraLowLatencyVideo)
+                        }
+                        "sharp" | "sharp_desktop" => {
+                            Some(unbezel_runtime::UspStreamMode::SharpDesktop)
+                        }
+                        _ => None,
+                    }
+                });
+                let max_width = data
+                    .get("max_width")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let display_index = data
+                    .get("display_index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok());
+                let audio = data.get("audio").and_then(Value::as_bool);
+                if is_local {
+                    self.open_remote_viewer_with_options(
+                        UiTarget::Local,
+                        mode,
+                        max_width,
+                        display_index,
+                        audio,
+                    );
+                } else if let Some(id) = device_id
+                    && !id.trim().is_empty()
                 {
-                    self.open_remote_viewer(device_id);
+                    self.open_remote_viewer_with_options(
+                        UiTarget::Peer(id.to_owned()),
+                        mode,
+                        max_width,
+                        display_index,
+                        audio,
+                    );
                 }
+            }
+            "close_remote_viewer" => {
+                let device_id = data.get("device_id").and_then(Value::as_str);
+                self.close_remote_viewer(device_id);
             }
             _ => {}
         }
@@ -2598,16 +2644,71 @@ impl UnbezelApp {
     }
 
     fn open_remote_viewer(&mut self, id: &str) {
-        if let Some(mon_idx) = self.slide_monitor_for_peer(id) {
+        self.open_remote_viewer_with_options(UiTarget::Peer(id.to_owned()), None, None, None, None);
+    }
+
+    fn open_remote_viewer_with_options(
+        &mut self,
+        target: UiTarget,
+        mode: Option<unbezel_runtime::UspStreamMode>,
+        max_width: Option<u32>,
+        display_index: Option<u32>,
+        audio: Option<bool>,
+    ) {
+        let apply_opts = |viewer: &mut RemoteViewerState| -> bool {
+            let mut changed = false;
+            if let Some(m) = mode
+                && viewer.stream_mode != m
+            {
+                viewer.stream_mode = m;
+                changed = true;
+            }
+            if let Some(w) = max_width {
+                let preset = if w <= 1600 {
+                    StreamResolutionPreset::Standard1600
+                } else if w <= 2560 {
+                    StreamResolutionPreset::Qhd2560
+                } else {
+                    StreamResolutionPreset::Native4K
+                };
+                if viewer.resolution_preset != preset {
+                    viewer.resolution_preset = preset;
+                    changed = true;
+                }
+            }
+            if let Some(idx) = display_index
+                && viewer.display_index != idx
+            {
+                viewer.display_index = idx;
+                changed = true;
+            }
+            if let Some(en) = audio
+                && viewer.audio_enabled != en
+            {
+                viewer.audio_enabled = en;
+                changed = true;
+            }
+            changed
+        };
+
+        let has_explicit_opts =
+            mode.is_some() || max_width.is_some() || display_index.is_some() || audio.is_some();
+        if !has_explicit_opts
+            && let UiTarget::Peer(ref id) = target
+            && let Some(mon_idx) = self.slide_monitor_for_peer(id)
+        {
             self.handoff_slide_to_viewer(mon_idx);
             return;
         }
-        let target = UiTarget::Peer(id.to_owned());
         if self.viewer_window_open && self.viewer.target.as_ref() == Some(&target) {
+            let options_changed = apply_opts(&mut self.viewer);
             self.viewer.transition_phase = RemoteTransitionPhase::None;
             self.viewer.last_error = None;
             self.open_viewer_requested = true;
             self.close_viewer_requested = false;
+            if options_changed && let Some(stop_cmd) = self.viewer.stop_stream() {
+                self.send(stop_cmd);
+            }
             if !self.viewer.is_usp_active()
                 && let Some(cmd) = self.viewer.start_stream()
             {
@@ -2618,6 +2719,7 @@ impl UnbezelApp {
         if let Some(stop_cmd) = self.viewer.select_target(target) {
             self.send(stop_cmd);
         }
+        let _ = apply_opts(&mut self.viewer);
         for cmd in self.viewer.take_pending_control_release() {
             self.send(cmd);
         }
@@ -2628,6 +2730,29 @@ impl UnbezelApp {
         {
             self.send(cmd);
         }
+        self.sync_tray_menu();
+    }
+
+    fn close_remote_viewer(&mut self, device_id: Option<&str>) {
+        if let Some(target_id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let matches_viewer = match self.viewer.target.as_ref() {
+                Some(UiTarget::Peer(id)) => id == target_id,
+                Some(UiTarget::Local) => target_id == self.snap.local_id(),
+                None => false,
+            };
+            if !matches_viewer {
+                return;
+            }
+        }
+        if let Some(stop_cmd) = self.viewer.stop_stream() {
+            self.send(stop_cmd);
+        }
+        for cmd in self.viewer.take_pending_control_release() {
+            self.send(cmd);
+        }
+        self.viewer_window_open = false;
+        self.close_viewer_requested = true;
+        self.open_viewer_requested = false;
         self.sync_tray_menu();
     }
 
@@ -12348,5 +12473,72 @@ mod tests {
         assert_eq!(attempts, 3);
         assert_eq!(glow_reopens, 2);
         assert_eq!(app.edge_glow_reopens_in_burst, 0);
+    }
+
+    #[test]
+    fn ipc_open_and_close_remote_viewer_events_apply_stream_options_and_stop_cleanly() {
+        use serde_json::json;
+        use unbezel_runtime::UspStreamMode;
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+
+        let open_msg = json!({
+            "type": "open_remote_viewer",
+            "data": {
+                "device_id": "qianding",
+                "is_local": false,
+                "mode": "video",
+                "max_width": 2560,
+                "display_index": 1,
+                "audio": false
+            }
+        });
+        sink.send_event(UiPushEvent::Json(open_msg.to_string()))
+            .unwrap();
+        let _ = app.drain_backend_events_inner();
+
+        assert!(app.open_viewer_requested);
+        assert!(!app.close_viewer_requested);
+        assert_eq!(app.viewer.stream_mode, UspStreamMode::UltraLowLatencyVideo);
+        assert_eq!(
+            app.viewer.resolution_preset,
+            StreamResolutionPreset::Qhd2560
+        );
+        assert_eq!(app.viewer.display_index, 1);
+        assert!(!app.viewer.audio_enabled);
+
+        let emitted: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(emitted.iter().any(|c| matches!(
+            c,
+            UiCommand::StartUspStream {
+                target: UiTarget::Peer(id),
+                mode: UspStreamMode::UltraLowLatencyVideo,
+                max_width: 2560,
+                display_index: 1,
+                enable_audio: false,
+                ..
+            } if id == "qianding"
+        )));
+
+        // Mark session active, then close via IPC event -> must stop stream and request close.
+        app.viewer_window_open = true;
+        app.open_viewer_requested = false;
+        let close_msg = json!({
+            "type": "close_remote_viewer",
+            "data": { "device_id": "qianding" }
+        });
+        sink.send_event(UiPushEvent::Json(close_msg.to_string()))
+            .unwrap();
+        let _ = app.drain_backend_events_inner();
+
+        assert!(!app.viewer_window_open);
+        assert!(app.close_viewer_requested);
+        let after_close: Vec<UiCommand> = std::iter::from_fn(|| cmds.try_recv().ok()).collect();
+        assert!(after_close.iter().any(|c| matches!(
+            c,
+            UiCommand::StopUspStream { .. } | UiCommand::StopUspStreamForPeer { .. }
+        )));
     }
 }

@@ -14,7 +14,7 @@ use unbezel_runtime::personal::PersonalSpace;
 use unbezel_transport::PersonalLink;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
@@ -39,7 +39,7 @@ use unbezel_platform::{
     connect_windows_elevated_input, disconnect_windows_elevated_input, open_permission_settings,
     query_desktop, refresh_windows_elevated_input_status, remove_windows_elevated_input,
     request_os_permission, setup_windows_elevated_input, start_native_platform,
-    windows_elevated_input_status,
+    start_passive_viewer_platform, windows_elevated_input_status,
 };
 use unbezel_proto::{
     APP_VERSION, AgentAction, AgentKeyboardAction, AgentPointerAction, ButtonState, CallerIdentity,
@@ -1034,6 +1034,208 @@ enum InternalEvent {
     Hub(HubNotification),
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct UspStreamStatsRecord {
+    target: String,
+    request_id: u64,
+    session_id: Option<u64>,
+    state: String,
+    mode: String,
+    width: u32,
+    height: u32,
+    started_at_ms: u64,
+    updated_at_ms: u64,
+    elapsed_ms: u64,
+    frames_received: u64,
+    gpu_frames: u64,
+    cpu_frames: u64,
+    gpu_cpu_switches: u64,
+    last_frame_was_gpu: Option<bool>,
+    telemetry_samples: u64,
+    min_fps: Option<f32>,
+    max_fps: Option<f32>,
+    min_bitrate_kbps: Option<u32>,
+    max_bitrate_kbps: Option<u32>,
+    max_loss_pct: f32,
+    max_rtt_us: u64,
+    last_stop_reason: Option<String>,
+    telemetry: Option<StreamTelemetrySnapshot>,
+}
+
+impl UspStreamStatsRecord {
+    fn new_starting(target: String, request_id: u64, mode: &str, now_ms: u64) -> Self {
+        Self {
+            target,
+            request_id,
+            session_id: None,
+            state: "starting".to_owned(),
+            mode: mode.to_owned(),
+            width: 0,
+            height: 0,
+            started_at_ms: now_ms,
+            updated_at_ms: now_ms,
+            elapsed_ms: 0,
+            frames_received: 0,
+            gpu_frames: 0,
+            cpu_frames: 0,
+            gpu_cpu_switches: 0,
+            last_frame_was_gpu: None,
+            telemetry_samples: 0,
+            min_fps: None,
+            max_fps: None,
+            min_bitrate_kbps: None,
+            max_bitrate_kbps: None,
+            max_loss_pct: 0.0,
+            max_rtt_us: 0,
+            last_stop_reason: None,
+            telemetry: None,
+        }
+    }
+
+    fn on_started(
+        &mut self,
+        request_id: u64,
+        session_id: u64,
+        width: u32,
+        height: u32,
+        mode: &str,
+        now_ms: u64,
+    ) {
+        if self.session_id != Some(session_id) && self.state != "starting" {
+            *self = Self::new_starting(self.target.clone(), request_id, mode, now_ms);
+        }
+        self.request_id = request_id;
+        self.session_id = Some(session_id);
+        "active".clone_into(&mut self.state);
+        mode.clone_into(&mut self.mode);
+        self.width = width;
+        self.height = height;
+        self.updated_at_ms = now_ms;
+        self.elapsed_ms = now_ms.saturating_sub(self.started_at_ms);
+        self.last_stop_reason = None;
+    }
+
+    fn observe_telemetry(&mut self, tel: &StreamTelemetrySnapshot, now_ms: u64) {
+        self.telemetry_samples = self.telemetry_samples.saturating_add(1);
+        if tel.fps > 0.05 {
+            self.min_fps = Some(self.min_fps.map_or(tel.fps, |m| m.min(tel.fps)));
+            self.max_fps = Some(self.max_fps.map_or(tel.fps, |m| m.max(tel.fps)));
+        }
+        if tel.bitrate_kbps > 0 {
+            self.min_bitrate_kbps = Some(
+                self.min_bitrate_kbps
+                    .map_or(tel.bitrate_kbps, |m| m.min(tel.bitrate_kbps)),
+            );
+            self.max_bitrate_kbps = Some(
+                self.max_bitrate_kbps
+                    .map_or(tel.bitrate_kbps, |m| m.max(tel.bitrate_kbps)),
+            );
+        }
+        self.max_loss_pct = self.max_loss_pct.max(tel.loss_pct);
+        self.max_rtt_us = self.max_rtt_us.max(tel.rtt_us);
+        self.updated_at_ms = now_ms;
+        self.elapsed_ms = now_ms.saturating_sub(self.started_at_ms);
+        self.telemetry = Some(tel.clone());
+    }
+
+    fn on_frame(
+        &mut self,
+        request_id: u64,
+        session_id: u64,
+        dims: (u32, u32),
+        is_gpu: bool,
+        tel: &StreamTelemetrySnapshot,
+        now_ms: u64,
+    ) {
+        if self.session_id.is_some_and(|sid| sid != session_id) && request_id < self.request_id {
+            return;
+        }
+        self.request_id = request_id;
+        self.session_id = Some(session_id);
+        "active".clone_into(&mut self.state);
+        self.width = dims.0;
+        self.height = dims.1;
+        self.frames_received = self.frames_received.saturating_add(1);
+        if is_gpu {
+            self.gpu_frames = self.gpu_frames.saturating_add(1);
+        } else {
+            self.cpu_frames = self.cpu_frames.saturating_add(1);
+        }
+        if self.last_frame_was_gpu.is_some_and(|prev| prev != is_gpu) {
+            self.gpu_cpu_switches = self.gpu_cpu_switches.saturating_add(1);
+        }
+        self.last_frame_was_gpu = Some(is_gpu);
+        self.observe_telemetry(tel, now_ms);
+    }
+
+    fn on_stopped(
+        &mut self,
+        request_id: u64,
+        session_id: u64,
+        reason: Option<String>,
+        is_error: bool,
+        now_ms: u64,
+    ) {
+        let stale_session = session_id > 0
+            && self.session_id.is_some_and(|cur| cur != session_id)
+            && request_id < self.request_id;
+        if stale_session {
+            return;
+        }
+        if is_error { "error" } else { "stopped" }.clone_into(&mut self.state);
+        self.last_stop_reason = reason;
+        self.updated_at_ms = now_ms;
+        self.elapsed_ms = now_ms.saturating_sub(self.started_at_ms);
+    }
+
+    fn snapshot_at(&self, now_ms: u64) -> Self {
+        let mut copy = self.clone();
+        if copy.state == "active" || copy.state == "starting" {
+            copy.elapsed_ms = now_ms.saturating_sub(copy.started_at_ms);
+        }
+        copy
+    }
+}
+
+fn resolve_ipc_stream_target(
+    connected_peers: &[HubPeerSnapshot],
+    local_id: &str,
+    raw: &str,
+) -> Result<(UiTarget, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") || trimmed == local_id {
+        return Ok((UiTarget::Local, local_id.to_owned()));
+    }
+    if let Some(found) = connected_peers
+        .iter()
+        .find(|p| p.device.id.as_str() == trimmed)
+    {
+        let id = found.device.id.as_str().to_owned();
+        return Ok((UiTarget::Peer(id.clone()), id));
+    }
+    if trimmed.eq_ignore_ascii_case("peer") || trimmed.eq_ignore_ascii_case("remote") {
+        return match connected_peers {
+            [only] => {
+                let id = only.device.id.as_str().to_owned();
+                Ok((UiTarget::Peer(id.clone()), id))
+            }
+            [] => Err("device_offline: 当前没有已连接的远端设备".to_owned()),
+            _ => {
+                let ids: Vec<&str> = connected_peers
+                    .iter()
+                    .map(|p| p.device.id.as_str())
+                    .collect();
+                Err(format!(
+                    "target_ambiguous: 当前已连接 {} 台设备 [{}]，请通过 --target 指定设备名",
+                    connected_peers.len(),
+                    ids.join(", ")
+                ))
+            }
+        };
+    }
+    Err(format!("device_offline: 目标设备 `{trimmed}` 当前未连接"))
+}
+
 struct BackendState {
     personal: PersonalSpace,
     tea: tea::Tea,
@@ -1109,6 +1311,7 @@ struct BackendState {
     local_display_adapted: bool,
     pending_wan_files: HashMap<String, Vec<(crate::state::FileRecipient, Vec<PathBuf>, time::Instant)>>,
     pending_wan_slide: HashMap<String, (String, bool, time::Instant)>,
+    usp_stream_stats: BTreeMap<String, UspStreamStatsRecord>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
 }
 
@@ -1335,6 +1538,7 @@ async fn run_backend(
         local_display_adapted: false,
         pending_wan_files: HashMap::new(),
         pending_wan_slide: HashMap::new(),
+        usp_stream_stats: BTreeMap::new(),
         internal_tx,
     };
 
@@ -1495,7 +1699,21 @@ impl BackendState {
         if self.platform_ready {
             return;
         }
-        match start_native_platform() {
+        let viewer_only =
+            std::env::var_os("UNBEZEL_VIEWER_ONLY").is_some_and(|v| !v.is_empty() && v != "0");
+        let platform_bundle = match start_native_platform() {
+            Ok(bundle) => Ok(bundle),
+            Err(unbezel_platform::PlatformError::PermissionDenied(_)) if viewer_only => {
+                self.push_diag_log(
+                    "info",
+                    "platform",
+                    "以 viewer-only 模式初始化网络与串流引擎（本地输入捕获/注入保持关闭）",
+                );
+                Ok(start_passive_viewer_platform())
+            }
+            Err(e) => Err(e),
+        };
+        match platform_bundle {
             Ok(bundle) => match split_platform_bundle(bundle) {
                 Ok((services, rx)) => {
                     *self.daemon_state.services.write().await = Some(services.clone());
@@ -5225,6 +5443,143 @@ async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
             };
             let _ = req.reply.send(res);
         }
+        IpcCommand::StreamStart {
+            target,
+            mode,
+            max_width,
+            display_index,
+            audio,
+        } => {
+            let (ui_target, resolved_label) = match resolve_ipc_stream_target(
+                &st.connected_peers,
+                st.local_device.id.as_str(),
+                &target,
+            ) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = req.reply.send(Err(err));
+                    return;
+                }
+            };
+            if st.hub_client.is_none() {
+                let _ = req
+                    .reply
+                    .send(Err("桌面引擎尚未就绪，请先授予系统权限".to_owned()));
+                return;
+            }
+            let is_local = matches!(ui_target, UiTarget::Local);
+            let dormant_wan_fp = if is_local {
+                None
+            } else {
+                st.connected_peers
+                    .iter()
+                    .find(|p| {
+                        p.device.id.as_str() == resolved_label
+                            && !p.connected
+                            && p.reachable
+                            && !p.fingerprint.trim().is_empty()
+                    })
+                    .map(|p| p.fingerprint.clone())
+            };
+            let now = now_epoch_ms();
+            let mode_str = mode.as_deref().unwrap_or("hybrid");
+            st.usp_stream_stats.insert(
+                resolved_label.clone(),
+                UspStreamStatsRecord::new_starting(resolved_label.clone(), 0, mode_str, now),
+            );
+            if let Some(fp) = dormant_wan_fp {
+                // Explicit `ctl stream start` must pass `manual = true` so the relay replaces any
+                // stale circuit lease instead of reusing an old bound lease and timing out.
+                st.connect_peer_via_relay(fp, true, true).await;
+            } else {
+                st.push_event(
+                    "open_remote_viewer",
+                    &json!({
+                        "device_id": resolved_label,
+                        "is_local": is_local,
+                        "mode": mode,
+                        "max_width": max_width,
+                        "display_index": display_index,
+                        "audio": audio,
+                    }),
+                );
+            }
+            let _ = req.reply.send(Ok(json!({
+                "ok": true,
+                "target": resolved_label,
+                "is_local": is_local,
+                "mode": mode_str,
+                "state": "starting",
+            })));
+        }
+        IpcCommand::StreamStop { target } => {
+            let resolved_label = target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| {
+                    resolve_ipc_stream_target(&st.connected_peers, st.local_device.id.as_str(), raw)
+                        .map_or_else(|_| raw.to_owned(), |(_, label)| label)
+                });
+            st.push_event(
+                "close_remote_viewer",
+                &json!({ "device_id": resolved_label }),
+            );
+            if let Some(ref hub) = st.hub_client {
+                match resolved_label.as_deref() {
+                    None => {
+                        st.keep_warm_deadlines.clear();
+                        let _ = hub.stop_usp_stream(None, Some("ctl stream stop".to_owned()));
+                    }
+                    Some(id) if id == st.local_device.id.as_str() => {
+                        let _ =
+                            hub.stop_usp_stream_for_peer(None, Some("ctl stream stop".to_owned()));
+                    }
+                    Some(id) => {
+                        let _ = hub.stop_usp_stream_for_peer(
+                            Some(DeviceId::new(id)),
+                            Some("ctl stream stop".to_owned()),
+                        );
+                    }
+                }
+            }
+            let _ = req.reply.send(Ok(json!({
+                "ok": true,
+                "target": resolved_label.unwrap_or_else(|| "all".to_owned()),
+            })));
+        }
+        IpcCommand::StreamStats { target } => {
+            let now = now_epoch_ms();
+            let all: Vec<UspStreamStatsRecord> = st
+                .usp_stream_stats
+                .values()
+                .map(|r| r.snapshot_at(now))
+                .collect();
+            let payload = if let Some(raw) =
+                target.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                let key = if raw.eq_ignore_ascii_case("local") {
+                    st.local_device.id.as_str().to_owned()
+                } else if (raw.eq_ignore_ascii_case("peer") || raw.eq_ignore_ascii_case("remote"))
+                    && all.len() == 1
+                {
+                    all[0].target.clone()
+                } else {
+                    raw.to_owned()
+                };
+                let matched = all.iter().find(|r| r.target == key).cloned();
+                json!({
+                    "target": key,
+                    "stream": matched,
+                    "streams": all,
+                })
+            } else {
+                json!({
+                    "streams": all,
+                })
+            };
+            let _ = req.reply.send(Ok(payload));
+        }
         _ => {
             let _ = req
                 .reply
@@ -6550,6 +6905,25 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             } => {
                 let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
                 let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
+                let now = now_epoch_ms();
+                st.usp_stream_stats
+                    .entry(label.clone())
+                    .or_insert_with(|| {
+                        UspStreamStatsRecord::new_starting(
+                            label.clone(),
+                            request_id,
+                            stream_mode_label(mode),
+                            now,
+                        )
+                    })
+                    .on_started(
+                        request_id,
+                        session_id,
+                        width,
+                        height,
+                        stream_mode_label(mode),
+                        now,
+                    );
                 st.push_diag_log(
                     "ok",
                     "usp",
@@ -6569,11 +6943,33 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let ui_target = frame
                     .source
                     .map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let label = ui_target
+                    .display_label(st.local_device.id.as_str())
+                    .to_owned();
                 let mut telemetry = frame.telemetry;
                 if !frame.rgba.is_empty() && frame.rgba_width > 0 && frame.rgba_height > 0 {
                     telemetry.presented_width = frame.rgba_width;
                     telemetry.presented_height = frame.rgba_height;
                 }
+                let now = now_epoch_ms();
+                st.usp_stream_stats
+                    .entry(label.clone())
+                    .or_insert_with(|| {
+                        UspStreamStatsRecord::new_starting(
+                            label.clone(),
+                            frame.request_id,
+                            &telemetry.mode_label,
+                            now,
+                        )
+                    })
+                    .on_frame(
+                        frame.request_id,
+                        frame.session_id,
+                        (frame.width, frame.height),
+                        frame.gpu_surface.is_some(),
+                        &telemetry,
+                        now,
+                    );
                 let _ = st
                     .proxy
                     .send_event(UiPushEvent::UspStreamFrame(Box::new(UspUiFrame {
@@ -6641,7 +7037,17 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 target,
                 telemetry,
             } => {
-                let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let ui_target =
+                    target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let label = ui_target
+                    .display_label(st.local_device.id.as_str())
+                    .to_owned();
+                let now = now_epoch_ms();
+                if let Some(rec) = st.usp_stream_stats.get_mut(&label)
+                    && (rec.request_id == 0 || request_id >= rec.request_id)
+                {
+                    rec.observe_telemetry(&telemetry, now);
+                }
                 let _ = st.proxy.send_event(UiPushEvent::UspStreamTelemetry {
                     request_id,
                     target: ui_target,
@@ -6679,6 +7085,15 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     );
                     None
                 };
+                if let Some(rec) = st.usp_stream_stats.get_mut(&label) {
+                    rec.on_stopped(
+                        request_id,
+                        session_id,
+                        display_reason.clone().or_else(|| Some(reason.clone())),
+                        is_error,
+                        now_epoch_ms(),
+                    );
+                }
                 let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
                     request_id,
                     session_id: (session_id > 0).then_some(session_id),
@@ -7077,6 +7492,15 @@ fn handle_start_usp_stream(
         return;
     };
     let proxy = st.proxy.clone();
+    st.usp_stream_stats.insert(
+        target_label.clone(),
+        UspStreamStatsRecord::new_starting(
+            target_label.clone(),
+            request_id,
+            stream_mode_label(mode),
+            now_epoch_ms(),
+        ),
+    );
     st.push_diag_log(
         "info",
         "usp",
@@ -7741,5 +8165,78 @@ mod tests {
             prefixed,
             "系统服务版本已过期，请在「系统权限」点击「更新服务」"
         );
+    }
+
+    #[test]
+    fn usp_stream_stats_tracks_gpu_cpu_switches_summary_and_ignores_stale_stops() {
+        let mut rec = UspStreamStatsRecord::new_starting("qianding".to_owned(), 10, "hybrid", 1000);
+        rec.on_started(10, 42, 2560, 1440, "混合智能", 1120);
+        assert_eq!(rec.state, "active");
+        assert_eq!(rec.session_id, Some(42));
+
+        let mut tel = StreamTelemetrySnapshot {
+            session_id: 42,
+            fps: 60.0,
+            bitrate_kbps: 12_400,
+            rtt_us: 13_000,
+            loss_pct: 0.0,
+            gpu_zero_copy: true,
+            gpu_cas_active: true,
+            codec_label: "HEVC".to_owned(),
+            ..StreamTelemetrySnapshot::default()
+        };
+        rec.on_frame(10, 42, (2560, 1440), true, &tel, 1200);
+        rec.on_frame(10, 42, (2560, 1440), true, &tel, 1216);
+        assert_eq!(rec.gpu_frames, 2);
+        assert_eq!(rec.cpu_frames, 0);
+        assert_eq!(rec.gpu_cpu_switches, 0);
+
+        // One GPU->CPU transition and back counts 2 switches and preserves min/max bounds.
+        tel.fps = 55.0;
+        tel.bitrate_kbps = 16_800;
+        tel.loss_pct = 0.25;
+        tel.rtt_us = 18_500;
+        rec.on_frame(10, 42, (2560, 1440), false, &tel, 1250);
+        rec.on_frame(10, 42, (2560, 1440), true, &tel, 1266);
+        assert_eq!(rec.gpu_frames, 3);
+        assert_eq!(rec.cpu_frames, 1);
+        assert_eq!(rec.gpu_cpu_switches, 2);
+        assert_eq!(rec.min_fps, Some(55.0));
+        assert_eq!(rec.max_fps, Some(60.0));
+        assert_eq!(rec.min_bitrate_kbps, Some(12_400));
+        assert_eq!(rec.max_bitrate_kbps, Some(16_800));
+        assert!((rec.max_loss_pct - 0.25).abs() < 1e-6);
+        assert_eq!(rec.max_rtt_us, 18_500);
+
+        // Delayed stop from an older session/request MUST NOT overwrite the active stream.
+        rec.on_stopped(9, 41, Some("old".to_owned()), true, 1300);
+        assert_eq!(rec.state, "active");
+
+        // Matching stop closes it cleanly.
+        rec.on_stopped(10, 42, Some("ctl stream stop".to_owned()), false, 1500);
+        assert_eq!(rec.state, "stopped");
+        assert_eq!(rec.elapsed_ms, 500);
+    }
+
+    #[test]
+    fn resolve_ipc_stream_target_handles_local_single_peer_and_ambiguous_peers() {
+        let one = vec![mock_peer("qianding")];
+        assert_eq!(
+            resolve_ipc_stream_target(&one, "小丁", "local"),
+            Ok((UiTarget::Local, "小丁".to_owned()))
+        );
+        assert_eq!(
+            resolve_ipc_stream_target(&one, "小丁", "peer"),
+            Ok((UiTarget::Peer("qianding".to_owned()), "qianding".to_owned()))
+        );
+        assert_eq!(
+            resolve_ipc_stream_target(&one, "小丁", "qianding"),
+            Ok((UiTarget::Peer("qianding".to_owned()), "qianding".to_owned()))
+        );
+        assert!(resolve_ipc_stream_target(&one, "小丁", "missing").is_err());
+
+        let two = vec![mock_peer("qianding"), mock_peer("macMini")];
+        let ambig = resolve_ipc_stream_target(&two, "小丁", "peer").unwrap_err();
+        assert!(ambig.contains("target_ambiguous"), "got: {ambig}");
     }
 }

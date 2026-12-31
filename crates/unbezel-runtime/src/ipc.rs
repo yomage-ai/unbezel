@@ -242,6 +242,25 @@ pub enum IpcCommand {
         #[serde(default)]
         slide_in: bool,
     },
+    StreamStart {
+        target: String,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        max_width: Option<u32>,
+        #[serde(default)]
+        display_index: Option<u32>,
+        #[serde(default)]
+        audio: Option<bool>,
+    },
+    StreamStop {
+        #[serde(default)]
+        target: Option<String>,
+    },
+    StreamStats {
+        #[serde(default)]
+        target: Option<String>,
+    },
 }
 
 const fn default_use_shell() -> bool {
@@ -501,6 +520,9 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::ExportDiagnostics { .. } => "export_diagnostics",
         IpcCommand::SetWorkspaceMode { .. } => "set_workspace_mode",
         IpcCommand::WakeDisplay { .. } => "wake_display",
+        IpcCommand::StreamStart { .. } => "stream_start",
+        IpcCommand::StreamStop { .. } => "stream_stop",
+        IpcCommand::StreamStats { .. } => "stream_stats",
     }
 }
 
@@ -1489,11 +1511,116 @@ async fn dispatch_ipc(
             );
             Ok(json!({ "ok": true, "target": resolved_id.as_str(), "slide_in": slide_in }))
         }
+        IpcCommand::StreamStart {
+            target,
+            mode,
+            max_width,
+            display_index,
+            audio,
+        } => {
+            let normalized_mode = match mode.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(raw) => {
+                    let norm = match raw.to_ascii_lowercase().as_str() {
+                        "hybrid" | "hybrid_adaptive" => "hybrid",
+                        "video" | "ultra_low_latency_video" => "video",
+                        "sharp" | "sharp_desktop" => "sharp",
+                        other => {
+                            return Err(format!(
+                                "invalid stream mode `{other}` (expected `hybrid`, `video`, or `sharp`)"
+                            ));
+                        }
+                    };
+                    Some(norm.to_owned())
+                }
+            };
+            let app_tx = state.app_ipc.read().await.clone().ok_or_else(|| {
+                "stream control requires a running Unbezel desktop app".to_owned()
+            })?;
+            let (tx, rx) = oneshot::channel();
+            app_tx
+                .send(AppIpcRequest {
+                    command: IpcCommand::StreamStart {
+                        target: target.clone(),
+                        mode: normalized_mode.clone(),
+                        max_width,
+                        display_index,
+                        audio,
+                    },
+                    reply: tx,
+                })
+                .map_err(|_| "Unbezel app IPC backend closed".to_owned())?;
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+                .await
+                .map_err(|_| "Unbezel app IPC command timed out after 10s".to_owned())?
+                .map_err(|_| "Unbezel app IPC backend dropped reply".to_owned())?;
+            match outcome {
+                Ok(val) => {
+                    state.audit.record_activity(
+                        caller,
+                        &target,
+                        "stream_start",
+                        None,
+                        "local_ipc",
+                        true,
+                        None,
+                        format!(
+                            "stream start requested (mode={})",
+                            normalized_mode.as_deref().unwrap_or("default")
+                        ),
+                    );
+                    Ok(val)
+                }
+                Err(err) => {
+                    state.audit.record_activity(
+                        caller,
+                        &target,
+                        "stream_start",
+                        None,
+                        "local_ipc",
+                        false,
+                        infer_denial_reason(&err),
+                        "stream start rejected",
+                    );
+                    Err(err)
+                }
+            }
+        }
+        IpcCommand::StreamStop { target } => {
+            let app_tx = state.app_ipc.read().await.clone().ok_or_else(|| {
+                "stream control requires a running Unbezel desktop app".to_owned()
+            })?;
+            let (tx, rx) = oneshot::channel();
+            app_tx
+                .send(AppIpcRequest {
+                    command: IpcCommand::StreamStop {
+                        target: target.clone(),
+                    },
+                    reply: tx,
+                })
+                .map_err(|_| "Unbezel app IPC backend closed".to_owned())?;
+            let val = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+                .await
+                .map_err(|_| "Unbezel app IPC command timed out after 10s".to_owned())?
+                .map_err(|_| "Unbezel app IPC backend dropped reply".to_owned())??;
+            state.audit.record_activity(
+                caller,
+                target.as_deref().unwrap_or("all"),
+                "stream_stop",
+                None,
+                "local_ipc",
+                true,
+                None,
+                "stream stop requested",
+            );
+            Ok(val)
+        }
         app_cmd @ (IpcCommand::Status
         | IpcCommand::Discovered
         | IpcCommand::StartListen { .. }
         | IpcCommand::Disconnect { .. }
-        | IpcCommand::SetLayout { .. }) => {
+        | IpcCommand::SetLayout { .. }
+        | IpcCommand::StreamStats { .. }) => {
             let app_tx = state
                 .app_ipc
                 .read()
@@ -2147,6 +2274,147 @@ mod tests {
                 .iter()
                 .any(|r| r.operation == "set_workspace_mode" && r.ok),
             "set_workspace_mode must be audited: {activity:?}"
+        );
+
+        guard.shutdown();
+        assert!(!ctl_path.exists());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ipc_stream_control_validates_mode_delegates_to_app_and_audits() {
+        let local_device = DeviceInfo::new(
+            DeviceId::new("mac-stream-ipc"),
+            "Mac Stream IPC",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1728, 1117, 14.2, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let state = Arc::new(DaemonControlState::new(local_device, true, None));
+        let (app_tx, mut app_rx) = mpsc::unbounded_channel::<AppIpcRequest>();
+        *state.app_ipc.write().await = Some(app_tx);
+
+        let app_task = tokio::spawn(async move {
+            let mut ops = Vec::new();
+            while let Some(req) = app_rx.recv().await {
+                match req.command {
+                    IpcCommand::StreamStart {
+                        target,
+                        mode,
+                        max_width,
+                        display_index,
+                        audio,
+                    } => {
+                        ops.push(format!(
+                            "start:{target}:{}:{:?}:{:?}:{:?}",
+                            mode.as_deref().unwrap_or("default"),
+                            max_width,
+                            display_index,
+                            audio
+                        ));
+                        let _ = req.reply.send(Ok(json!({
+                            "ok": true,
+                            "target": target,
+                            "state": "starting"
+                        })));
+                    }
+                    IpcCommand::StreamStats { target } => {
+                        ops.push(format!("stats:{}", target.as_deref().unwrap_or("all")));
+                        let _ = req.reply.send(Ok(json!({
+                            "streams": [{ "target": "qianding", "state": "active", "gpu_cpu_switches": 0 }]
+                        })));
+                    }
+                    IpcCommand::StreamStop { target } => {
+                        ops.push(format!("stop:{}", target.as_deref().unwrap_or("all")));
+                        let _ = req.reply.send(Ok(json!({ "ok": true })));
+                    }
+                    other => {
+                        let _ = req.reply.send(Err(format!("unexpected: {other:?}")));
+                    }
+                }
+            }
+            ops
+        });
+
+        let ctl_path = std::env::temp_dir().join(format!(
+            "unbezel-runtime-ipc-stream-test-{}.json",
+            std::process::id()
+        ));
+        let guard = start_ipc_server(Arc::clone(&state), 0, ctl_path.clone())
+            .await
+            .expect("start ipc");
+
+        let bad = call_daemon(
+            IpcCommand::StreamStart {
+                target: "qianding".to_owned(),
+                mode: Some("bogus".to_owned()),
+                max_width: None,
+                display_index: None,
+                audio: None,
+            },
+            Some(&ctl_path),
+        )
+        .await
+        .unwrap_err();
+        assert!(bad.contains("invalid stream mode"), "got: {bad}");
+
+        let started = call_daemon(
+            IpcCommand::StreamStart {
+                target: "qianding".to_owned(),
+                mode: Some("Hybrid_Adaptive".to_owned()),
+                max_width: Some(2560),
+                display_index: Some(0),
+                audio: Some(false),
+            },
+            Some(&ctl_path),
+        )
+        .await
+        .expect("stream start");
+        assert_eq!(started["ok"], true);
+        assert_eq!(started["state"], "starting");
+
+        let stats = call_daemon(
+            IpcCommand::StreamStats {
+                target: Some("qianding".to_owned()),
+            },
+            Some(&ctl_path),
+        )
+        .await
+        .expect("stream stats");
+        assert_eq!(stats["streams"][0]["gpu_cpu_switches"], 0);
+
+        let stopped = call_daemon(
+            IpcCommand::StreamStop {
+                target: Some("qianding".to_owned()),
+            },
+            Some(&ctl_path),
+        )
+        .await
+        .expect("stream stop");
+        assert_eq!(stopped["ok"], true);
+
+        *state.app_ipc.write().await = None;
+        let seen = app_task.await.unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "start:qianding:hybrid:Some(2560):Some(0):Some(false)".to_owned(),
+                "stats:qianding".to_owned(),
+                "stop:qianding".to_owned(),
+            ]
+        );
+
+        let activity = state.audit.recent_activity(10);
+        assert!(
+            activity
+                .iter()
+                .any(|r| r.operation == "stream_start" && r.ok)
+        );
+        assert!(
+            activity
+                .iter()
+                .any(|r| r.operation == "stream_stop" && r.ok)
         );
 
         guard.shutdown();

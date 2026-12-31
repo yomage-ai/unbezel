@@ -3,7 +3,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -23,7 +23,7 @@ use crate::{
     pool::{LAN_JUMBO_MTU_BYTES, PacketBuf, PacketPool},
     udp::{
         BoundedRing, MicrosecondPacer, NoopPacer, PacerHook, PriorityTxQueue, ReceivedPacket,
-        TelemetrySnapshot, TransportTelemetry, TxPriority, UdpMediaTransport,
+        TelemetrySnapshot, TransportTelemetry, TxPriority, TxQueueWaitRing, UdpMediaTransport,
         classify_usp_packet_priority, usp_packet_bypasses_pacer,
     },
 };
@@ -77,6 +77,13 @@ pub trait MediaDatagramTransport: Send + Sync + fmt::Debug {
     /// control can continuously adjust its pacing rate across all fallback/relay paths.
     #[inline]
     fn pacing_controller(&self) -> Option<Arc<MicrosecondPacer>> {
+        None
+    }
+
+    /// Measured transmit queue / pacing wait time in microseconds for `packet_seq` (`depart_ts -
+    /// enqueue_ts`), if tracked by this transport.
+    #[inline]
+    fn tx_queue_wait_us(&self, _packet_seq: u16) -> Option<u32> {
         None
     }
 
@@ -149,6 +156,11 @@ impl MediaDatagramTransport for UdpMediaTransport {
     #[inline]
     fn tx_queue_capacity(&self) -> usize {
         Self::tx_queue_capacity(self)
+    }
+
+    #[inline]
+    fn tx_queue_wait_us(&self, packet_seq: u16) -> Option<u32> {
+        Self::tx_queue_wait_us(self, packet_seq)
     }
 
     #[inline]
@@ -370,6 +382,14 @@ pub struct QuicPacedTxConfig {
     /// Minimum QUIC send-buffer headroom reserved for urgent/KVM datagrams when sending
     /// non-urgent media packets (prevents video bursts from silently evicting input or ACKs).
     pub headroom_reserve_bytes: usize,
+    /// Optional upper cap on bytes allowed to accumulate inside the underlying QUIC send buffer
+    /// for non-urgent media packets (`0` = disabled, limited only by `headroom_reserve_bytes`).
+    ///
+    /// Keeping Quinn's internal unsent datagram backlog bounded (e.g. `64 KiB` on a `2 MiB` QUIC
+    /// buffer) prevents bulk video/tile bursts from disappearing into an unmeasured 2 MiB sinkhole
+    /// where `tx_queue_len()` looks empty, pacing waits are hidden from TWCC calibration, and
+    /// urgent audio/ACK/KVM packets queue behind megabytes of bulk frames.
+    pub max_quinn_buffered_bytes: usize,
     /// Whether to spawn the background paced TX worker thread (`false` for deterministic
     /// step-by-step formal-verification replays driven via
     /// [`QuicDatagramFallback::try_pump_one_tx_packet`]).
@@ -383,6 +403,7 @@ impl Default for QuicPacedTxConfig {
             pacer: Arc::new(NoopPacer),
             pacer_controller: None,
             headroom_reserve_bytes: 0,
+            max_quinn_buffered_bytes: 0,
             spawn_tx_thread: true,
         }
     }
@@ -401,8 +422,18 @@ impl QuicPacedTxConfig {
             pacer: hook,
             pacer_controller: Some(pacer),
             headroom_reserve_bytes,
+            max_quinn_buffered_bytes: 0,
             spawn_tx_thread: true,
         }
+    }
+
+    /// Sets [`Self::max_quinn_buffered_bytes`], capping how many bytes of non-urgent media may
+    /// accumulate inside the underlying QUIC datagram buffer before backpressuring into the
+    /// paced priority TX queue.
+    #[must_use]
+    pub const fn with_max_quinn_buffered_bytes(mut self, bytes: usize) -> Self {
+        self.max_quinn_buffered_bytes = bytes;
+        self
     }
 }
 
@@ -424,9 +455,12 @@ pub enum QuicTxPumpOutcome {
 
 struct PacedTxState {
     queue: Arc<PriorityTxQueue<PacketBuf>>,
+    tx_wait_ring: Arc<TxQueueWaitRing>,
     pacer: Arc<dyn PacerHook>,
     pacer_controller: Option<Arc<MicrosecondPacer>>,
     headroom_reserve_bytes: usize,
+    max_quinn_buffered_bytes: usize,
+    max_observed_space: Arc<AtomicUsize>,
     tx_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -486,26 +520,36 @@ impl<B: QuicDatagramBackend> QuicDatagramFallback<B> {
         let cipher = cipher.map(|c| Arc::new(Mutex::new(c)));
         let telemetry = Arc::new(TransportTelemetry::new());
         let closed = Arc::new(AtomicBool::new(false));
-        let queue = Arc::new(PriorityTxQueue::with_exact_capacity(
-            tx_config.tx_queue_capacity,
-        ));
+        let queue = Arc::new(if cipher.is_some() {
+            PriorityTxQueue::with_exact_capacity_replay_guarded(tx_config.tx_queue_capacity)
+        } else {
+            PriorityTxQueue::with_exact_capacity(tx_config.tx_queue_capacity)
+        });
+        let tx_wait_ring = Arc::new(TxQueueWaitRing::new());
+        let max_observed_space = Arc::new(AtomicUsize::new(0));
         let tx_thread = if tx_config.spawn_tx_thread {
             let t_backend = Arc::clone(&backend);
             let t_queue = Arc::clone(&queue);
+            let t_wait_ring = Arc::clone(&tx_wait_ring);
             let t_cipher = cipher.clone();
             let t_pacer = Arc::clone(&tx_config.pacer);
             let t_telemetry = Arc::clone(&telemetry);
             let t_closed = Arc::clone(&closed);
+            let t_max_space = Arc::clone(&max_observed_space);
             let reserve = tx_config.headroom_reserve_bytes;
+            let max_buffered = tx_config.max_quinn_buffered_bytes;
             thread::Builder::new()
                 .name("usp-quic-tx".to_owned())
                 .spawn(move || {
                     run_quic_tx_loop(
                         &*t_backend,
                         &t_queue,
+                        &t_wait_ring,
                         t_cipher.as_deref(),
                         t_pacer.as_ref(),
                         reserve,
+                        max_buffered,
+                        &t_max_space,
                         &t_telemetry,
                         &t_closed,
                     );
@@ -522,9 +566,12 @@ impl<B: QuicDatagramBackend> QuicDatagramFallback<B> {
             closed,
             paced: Some(PacedTxState {
                 queue,
+                tx_wait_ring,
                 pacer: tx_config.pacer,
                 pacer_controller: tx_config.pacer_controller,
                 headroom_reserve_bytes: tx_config.headroom_reserve_bytes,
+                max_quinn_buffered_bytes: tx_config.max_quinn_buffered_bytes,
+                max_observed_space,
                 tx_thread: Mutex::new(tx_thread),
             }),
         }
@@ -541,9 +588,12 @@ impl<B: QuicDatagramBackend> QuicDatagramFallback<B> {
         pump_one_tx_packet_inner(
             &*self.backend,
             &paced.queue,
+            &paced.tx_wait_ring,
             self.cipher.as_deref(),
             paced.pacer.as_ref(),
             paced.headroom_reserve_bytes,
+            paced.max_quinn_buffered_bytes,
+            &paced.max_observed_space,
             &self.telemetry,
             &self.closed,
         )
@@ -756,12 +806,16 @@ fn send_packet_direct<B: QuicDatagramBackend>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump_one_tx_packet_inner<B: QuicDatagramBackend>(
     backend: &B,
     tx_queue: &PriorityTxQueue<PacketBuf>,
+    tx_wait_ring: &TxQueueWaitRing,
     cipher: Option<&Mutex<MediaCipher>>,
     pacer: &dyn PacerHook,
     headroom_reserve_bytes: usize,
+    max_quinn_buffered_bytes: usize,
+    max_observed_space: &AtomicUsize,
     telemetry: &TransportTelemetry,
     closed: &AtomicBool,
 ) -> QuicTxPumpOutcome {
@@ -775,6 +829,11 @@ fn pump_one_tx_packet_inner<B: QuicDatagramBackend>(
     };
     // Query QUIC send buffer space outside the TX queue lock to avoid lock nesting.
     let space = backend.send_buffer_space();
+    let observed_max = space.map(|avail| {
+        max_observed_space
+            .fetch_max(avail, Ordering::AcqRel)
+            .max(avail)
+    });
     let now = Instant::now();
     let mut blocked = None;
 
@@ -785,11 +844,24 @@ fn pump_one_tx_packet_inner<B: QuicDatagramBackend>(
         } else {
             headroom_reserve_bytes
         };
-        if let Some(avail) = space
-            && avail < wire_len.saturating_add(reserve)
-        {
-            blocked = Some(QuicTxPumpOutcome::Backpressured(priority));
-            return false;
+        if let Some(avail) = space {
+            if avail < wire_len.saturating_add(reserve) {
+                blocked = Some(QuicTxPumpOutcome::Backpressured(priority));
+                return false;
+            }
+            if priority != TxPriority::Urgent
+                && max_quinn_buffered_bytes > 0
+                && let Some(max_space) = observed_max
+                && max_space > max_quinn_buffered_bytes.saturating_add(reserve)
+            {
+                let quinn_queued = max_space.saturating_sub(avail);
+                if quinn_queued > 0
+                    && quinn_queued.saturating_add(wire_len) > max_quinn_buffered_bytes
+                {
+                    blocked = Some(QuicTxPumpOutcome::Backpressured(priority));
+                    return false;
+                }
+            }
         }
         if !usp_packet_bypasses_pacer(pkt.as_slice()) {
             let delay = pacer.peek_delay(wire_len, now).unwrap_or(Duration::ZERO);
@@ -811,18 +883,23 @@ fn pump_one_tx_packet_inner<B: QuicDatagramBackend>(
                 telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
                 return QuicTxPumpOutcome::Sent;
             }
+            tx_wait_ring.record_depart(pkt.as_slice());
             let _ = send_packet_direct(backend, cipher, telemetry, pkt);
             QuicTxPumpOutcome::Sent
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_quic_tx_loop<B: QuicDatagramBackend>(
     backend: &B,
     tx_queue: &PriorityTxQueue<PacketBuf>,
+    tx_wait_ring: &TxQueueWaitRing,
     cipher: Option<&Mutex<MediaCipher>>,
     pacer: &dyn PacerHook,
     headroom_reserve_bytes: usize,
+    max_quinn_buffered_bytes: usize,
+    max_observed_space: &AtomicUsize,
     telemetry: &TransportTelemetry,
     closed: &AtomicBool,
 ) {
@@ -830,9 +907,12 @@ fn run_quic_tx_loop<B: QuicDatagramBackend>(
         match pump_one_tx_packet_inner(
             backend,
             tx_queue,
+            tx_wait_ring,
             cipher,
             pacer,
             headroom_reserve_bytes,
+            max_quinn_buffered_bytes,
+            max_observed_space,
             telemetry,
             closed,
         ) {
@@ -908,6 +988,13 @@ impl<B: QuicDatagramBackend> MediaDatagramTransport for QuicDatagramFallback<B> 
             .and_then(|p| p.pacer_controller.as_ref().map(Arc::clone))
     }
 
+    #[inline]
+    fn tx_queue_wait_us(&self, packet_seq: u16) -> Option<u32> {
+        self.paced
+            .as_ref()
+            .and_then(|p| p.tx_wait_ring.lookup_wait_us(packet_seq))
+    }
+
     fn send_packet(&self, packet: PacketBuf) -> Result<(), TransportError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(TransportError::Closed);
@@ -915,6 +1002,7 @@ impl<B: QuicDatagramBackend> MediaDatagramTransport for QuicDatagramFallback<B> 
         validate_outbound_packet(&*self.backend, self.cipher.is_some(), &packet)?;
         if let Some(ref paced) = self.paced {
             let priority = classify_usp_packet_priority(packet.as_slice());
+            paced.tx_wait_ring.record_enqueue(packet.as_slice());
             if paced.queue.try_push(priority, packet).is_err() {
                 self.telemetry
                     .tx_queue_drops
@@ -1353,5 +1441,136 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn max_quinn_buffered_bytes_backpressures_bulk_while_preserving_urgent_bypass() {
+        #[derive(Debug)]
+        struct MeteredBufferBackend {
+            capacity: usize,
+            buffered: AtomicUsize,
+            sent_types: Mutex<Vec<u8>>,
+        }
+
+        impl MeteredBufferBackend {
+            fn new(capacity: usize) -> Self {
+                Self {
+                    capacity,
+                    buffered: AtomicUsize::new(0),
+                    sent_types: Mutex::new(Vec::new()),
+                }
+            }
+
+            fn drain_bytes(&self, bytes: usize) {
+                let cur = self.buffered.load(Ordering::Acquire);
+                self.buffered
+                    .store(cur.saturating_sub(bytes), Ordering::Release);
+            }
+        }
+
+        impl QuicDatagramBackend for MeteredBufferBackend {
+            fn send_datagram(&self, datagram: Bytes) -> Result<(), TransportError> {
+                self.buffered.fetch_add(datagram.len(), Ordering::AcqRel);
+                let pkt_type = datagram[0] & 0x0F;
+                self.sent_types.lock().unwrap().push(pkt_type);
+                Ok(())
+            }
+
+            fn try_recv_datagram(&self) -> Result<Option<Bytes>, TransportError> {
+                Ok(None)
+            }
+
+            fn recv_datagram_timeout(
+                &self,
+                _timeout: Duration,
+            ) -> Result<Option<Bytes>, TransportError> {
+                Ok(None)
+            }
+
+            fn max_datagram_size(&self) -> usize {
+                1200
+            }
+
+            fn send_buffer_space(&self) -> Option<usize> {
+                Some(
+                    self.capacity
+                        .saturating_sub(self.buffered.load(Ordering::Acquire)),
+                )
+            }
+
+            fn peer_addr(&self) -> SocketAddr {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9000)
+            }
+
+            fn close(&self) {}
+        }
+
+        // Simulate a 2 MiB QUIC send buffer with a 4 KiB bulk cap and 32 KiB urgent reserve.
+        let backend = MeteredBufferBackend::new(2 * 1024 * 1024);
+        let tx_cfg = QuicPacedTxConfig {
+            tx_queue_capacity: 64,
+            pacer: Arc::new(NoopPacer),
+            pacer_controller: None,
+            headroom_reserve_bytes: 32 * 1024,
+            max_quinn_buffered_bytes: 4 * 1024,
+            spawn_tx_thread: false,
+        };
+        let tx = QuicDatagramFallback::new_paced(
+            backend,
+            QuicDatagramConfig {
+                pool_capacity: 64,
+                pool_buf_size: 2048,
+            },
+            None,
+            tx_cfg,
+        );
+
+        // Enqueue 6 x 1000-byte bulk VideoSlice datagrams (packet_type = 0).
+        for seq in 0u16..6 {
+            let mut pkt = tx.pool().try_acquire().unwrap();
+            let hdr = WireHeader {
+                packet_type: 0,
+                stream_id: 1,
+                packet_seq: seq,
+                frame_id: 1,
+                ..WireHeader::default()
+            };
+            hdr.encode_into(pkt.as_full_mut()).unwrap();
+            pkt.set_len(1000);
+            tx.send_packet(pkt).unwrap();
+        }
+
+        // First 4 bulk packets fit inside the 4 KiB cap; the 5th must backpressure into
+        // `PriorityTxQueue` so `tx_queue_len()` stays visible instead of filling the 2 MiB buffer.
+        for _ in 0..4 {
+            assert_eq!(tx.try_pump_one_tx_packet(), QuicTxPumpOutcome::Sent);
+        }
+        assert_eq!(
+            tx.try_pump_one_tx_packet(),
+            QuicTxPumpOutcome::Backpressured(TxPriority::Bulk)
+        );
+        assert_eq!(tx.tx_queue_len(), 2);
+
+        // Urgent AudioFrame (packet_type = 5) must STILL pump immediately despite bulk backpressure!
+        let mut audio = tx.pool().try_acquire().unwrap();
+        let audio_hdr = WireHeader {
+            packet_type: 5,
+            stream_id: 1,
+            packet_seq: 6,
+            frame_id: 2,
+            ..WireHeader::default()
+        };
+        audio_hdr.encode_into(audio.as_full_mut()).unwrap();
+        audio.set_len(200);
+        tx.send_packet(audio).unwrap();
+        assert_eq!(tx.try_pump_one_tx_packet(), QuicTxPumpOutcome::Sent);
+        assert_eq!(*tx.backend().sent_types.lock().unwrap().last().unwrap(), 5);
+
+        // Once Quinn drains 2 KiB onto UDP, remaining bulk packets resume immediately.
+        tx.backend().drain_bytes(2200);
+        assert_eq!(tx.try_pump_one_tx_packet(), QuicTxPumpOutcome::Sent);
+        assert_eq!(tx.try_pump_one_tx_packet(), QuicTxPumpOutcome::Sent);
+        assert_eq!(tx.tx_queue_len(), 0);
     }
 }

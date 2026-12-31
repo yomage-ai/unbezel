@@ -1823,12 +1823,12 @@ mod macos_hw_tests {
         let readback_rgba = out_surface.read_rgba().expect("readback out_surface");
         assert_eq!(&readback_rgba[0..4], &[0xFA, 0x22, 0x44, 0xFF]);
 
-        // Lease-safety regression: retaining all 4 ring outputs simultaneously must cause the 5th
+        // Lease-safety regression: retaining all 6 ring outputs simultaneously must cause the 7th
         // compose to return Err without overwriting any retained frame's pixels; dropping 1 slot
         // must immediately restore zero-copy composition.
         let mut retained = vec![out_surface];
         let mut expected_first_px = vec![[0xFAu8, 0x22, 0x44, 0xFF]];
-        for step in 1u8..4 {
+        for step in 1u8..6 {
             let color = [0x20u8 + step * 30, 0x40 + step * 20, 0x90, 0xFF];
             for px in sharp_rgba.as_chunks_mut::<4>().0 {
                 *px = color;
@@ -1845,7 +1845,7 @@ mod macos_hw_tests {
             retained.push(surf);
             expected_first_px.push(color);
         }
-        // All 4 slots are leased -> 5th compose must refuse to overwrite!
+        // All 6 slots are leased -> 7th compose (and desktop BGRA upload) must refuse to overwrite!
         for px in sharp_rgba.as_chunks_mut::<4>().0 {
             *px = [0x11, 0x22, 0x33, 0xFF];
         }
@@ -1859,6 +1859,12 @@ mod macos_hw_tests {
                 )
                 .is_err(),
             "presenter must refuse to overwrite leased Metal output ring surfaces"
+        );
+        assert!(
+            presenter
+                .present_bgra_to_surface(&video_bgra, WIDTH, HEIGHT)
+                .is_err(),
+            "desktop BGRA upload must respect active Metal output ring leases"
         );
         // Regression for failed resolution switch (A -> B invalid mask -> A): a failed compose
         // attempt at a different size must NEVER reset the active ring's lease generation.
@@ -1884,9 +1890,9 @@ mod macos_hw_tests {
                     0.0,
                 )
                 .is_err(),
-            "returning to size A after failed size B must preserve all 4 size-A leases"
+            "returning to size A after failed size B must preserve all 6 size-A leases"
         );
-        // Verify all 4 previously retained surfaces are completely intact.
+        // Verify all 6 previously retained surfaces are completely intact.
         for (surf, expected) in retained.iter().zip(expected_first_px.iter()) {
             let px = surf.read_rgba().expect("read retained surface");
             assert_eq!(&px[0..4], expected);

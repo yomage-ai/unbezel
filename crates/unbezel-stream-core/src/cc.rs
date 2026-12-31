@@ -566,14 +566,18 @@ pub struct CcSnapshot {
     pub decode_fps_divisor: u8,
 }
 
-const SEND_TS_RING_SIZE: usize = 1024;
+const SEND_TS_RING_SIZE: usize = 4096;
 const SEND_TS_RING_MASK: usize = SEND_TS_RING_SIZE - 1;
 const SEND_DELAY_MAX_VALID_US: u32 = 500_000;
-const SEND_BASELINE_WINDOW_US: u64 = 2_000_000;
+/// Matches `UspCc`'s 5-second propagation floor epoch (`10 * 500_000 us`) so sustained 2–5 s
+/// CPU `DamageTile`/`SettleRefine` bursts never drift sender baseline above the receiver's floor.
+const SEND_BASELINE_WINDOW_US: u64 = 5_000_000;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct SendTimeSlot {
     packet_seq: u16,
+    block_start_seq: u16,
+    block_end_seq: u16,
     capture_ts_us: u32,
     tx_ts_us: u64,
     valid: bool,
@@ -589,6 +593,9 @@ pub struct TwccCalibration {
     pub encode_jitter_us: u32,
     /// True transport-level network RTT (`now_us - tx_ts_us`) when the echoed packet was matched.
     pub tx_rtt_us: Option<u64>,
+    /// Matched sender-recorded media packet sequence when the feedback ACK referenced a recorded
+    /// media packet (`None` for stale/unmatched or audio-only feedback beyond the lookback window).
+    pub matched_media_seq: Option<u16>,
 }
 
 /// Zero-allocation TWCC-style sender transmit-timestamp tracker.
@@ -598,10 +605,19 @@ pub struct TwccCalibration {
 /// frame vs 1.5 ms steady-state P-frames) without changing the 16-byte USP wire header.
 #[derive(Debug, Clone)]
 pub struct SendTimestampTracker {
-    slots: [SendTimeSlot; SEND_TS_RING_SIZE],
+    slots: Box<[SendTimeSlot]>,
     baseline_send_delay_us: u32,
     window_min_send_delay_us: u32,
     window_start_ts_us: u64,
+    /// EWMA matching receiver `UspCc::smoothed_queue_us` (`alpha = 0.30`, group observation
+    /// `0.85 * window_min + 0.15 * latest`, stepped at the receiver's control boundaries) of
+    /// sender-side transport queueing/pacing wait so pacing never poisons CC across multi-block
+    /// keyframes while real network congestion above pacing wait stays completely visible.
+    smoothed_pacer_wait_us: f64,
+    last_pacer_step_ts_us: u64,
+    last_pacer_step_wire_ts_us: u64,
+    last_pacer_block_start_seq: Option<u16>,
+    last_pacer_step_seq: Option<u16>,
     initialized: bool,
 }
 
@@ -612,13 +628,18 @@ impl Default for SendTimestampTracker {
 }
 
 impl SendTimestampTracker {
-    /// Creates an empty zero-allocation transmit timestamp table.
+    /// Creates an empty pre-allocated transmit timestamp table (`4096` slots, zero hot-path allocs).
     pub fn new() -> Self {
         Self {
-            slots: [SendTimeSlot::default(); SEND_TS_RING_SIZE],
+            slots: vec![SendTimeSlot::default(); SEND_TS_RING_SIZE].into_boxed_slice(),
             baseline_send_delay_us: u32::MAX,
             window_min_send_delay_us: u32::MAX,
             window_start_ts_us: 0,
+            smoothed_pacer_wait_us: 0.0,
+            last_pacer_step_ts_us: 0,
+            last_pacer_step_wire_ts_us: 0,
+            last_pacer_block_start_seq: None,
+            last_pacer_step_seq: None,
             initialized: false,
         }
     }
@@ -629,15 +650,34 @@ impl SendTimestampTracker {
         self.baseline_send_delay_us = u32::MAX;
         self.window_min_send_delay_us = u32::MAX;
         self.window_start_ts_us = 0;
+        self.smoothed_pacer_wait_us = 0.0;
+        self.last_pacer_step_ts_us = 0;
+        self.last_pacer_step_wire_ts_us = 0;
+        self.last_pacer_block_start_seq = None;
+        self.last_pacer_step_seq = None;
         self.initialized = false;
     }
 
     /// Records transmission of a single packet at monotonic timestamp `tx_ts_us`.
     #[inline]
     pub fn record_send(&mut self, packet_seq: u16, capture_ts_us: u32, tx_ts_us: u64) {
+        self.record_slot(packet_seq, packet_seq, packet_seq, capture_ts_us, tx_ts_us);
+    }
+
+    #[inline]
+    fn record_slot(
+        &mut self,
+        packet_seq: u16,
+        block_start_seq: u16,
+        block_end_seq: u16,
+        capture_ts_us: u32,
+        tx_ts_us: u64,
+    ) {
         let idx = usize::from(packet_seq) & SEND_TS_RING_MASK;
         self.slots[idx] = SendTimeSlot {
             packet_seq,
+            block_start_seq,
+            block_end_seq,
             capture_ts_us,
             tx_ts_us,
             valid: true,
@@ -669,7 +709,8 @@ impl SendTimestampTracker {
         }
     }
 
-    /// Records a contiguous sequence range `[start_seq, start_seq + count)` sent together at `tx_ts_us`.
+    /// Records a contiguous FEC block `[start_seq, start_seq + count)` sharing a single wire
+    /// `frame_id` and sent together at `tx_ts_us`.
     #[inline]
     pub fn record_range(
         &mut self,
@@ -679,8 +720,62 @@ impl SendTimestampTracker {
         tx_ts_us: u64,
     ) {
         let clamped = count.min(SEND_TS_RING_SIZE);
+        if clamped == 0 {
+            return;
+        }
+        let end_seq = start_seq.wrapping_add((clamped - 1) as u16);
         for offset in 0..clamped {
-            self.record_send(start_seq.wrapping_add(offset as u16), capture_ts_us, tx_ts_us);
+            self.record_slot(
+                start_seq.wrapping_add(offset as u16),
+                start_seq,
+                end_seq,
+                capture_ts_us,
+                tx_ts_us,
+            );
+        }
+    }
+
+    /// Resolves `(matched_seq, window_min_seq, is_block_eof)` for the most recent media packet at
+    /// or up to 16 packets behind `highest_packet_seq` matching `echo_capture_ts_us`.
+    ///
+    /// `window_min_seq` tracks the start of the active receiver control window (per-block
+    /// `block_start_seq`, advanced past `last_pacer_step_seq` when a long block already stepped
+    /// at its opening `frame_changed` boundary).
+    #[inline]
+    pub fn resolve_matching_group(
+        &self,
+        highest_packet_seq: u16,
+        echo_capture_ts_us: u32,
+    ) -> Option<(u16, u16)> {
+        for back in 0u16..=16 {
+            let seq = highest_packet_seq.wrapping_sub(back);
+            let slot = self.slots[usize::from(seq) & SEND_TS_RING_MASK];
+            if slot.valid && slot.packet_seq == seq && slot.capture_ts_us == echo_capture_ts_us {
+                let mut win_start = slot.block_start_seq;
+                if let Some(prev_step) = self.last_pacer_step_seq {
+                    let next_after_step = prev_step.wrapping_add(1);
+                    if seq_diff(next_after_step, win_start) > 0
+                        && seq_diff(next_after_step, seq) <= 0
+                    {
+                        win_start = next_after_step;
+                    }
+                }
+                return Some((seq, win_start));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn slot_encode_jitter_us(&self, slot: SendTimeSlot) -> u32 {
+        let send_delay_us = (slot.tx_ts_us as u32).wrapping_sub(slot.capture_ts_us);
+        if self.initialized
+            && send_delay_us < SEND_DELAY_MAX_VALID_US
+            && self.baseline_send_delay_us < SEND_DELAY_MAX_VALID_US
+        {
+            send_delay_us.saturating_sub(self.baseline_send_delay_us)
+        } else {
+            0
         }
     }
 
@@ -704,24 +799,189 @@ impl SendTimestampTracker {
                 calibrated_queue_delay_us: raw_queue_delay_us.max(0.0),
                 encode_jitter_us: 0,
                 tx_rtt_us: None,
+                matched_media_seq: None,
             };
         }
 
         let tx_rtt_us = Some(now_us.saturating_sub(slot.tx_ts_us));
-        let send_delay_us = (slot.tx_ts_us as u32).wrapping_sub(slot.capture_ts_us);
-        let encode_jitter_us = if self.initialized
-            && send_delay_us < SEND_DELAY_MAX_VALID_US
-            && self.baseline_send_delay_us < SEND_DELAY_MAX_VALID_US
-        {
-            send_delay_us.saturating_sub(self.baseline_send_delay_us)
-        } else {
-            0
-        };
+        let encode_jitter_us = self.slot_encode_jitter_us(slot);
         let calibrated = (raw_queue_delay_us - f64::from(encode_jitter_us)).max(0.0);
         TwccCalibration {
             calibrated_queue_delay_us: calibrated,
             encode_jitter_us,
             tx_rtt_us,
+            matched_media_seq: Some(highest_packet_seq),
+        }
+    }
+
+    #[inline]
+    fn min_sender_delay_in_range<F>(
+        &self,
+        from_seq: u16,
+        to_seq: u16,
+        fallback: u32,
+        tx_wait_us: &F,
+    ) -> u32
+    where
+        F: Fn(u16) -> Option<u32>,
+    {
+        let span = seq_diff(to_seq, from_seq);
+        if span < 0 {
+            return fallback;
+        }
+        let steps = (span as usize).min(511);
+        let mut min_d = u32::MAX;
+        for off in 0..=steps {
+            let s = from_seq.wrapping_add(off as u16);
+            let sl = self.slots[usize::from(s) & SEND_TS_RING_MASK];
+            if sl.valid && sl.packet_seq == s {
+                let d = self
+                    .slot_encode_jitter_us(sl)
+                    .saturating_add(tx_wait_us(s).unwrap_or(0));
+                if d < min_d {
+                    min_d = d;
+                }
+            }
+        }
+        if min_d == u32::MAX { fallback } else { min_d }
+    }
+
+    #[inline]
+    fn apply_pacer_control_step<F>(
+        &mut self,
+        block_start_seq: u16,
+        step_seq: u16,
+        step_delay_us: u32,
+        step_wire_tx_us: u64,
+        now_us: u64,
+        tx_wait_us: &F,
+    ) where
+        F: Fn(u16) -> Option<u32>,
+    {
+        let win_start = match self.last_pacer_step_seq {
+            Some(prev) if seq_diff(step_seq, prev) > 0 && seq_diff(step_seq, prev) <= 512 => {
+                prev.wrapping_add(1)
+            }
+            _ => block_start_seq,
+        };
+        let min_d = self.min_sender_delay_in_range(win_start, step_seq, step_delay_us, tx_wait_us);
+        let obs_sender_delay_us = 0.85 * f64::from(min_d) + 0.15 * f64::from(step_delay_us);
+        self.smoothed_pacer_wait_us += 0.30 * (obs_sender_delay_us - self.smoothed_pacer_wait_us);
+        self.last_pacer_block_start_seq = Some(block_start_seq);
+        self.last_pacer_step_seq = Some(step_seq);
+        self.last_pacer_step_wire_ts_us = step_wire_tx_us;
+        self.last_pacer_step_ts_us = now_us;
+    }
+
+    /// Calibrates receiver-reported `raw_queue_delay_us` against BOTH pre-pacer encode latency
+    /// spikes AND transport pacing wait inside one unified receiver-matched estimator
+    /// (`obs = 0.85 * min_delay_in_window + 0.15 * step_delay`, smoothed with `alpha = 0.30` at the
+    /// exact `(frame_changed || is_eof) && dt >= receiver_control_interval_us` wire-departure
+    /// boundaries used by `UspCc::on_packet_received`).
+    ///
+    /// Folding `slot_encode_jitter_us(s) + tx_wait_us(s)` together into the EWMA mirrors the
+    /// receiver's exact queuing filter across mixed fast GPU video frames (`~2 ms`) and slower CPU
+    /// `DamageTile`/`SettleRefine` readback frames (`15–40 ms`), preventing residual EWMA tails from
+    /// looking like synthetic network queues while preserving genuine network congestion
+    /// (`min(a + b) >= min(a) + min(b)`).
+    #[inline]
+    pub fn calibrate_feedback_with_tx_wait<F>(
+        &mut self,
+        highest_packet_seq: u16,
+        echo_capture_ts_us: u32,
+        raw_queue_delay_us: f64,
+        receiver_control_interval_us: u64,
+        now_us: u64,
+        tx_wait_us: F,
+    ) -> TwccCalibration
+    where
+        F: Fn(u16) -> Option<u32>,
+    {
+        let Some((matched_seq, _)) =
+            self.resolve_matching_group(highest_packet_seq, echo_capture_ts_us)
+        else {
+            let residual_pacer_us = if self.smoothed_pacer_wait_us > 0.0
+                && now_us.saturating_sub(self.last_pacer_step_ts_us) <= 1_000_000
+            {
+                self.smoothed_pacer_wait_us
+            } else {
+                0.0
+            };
+            let calibrated = (raw_queue_delay_us - residual_pacer_us).max(0.0);
+            return TwccCalibration {
+                calibrated_queue_delay_us: calibrated,
+                encode_jitter_us: residual_pacer_us.round().min(f64::from(u32::MAX)) as u32,
+                tx_rtt_us: None,
+                matched_media_seq: None,
+            };
+        };
+
+        let slot = self.slots[usize::from(matched_seq) & SEND_TS_RING_MASK];
+        let latest_wait_us = tx_wait_us(matched_seq).unwrap_or(0);
+        let wire_tx_ts_us = slot.tx_ts_us.saturating_add(u64::from(latest_wait_us));
+        let tx_rtt_us = Some(now_us.saturating_sub(wire_tx_ts_us));
+        let latest_delay_us = self
+            .slot_encode_jitter_us(slot)
+            .saturating_add(latest_wait_us);
+
+        // Step A: replicate `UspCc::on_packet_received`'s `frame_changed && dt >= ctrl_interval`
+        // step on the first packet of this block whose wire departure crossed the control cadence.
+        if self.last_pacer_block_start_seq != Some(slot.block_start_seq) {
+            let span = seq_diff(matched_seq, slot.block_start_seq);
+            if span >= 0 {
+                let steps = (span as usize).min(511);
+                for off in 0..=steps {
+                    let s = slot.block_start_seq.wrapping_add(off as u16);
+                    let sl = self.slots[usize::from(s) & SEND_TS_RING_MASK];
+                    if !sl.valid || sl.packet_seq != s {
+                        continue;
+                    }
+                    let w = tx_wait_us(s).unwrap_or(0);
+                    let w_tx = sl.tx_ts_us.saturating_add(u64::from(w));
+                    if self.last_pacer_step_wire_ts_us == 0
+                        || w_tx.saturating_sub(self.last_pacer_step_wire_ts_us)
+                            >= receiver_control_interval_us
+                    {
+                        let step_delay_us = self.slot_encode_jitter_us(sl).saturating_add(w);
+                        self.apply_pacer_control_step(
+                            slot.block_start_seq,
+                            s,
+                            step_delay_us,
+                            w_tx,
+                            now_us,
+                            &tx_wait_us,
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Step B: replicate `UspCc::on_packet_received`'s `is_eof && dt >= ctrl_interval` step
+        // when the ACK reaches the block's final packet.
+        if matched_seq == slot.block_end_seq
+            && self.last_pacer_step_seq != Some(matched_seq)
+            && (self.last_pacer_step_wire_ts_us == 0
+                || wire_tx_ts_us.saturating_sub(self.last_pacer_step_wire_ts_us)
+                    >= receiver_control_interval_us)
+        {
+            self.apply_pacer_control_step(
+                slot.block_start_seq,
+                matched_seq,
+                latest_delay_us,
+                wire_tx_ts_us,
+                now_us,
+                &tx_wait_us,
+            );
+        }
+
+        let total_sender_jitter_us = self.smoothed_pacer_wait_us;
+        let calibrated = (raw_queue_delay_us - total_sender_jitter_us).max(0.0);
+        TwccCalibration {
+            calibrated_queue_delay_us: calibrated,
+            encode_jitter_us: total_sender_jitter_us.round().min(f64::from(u32::MAX)) as u32,
+            tx_rtt_us,
+            matched_media_seq: Some(matched_seq),
         }
     }
 }
@@ -868,6 +1128,19 @@ impl UspCc {
     #[inline]
     pub fn on_packet_received(&mut self, meta: PacketMeta, recv_ts_us: u64, payload_bytes: usize) {
         self.loss_tracker.on_packet_seq(meta.packet_seq);
+        self.on_packet_timing_and_rate(meta, recv_ts_us, payload_bytes);
+    }
+
+    /// Updates relative OWD queuing delay, delivery-rate EWMA, and Kalman/OLS trendline
+    /// WITHOUT mutating `self.loss_tracker` (used when sequence admission is deferred for
+    /// priority-preempting packets such as `BlitOp` or small interactive `DamageTile`).
+    #[inline]
+    pub fn on_packet_timing_and_rate(
+        &mut self,
+        meta: PacketMeta,
+        recv_ts_us: u64,
+        payload_bytes: usize,
+    ) {
 
         let recv_u32 = recv_ts_us as u32;
         if !self.owd_initialized {
@@ -1252,6 +1525,12 @@ impl UspCc {
     #[inline]
     pub const fn target_bitrate_bps(&self) -> u64 {
         self.target_bitrate_bps
+    }
+
+    /// Returns active target standing-queue threshold in microseconds.
+    #[inline]
+    pub const fn target_queue_us(&self) -> f64 {
+        self.target_queue_us
     }
 
     /// Updates receiver decode-pipeline backpressure state from `FeedbackAck::decode_queue_depth`.

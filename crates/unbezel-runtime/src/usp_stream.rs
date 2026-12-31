@@ -413,9 +413,13 @@ pub(crate) const WAN_RELAY_DEFAULT_MAX_WIDTH: u32 = 2560;
 const WAN_RELAY_HIGH_RTT_THRESHOLD_US: u64 = 80_000;
 const WAN_RELAY_HIGH_RTT_MAX_FPS: u32 = 30;
 /// WAN relay congestion-control envelope tuned for sharp 2K/4K desktop text without UDP burst cliffs.
+/// Low-RTT P2P WAN (< 40 ms, e.g. metro direct QUIC) starts at 12 Mbps so 1440p desktop frames
+/// render crisply from frame 0 while high-RTT/relayed circuits start conservatively at 8 Mbps.
+const WAN_RELAY_LOW_RTT_THRESHOLD_US: u64 = 40_000;
+const WAN_RELAY_LOW_RTT_INITIAL_BITRATE_BPS: u64 = 12_000_000;
 const WAN_RELAY_INITIAL_BITRATE_BPS: u64 = 8_000_000;
 const WAN_RELAY_MIN_BITRATE_BPS: u64 = 2_000_000;
-const WAN_RELAY_MAX_BITRATE_BPS: u64 = 24_000_000;
+const WAN_RELAY_MAX_BITRATE_BPS: u64 = 32_000_000;
 /// Microsecond pacer burst allowance on LAN/Wi-Fi (`2 ms`) so VBR/keyframe bursts smooth across
 /// Wi-Fi AP buffers without ever throttling high-bitrate LAN streams.
 const PRODUCTION_LAN_PACER_BURST_US: u64 = 2_000;
@@ -488,6 +492,10 @@ const PEER_QUIC_POOL_BUF_SIZE: usize = 2048;
 /// Reserved QUIC datagram send-buffer headroom (`32 KiB`) kept free for KVM input and urgent ACKs
 /// while pacing bulk video/settle datagrams over a shared `PeerSession`.
 const PEER_QUIC_URGENT_HEADROOM_BYTES: usize = 32 * 1024;
+/// Upper cap (`64 KiB`, ~54 MTU datagrams) on unsent non-urgent media queued inside Quinn's 2 MiB
+/// datagram send buffer so bursts remain visible to `tx_queue_len()`, `TxQueueWaitRing`, and
+/// urgent audio/ACK preemption instead of accumulating an unmeasured multi-hundred-ms backlog.
+const PEER_QUIC_MAX_BUFFERED_BYTES: usize = 64 * 1024;
 /// Ordered control-stream capability hint prefix indicating a relayed peer fell back to
 /// `QuicDatagramFallback` for a given `session_id` (ignored harmlessly by older peers).
 pub(crate) const USP_RELAY_QUIC_FALLBACK_PREFIX: &str = "__unbezel_usp_quic_fallback_v1__:";
@@ -835,7 +843,8 @@ pub(crate) fn build_peer_quic_fallback_sender(
         PEER_QUIC_MEDIA_QUEUE_CAPACITY,
         pacer,
         PEER_QUIC_URGENT_HEADROOM_BYTES,
-    );
+    )
+    .with_max_quinn_buffered_bytes(PEER_QUIC_MAX_BUFFERED_BYTES);
     Arc::new(QuicDatagramFallback::new_paced(
         backend,
         QuicDatagramConfig {
@@ -2124,6 +2133,13 @@ impl UspStreamManager {
             };
 
             let mut caps = local_viewer_usp_capabilities();
+            let relayed_or_fallback = is_relayed_offer || resolved.fell_back_from_udp;
+            if relayed_or_fallback {
+                // On WAN / QUIC / Relay links, keep moving video at 4:2:0 (~2x smaller frames,
+                // Metal CAS sharpening enabled) while `HybridAdaptive` refines static text to
+                // lossless 4:4:4; reserve native HEVC 4:4:4 for direct LAN UDP.
+                caps.supported_chroma_formats = vec![ChromaFormat::Yuv420];
+            }
             caps.supports_audio_opus = request.enable_audio;
             // Pin offered ciphers strictly to the exact suite already bound into `udp` for 0-RTT RX.
             caps.supported_ciphers = vec![creds.cipher_suite];
@@ -2133,7 +2149,7 @@ impl UspStreamManager {
             let mut offer_cfg = SenderConfig::new(width, height, fps, effective_mode);
             offer_cfg.stream_id = stream_id;
             offer_cfg.initial_mtu = resolved.initial_mtu;
-            if is_relayed_offer {
+            if relayed_or_fallback {
                 configure_wan_relay_sender(&mut offer_cfg, initial_rtt_us, None);
             }
             let audio_proposal = request
@@ -3648,8 +3664,11 @@ fn negotiate_sender_stream_accept(
     local_caps: &StreamCapabilities,
     provisional_port: u16,
 ) -> StreamAccept {
-    let accept = negotiate_stream_accept(offer, local_caps, provisional_port);
+    let mut accept = negotiate_stream_accept(offer, local_caps, provisional_port);
     if accept.accepted {
+        if accept.selected_transport == TransportMode::QuicDatagramFallback {
+            accept.selected_chroma = ChromaFormat::Yuv420;
+        }
         return accept;
     }
     let can_fallback_sharp = matches!(
@@ -4701,66 +4720,9 @@ fn run_remote_sender_lifecycle<F>(
     }
     let audio_capture = build_and_start_audio_capture(stop, params.capture_mode, audio_enabled);
 
-    if accept.selected_video_codec != CodecMode::Hevc {
-        accept.selected_chroma = ChromaFormat::Yuv420;
-    }
-
     let is_relayed_tx = bind_policy != UdpBindPolicy::PreferRawUdp
         || params.prebound_ubr3.is_some()
         || accept.selected_transport == TransportMode::QuicDatagramFallback;
-    let initial_target_bitrate_bps = if is_relayed_tx {
-        let offered_bps = u64::from(payload.offer.initial_bitrate_kbps).saturating_mul(1_000);
-        if offered_bps > 0 {
-            offered_bps.clamp(WAN_RELAY_MIN_BITRATE_BPS, WAN_RELAY_MAX_BITRATE_BPS)
-        } else {
-            WAN_RELAY_INITIAL_BITRATE_BPS
-        }
-    } else {
-        recommended_lan_initial_bitrate_bps(width, height, fps, accept.selected_chroma)
-    };
-    let initial_encoder_bitrate_bps =
-        Some(u32::try_from(initial_target_bitrate_bps).unwrap_or(u32::MAX));
-
-    let (mut video_encoder, hardware_accelerated) =
-        if accept.selected_mode == StreamMode::SharpDesktop {
-            accept.selected_video_codec = CodecMode::YCoCgRLossless;
-            (None, false)
-        } else if let Some((wire_codec, effective_chroma, effective_bit_depth, enc)) =
-            try_create_hw_encoder(
-                accept.selected_video_codec,
-                &payload.offer.capabilities.supported_codecs,
-                width,
-                height,
-                fps,
-                accept.negotiated_slices_per_frame,
-                accept.selected_chroma,
-                accept.selected_bit_depth,
-                accept.hdr_enabled,
-                initial_encoder_bitrate_bps,
-                accept.ltr_enabled,
-            )
-        {
-            let hw = enc.is_hardware_accelerated();
-            accept.selected_video_codec = wire_codec;
-            accept.selected_chroma = effective_chroma;
-            accept.selected_bit_depth = effective_bit_depth;
-            if effective_bit_depth != BitDepth::Bit10 {
-                accept.hdr_enabled = false;
-            }
-            (Some(enc), hw)
-        } else {
-            // Headless/VM fallback: stay on lossless 4:4:4 hybrid tiles so both sides match cleanly.
-            if accept.selected_mode == StreamMode::UltraLowLatencyVideo {
-                accept.selected_mode = StreamMode::HybridAdaptive;
-            }
-            accept.selected_video_codec = CodecMode::YCoCgRLossless;
-            (None, false)
-        };
-
-    let sender_encoder_setup_ms =
-        u64::try_from(offer_rx_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let selected_mode_label = stream_mode_label(accept.selected_mode).to_owned();
-    let selected_codec_label = codec_mode_label(accept.selected_video_codec).to_owned();
 
     let exporter_secret = derive_usp_exporter_secret(
         params.viewer_peer.as_str(),
@@ -4794,16 +4756,7 @@ fn run_remote_sender_lifecycle<F>(
     };
     configure_production_sender(&mut sender_cfg);
     if is_relayed_tx {
-        configure_wan_relay_sender(
-            &mut sender_cfg,
-            0,
-            Some(payload.offer.initial_bitrate_kbps),
-        );
-    } else {
-        sender_cfg.cc.initial_bitrate_bps = initial_target_bitrate_bps;
-    }
-    if let Some(codec) = wire_to_video_codec(accept.selected_video_codec) {
-        sender_cfg.video_codec = codec;
+        configure_wan_relay_sender(&mut sender_cfg, 0, Some(payload.offer.initial_bitrate_kbps));
     }
 
     let bind_addr = bind_addr_for_peer_ip(params.viewer_ip);
@@ -4933,10 +4886,6 @@ fn run_remote_sender_lifecycle<F>(
                 0,
                 Some(payload.offer.initial_bitrate_kbps),
             );
-            if let Some(ref mut enc) = video_encoder {
-                let wan_bps = u32::try_from(sender_cfg.cc.initial_bitrate_bps).unwrap_or(u32::MAX);
-                let _ = enc.set_bitrate(wan_bps);
-            }
             let relay_pacer = Arc::new(MicrosecondPacer::new(
                 (sender_cfg.cc.initial_bitrate_bps * 125) / 100,
                 WAN_RELAY_PACER_BURST_US,
@@ -4981,12 +4930,85 @@ fn run_remote_sender_lifecycle<F>(
     let sender_udp_port = resolved_tx.sender_udp_port;
     sender_cfg.initial_mtu = resolved_tx.effective_mtu;
 
+    let resolved_pacer = resolved_tx
+        .pacer
+        .or_else(|| resolved_tx.transport.pacing_controller());
+    let effective_is_relayed = is_relayed_tx
+        || resolved_tx.selected_transport == TransportMode::QuicDatagramFallback
+        || resolved_tx.transport.kind() != TransportKind::RawUdp;
+    let initial_target_bitrate_bps = apply_resolved_sender_transport_policy(
+        &mut accept,
+        &mut sender_cfg,
+        effective_is_relayed,
+        width,
+        height,
+        fps,
+        payload.offer.initial_bitrate_kbps,
+        resolved_pacer.as_deref(),
+    );
+    let initial_encoder_bitrate_bps =
+        Some(u32::try_from(initial_target_bitrate_bps).unwrap_or(u32::MAX));
+
+    // Create the hardware video encoder AFTER transport resolution so a late UDP->QUIC or
+    // UDP->Relay fallback never locks in LAN HEVC 4:4:4 or LAN initial bitrate.
+    let (video_encoder, hardware_accelerated) = if accept.selected_mode == StreamMode::SharpDesktop
+    {
+        accept.selected_video_codec = CodecMode::YCoCgRLossless;
+        (None, false)
+    } else if let Some((wire_codec, effective_chroma, effective_bit_depth, enc)) =
+        try_create_hw_encoder(
+            accept.selected_video_codec,
+            &payload.offer.capabilities.supported_codecs,
+            width,
+            height,
+            fps,
+            accept.negotiated_slices_per_frame,
+            accept.selected_chroma,
+            accept.selected_bit_depth,
+            accept.hdr_enabled,
+            initial_encoder_bitrate_bps,
+            accept.ltr_enabled,
+        )
+    {
+        let hw = enc.is_hardware_accelerated();
+        accept.selected_video_codec = wire_codec;
+        accept.selected_chroma = effective_chroma;
+        accept.selected_bit_depth = effective_bit_depth;
+        if effective_bit_depth != BitDepth::Bit10 {
+            accept.hdr_enabled = false;
+        }
+        (Some(enc), hw)
+    } else {
+        // Headless/VM fallback: stay on lossless 4:4:4 hybrid tiles so both sides match cleanly.
+        if accept.selected_mode == StreamMode::UltraLowLatencyVideo {
+            accept.selected_mode = StreamMode::HybridAdaptive;
+            sender_cfg.mode = StreamMode::HybridAdaptive;
+            if effective_is_relayed {
+                configure_wan_relay_sender(
+                    &mut sender_cfg,
+                    0,
+                    Some(payload.offer.initial_bitrate_kbps),
+                );
+            }
+        }
+        accept.selected_video_codec = CodecMode::YCoCgRLossless;
+        (None, false)
+    };
+    if let Some(codec) = wire_to_video_codec(accept.selected_video_codec) {
+        sender_cfg.video_codec = codec;
+    }
+
+    let sender_encoder_setup_ms =
+        u64::try_from(offer_rx_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let selected_mode_label = stream_mode_label(accept.selected_mode).to_owned();
+    let selected_codec_label = codec_mode_label(accept.selected_video_codec).to_owned();
+
     let tx_transport_kind = resolved_tx.transport.kind();
     let tx_for_err = Arc::clone(&resolved_tx.transport);
     let mut sender = match UspSender::with_transport(
         sender_cfg,
         stop.guard_transport(resolved_tx.transport),
-        resolved_tx.pacer,
+        resolved_pacer,
         video_encoder,
     ) {
         Ok(s) => s,
@@ -5082,6 +5104,7 @@ fn run_remote_sender_lifecycle<F>(
         sender,
         &stop.flag,
         Some(&params.pending_resize),
+        Some((&params.diag, session_id, params.log_store.as_deref())),
         Some(&move |err_reason: String| {
             diag_for_stop.mark_stream_stopped("sender", session_id, Some(err_reason.clone()));
             let _ = send_err(ControlMessage::StreamStop {
@@ -5124,6 +5147,7 @@ fn spawn_sender_worker(args: SenderWorkerArgs) -> Result<JoinHandle<()>, String>
                 args.audio_capture,
                 args.sender,
                 &args.stop.flag,
+                None,
                 None,
                 args.on_fatal_error.as_deref(),
             );
@@ -5223,6 +5247,37 @@ fn configure_production_sender(cfg: &mut SenderConfig) {
     }
 }
 
+/// Finalizes sender chroma, CC profile, pacer rate, and initial bitrate from the resolved
+/// transport so late UDP->QUIC or UDP->Relay fallback never retains LAN HEVC 4:4:4 or LAN CC.
+#[allow(clippy::too_many_arguments)]
+fn apply_resolved_sender_transport_policy(
+    accept: &mut StreamAccept,
+    sender_cfg: &mut SenderConfig,
+    effective_is_relayed: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    offered_initial_kbps: u32,
+    pacer: Option<&MicrosecondPacer>,
+) -> u64 {
+    if effective_is_relayed {
+        accept.selected_chroma = ChromaFormat::Yuv420;
+        configure_wan_relay_sender(sender_cfg, 0, Some(offered_initial_kbps));
+        if let Some(p) = pacer {
+            p.set_target_bps((sender_cfg.cc.initial_bitrate_bps * 125) / 100);
+        }
+        sender_cfg.cc.initial_bitrate_bps
+    } else {
+        if accept.selected_video_codec != CodecMode::Hevc {
+            accept.selected_chroma = ChromaFormat::Yuv420;
+        }
+        let lan_bps =
+            recommended_lan_initial_bitrate_bps(width, height, fps, accept.selected_chroma);
+        sender_cfg.cc.initial_bitrate_bps = lan_bps;
+        lan_bps
+    }
+}
+
 /// Tunes congestion control, FEC overhead ceiling, and trickle `SettleRefine` for high-RTT WAN
 /// relay circuits so normal WAN/proxy jitter never collapses bitrate and static text stays sharp.
 fn configure_wan_relay_sender(
@@ -5234,13 +5289,20 @@ fn configure_wan_relay_sender(
     cfg.cc.profile = LinkProfile::WanRelay;
     cfg.cc.min_bitrate_bps = WAN_RELAY_MIN_BITRATE_BPS;
     cfg.cc.max_bitrate_bps = WAN_RELAY_MAX_BITRATE_BPS;
-    let initial_bps = offered_initial_kbps
-        .filter(|&kbps| kbps > 0)
-        .map_or(WAN_RELAY_INITIAL_BITRATE_BPS, |kbps| {
-            u64::from(kbps)
-                .saturating_mul(1_000)
-                .clamp(WAN_RELAY_MIN_BITRATE_BPS, WAN_RELAY_MAX_BITRATE_BPS)
-        });
+    let default_initial_bps =
+        if initial_rtt_us > 0 && initial_rtt_us < WAN_RELAY_LOW_RTT_THRESHOLD_US {
+            WAN_RELAY_LOW_RTT_INITIAL_BITRATE_BPS
+        } else {
+            WAN_RELAY_INITIAL_BITRATE_BPS
+        };
+    let initial_bps =
+        offered_initial_kbps
+            .filter(|&kbps| kbps > 0)
+            .map_or(default_initial_bps, |kbps| {
+                u64::from(kbps)
+                    .saturating_mul(1_000)
+                    .clamp(WAN_RELAY_MIN_BITRATE_BPS, WAN_RELAY_MAX_BITRATE_BPS)
+            });
     cfg.cc.initial_bitrate_bps = initial_bps;
     cfg.cc.control_interval_us = if initial_rtt_us > 0 {
         (initial_rtt_us / 2).clamp(150_000, 400_000)
@@ -5374,6 +5436,7 @@ fn run_sender_loop(
     mut sender: UspSender,
     stop: &AtomicBool,
     pending_resize: Option<&PendingSenderResize>,
+    tx_diag: Option<(&UspDiagnosticsRegistry, u64, Option<&UnbezelLogStore>)>,
     on_fatal_error: Option<&(dyn Fn(String) + Send)>,
 ) {
     let nominal_interval_us = 1_000_000.0 / f64::from(fps.max(1));
@@ -5392,6 +5455,11 @@ fn run_sender_loop(
     let mut audio_pending: Vec<i16> = Vec::with_capacity(4_800);
     let mut unacked_since: Option<Instant> = None;
     let mut frames_since_feedback = 0u32;
+    let mut diag_window_start = Instant::now();
+    let mut diag_prev_wire_bytes = 0u64;
+    let mut diag_prev_frames = 0u64;
+    let mut diag_prev_acks = 0u64;
+    let mut diag_seconds = 0u64;
 
     while !stop.load(Ordering::Acquire) {
         let pll_us = sender.vsync_capture_interval_us();
@@ -5743,6 +5811,79 @@ fn run_sender_loop(
             &mut audio_pending,
             &mut sender,
         );
+        if let Some((diag, sid, log_store)) = tx_diag
+            && diag_window_start.elapsed() >= Duration::from_secs(1)
+        {
+            let secs = diag_window_start.elapsed().as_secs_f32().max(0.001);
+            let s_stats = sender.stats();
+            let total_frames = s_stats
+                .video_frames_sent
+                .saturating_add(s_stats.hybrid_frames_sent);
+            let delta_frames = total_frames.saturating_sub(diag_prev_frames);
+            let delta_bytes = s_stats.wire_bytes_sent.saturating_sub(diag_prev_wire_bytes);
+            let delta_acks = s_stats
+                .feedback_acks_received
+                .saturating_sub(diag_prev_acks);
+            let fps_1s = (delta_frames as f32) / secs;
+            let kbps_1s =
+                (((delta_bytes as f64) * 8.0) / (f64::from(secs) * 1000.0)).round() as u32;
+            let rtt_us = sender
+                .last_twcc_rtt_us()
+                .unwrap_or(u64::from(s_stats.transport.rtt.p50_us));
+            let loss_pct = ((s_stats.cc.loss_rate * 100.0) as f32).clamp(0.0, 100.0);
+            diag.update_stream_sample(
+                "sender",
+                sid,
+                UspSecondSample {
+                    ts_ms: 0,
+                    fps: fps_1s,
+                    bitrate_kbps: kbps_1s,
+                    rtt_us,
+                    rtt_p99_us: u64::from(s_stats.transport.rtt.p99_us),
+                    loss_pct,
+                    fec_recovered: 0,
+                    frames_dropped: s_stats.transport.tx_queue_drops,
+                    decode_us: 0,
+                    frame_prep_us: 0,
+                    frame_interval_us: 0,
+                    encode_wait_us: 0,
+                    send_us: 0,
+                    keyframes: s_stats.idr_fallbacks,
+                },
+                total_frames,
+                s_stats.transport.tx_queue_drops,
+                s_stats.idr_fallbacks,
+                true,
+            );
+            diag_seconds = diag_seconds.saturating_add(1);
+            if let Some(store) = log_store
+                && diag_seconds.is_multiple_of(2)
+                && (delta_bytes > 0 || delta_acks > 0)
+            {
+                let (raw_owd_us, cal_owd_us, jit_us, rx_rate_kbps, warn) =
+                    sender.last_feedback_diag();
+                let pacer_kbps = sender.pacer_target_bps().unwrap_or(0) / 1_000;
+                store.record(
+                    "info",
+                    "usp",
+                    format!(
+                        "tx_diag sid={sid} fps={fps_1s:.1} wire={kbps_1s}kbps cc={}kbps pacer={pacer_kbps}kbps tx_q={} raw_owd={}ms cal_owd={}ms jit={}ms rx_rate={rx_rate_kbps}kbps warn={warn} vid={} hyb={} idle={}",
+                        s_stats.target_bitrate_bps / 1_000,
+                        sender.transport().tx_queue_len(),
+                        raw_owd_us / 1_000,
+                        cal_owd_us / 1_000,
+                        jit_us / 1_000,
+                        s_stats.video_frames_sent,
+                        s_stats.hybrid_frames_sent,
+                        s_stats.idle_frames,
+                    ),
+                );
+            }
+            diag_prev_wire_bytes = s_stats.wire_bytes_sent;
+            diag_prev_frames = total_frames;
+            diag_prev_acks = s_stats.feedback_acks_received;
+            diag_window_start = Instant::now();
+        }
     }
 
     if let Some(mut src) = audio_capture {
@@ -6034,12 +6175,34 @@ fn run_external_encoded_sender_lifecycle(
     let sender_udp_port = resolved_tx.sender_udp_port;
     sender_cfg.initial_mtu = resolved_tx.effective_mtu;
 
+    // If UDP binding fell back to QUIC/Relay late on the external-encoder path, synchronize
+    // WAN congestion control, pacer target bitrate, and the live external encoder bitrate.
+    let resolved_pacer = resolved_tx
+        .pacer
+        .or_else(|| resolved_tx.transport.pacing_controller());
+    let effective_is_relayed_ext = is_relayed_ext
+        || resolved_tx.selected_transport == TransportMode::QuicDatagramFallback
+        || resolved_tx.transport.kind() != TransportKind::RawUdp;
+    if effective_is_relayed_ext && !is_relayed_ext {
+        let wan_bps = apply_resolved_sender_transport_policy(
+            &mut accept,
+            &mut sender_cfg,
+            true,
+            width,
+            height,
+            fps,
+            payload.offer.initial_bitrate_kbps,
+            resolved_pacer.as_deref(),
+        );
+        stream_handle.set_bitrate(u32::try_from(wan_bps).unwrap_or(u32::MAX));
+    }
+
     let tx_transport_kind = resolved_tx.transport.kind();
     let tx_for_err = Arc::clone(&resolved_tx.transport);
     let mut sender = match UspSender::with_transport(
         sender_cfg,
         stop.guard_transport(resolved_tx.transport),
-        resolved_tx.pacer,
+        resolved_pacer,
         None,
     ) {
         Ok(s) => s,
@@ -7452,6 +7615,124 @@ pub fn scale_rgba_opaque_into(
 /// trying hardware GPU scaling (`FrameSurface::read_rgba_scaled_into`) first whenever no
 /// source-resolution hybrid ROI tile overlay is active, and otherwise falling back to full-res
 /// readback + fast fixed-point CPU scaling off the UI thread.
+/// Lazily refreshes `compositor_rgba_scratch` from `comp_bgra` and rescales `p` during static
+/// desktop idle periods — including transitions from macOS GPU desktop `IOSurface` presentation
+/// to `CpuScaled` and any subsequent CPU window resizes.
+#[allow(clippy::too_many_arguments)]
+fn refresh_idle_presented_pixels(
+    p: &mut PresentedPixels,
+    pres_now: Option<UspViewerPresentation>,
+    target_px_now: Option<(u32, u32)>,
+    comp_bgra: Option<&[u8]>,
+    compositor_rgba_scratch: &mut Arc<Vec<u8>>,
+    compositor_rgba_dims: &mut (u32, u32),
+    rgba_pool: &mut RgbaFramePool,
+    video_src_rgba_scratch: &mut Arc<Vec<u8>>,
+    scale_scratch: &mut RgbaScaleScratch,
+    last_gpu_zero_copy: &mut bool,
+    last_gpu_cas_active: &mut bool,
+) -> bool {
+    let expected = (p.width as usize)
+        .saturating_mul(p.height as usize)
+        .saturating_mul(4);
+    if p.from_desktop_compositor {
+        let transitioning_gpu_to_cpu = p.gpu_surface.is_some()
+            && matches!(pres_now, Some(UspViewerPresentation::CpuScaled { .. }));
+        if p.gpu_surface.is_none() || transitioning_gpu_to_cpu {
+            // Repopulate full-resolution lossless RGBA scratch lazily if invalidated by the fast
+            // GPU BGRA upload path, preserving lossless resize quality across any number of
+            // subsequent CPU window resizes.
+            if (*compositor_rgba_dims != (p.width, p.height)
+                || compositor_rgba_scratch.len() != expected)
+                && expected > 0
+                && let Some(fb) = comp_bgra
+                && fb.len() == expected
+            {
+                let scratch = Arc::make_mut(compositor_rgba_scratch);
+                if scratch.len() != expected {
+                    scratch.resize(expected, 0);
+                }
+                bgra_to_rgba_opaque_into(fb, scratch);
+                *compositor_rgba_dims = (p.width, p.height);
+            }
+            if *compositor_rgba_dims == (p.width, p.height)
+                && compositor_rgba_scratch.len() == expected
+                && expected > 0
+            {
+                let desired = resolve_viewer_scale_target(p.width, p.height, target_px_now)
+                    .unwrap_or((p.width, p.height));
+                if transitioning_gpu_to_cpu || desired != (p.rgba_width, p.rgba_height) {
+                    let dst_len = (desired.0 as usize)
+                        .saturating_mul(desired.1 as usize)
+                        .saturating_mul(4);
+                    let rescaled = if desired == (p.width, p.height) {
+                        rgba_pool
+                            .fill_frame(dst_len, |dst| -> Result<(), ()> {
+                                dst.copy_from_slice(compositor_rgba_scratch);
+                                Ok(())
+                            })
+                            .ok()
+                    } else {
+                        rgba_pool
+                            .fill_frame(dst_len, |dst| -> Result<(), ()> {
+                                scale_scratch.scale_rgba_opaque_arc_into(
+                                    compositor_rgba_scratch,
+                                    p.width,
+                                    p.height,
+                                    dst,
+                                    desired.0,
+                                    desired.1,
+                                );
+                                Ok(())
+                            })
+                            .ok()
+                    };
+                    if let Some(new_rgba) = rescaled {
+                        p.rgba = new_rgba;
+                        p.rgba_width = desired.0;
+                        p.rgba_height = desired.1;
+                        p.gpu_surface = None;
+                        *last_gpu_zero_copy = false;
+                        *last_gpu_cas_active = false;
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+    }
+
+    if let Some(surf) = p.gpu_surface.as_ref()
+        && matches!(pres_now, Some(UspViewerPresentation::CpuScaled { .. }))
+    {
+        // Viewer transitioned to explicit CPU presentation (e.g. macOS portrait card, slide
+        // animation, or native CALayer unavailable/failed) while the remote screen is static:
+        // read back & scale off the UI thread once.
+        let scale_target = resolve_viewer_scale_target(p.width, p.height, target_px_now);
+        let (buf_opt, rw, rh) = read_surface_rgba_for_viewer(
+            &**surf,
+            p.width,
+            p.height,
+            scale_target,
+            None,
+            None,
+            rgba_pool,
+            video_src_rgba_scratch,
+            scale_scratch,
+        );
+        if let Some(new_rgba) = buf_opt {
+            p.rgba = new_rgba;
+            p.rgba_width = rw;
+            p.rgba_height = rh;
+            p.gpu_surface = None;
+            *last_gpu_zero_copy = false;
+            *last_gpu_cas_active = false;
+            return true;
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_surface_rgba_for_viewer(
     surface: &dyn unbezel_stream_hw::FrameSurface,
@@ -7787,14 +8068,6 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                 }
                 usp_viewer_presentation()
             };
-            let current_target_px = || -> Option<(u32, u32)> {
-                match current_presentation() {
-                    Some(UspViewerPresentation::CpuScaled { width, height }) => {
-                        Some((width, height))
-                    }
-                    Some(UspViewerPresentation::NativeGpuLayer) | None => None,
-                }
-            };
             let present = |rx: &UspReceiver,
                            pixels: &PresentedPixels,
                            mut telemetry: StreamTelemetrySnapshot| {
@@ -7850,55 +8123,112 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                             ReceivedFrame::Desktop { frame_id, .. } => {
                                 visual_from_desktop = true;
                                 let (cur_w, cur_h) = receiver.resolution();
-                                let scale_target =
-                                    resolve_viewer_scale_target(cur_w, cur_h, current_target_px());
-                                let (rgba, rgba_w, rgba_h) = receiver
-                                    .compositor()
-                                    .and_then(|c| {
+                                let viewer_pres = current_presentation();
+                                #[cfg(target_os = "macos")]
+                                let (want_gpu_surface, scale_target) = resolve_receiver_presentation(
+                                    viewer_pres,
+                                    prefer_gpu_surface(),
+                                    cur_w,
+                                    cur_h,
+                                );
+                                #[cfg(not(target_os = "macos"))]
+                                let (_, scale_target) =
+                                    resolve_receiver_presentation(viewer_pres, false, cur_w, cur_h);
+                                #[cfg(target_os = "macos")]
+                                let mut desktop_gpu_surface: Option<
+                                    Arc<dyn unbezel_stream_hw::FrameSurface>,
+                                > = None;
+                                #[cfg(not(target_os = "macos"))]
+                                let desktop_gpu_surface: Option<
+                                    Arc<dyn unbezel_stream_hw::FrameSurface>,
+                                > = None;
+                                #[cfg(target_os = "macos")]
+                                if want_gpu_surface {
+                                    if !metal_init_attempted {
+                                        metal_init_attempted = true;
+                                        metal_presenter =
+                                            unbezel_stream_hw::MacMetalSurfacePresenter::new().ok();
+                                    }
+                                    if let Some(ref presenter) = metal_presenter
+                                        && let Some(c) = receiver.compositor()
+                                    {
                                         let fb = c.framebuffer();
                                         let expected = (cur_w as usize)
                                             .saturating_mul(cur_h as usize)
                                             .saturating_mul(4);
-                                        if fb.len() != expected || expected == 0 {
-                                            return None;
-                                        }
+                                        if fb.len() == expected
+                                            && expected > 0
+                                            && let Ok(out_surf) =
+                                                presenter.present_bgra_to_surface(fb, cur_w, cur_h)
                                         {
-                                            let scratch = Arc::make_mut(&mut compositor_rgba_scratch);
-                                            if scratch.len() != expected {
-                                                scratch.resize(expected, 0);
-                                            }
-                                            bgra_to_rgba_opaque_into(fb, scratch);
+                                            // Keep lossless desktop/settle frames on the native
+                                            // macOS CALayer instead of toggling back to CPU cpui
+                                            // (eliminates G <-> C transparent flicker). Invalidate
+                                            // cached RGBA dims so any later hybrid ROI video frame
+                                            // refreshes `compositor_rgba_scratch` lazily.
+                                            compositor_rgba_dims = (0, 0);
+                                            desktop_gpu_surface = Some(Arc::new(out_surf));
                                         }
-                                        compositor_rgba_dims = (cur_w, cur_h);
-                                        if let Some((dst_w, dst_h)) = scale_target {
-                                            let dst_len = (dst_w as usize)
-                                                .saturating_mul(dst_h as usize)
+                                    }
+                                }
+                                // Set presentation telemetry explicitly for BOTH outcomes so a
+                                // ring-exhaustion CPU fallback never leaves stale `gpu_zero_copy`.
+                                last_gpu_zero_copy = desktop_gpu_surface.is_some();
+                                last_gpu_cas_active = false;
+                                let (rgba, rgba_w, rgba_h) = if desktop_gpu_surface.is_some() {
+                                    (Some(Arc::from([])), 0, 0)
+                                } else {
+                                    receiver
+                                        .compositor()
+                                        .and_then(|c| {
+                                            let fb = c.framebuffer();
+                                            let expected = (cur_w as usize)
+                                                .saturating_mul(cur_h as usize)
                                                 .saturating_mul(4);
-                                            let buf = rgba_pool
-                                                .fill_frame(dst_len, |dst| -> Result<(), ()> {
-                                                    scale_scratch.scale_rgba_opaque_arc_into(
-                                                        &compositor_rgba_scratch,
-                                                        cur_w,
-                                                        cur_h,
-                                                        dst,
-                                                        dst_w,
-                                                        dst_h,
-                                                    );
-                                                    Ok(())
-                                                })
-                                                .ok()?;
-                                            Some((Some(buf), dst_w, dst_h))
-                                        } else {
-                                            let buf = rgba_pool
-                                                .fill_frame(expected, |dst| -> Result<(), ()> {
-                                                    dst.copy_from_slice(&compositor_rgba_scratch);
-                                                    Ok(())
-                                                })
-                                                .ok()?;
-                                            Some((Some(buf), cur_w, cur_h))
-                                        }
-                                    })
-                                    .unwrap_or((None, cur_w, cur_h));
+                                            if fb.len() != expected || expected == 0 {
+                                                return None;
+                                            }
+                                            {
+                                                let scratch =
+                                                    Arc::make_mut(&mut compositor_rgba_scratch);
+                                                if scratch.len() != expected {
+                                                    scratch.resize(expected, 0);
+                                                }
+                                                bgra_to_rgba_opaque_into(fb, scratch);
+                                            }
+                                            compositor_rgba_dims = (cur_w, cur_h);
+                                            if let Some((dst_w, dst_h)) = scale_target {
+                                                let dst_len = (dst_w as usize)
+                                                    .saturating_mul(dst_h as usize)
+                                                    .saturating_mul(4);
+                                                let buf = rgba_pool
+                                                    .fill_frame(dst_len, |dst| -> Result<(), ()> {
+                                                        scale_scratch.scale_rgba_opaque_arc_into(
+                                                            &compositor_rgba_scratch,
+                                                            cur_w,
+                                                            cur_h,
+                                                            dst,
+                                                            dst_w,
+                                                            dst_h,
+                                                        );
+                                                        Ok(())
+                                                    })
+                                                    .ok()?;
+                                                Some((Some(buf), dst_w, dst_h))
+                                            } else {
+                                                let buf = rgba_pool
+                                                    .fill_frame(expected, |dst| -> Result<(), ()> {
+                                                        dst.copy_from_slice(
+                                                            &compositor_rgba_scratch,
+                                                        );
+                                                        Ok(())
+                                                    })
+                                                    .ok()?;
+                                                Some((Some(buf), cur_w, cur_h))
+                                            }
+                                        })
+                                        .unwrap_or((None, cur_w, cur_h))
+                                };
                                 Some(PreparedVisualFrame {
                                     frame_id,
                                     width: cur_w,
@@ -7907,7 +8237,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     rgba_height: rgba_h,
                                     decode_us: 0,
                                     rgba,
-                                    gpu_surface: None,
+                                    gpu_surface: desktop_gpu_surface,
                                 })
                             }
                             ReceivedFrame::Video {
@@ -8545,80 +8875,29 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                 }
                 let mut idle_target_resized = false;
                 if let Some(ref mut p) = last_pixels {
-                    if p.from_desktop_compositor
-                        && p.gpu_surface.is_none()
-                        && compositor_rgba_dims == (p.width, p.height)
-                        && compositor_rgba_scratch.len()
-                            == (p.width as usize)
-                                .saturating_mul(p.height as usize)
-                                .saturating_mul(4)
-                    {
-                        let desired =
-                            resolve_viewer_scale_target(p.width, p.height, current_target_px())
-                                .unwrap_or((p.width, p.height));
-                        if desired != (p.rgba_width, p.rgba_height) {
-                            let dst_len = (desired.0 as usize)
-                                .saturating_mul(desired.1 as usize)
-                                .saturating_mul(4);
-                            let rescaled = if desired == (p.width, p.height) {
-                                rgba_pool
-                                    .fill_frame(dst_len, |dst| -> Result<(), ()> {
-                                        dst.copy_from_slice(&compositor_rgba_scratch);
-                                        Ok(())
-                                    })
-                                    .ok()
-                            } else {
-                                rgba_pool
-                                    .fill_frame(dst_len, |dst| -> Result<(), ()> {
-                                        scale_scratch.scale_rgba_opaque_arc_into(
-                                            &compositor_rgba_scratch,
-                                            p.width,
-                                            p.height,
-                                            dst,
-                                            desired.0,
-                                            desired.1,
-                                        );
-                                        Ok(())
-                                    })
-                                    .ok()
-                            };
-                            if let Some(new_rgba) = rescaled {
-                                p.rgba = new_rgba;
-                                p.rgba_width = desired.0;
-                                p.rgba_height = desired.1;
-                                idle_target_resized = true;
-                            }
+                    let pres_now = current_presentation();
+                    let target_px_now = match pres_now {
+                        Some(UspViewerPresentation::CpuScaled { width, height }) => {
+                            Some((width, height))
                         }
-                    } else if let Some(surf) = p.gpu_surface.as_ref()
-                        && matches!(
-                            current_presentation(),
-                            Some(UspViewerPresentation::CpuScaled { .. })
-                        )
-                    {
-                        // Viewer transitioned to explicit CPU presentation (e.g. macOS portrait
-                        // card, slide animation, or native CALayer unavailable/failed) while the
-                        // remote screen is static: read back & scale off the UI thread once.
-                        let scale_target =
-                            resolve_viewer_scale_target(p.width, p.height, current_target_px());
-                        let (buf_opt, rw, rh) = read_surface_rgba_for_viewer(
-                            &**surf,
-                            p.width,
-                            p.height,
-                            scale_target,
-                            None,
-                            None,
-                            &mut rgba_pool,
-                            &mut video_src_rgba_scratch,
-                            &mut scale_scratch,
-                        );
-                        if let Some(new_rgba) = buf_opt {
-                            p.rgba = new_rgba;
-                            p.rgba_width = rw;
-                            p.rgba_height = rh;
-                            p.gpu_surface = None;
-                            idle_target_resized = true;
-                        }
-                    }
+                        Some(UspViewerPresentation::NativeGpuLayer) | None => None,
+                    };
+                    let comp_bgra = receiver
+                        .compositor()
+                        .map(unbezel_stream::Compositor::framebuffer);
+                    idle_target_resized = refresh_idle_presented_pixels(
+                        p,
+                        pres_now,
+                        target_px_now,
+                        comp_bgra,
+                        &mut compositor_rgba_scratch,
+                        &mut compositor_rgba_dims,
+                        &mut rgba_pool,
+                        &mut video_src_rgba_scratch,
+                        &mut scale_scratch,
+                        &mut last_gpu_zero_copy,
+                        &mut last_gpu_cas_active,
+                    );
                 }
                 let refresh = last_pixels.as_mut().filter(|p| {
                     idle_target_resized || p.revision != receiver.resolution_changes_applied()
@@ -10260,6 +10539,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn usp_p0_p1_bitrate_pacer_slices_and_444_negotiation_invariants() {
         // 1. Recommended LAN initial bitrate scales cleanly with pixel rate & chroma.
         let br_1080p_420 =
@@ -10272,7 +10552,8 @@ mod tests {
         assert!(br_4k_420 > br_1080p_420);
 
         // 2. Production LAN keeps direct wire-speed TX (avoids self-inflicted OWD vs 500 us LAN
-        //    CC budget), while WAN relay enables burst-smoothing pacer + raised 24 Mbps ceiling.
+        //    CC budget), while WAN relay enables burst-smoothing pacer + raised 32 Mbps ceiling
+        //    and starts low-RTT (<40 ms) P2P WAN links at 12 Mbps.
         let mut scfg = SenderConfig::new(1920, 1080, 60, StreamMode::HybridAdaptive);
         configure_production_sender(&mut scfg);
         assert!(!scfg.enable_pacer);
@@ -10280,6 +10561,10 @@ mod tests {
         let mut wan_cfg = scfg;
         configure_wan_relay_sender(&mut wan_cfg, 25_000, None);
         assert!(wan_cfg.enable_pacer);
+        assert_eq!(
+            wan_cfg.cc.initial_bitrate_bps,
+            WAN_RELAY_LOW_RTT_INITIAL_BITRATE_BPS
+        );
         assert_eq!(wan_cfg.cc.max_bitrate_bps, WAN_RELAY_MAX_BITRATE_BPS);
 
         // 3. Even when BOTH peers advertise `[Yuv444, Yuv420]`, negotiating H.264 must clamp
@@ -10301,7 +10586,116 @@ mod tests {
             ChromaFormat::Yuv420,
             "H.264 negotiation must clamp to Yuv420 even when both peers advertise Yuv444"
         );
+        // WAN / QUIC fallback sessions must also clamp HEVC chroma to Yuv420 so frames stay
+        // compact and Metal CAS sharpening stays enabled while SettleRefine sharpens static text.
+        let mut quic_offer = offer.clone();
+        quic_offer.sender_udp_port = 0;
+        let mut hevc_both_444_caps = StreamCapabilities::desktop_default();
+        hevc_both_444_caps.supported_codecs = vec![CodecMode::Hevc];
+        hevc_both_444_caps.supported_chroma_formats =
+            vec![ChromaFormat::Yuv444, ChromaFormat::Yuv420];
+        let quic_accept = negotiate_sender_stream_accept(&quic_offer, &hevc_both_444_caps, 0);
+        assert!(quic_accept.accepted);
+        assert_eq!(
+            quic_accept.selected_transport,
+            TransportMode::QuicDatagramFallback
+        );
+        assert_eq!(
+            quic_accept.selected_chroma,
+            ChromaFormat::Yuv420,
+            "WAN/QUIC sessions must clamp HEVC chroma to Yuv420 even when both peers advertise 4:4:4"
+        );
+        // Late UDP bind failure -> fallback with both peers advertising HEVC 4:4:4 must still
+        // clamp chroma to Yuv420, switch to WanRelay CC, and tune pacer to WAN initial rate!
+        let mut udp_offer = offer.clone();
+        udp_offer.initial_bitrate_kbps = 12_000;
+        let mut late_accept =
+            negotiate_sender_stream_accept(&udp_offer, &hevc_both_444_caps, 55_002);
+        assert_eq!(late_accept.selected_transport, TransportMode::RawUdp);
+        assert_eq!(late_accept.selected_chroma, ChromaFormat::Yuv444);
+        let mut late_cfg = SenderConfig::new(2560, 1440, 60, StreamMode::HybridAdaptive);
+        configure_production_sender(&mut late_cfg);
+        let fallback_pacer = MicrosecondPacer::new(10_000_000, WAN_RELAY_PACER_BURST_US);
+        let effective_bps = apply_resolved_sender_transport_policy(
+            &mut late_accept,
+            &mut late_cfg,
+            true,
+            2560,
+            1440,
+            60,
+            udp_offer.initial_bitrate_kbps,
+            Some(&fallback_pacer),
+        );
+        assert_eq!(late_accept.selected_chroma, ChromaFormat::Yuv420);
+        assert_eq!(late_cfg.cc.profile, LinkProfile::WanRelay);
+        assert_eq!(effective_bps, 12_000_000);
+        assert_eq!(fallback_pacer.target_bps(), 15_000_000);
         assert_eq!(offer.preferred_slices_per_frame, 1);
+
+        // Idle desktop GPU->CPU transition (with invalidated compositor_rgba_dims = (0, 0)) must
+        // lazily repopulate the lossless scratch and support multiple successive CPU target sizes.
+        let comp_bgra = vec![0x88u8; 640 * 360 * 4];
+        let dummy_surf: Arc<dyn unbezel_stream_hw::FrameSurface> =
+            Arc::new(CpuFrameSurface::from_bgra(640, 360, comp_bgra.clone()).unwrap());
+        let mut idle_px = PresentedPixels {
+            revision: 0,
+            frame_id: 1,
+            width: 640,
+            height: 360,
+            rgba_width: 0,
+            rgba_height: 0,
+            rgba: Arc::from([]),
+            gpu_surface: Some(dummy_surf),
+            from_desktop_compositor: true,
+        };
+        let mut comp_rgba_scratch: Arc<Vec<u8>> = Arc::new(Vec::new());
+        let mut comp_rgba_dims = (0u32, 0u32);
+        let mut pool = RgbaFramePool::new();
+        let mut vid_scratch: Arc<Vec<u8>> = Arc::new(Vec::new());
+        let mut scaler = RgbaScaleScratch::new();
+        let mut gpu_zero_copy = true;
+        let mut gpu_cas_active = true;
+        assert!(refresh_idle_presented_pixels(
+            &mut idle_px,
+            Some(UspViewerPresentation::CpuScaled {
+                width: 480,
+                height: 270,
+            }),
+            Some((480, 270)),
+            Some(&comp_bgra),
+            &mut comp_rgba_scratch,
+            &mut comp_rgba_dims,
+            &mut pool,
+            &mut vid_scratch,
+            &mut scaler,
+            &mut gpu_zero_copy,
+            &mut gpu_cas_active,
+        ));
+        assert!(idle_px.gpu_surface.is_none());
+        assert!(!gpu_zero_copy);
+        assert!(!gpu_cas_active);
+        assert_eq!((idle_px.rgba_width, idle_px.rgba_height), (480, 270));
+        assert_eq!(comp_rgba_dims, (640, 360));
+        // Second successive CPU window resize while still idle must rescale cleanly!
+        assert!(refresh_idle_presented_pixels(
+            &mut idle_px,
+            Some(UspViewerPresentation::CpuScaled {
+                width: 320,
+                height: 180,
+            }),
+            Some((320, 180)),
+            Some(&comp_bgra),
+            &mut comp_rgba_scratch,
+            &mut comp_rgba_dims,
+            &mut pool,
+            &mut vid_scratch,
+            &mut scaler,
+            &mut gpu_zero_copy,
+            &mut gpu_cas_active,
+        ));
+        assert!(!gpu_zero_copy);
+        assert!(!gpu_cas_active);
+        assert_eq!((idle_px.rgba_width, idle_px.rgba_height), (320, 180));
 
         // 4. Local capability advertisement only puts Yuv444 ahead of Yuv420 when HEVC HW 4:4:4 is ready.
         let caps = local_usp_capabilities();
@@ -11189,6 +11583,7 @@ mod tests {
                 None,
                 sender,
                 &stop,
+                None,
                 None,
                 Some(&|err| panic!("unexpected sender error: {err}")),
             );

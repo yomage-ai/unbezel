@@ -425,10 +425,6 @@ impl BackendState {
         self.connected_peers
             .iter()
             .any(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(fp_lower))
-            || self
-                .peer_fingerprints
-                .values()
-                .any(|k| k.eq_ignore_ascii_case(fp_lower))
     }
 
     pub(super) fn is_peer_connected_direct_lan(&self, fp_lower: &str) -> bool {

@@ -41,7 +41,7 @@ use crate::{
     pool::{PacketBuf, PacketPool},
     udp::{
         BoundedRing, NoopPacer, PacerHook, PriorityTxQueue, RX_BURST_MAX, ReceivedPacket,
-        TelemetrySnapshot, TransportTelemetry, UDP_SOCKET_BUFFER_TARGETS,
+        TelemetrySnapshot, TransportTelemetry, TxQueueWaitRing, UDP_SOCKET_BUFFER_TARGETS,
         classify_usp_packet_priority, usp_packet_bypasses_pacer,
     },
 };
@@ -118,6 +118,7 @@ pub struct Ubr3MediaTransport {
     pool: PacketPool,
     tx_queue: Arc<PriorityTxQueue<PacketBuf>>,
     rx_queue: Arc<BoundedRing<ReceivedPacket>>,
+    tx_wait_ring: Arc<TxQueueWaitRing>,
     telemetry: Arc<TransportTelemetry>,
     keepalives_sent: Arc<AtomicU64>,
     control_frames_ignored: Arc<AtomicU64>,
@@ -166,12 +167,13 @@ impl Ubr3MediaTransport {
 
         let circuit = ticket.circuit();
         let pool = PacketPool::new(config.pool_capacity.max(32), MAX_PACKET.max(1280));
-        let tx_queue = Arc::new(PriorityTxQueue::<PacketBuf>::with_capacity(
+        let tx_queue = Arc::new(PriorityTxQueue::<PacketBuf>::with_capacity_replay_guarded(
             config.tx_queue_capacity.max(16),
         ));
         let rx_queue = Arc::new(BoundedRing::<ReceivedPacket>::with_capacity(
             config.rx_queue_capacity.max(16),
         ));
+        let tx_wait_ring = Arc::new(TxQueueWaitRing::new());
         let telemetry = Arc::new(TransportTelemetry::new());
         let keepalives_sent = Arc::new(AtomicU64::new(0));
         let control_frames_ignored = Arc::new(AtomicU64::new(0));
@@ -181,6 +183,7 @@ impl Ubr3MediaTransport {
         let tx_thread = spawn_ubr3_tx_thread(TxThreadArgs {
             socket: tx_socket,
             tx_queue: Arc::clone(&tx_queue),
+            tx_wait_ring: Arc::clone(&tx_wait_ring),
             telemetry: Arc::clone(&telemetry),
             keepalives_sent: Arc::clone(&keepalives_sent),
             shutdown: Arc::clone(&shutdown),
@@ -212,6 +215,7 @@ impl Ubr3MediaTransport {
             pool,
             tx_queue,
             rx_queue,
+            tx_wait_ring,
             telemetry,
             keepalives_sent,
             control_frames_ignored,
@@ -288,6 +292,7 @@ fn tune_existing_udp_socket(socket: &UdpSocket) -> Option<UdpSocketState> {
 struct TxThreadArgs {
     socket: UdpSocket,
     tx_queue: Arc<PriorityTxQueue<PacketBuf>>,
+    tx_wait_ring: Arc<TxQueueWaitRing>,
     telemetry: Arc<TransportTelemetry>,
     keepalives_sent: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
@@ -335,6 +340,7 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
             let TxThreadArgs {
                 socket,
                 tx_queue,
+                tx_wait_ring,
                 telemetry,
                 keepalives_sent,
                 shutdown,
@@ -378,35 +384,44 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                     }
                 };
 
-                let Some(first) = tx_queue.pop_timeout(wait_timeout) else {
-                    continue;
-                };
                 batch.clear();
-                batch.push(first);
-                let _ = tx_queue.try_pop_batch(&mut batch, TX_BATCH_MAX - 1);
+                // Pop the batch atomically under a single queue lock so every queued urgent
+                // packet precedes any bulk packet in strict FIFO order and can never be overtaken
+                // by a later urgent preemption while sitting behind a bulk packet in `batch`.
+                let count = tx_queue.pop_batch_wait(&mut batch, TX_BATCH_MAX, 0, wait_timeout);
+                if count == 0 {
+                    continue;
+                }
 
                 for mut pkt in batch.drain(..) {
-                    // Preempt bulk traffic if urgent packets arrived while draining.
-                    while let Some(urgent) = tx_queue.try_pop_urgent() {
-                        send_ubr3_packet_now(
-                            &socket,
-                            relay_addr,
-                            &ticket,
-                            &tx_cipher,
-                            urgent,
-                            &mut data_seq,
-                            &mut wire,
-                            &telemetry,
-                        );
-                    }
-
                     let plain_len = pkt.len();
                     if plain_len < USP_HEADER_LEN || plain_len + USP_AEAD_TAG_LEN > UBR3_MTU {
                         telemetry.tx_errors.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
-                    let payload_len = plain_len - USP_HEADER_LEN;
                     let bypass_pacer = usp_packet_bypasses_pacer(pkt.as_slice());
+                    // Only preempt bulk traffic if urgent packets arrived while draining and stay
+                    // within the encrypted 64-packet ReplayWindow span; preserve strict FIFO
+                    // ordering across consecutive urgent packets.
+                    if !bypass_pacer {
+                        while let Some(urgent) =
+                            tx_queue.try_pop_urgent_for_pkt(Some(pkt.as_slice()))
+                        {
+                            send_ubr3_packet_now(
+                                &socket,
+                                relay_addr,
+                                &ticket,
+                                &tx_cipher,
+                                urgent,
+                                &mut data_seq,
+                                &mut wire,
+                                &tx_wait_ring,
+                                &telemetry,
+                            );
+                        }
+                    }
+
+                    let payload_len = plain_len - USP_HEADER_LEN;
                     match tx_cipher.seal_in_place(pkt.as_full_mut(), payload_len) {
                         Ok(sealed_len) => {
                             let projected_wire_len = sealed_len + UBR3_OVERHEAD;
@@ -414,8 +429,12 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                                 let delay = pacer.pace_delay(projected_wire_len, Instant::now());
                                 if !delay.is_zero() {
                                     let deadline = Instant::now() + delay;
-                                    while let Some(urgent) =
-                                        tx_queue.wait_urgent_or_deadline(deadline, &shutdown)
+                                    while let Some(urgent) = tx_queue
+                                        .wait_urgent_or_deadline_for_pkt(
+                                            deadline,
+                                            &shutdown,
+                                            Some(&pkt.as_full_slice()[..USP_HEADER_LEN]),
+                                        )
                                     {
                                         send_ubr3_packet_now(
                                             &socket,
@@ -425,6 +444,7 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                                             urgent,
                                             &mut data_seq,
                                             &mut wire,
+                                            &tx_wait_ring,
                                             &telemetry,
                                         );
                                     }
@@ -446,6 +466,7 @@ fn spawn_ubr3_tx_thread(args: TxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                                 continue;
                             };
                             data_seq = next_seq;
+                            tx_wait_ring.record_depart(&pkt.as_full_slice()[..sealed_len]);
                             match socket.send_to(encoded, relay_addr) {
                                 Ok(_) => {
                                     telemetry.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -479,6 +500,7 @@ fn send_ubr3_packet_now(
     mut pkt: PacketBuf,
     data_seq: &mut u64,
     wire: &mut [u8],
+    tx_wait_ring: &TxQueueWaitRing,
     telemetry: &TransportTelemetry,
 ) {
     let plain_len = pkt.len();
@@ -501,6 +523,7 @@ fn send_ubr3_packet_now(
         return;
     };
     *data_seq = next_seq;
+    tx_wait_ring.record_depart(&pkt.as_full_slice()[..sealed_len]);
     match socket.send_to(encoded, relay_addr) {
         Ok(_) => {
             telemetry.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -730,6 +753,7 @@ impl MediaDatagramTransport for Ubr3MediaTransport {
             });
         }
         let priority = classify_usp_packet_priority(packet.as_slice());
+        self.tx_wait_ring.record_enqueue(packet.as_slice());
         if self.tx_queue.try_push(priority, packet).is_err() {
             self.telemetry
                 .tx_queue_drops
@@ -747,6 +771,11 @@ impl MediaDatagramTransport for Ubr3MediaTransport {
     #[inline]
     fn tx_queue_capacity(&self) -> usize {
         self.tx_queue.capacity()
+    }
+
+    #[inline]
+    fn tx_queue_wait_us(&self, packet_seq: u16) -> Option<u32> {
+        self.tx_wait_ring.lookup_wait_us(packet_seq)
     }
 
     #[inline]
@@ -1446,5 +1475,62 @@ mod tests {
         assert_eq!(received_tags, expected_tags);
 
         viewer.shutdown();
+    }
+
+    #[test]
+    fn ubr3_atomic_batch_pop_preserves_urgent_fifo_before_bulk_preemption() {
+        let pool = PacketPool::new(16, 128);
+        let q = PriorityTxQueue::<PacketBuf>::with_capacity(16);
+
+        let make_pkt = |pkt_type: u8, seq: u16| {
+            let mut buf = pool.try_acquire().unwrap();
+            let mut hdr = [0u8; USP_HEADER_LEN];
+            hdr[0] = (USP_VERSION << 4) | (pkt_type & 0x0F);
+            hdr[4..6].copy_from_slice(&seq.to_le_bytes());
+            buf.as_full_mut()[..USP_HEADER_LEN].copy_from_slice(&hdr);
+            buf.set_len(USP_HEADER_LEN + 8);
+            buf
+        };
+
+        // Enqueue Bulk B1 first, then Urgent U1, then Urgent U2.
+        let b1 = make_pkt(0, 100);
+        let u1 = make_pkt(7, 101);
+        let u2 = make_pkt(7, 102);
+        q.try_push(classify_usp_packet_priority(b1.as_slice()), b1)
+            .unwrap();
+        q.try_push(classify_usp_packet_priority(u1.as_slice()), u1)
+            .unwrap();
+        q.try_push(classify_usp_packet_priority(u2.as_slice()), u2)
+            .unwrap();
+
+        // Atomic `pop_batch_wait` must yield `[U1, U2, B1]` so U1 and U2 always transmit in
+        // strict FIFO order before B1 ever runs a preemption check for a newly arrived U3.
+        let mut batch = Vec::with_capacity(8);
+        let n = q.pop_batch_wait(&mut batch, 8, 0, Duration::from_millis(5));
+        assert_eq!(n, 3);
+        let seqs: Vec<u16> = batch
+            .iter()
+            .map(|p| u16::from_le_bytes([p.as_slice()[4], p.as_slice()[5]]))
+            .collect();
+        assert_eq!(seqs, vec![101, 102, 100]);
+
+        // Even if U3 arrives now while B1 is next in `batch`, draining `batch` transmits U1, U2,
+        // then B1's preemption loop pops U3, then B1 -> strict urgent FIFO `[U1, U2, U3, B1]`.
+        let u3 = make_pkt(7, 103);
+        q.try_push(classify_usp_packet_priority(u3.as_slice()), u3)
+            .unwrap();
+        let mut sent = Vec::new();
+        for pkt in batch.drain(..) {
+            if !usp_packet_bypasses_pacer(pkt.as_slice()) {
+                while let Some(urgent) = q.try_pop_urgent() {
+                    sent.push(u16::from_le_bytes([
+                        urgent.as_slice()[4],
+                        urgent.as_slice()[5],
+                    ]));
+                }
+            }
+            sent.push(u16::from_le_bytes([pkt.as_slice()[4], pkt.as_slice()[5]]));
+        }
+        assert_eq!(sent, vec![101, 102, 103, 100]);
     }
 }

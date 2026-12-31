@@ -502,6 +502,21 @@ mod ffi {
             err_buf: *mut c_char,
             err_buf_len: usize,
         ) -> i32;
+        #[allow(clippy::too_many_arguments)]
+        fn unbezel_metal_presenter_upload_bgra_to_surface(
+            presenter: *mut OpaqueMetalPresenter,
+            bgra: *const u8,
+            bgra_len: usize,
+            width: u32,
+            height: u32,
+            expected_ring_gen: u64,
+            busy_mask: u32,
+            out_surface_pb: *mut *mut OpaqueCvPixelBuffer,
+            out_ring_gen: *mut u64,
+            out_slot_index: *mut u32,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
         #[cfg(test)]
         fn unbezel_iosurface_id_is_in_use(surface_id: u32) -> u8;
         #[cfg(test)]
@@ -1836,6 +1851,54 @@ mod ffi {
             Ok((surface_pb, out_ring_gen, out_slot_index, timing))
         }
 
+        pub(super) fn upload_bgra_to_surface(
+            &self,
+            bgra: &[u8],
+            width: u32,
+            height: u32,
+            expected_ring_gen: u64,
+            busy_mask: u32,
+        ) -> HwResult<(CvPixelBufferHandle, u64, u32)> {
+            let expected = PixelFormat::bgra_byte_len(width, height)?;
+            if bgra.len() < expected {
+                return Err(HwError::InvalidInput(format!(
+                    "expected at least {expected} BGRA bytes for {width}x{height}, got {}",
+                    bgra.len()
+                )));
+            }
+            let mut out_pb: *mut OpaqueCvPixelBuffer = ptr::null_mut();
+            let mut out_ring_gen: u64 = 0;
+            let mut out_slot_index: u32 = 0;
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: `bgra` has at least `width * height * 4` bytes and lives for the synchronous
+            // FFI call; `out_pb` receives a +1 retained `CVPixelBufferRef` backed by the ring slot.
+            let status = unsafe {
+                unbezel_metal_presenter_upload_bgra_to_surface(
+                    self.ptr.as_ptr(),
+                    bgra.as_ptr(),
+                    bgra.len(),
+                    width,
+                    height,
+                    expected_ring_gen,
+                    busy_mask,
+                    &raw mut out_pb,
+                    &raw mut out_ring_gen,
+                    &raw mut out_slot_index,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if status != UNBEZEL_VT_OK {
+                return Err(map_status(
+                    status,
+                    &err_buf,
+                    "Metal BGRA upload_to_surface failed",
+                ));
+            }
+            let surface_pb = CvPixelBufferHandle::from_owned_raw(out_pb)?;
+            Ok((surface_pb, out_ring_gen, out_slot_index))
+        }
+
         #[cfg(test)]
         pub(super) fn iosurface_id_is_in_use(surface_id: u32) -> bool {
             // SAFETY: Safe CoreFoundation `IOSurfaceLookup` by global ID.
@@ -2323,6 +2386,42 @@ impl MacMetalSurfacePresenter {
                 },
             ),
             timing,
+        ))
+    }
+
+    /// Uploads packed BGRA8 lossless desktop compositor pixels straight into the same
+    /// lease-tracked sRGB BGRA8 `IOSurface` output ring used by [`Self::compose_hybrid_cas_to_surface`],
+    /// so hybrid desktop/settle frames stay on the native macOS `CALayer` without toggling back to
+    /// CPU `cpui` presentation (eliminating `GPU <-> CPU` flicker).
+    pub fn present_bgra_to_surface(
+        &self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+    ) -> HwResult<MacSurface> {
+        let mut guard = self
+            .out_ring_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected_gen = guard.0;
+        let busy_mask = u32::from(guard.1.load(Ordering::Acquire));
+        let (out_pb, actual_gen, slot_idx) =
+            self.handle
+                .upload_bgra_to_surface(bgra, width, height, expected_gen, busy_mask)?;
+        if guard.0 != actual_gen {
+            *guard = (actual_gen, Arc::new(AtomicU8::new(0)));
+        }
+        let lease_mask = Arc::clone(&guard.1);
+        let bit = 1u8.checked_shl(slot_idx).unwrap_or(0);
+        lease_mask.fetch_or(bit, Ordering::AcqRel);
+        drop(guard);
+        self.presented_frames.fetch_add(1, Ordering::Relaxed);
+        Ok(MacSurface::from_handle_with_lease(
+            out_pb,
+            MetalOutSlotLease {
+                mask: lease_mask,
+                bit,
+            },
         ))
     }
 
@@ -3577,10 +3676,10 @@ mod tests {
         let bgra = vec![0x44u8; 160 * 96 * 4];
         let src = MacSurface::from_bgra_as_nv12(160, 96, &bgra).expect("src nv12");
 
-        // Lease all 4 ring slots. Each returned `MacSurface` owns a `CVPixelBufferCreateWithIOSurface`
+        // Lease all 6 ring slots. Each returned `MacSurface` owns a `CVPixelBufferCreateWithIOSurface`
         // wrapper so `IOSurfaceIsInUse` is true while live and returns to false once dropped.
-        let mut retained = Vec::with_capacity(4);
-        for _ in 0..4 {
+        let mut retained = Vec::with_capacity(6);
+        for _ in 0..6 {
             let (surf, _) = presenter
                 .compose_hybrid_cas_to_surface(&src, None, None, 0.0)
                 .expect("acquire slot");
@@ -3591,9 +3690,9 @@ mod tests {
             retained.push(surf);
         }
 
-        // Simulate WindowServer holding the 4th IOSurface for scanout even AFTER Rust drops its
+        // Simulate WindowServer holding the 6th IOSurface for scanout even AFTER Rust drops its
         // `MacSurface` (and its `CVPixelBuffer` wrapper + `MetalOutSlotLease`):
-        let surf_id = retained.last().expect("4th surface").surface_id();
+        let surf_id = retained.last().expect("6th surface").surface_id();
         ffi::MetalPresenterHandle::iosurface_id_inc_use_count(surf_id);
         let _ = retained.pop(); // Releases Rust lease AND destroys the per-frame CVPixelBuffer!
         assert!(
@@ -3601,25 +3700,41 @@ mod tests {
             "externally held IOSurface must still report IOSurfaceIsInUse == true after Rust drop"
         );
 
-        // Although Rust's busy_mask now has slot 3 cleared, `IOSurfaceIsInUse()` MUST still block
-        // overwriting that surface while WindowServer holds it.
+        // Although Rust's busy_mask now has slot 5 cleared, `IOSurfaceIsInUse()` MUST still block
+        // overwriting that surface while WindowServer holds it (both video compose and BGRA upload).
         assert!(
             presenter
                 .compose_hybrid_cas_to_surface(&src, None, None, 0.0)
                 .is_err(),
             "Metal output ring must refuse to overwrite an IOSurface still in use by WindowServer"
         );
+        assert!(
+            presenter.present_bgra_to_surface(&bgra, 160, 96).is_err(),
+            "BGRA upload must share the exact same ring lease and IOSurfaceIsInUse guard"
+        );
 
         // Once WindowServer finishes scanout (`IOSurfaceDecrementUseCount`), IOSurfaceIsInUse drops
-        // to false and reuse succeeds cleanly!
+        // to false and reuse succeeds cleanly via `present_bgra_to_surface`!
         ffi::MetalPresenterHandle::iosurface_id_dec_use_count(surf_id);
         assert!(
             !ffi::MetalPresenterHandle::iosurface_id_is_in_use(surf_id),
             "dropped and externally released ring IOSurface must report IOSurfaceIsInUse == false"
         );
-        let (_reused, _) = presenter
-            .compose_hybrid_cas_to_surface(&src, None, None, 0.0)
-            .expect("released IOSurface must become reusable");
+        let mut bgra_zero_alpha = vec![0u8; 160 * 96 * 4];
+        for px in bgra_zero_alpha.as_chunks_mut::<4>().0 {
+            *px = [0x12, 0x34, 0x56, 0x00]; // B, G, R, A=0 (Windows DXGI zero-alpha test)
+        }
+        let reused_desktop = presenter
+            .present_bgra_to_surface(&bgra_zero_alpha, 160, 96)
+            .expect("released IOSurface must become reusable by present_bgra_to_surface");
+        let rgba = reused_desktop
+            .read_rgba()
+            .expect("read uploaded desktop surface");
+        assert_eq!(
+            &rgba[0..4],
+            &[0x56, 0x34, 0x12, 0xFF],
+            "BGRA desktop upload must preserve RGB and normalize alpha to 0xFF"
+        );
     }
 
     #[test]

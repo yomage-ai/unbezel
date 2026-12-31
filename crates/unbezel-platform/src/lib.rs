@@ -712,6 +712,130 @@ pub fn start_native_platform() -> Result<PlatformBundle, PlatformError> {
     }
 }
 
+/// Starts a strictly non-privileged passive viewer platform bundle without OS input hooks or
+/// synthetic input injection.
+///
+/// Used for viewer-only / isolated test sessions on macOS when Accessibility permission is not
+/// granted to the launching terminal: every local input injection call still returns
+/// `PlatformError::PermissionDenied`, and `ScreenCapture` still enforces OS Screen Recording TCC.
+pub fn start_passive_viewer_platform() -> PlatformBundle {
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    let backend = std::sync::Arc::new(PassiveViewerInput { _keep_tx: tx });
+    PlatformBundle {
+        capture: backend.clone(),
+        injector: backend.clone(),
+        clipboard: create_local_clipboard(),
+        edge_catcher: backend,
+        screen_capture: create_local_screen_capture(),
+        events: rx,
+    }
+}
+
+#[derive(Debug)]
+struct PassiveViewerInput {
+    _keep_tx: std::sync::mpsc::SyncSender<PlatformEvent>,
+}
+
+impl InputCapture for PassiveViewerInput {
+    fn set_capture_locked(&self, _locked: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn release_and_warp(&self, _x_px: f32, _y_px: f32) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn hook_latency_snapshot(&self) -> HookLatencySnapshot {
+        HookLatencySnapshot::default()
+    }
+
+    fn capture_diagnostics(&self) -> CaptureDiagnostics {
+        CaptureDiagnostics {
+            backend: "passive-viewer".to_owned(),
+            ..CaptureDiagnostics::default()
+        }
+    }
+}
+
+impl InputInjector for PassiveViewerInput {
+    fn move_delta(&self, _dx: f32, _dy: f32) -> Result<(), PlatformError> {
+        Err(PlatformError::PermissionDenied(
+            "viewer-only mode: local input injection is disabled".to_owned(),
+        ))
+    }
+
+    fn warp_absolute(&self, _x_px: f32, _y_px: f32) -> Result<(), PlatformError> {
+        Err(PlatformError::PermissionDenied(
+            "viewer-only mode: local input injection is disabled".to_owned(),
+        ))
+    }
+
+    fn scroll(&self, _dx: f32, _dy: f32) -> Result<(), PlatformError> {
+        Err(PlatformError::PermissionDenied(
+            "viewer-only mode: local input injection is disabled".to_owned(),
+        ))
+    }
+
+    fn key(
+        &self,
+        _code: unbezel_proto::KeyCode,
+        _state: unbezel_proto::KeyState,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::PermissionDenied(
+            "viewer-only mode: local input injection is disabled".to_owned(),
+        ))
+    }
+
+    fn mouse_button(
+        &self,
+        _button: unbezel_proto::MouseButton,
+        _state: unbezel_proto::ButtonState,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::PermissionDenied(
+            "viewer-only mode: local input injection is disabled".to_owned(),
+        ))
+    }
+
+    fn type_text(&self, _text: &str) -> Result<(), PlatformError> {
+        Err(PlatformError::PermissionDenied(
+            "viewer-only mode: local input injection is disabled".to_owned(),
+        ))
+    }
+
+    fn release_all(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn cursor_position(&self) -> (f32, f32) {
+        (0.0, 0.0)
+    }
+
+    fn held_keys(&self) -> Vec<unbezel_proto::KeyCode> {
+        Vec::new()
+    }
+
+    fn held_buttons(&self) -> Vec<unbezel_proto::MouseButton> {
+        Vec::new()
+    }
+
+    fn injector_diagnostics(&self) -> InjectorDiagnostics {
+        InjectorDiagnostics {
+            backend: "passive-viewer".to_owned(),
+            ..InjectorDiagnostics::default()
+        }
+    }
+}
+
+impl EdgeCatcher for PassiveViewerInput {
+    fn set_active_edge(
+        &self,
+        _edge: Option<unbezel_proto::Edge>,
+        _shelf_item_count: usize,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+}
+
 /// Creates a standalone local OS clipboard backend without starting input hooks
 /// or requiring Accessibility permission.
 pub fn create_local_clipboard() -> std::sync::Arc<dyn ClipboardBackend> {

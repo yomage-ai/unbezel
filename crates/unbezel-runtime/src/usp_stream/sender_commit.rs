@@ -129,6 +129,7 @@ fn static_after_interruption(fail: bool) {
         sender,
         &stop,
         None,
+        None,
         Some(&|err| panic!("{err}")),
     );
     assert_eq!(*link.packets.lock().unwrap(), [(1, 1, true), (3, 2, fail)]);

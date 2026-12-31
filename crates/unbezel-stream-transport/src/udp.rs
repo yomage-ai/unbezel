@@ -230,6 +230,134 @@ pub fn usp_packet_bypasses_pacer(packet_bytes: &[u8]) -> bool {
     matches!(first & 0x0F, 2 | 4 | 5 | 6 | 7)
 }
 
+const TX_WAIT_RING_SIZE: usize = 4096;
+const TX_WAIT_RING_MASK: usize = TX_WAIT_RING_SIZE - 1;
+const TX_WAIT_VALID_BIT: u64 = 1u64 << 47;
+const TX_WAIT_VAL_MASK: u64 = (1u64 << 47) - 1;
+
+/// Maximum 16-bit sequence lead a higher-priority packet may jump ahead of an older queued
+/// packet on the same `stream_id` when inner USP `MediaCipher` 64-packet `ReplayWindow` is
+/// active (leaves an 8-packet margin for network reordering so overtaken bulk packets are never
+/// rejected as `ReplayDetected`).
+const ENCRYPTED_PREEMPT_MAX_SEQ_SPAN: i32 = 56;
+
+#[inline]
+fn extract_usp_stream_and_seq(packet_bytes: &[u8]) -> Option<(u8, u16)> {
+    if packet_bytes.len() < USP_HEADER_LEN || (packet_bytes[0] >> 4) != crate::crypto::USP_VERSION {
+        return None;
+    }
+    let stream_id = packet_bytes[2] >> 4;
+    let seq = u16::from_le_bytes([packet_bytes[4], packet_bytes[5]]);
+    Some((stream_id, seq))
+}
+
+#[inline]
+fn would_exceed_replay_window(candidate: &[u8], older: &[u8]) -> bool {
+    let (Some((c_sid, c_seq)), Some((o_sid, o_seq))) = (
+        extract_usp_stream_and_seq(candidate),
+        extract_usp_stream_and_seq(older),
+    ) else {
+        return false;
+    };
+    c_sid == o_sid
+        && i32::from(c_seq.wrapping_sub(o_seq).cast_signed()) >= ENCRYPTED_PREEMPT_MAX_SEQ_SPAN
+}
+
+#[cfg(test)]
+impl TxQueuedPacket for u32 {
+    #[inline]
+    fn usp_packet_bytes(&self) -> &[u8] {
+        &[]
+    }
+}
+
+pub(crate) trait TxQueuedPacket {
+    fn usp_packet_bytes(&self) -> &[u8];
+}
+
+impl TxQueuedPacket for PacketBuf {
+    #[inline]
+    fn usp_packet_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl TxQueuedPacket for TxJob {
+    #[inline]
+    fn usp_packet_bytes(&self) -> &[u8] {
+        self.buf.as_slice()
+    }
+}
+
+#[inline]
+fn extract_usp_packet_seq(packet_bytes: &[u8]) -> Option<u16> {
+    extract_usp_stream_and_seq(packet_bytes).map(|(_, seq)| seq)
+}
+
+/// Lock-free, zero-allocation hot-path ring tracking per-packet transport TX queueing / pacing
+/// wait time (`depart_ts - enqueue_ts` in microseconds) indexed by 16-bit USP `packet_seq`.
+///
+/// Sized to `4096` entries (covering `2048`-packet production QUIC queues plus feedback flight)
+/// and pre-allocated once on transport construction so steady-state sends allocate 0 bytes.
+#[derive(Debug)]
+pub(crate) struct TxQueueWaitRing {
+    epoch: Instant,
+    enqueued: Box<[AtomicU64]>,
+    waited: Box<[AtomicU64]>,
+}
+
+impl TxQueueWaitRing {
+    pub(crate) fn new() -> Self {
+        let mut enqueued = Vec::with_capacity(TX_WAIT_RING_SIZE);
+        let mut waited = Vec::with_capacity(TX_WAIT_RING_SIZE);
+        for _ in 0..TX_WAIT_RING_SIZE {
+            enqueued.push(AtomicU64::new(0));
+            waited.push(AtomicU64::new(0));
+        }
+        Self {
+            epoch: Instant::now(),
+            enqueued: enqueued.into_boxed_slice(),
+            waited: waited.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_enqueue(&self, packet_bytes: &[u8]) {
+        let Some(seq) = extract_usp_packet_seq(packet_bytes) else {
+            return;
+        };
+        let now_us = (self.epoch.elapsed().as_micros() as u64) & TX_WAIT_VAL_MASK;
+        let packed = (u64::from(seq) << 48) | TX_WAIT_VALID_BIT | now_us;
+        self.enqueued[usize::from(seq) & TX_WAIT_RING_MASK].store(packed, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn record_depart(&self, packet_bytes: &[u8]) {
+        let Some(seq) = extract_usp_packet_seq(packet_bytes) else {
+            return;
+        };
+        let idx = usize::from(seq) & TX_WAIT_RING_MASK;
+        let raw = self.enqueued[idx].load(Ordering::Acquire);
+        if (raw & TX_WAIT_VALID_BIT) == 0 || ((raw >> 48) as u16) != seq {
+            return;
+        }
+        let enq_us = raw & TX_WAIT_VAL_MASK;
+        let now_us = (self.epoch.elapsed().as_micros() as u64) & TX_WAIT_VAL_MASK;
+        let wait_us = now_us.saturating_sub(enq_us).min(u64::from(u32::MAX));
+        let packed = (u64::from(seq) << 48) | TX_WAIT_VALID_BIT | wait_us;
+        self.waited[idx].store(packed, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn lookup_wait_us(&self, packet_seq: u16) -> Option<u32> {
+        let raw = self.waited[usize::from(packet_seq) & TX_WAIT_RING_MASK].load(Ordering::Acquire);
+        if (raw & TX_WAIT_VALID_BIT) == 0 || ((raw >> 48) as u16) != packet_seq {
+            return None;
+        }
+        Some((raw & TX_WAIT_VAL_MASK).min(u64::from(u32::MAX)) as u32)
+    }
+}
+
 /// Zero-overhead no-op pacer transmitting immediately.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopPacer;
@@ -735,6 +863,7 @@ pub(crate) struct PriorityTxQueue<T> {
     urgent_len_hint: AtomicUsize,
     interactive_len_hint: AtomicUsize,
     bulk_capacity: usize,
+    enforce_replay_span: bool,
     closed: AtomicBool,
 }
 
@@ -749,16 +878,25 @@ struct PriorityTxState<T> {
     waiters: usize,
 }
 
-impl<T> PriorityTxQueue<T> {
+impl<T: TxQueuedPacket> PriorityTxQueue<T> {
+    #[cfg(test)]
     pub(crate) fn with_capacity(bulk_capacity: usize) -> Self {
-        Self::with_caps(bulk_capacity.max(16))
+        Self::with_caps(bulk_capacity.max(16), false)
+    }
+
+    pub(crate) fn with_capacity_replay_guarded(bulk_capacity: usize) -> Self {
+        Self::with_caps(bulk_capacity.max(16), true)
     }
 
     pub(crate) fn with_exact_capacity(bulk_capacity: usize) -> Self {
-        Self::with_caps(bulk_capacity.max(1))
+        Self::with_caps(bulk_capacity.max(1), false)
     }
 
-    fn with_caps(bulk_cap: usize) -> Self {
+    pub(crate) fn with_exact_capacity_replay_guarded(bulk_capacity: usize) -> Self {
+        Self::with_caps(bulk_capacity.max(1), true)
+    }
+
+    fn with_caps(bulk_cap: usize, enforce_replay_span: bool) -> Self {
         let urgent_cap = (bulk_cap / 2).clamp(64, 512);
         let interactive_cap = (bulk_cap / 2).clamp(64, 512);
         let inner = Mutex::new(PriorityTxState {
@@ -779,6 +917,7 @@ impl<T> PriorityTxQueue<T> {
             urgent_len_hint: AtomicUsize::new(0),
             interactive_len_hint: AtomicUsize::new(0),
             bulk_capacity: bulk_cap,
+            enforce_replay_span,
             closed: AtomicBool::new(false),
         }
     }
@@ -821,27 +960,91 @@ impl<T> PriorityTxQueue<T> {
     }
 
     #[inline]
-    fn pop_highest_locked(state: &mut PriorityTxState<T>) -> Option<T> {
-        state
-            .urgent
-            .pop_front()
-            .or_else(|| state.interactive.pop_front())
-            .or_else(|| state.bulk.pop_front())
+    fn select_highest_priority_locked(&self, state: &PriorityTxState<T>) -> Option<TxPriority> {
+        if let Some(u) = state.urgent.front() {
+            let blocked_by_inter = self.enforce_replay_span
+                && state.interactive.front().is_some_and(|i| {
+                    would_exceed_replay_window(u.usp_packet_bytes(), i.usp_packet_bytes())
+                });
+            let blocked_by_bulk = self.enforce_replay_span
+                && state.bulk.front().is_some_and(|b| {
+                    would_exceed_replay_window(u.usp_packet_bytes(), b.usp_packet_bytes())
+                });
+            if !blocked_by_inter && !blocked_by_bulk {
+                return Some(TxPriority::Urgent);
+            }
+        }
+        if let Some(i) = state.interactive.front() {
+            let blocked_by_bulk = self.enforce_replay_span
+                && state.bulk.front().is_some_and(|b| {
+                    would_exceed_replay_window(i.usp_packet_bytes(), b.usp_packet_bytes())
+                });
+            if !blocked_by_bulk {
+                return Some(TxPriority::Interactive);
+            }
+        }
+        if !state.bulk.is_empty() {
+            return Some(TxPriority::Bulk);
+        }
+        if !state.interactive.is_empty() {
+            return Some(TxPriority::Interactive);
+        }
+        if !state.urgent.is_empty() {
+            return Some(TxPriority::Urgent);
+        }
+        None
+    }
+
+    #[inline]
+    fn pop_highest_locked(&self, state: &mut PriorityTxState<T>) -> Option<T> {
+        match self.select_highest_priority_locked(state)? {
+            TxPriority::Urgent => state.urgent.pop_front(),
+            TxPriority::Interactive => state.interactive.pop_front(),
+            TxPriority::Bulk => state.bulk.pop_front(),
+        }
     }
 
     #[inline]
     fn pop_higher_priority_locked(
+        &self,
         state: &mut PriorityTxState<T>,
         waiting_priority: TxPriority,
+        waiting_bytes: Option<&[u8]>,
     ) -> Option<T> {
-        match waiting_priority {
-            TxPriority::Urgent => None,
-            TxPriority::Interactive => state.urgent.pop_front(),
-            TxPriority::Bulk => state
-                .urgent
-                .pop_front()
-                .or_else(|| state.interactive.pop_front()),
+        if waiting_priority == TxPriority::Urgent {
+            return None;
         }
+        if let Some(u) = state.urgent.front() {
+            let blocked_by_waiting = self.enforce_replay_span
+                && waiting_bytes
+                    .is_some_and(|w| would_exceed_replay_window(u.usp_packet_bytes(), w));
+            let blocked_by_inter = self.enforce_replay_span
+                && state.interactive.front().is_some_and(|i| {
+                    would_exceed_replay_window(u.usp_packet_bytes(), i.usp_packet_bytes())
+                });
+            let blocked_by_bulk = self.enforce_replay_span
+                && state.bulk.front().is_some_and(|b| {
+                    would_exceed_replay_window(u.usp_packet_bytes(), b.usp_packet_bytes())
+                });
+            if !blocked_by_waiting && !blocked_by_inter && !blocked_by_bulk {
+                return state.urgent.pop_front();
+            }
+        }
+        if waiting_priority == TxPriority::Bulk
+            && let Some(i) = state.interactive.front()
+        {
+            let blocked_by_waiting = self.enforce_replay_span
+                && waiting_bytes
+                    .is_some_and(|w| would_exceed_replay_window(i.usp_packet_bytes(), w));
+            let blocked_by_bulk = self.enforce_replay_span
+                && state.bulk.front().is_some_and(|b| {
+                    would_exceed_replay_window(i.usp_packet_bytes(), b.usp_packet_bytes())
+                });
+            if !blocked_by_waiting && !blocked_by_bulk {
+                return state.interactive.pop_front();
+            }
+        }
+        None
     }
 
     #[inline]
@@ -861,18 +1064,25 @@ impl<T> PriorityTxQueue<T> {
             return None;
         }
         let mut guard = self.inner.lock().ok()?;
-        let item = Self::pop_highest_locked(&mut guard);
+        let item = self.pop_highest_locked(&mut guard);
         self.sync_hints(&guard);
         item
     }
 
     #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn try_pop_urgent(&self) -> Option<T> {
+        self.try_pop_urgent_for_pkt(None)
+    }
+
+    #[inline]
+    pub(crate) fn try_pop_urgent_for_pkt(&self, waiting_bytes: Option<&[u8]>) -> Option<T> {
         if self.urgent_len_hint.load(Ordering::Acquire) == 0 {
             return None;
         }
         let mut guard = self.inner.lock().ok()?;
-        let item = guard.urgent.pop_front();
+        let item =
+            self.pop_higher_priority_locked(&mut guard, TxPriority::Interactive, waiting_bytes);
         self.sync_hints(&guard);
         item
     }
@@ -890,12 +1100,16 @@ impl<T> PriorityTxQueue<T> {
     }
 
     #[inline]
-    pub(crate) fn try_pop_higher_priority(&self, waiting_priority: TxPriority) -> Option<T> {
+    pub(crate) fn try_pop_higher_priority_for_pkt(
+        &self,
+        waiting_priority: TxPriority,
+        waiting_bytes: Option<&[u8]>,
+    ) -> Option<T> {
         if !self.has_higher_priority(waiting_priority) {
             return None;
         }
         let mut guard = self.inner.lock().ok()?;
-        let item = Self::pop_higher_priority_locked(&mut guard, waiting_priority);
+        let item = self.pop_higher_priority_locked(&mut guard, waiting_priority, waiting_bytes);
         self.sync_hints(&guard);
         item
     }
@@ -910,7 +1124,7 @@ impl<T> PriorityTxQueue<T> {
         };
         let mut popped = 0;
         while popped < max {
-            let Some(item) = Self::pop_highest_locked(&mut guard) else {
+            let Some(item) = self.pop_highest_locked(&mut guard) else {
                 break;
             };
             out.push(item);
@@ -933,7 +1147,7 @@ impl<T> PriorityTxQueue<T> {
         };
         guard.waiters += 1;
         loop {
-            if let Some(item) = Self::pop_highest_locked(&mut guard) {
+            if let Some(item) = self.pop_highest_locked(&mut guard) {
                 guard.waiters -= 1;
                 self.sync_hints(&guard);
                 return Some(item);
@@ -1006,7 +1220,7 @@ impl<T> PriorityTxQueue<T> {
 
         let mut popped = 0;
         while popped < max {
-            let Some(item) = Self::pop_highest_locked(&mut guard) else {
+            let Some(item) = self.pop_highest_locked(&mut guard) else {
                 break;
             };
             out.push(item);
@@ -1017,27 +1231,35 @@ impl<T> PriorityTxQueue<T> {
     }
 
     /// Waits until `deadline`, returning immediately with `Some(item)` if an [`TxPriority::Urgent`]
-    /// packet arrives before `deadline`, or `None` once `deadline` expires or `shutdown` is set.
-    pub(crate) fn wait_urgent_or_deadline(
+    /// packet eligible within the replay span arrives before `deadline`.
+    pub(crate) fn wait_urgent_or_deadline_for_pkt(
         &self,
         deadline: Instant,
         shutdown: &AtomicBool,
+        waiting_bytes: Option<&[u8]>,
     ) -> Option<T> {
-        self.wait_higher_priority_or_deadline(TxPriority::Interactive, deadline, shutdown)
+        self.wait_higher_priority_or_deadline_for_pkt(
+            TxPriority::Interactive,
+            deadline,
+            shutdown,
+            waiting_bytes,
+        )
     }
 
     /// Waits until `deadline`, returning immediately with `Some(item)` if a packet with strictly
-    /// higher priority than `waiting_priority` (`Urgent` over `Interactive`/`Bulk`; `Interactive`
-    /// over `Bulk`) arrives before `deadline`, or `None` once `deadline` expires or `shutdown`
-    /// is set.
-    pub(crate) fn wait_higher_priority_or_deadline(
+    /// higher priority than `waiting_priority` arrives before `deadline`, or `None` once
+    /// `deadline` expires or `shutdown` is set.
+    pub(crate) fn wait_higher_priority_or_deadline_for_pkt(
         &self,
         waiting_priority: TxPriority,
         deadline: Instant,
         shutdown: &AtomicBool,
+        waiting_bytes: Option<&[u8]>,
     ) -> Option<T> {
         loop {
-            if let Some(item) = self.try_pop_higher_priority(waiting_priority) {
+            if let Some(item) =
+                self.try_pop_higher_priority_for_pkt(waiting_priority, waiting_bytes)
+            {
                 return Some(item);
             }
             if shutdown.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
@@ -1051,19 +1273,22 @@ impl<T> PriorityTxQueue<T> {
             if rem <= PACE_SPIN_THRESHOLD {
                 while Instant::now() < deadline && !shutdown.load(Ordering::Relaxed) {
                     if self.has_higher_priority(waiting_priority)
-                        && let Some(item) = self.try_pop_higher_priority(waiting_priority)
+                        && let Some(item) =
+                            self.try_pop_higher_priority_for_pkt(waiting_priority, waiting_bytes)
                     {
                         return Some(item);
                     }
                     std::hint::spin_loop();
                 }
-                return self.try_pop_higher_priority(waiting_priority);
+                return self.try_pop_higher_priority_for_pkt(waiting_priority, waiting_bytes);
             }
             let wait_dur = rem.saturating_sub(PACE_SPIN_THRESHOLD);
             let Ok(mut guard) = self.inner.lock() else {
                 return None;
             };
-            if let Some(item) = Self::pop_higher_priority_locked(&mut guard, waiting_priority) {
+            if let Some(item) =
+                self.pop_higher_priority_locked(&mut guard, waiting_priority, waiting_bytes)
+            {
                 self.sync_hints(&guard);
                 return Some(item);
             }
@@ -1075,9 +1300,11 @@ impl<T> PriorityTxQueue<T> {
             match wait_res {
                 Ok((mut next_guard, _)) => {
                     next_guard.waiters -= 1;
-                    if let Some(item) =
-                        Self::pop_higher_priority_locked(&mut next_guard, waiting_priority)
-                    {
+                    if let Some(item) = self.pop_higher_priority_locked(
+                        &mut next_guard,
+                        waiting_priority,
+                        waiting_bytes,
+                    ) {
                         self.sync_hints(&next_guard);
                         return Some(item);
                     }
@@ -1098,13 +1325,15 @@ impl<T> PriorityTxQueue<T> {
         let Ok(mut guard) = self.inner.lock() else {
             return Ok(None);
         };
-        let (priority, front) = if let Some(item) = guard.urgent.front() {
-            (TxPriority::Urgent, item)
-        } else if let Some(item) = guard.interactive.front() {
-            (TxPriority::Interactive, item)
-        } else if let Some(item) = guard.bulk.front() {
-            (TxPriority::Bulk, item)
-        } else {
+        let Some(priority) = self.select_highest_priority_locked(&guard) else {
+            return Ok(None);
+        };
+        let front = match priority {
+            TxPriority::Urgent => guard.urgent.front(),
+            TxPriority::Interactive => guard.interactive.front(),
+            TxPriority::Bulk => guard.bulk.front(),
+        };
+        let Some(front) = front else {
             return Ok(None);
         };
         if !pred(priority, front) {
@@ -1274,6 +1503,7 @@ pub struct UdpMediaTransport {
     pool: PacketPool,
     tx_ring: Arc<PriorityTxQueue<TxJob>>,
     rx_ring: Arc<BoundedRing<ReceivedPacket>>,
+    tx_wait_ring: Arc<TxQueueWaitRing>,
     telemetry: Arc<TransportTelemetry>,
     mtu: Arc<Mutex<MtuDiscovery>>,
     gso_probe: Arc<GsoProbeController>,
@@ -1313,8 +1543,11 @@ impl UdpMediaTransport {
 
         let rx_socket = socket.try_clone()?;
         let pool = PacketPool::new(config.pool_capacity, config.pool_buf_size);
-        let tx_ring = Arc::new(PriorityTxQueue::with_capacity(config.tx_queue_capacity));
+        let tx_ring = Arc::new(PriorityTxQueue::with_capacity_replay_guarded(
+            config.tx_queue_capacity,
+        ));
         let rx_ring = Arc::new(BoundedRing::with_capacity(config.rx_queue_capacity));
+        let tx_wait_ring = Arc::new(TxQueueWaitRing::new());
         let telemetry = Arc::new(TransportTelemetry::new());
         let mtu = Arc::new(Mutex::new(MtuDiscovery::new(config.mtu)));
         let peer_addr = Arc::new(Mutex::new(config.peer_addr));
@@ -1336,6 +1569,7 @@ impl UdpMediaTransport {
         let tx_handle = {
             let tx_udp_state = shared_udp_state.clone();
             let tx_ring = Arc::clone(&tx_ring);
+            let tx_wait_ring = Arc::clone(&tx_wait_ring);
             let telemetry = Arc::clone(&telemetry);
             let mtu = Arc::clone(&mtu);
             let gso_probe = Arc::clone(&gso_probe);
@@ -1355,6 +1589,7 @@ impl UdpMediaTransport {
                         tx_udp_state.as_deref(),
                         tx_cipher,
                         &tx_ring,
+                        &tx_wait_ring,
                         &telemetry,
                         &mtu,
                         &gso_probe,
@@ -1392,6 +1627,7 @@ impl UdpMediaTransport {
             pool,
             tx_ring,
             rx_ring,
+            tx_wait_ring,
             telemetry,
             mtu,
             gso_probe,
@@ -1511,6 +1747,12 @@ impl UdpMediaTransport {
         self.tx_ring.capacity()
     }
 
+    /// Measured transmit queueing/pacing wait time in microseconds for `packet_seq`, if known.
+    #[inline]
+    pub fn tx_queue_wait_us(&self, packet_seq: u16) -> Option<u32> {
+        self.tx_wait_ring.lookup_wait_us(packet_seq)
+    }
+
     /// Enqueues a pooled packet `[16B USP header | plaintext payload]` for in-place AEAD
     /// encryption and transmission to `dst`.
     #[inline]
@@ -1534,6 +1776,7 @@ impl UdpMediaTransport {
         }
         let priority = classify_usp_packet_priority(packet.as_slice());
         let bypass_pacer = usp_packet_bypasses_pacer(packet.as_slice());
+        self.tx_wait_ring.record_enqueue(packet.as_slice());
         if self
             .tx_ring
             .try_push(
@@ -2375,6 +2618,7 @@ fn run_tx_loop(
     udp_state: Option<&UdpSocketState>,
     mut tx_cipher: MediaTxCipher,
     tx_ring: &PriorityTxQueue<TxJob>,
+    tx_wait_ring: &TxQueueWaitRing,
     telemetry: &TransportTelemetry,
     mtu: &Mutex<MtuDiscovery>,
     gso_probe: &GsoProbeController,
@@ -2413,7 +2657,7 @@ fn run_tx_loop(
             }
         }
 
-        process_tx_batch(
+        process_tx_batch_with_wait(
             &sender,
             &mut tx_cipher,
             tx_ring,
@@ -2424,10 +2668,13 @@ fn run_tx_loop(
             mtu,
             pacer,
             shutdown,
+            Some(tx_wait_ring),
+            None,
         );
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn process_tx_batch<S: GsoSender>(
     sender: &S,
@@ -2441,13 +2688,14 @@ fn process_tx_batch<S: GsoSender>(
     pacer: &dyn PacerHook,
     shutdown: &AtomicBool,
 ) {
-    process_tx_batch_at(
+    process_tx_batch_with_wait(
         sender, tx_cipher, tx_ring, batch, gso_batch, gso_probe, telemetry, mtu, pacer, shutdown,
-        None,
+        None, None,
     );
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn process_tx_batch_at<S: GsoSender>(
     sender: &S,
     tx_cipher: &mut MediaTxCipher,
@@ -2459,6 +2707,27 @@ fn process_tx_batch_at<S: GsoSender>(
     mtu: &Mutex<MtuDiscovery>,
     pacer: &dyn PacerHook,
     shutdown: &AtomicBool,
+    probe_now: Option<Instant>,
+) {
+    process_tx_batch_with_wait(
+        sender, tx_cipher, tx_ring, batch, gso_batch, gso_probe, telemetry, mtu, pacer, shutdown,
+        None, probe_now,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn process_tx_batch_with_wait<S: GsoSender>(
+    sender: &S,
+    tx_cipher: &mut MediaTxCipher,
+    tx_ring: &PriorityTxQueue<TxJob>,
+    batch: &mut Vec<TxJob>,
+    gso_batch: &mut GsoTxBatch,
+    gso_probe: &GsoProbeController,
+    telemetry: &TransportTelemetry,
+    mtu: &Mutex<MtuDiscovery>,
+    pacer: &dyn PacerHook,
+    shutdown: &AtomicBool,
+    tx_wait_ring: Option<&TxQueueWaitRing>,
     probe_now: Option<Instant>,
 ) {
     let mut aborted_for_shutdown = false;
@@ -2477,10 +2746,22 @@ fn process_tx_batch_at<S: GsoSender>(
         // (`Urgent` over `Interactive`/`Bulk`, and `Interactive` over `Bulk`) arrived
         // while draining this batch.
         if tx_ring.has_higher_priority(job.priority) {
-            while let Some(higher) = tx_ring.try_pop_higher_priority(job.priority) {
+            while let Some(higher) =
+                tx_ring.try_pop_higher_priority_for_pkt(job.priority, Some(job.buf.as_slice()))
+            {
                 if send_preempting_job(
-                    sender, tx_cipher, tx_ring, higher, gso_batch, gso_probe, telemetry, mtu,
-                    pacer, shutdown, probe_now,
+                    sender,
+                    tx_cipher,
+                    tx_ring,
+                    higher,
+                    gso_batch,
+                    gso_probe,
+                    telemetry,
+                    mtu,
+                    pacer,
+                    shutdown,
+                    tx_wait_ring,
+                    probe_now,
                 ) {
                     aborted_for_shutdown = true;
                     break;
@@ -2509,6 +2790,7 @@ fn process_tx_batch_at<S: GsoSender>(
                 tx_cipher,
                 tx_ring,
                 job.priority,
+                Some(job.buf.as_slice()),
                 wire_len,
                 gso_batch,
                 gso_probe,
@@ -2516,11 +2798,16 @@ fn process_tx_batch_at<S: GsoSender>(
                 mtu,
                 pacer,
                 shutdown,
+                tx_wait_ring,
                 probe_now,
             )
         {
             aborted_for_shutdown = true;
             break;
+        }
+
+        if let Some(ring) = tx_wait_ring {
+            ring.record_depart(job.buf.as_slice());
         }
 
         let sealed = SealedTxPacket {
@@ -2606,6 +2893,7 @@ fn wait_for_pacer_slot<S: GsoSender>(
     tx_cipher: &mut MediaTxCipher,
     tx_ring: &PriorityTxQueue<TxJob>,
     priority: TxPriority,
+    waiting_bytes: Option<&[u8]>,
     wire_len: usize,
     gso_batch: &mut GsoTxBatch,
     gso_probe: &GsoProbeController,
@@ -2613,6 +2901,7 @@ fn wait_for_pacer_slot<S: GsoSender>(
     mtu: &Mutex<MtuDiscovery>,
     pacer: &dyn PacerHook,
     shutdown: &AtomicBool,
+    tx_wait_ring: Option<&TxQueueWaitRing>,
     probe_now: Option<Instant>,
 ) -> bool {
     loop {
@@ -2622,13 +2911,26 @@ fn wait_for_pacer_slot<S: GsoSender>(
                 let deadline = now + peek;
                 // Flush already-ready packets immediately before waiting on the pacer.
                 gso_batch.flush_at(sender, gso_probe, telemetry, mtu, probe_now);
-                while let Some(higher) =
-                    tx_ring.wait_higher_priority_or_deadline(priority, deadline, shutdown)
-                {
+                while let Some(higher) = tx_ring.wait_higher_priority_or_deadline_for_pkt(
+                    priority,
+                    deadline,
+                    shutdown,
+                    waiting_bytes,
+                ) {
                     let higher_paced = !higher.bypass_pacer;
                     if send_preempting_job(
-                        sender, tx_cipher, tx_ring, higher, gso_batch, gso_probe, telemetry, mtu,
-                        pacer, shutdown, probe_now,
+                        sender,
+                        tx_cipher,
+                        tx_ring,
+                        higher,
+                        gso_batch,
+                        gso_probe,
+                        telemetry,
+                        mtu,
+                        pacer,
+                        shutdown,
+                        tx_wait_ring,
+                        probe_now,
                     ) {
                         return true;
                     }
@@ -2650,12 +2952,25 @@ fn wait_for_pacer_slot<S: GsoSender>(
             }
             let deadline = now + commit_delay;
             gso_batch.flush_at(sender, gso_probe, telemetry, mtu, probe_now);
-            while let Some(higher) =
-                tx_ring.wait_higher_priority_or_deadline(priority, deadline, shutdown)
-            {
+            while let Some(higher) = tx_ring.wait_higher_priority_or_deadline_for_pkt(
+                priority,
+                deadline,
+                shutdown,
+                waiting_bytes,
+            ) {
                 if send_preempting_job(
-                    sender, tx_cipher, tx_ring, higher, gso_batch, gso_probe, telemetry, mtu,
-                    pacer, shutdown, probe_now,
+                    sender,
+                    tx_cipher,
+                    tx_ring,
+                    higher,
+                    gso_batch,
+                    gso_probe,
+                    telemetry,
+                    mtu,
+                    pacer,
+                    shutdown,
+                    tx_wait_ring,
+                    probe_now,
                 ) {
                     return true;
                 }
@@ -2670,12 +2985,25 @@ fn wait_for_pacer_slot<S: GsoSender>(
         }
         let deadline = now + delay;
         gso_batch.flush_at(sender, gso_probe, telemetry, mtu, probe_now);
-        while let Some(higher) =
-            tx_ring.wait_higher_priority_or_deadline(priority, deadline, shutdown)
-        {
+        while let Some(higher) = tx_ring.wait_higher_priority_or_deadline_for_pkt(
+            priority,
+            deadline,
+            shutdown,
+            waiting_bytes,
+        ) {
             if send_preempting_job(
-                sender, tx_cipher, tx_ring, higher, gso_batch, gso_probe, telemetry, mtu, pacer,
-                shutdown, probe_now,
+                sender,
+                tx_cipher,
+                tx_ring,
+                higher,
+                gso_batch,
+                gso_probe,
+                telemetry,
+                mtu,
+                pacer,
+                shutdown,
+                tx_wait_ring,
+                probe_now,
             ) {
                 return true;
             }
@@ -2696,6 +3024,7 @@ fn send_preempting_job<S: GsoSender>(
     mtu: &Mutex<MtuDiscovery>,
     pacer: &dyn PacerHook,
     shutdown: &AtomicBool,
+    tx_wait_ring: Option<&TxQueueWaitRing>,
     probe_now: Option<Instant>,
 ) -> bool {
     let plain_frame_len = job.buf.len();
@@ -2716,6 +3045,7 @@ fn send_preempting_job<S: GsoSender>(
             tx_cipher,
             tx_ring,
             job.priority,
+            Some(job.buf.as_slice()),
             wire_len,
             gso_batch,
             gso_probe,
@@ -2723,10 +3053,15 @@ fn send_preempting_job<S: GsoSender>(
             mtu,
             pacer,
             shutdown,
+            tx_wait_ring,
             probe_now,
         )
     {
         return true;
+    }
+
+    if let Some(ring) = tx_wait_ring {
+        ring.record_depart(job.buf.as_slice());
     }
 
     let sealed = SealedTxPacket {
@@ -3639,14 +3974,14 @@ mod tests {
         }
 
         // Wait briefly so the TX thread enters pacing wait on video packet #1,
-        // then enqueue an urgent AudioFrame (type 5).
+        // then enqueue an urgent AudioFrame (type 5) with the next monotonic packet_seq (5).
         thread::sleep(Duration::from_millis(5));
         let t0 = Instant::now();
         let mut audio = client.pool().try_acquire().unwrap();
         WireHeader {
             packet_type: 5,
-            packet_seq: 100,
-            frame_id: 100,
+            packet_seq: 5,
+            frame_id: 5,
             ..WireHeader::default()
         }
         .encode_into(audio.as_full_mut())
@@ -5098,8 +5433,8 @@ mod tests {
         let mut blit = client.pool().try_acquire().unwrap();
         WireHeader {
             packet_type: 2,
-            packet_seq: 200,
-            frame_id: 200,
+            packet_seq: 5,
+            frame_id: 5,
             ..WireHeader::default()
         }
         .encode_into(blit.as_full_mut())
@@ -5116,6 +5451,104 @@ mod tests {
         assert!(
             t0.elapsed() < Duration::from_millis(50),
             "interactive BlitOp must wake TX thread and preempt bulk immediately"
+        );
+        // Remaining 4 bulk packets (1..=4) must also decrypt cleanly past the 64-packet
+        // ReplayWindow with zero replay drops!
+        for _ in 0..4 {
+            let pkt = server
+                .recv_packet_timeout(Duration::from_millis(200))
+                .unwrap()
+                .expect("overtaken bulk video packet must still decrypt");
+            assert_eq!(pkt.payload(), b"video");
+        }
+        assert_eq!(server.telemetry().rx_replay_drops, 0);
+
+        client.shutdown();
+        server.shutdown();
+    }
+
+    #[test]
+    fn encrypted_udp_caps_urgent_preemption_within_64_packet_replay_window() {
+        let exporter = [0x63u8; 32];
+        let sid = b"encrypted-replay-span-cap";
+        let c_cipher = MediaCipher::from_exporter_secret(
+            &exporter,
+            sid,
+            SessionRole::Initiator,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap();
+        let s_cipher = MediaCipher::from_exporter_secret(
+            &exporter,
+            sid,
+            SessionRole::Responder,
+            CipherSuite::Aes128Gcm,
+        )
+        .unwrap();
+
+        let s_cfg = UdpTransportConfig::new(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            SocketAddr::from(([127, 0, 0, 1], 9)),
+        );
+        let server = UdpMediaTransport::bind(s_cfg, s_cipher).unwrap();
+
+        let mut c_cfg =
+            UdpTransportConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)), server.local_addr());
+        // 50 Mbps pacer smoothly paces 180 small packets while allowing urgent preemption once
+        // bulk drains within the 56-packet safe replay span.
+        c_cfg.pacer = Arc::new(MicrosecondPacer::new(50_000_000, 1_000));
+        let client = UdpMediaTransport::bind(c_cfg, c_cipher).unwrap();
+        server.set_peer_addr(client.local_addr());
+
+        // Enqueue 180 bulk video packets (seq 16..=195) followed by urgent AudioFrame (seq 196).
+        for seq in 16u16..=195 {
+            let mut pkt = client.pool().try_acquire().unwrap();
+            WireHeader {
+                packet_type: 0,
+                packet_seq: seq,
+                frame_id: 1,
+                ..WireHeader::default()
+            }
+            .encode_into(pkt.as_full_mut())
+            .unwrap();
+            pkt.as_full_mut()[USP_HEADER_LEN..USP_HEADER_LEN + 64].fill(0xAB);
+            pkt.set_len(USP_HEADER_LEN + 64);
+            client.send_packet(pkt).unwrap();
+        }
+        let mut audio = client.pool().try_acquire().unwrap();
+        WireHeader {
+            packet_type: 5,
+            packet_seq: 196,
+            frame_id: 2,
+            ..WireHeader::default()
+        }
+        .encode_into(audio.as_full_mut())
+        .unwrap();
+        audio.as_full_mut()[USP_HEADER_LEN..USP_HEADER_LEN + 16].fill(0x55);
+        audio.set_len(USP_HEADER_LEN + 16);
+        client.send_packet(audio).unwrap();
+
+        let mut received = Vec::with_capacity(181);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received.len() < 181 && Instant::now() < deadline {
+            if let Some(pkt) = server
+                .recv_packet_timeout(Duration::from_millis(50))
+                .unwrap()
+            {
+                let hdr = WireHeader::decode(pkt.header_bytes()).unwrap();
+                received.push(hdr.packet_seq);
+            }
+        }
+        let tel = server.telemetry();
+        assert_eq!(
+            tel.rx_replay_drops, 0,
+            "encrypted preemption must never push queued bulk packets outside 64-pkt ReplayWindow"
+        );
+        assert_eq!(tel.rx_decrypt_failures, 0);
+        assert_eq!(
+            received.len(),
+            181,
+            "all 180 video + 1 urgent audio packet must decrypt"
         );
 
         client.shutdown();

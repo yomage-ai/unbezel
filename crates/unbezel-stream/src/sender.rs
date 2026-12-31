@@ -271,7 +271,12 @@ pub struct UspSender {
     settle_idle_ticks: u16,
     small_dirty_while_stale: u16,
     last_sack_high: Option<u16>,
-    last_cc_feedback_sig: Option<(u16, u64, u32)>,
+    last_cc_feedback_sig: Option<(Option<u16>, u32, i32, u32, bool)>,
+    last_raw_owd_us: i32,
+    last_cal_owd_us: u32,
+    last_sender_jitter_us: u32,
+    last_recv_rate_kbps: u32,
+    last_congestion_warning: bool,
     last_encoder_bitrate_bps: u64,
     last_fec_parity_m: u8,
     ltr_native_recovery: bool,
@@ -468,6 +473,11 @@ impl UspSender {
             small_dirty_while_stale: 0,
             last_sack_high: None,
             last_cc_feedback_sig: None,
+            last_raw_owd_us: 0,
+            last_cal_owd_us: 0,
+            last_sender_jitter_us: 0,
+            last_recv_rate_kbps: 0,
+            last_congestion_warning: false,
             last_encoder_bitrate_bps: initial_encoder_bitrate,
             last_fec_parity_m: config.min_fec_parity_m,
             ltr_native_recovery,
@@ -538,6 +548,25 @@ impl UspSender {
     #[inline]
     pub const fn last_twcc_rtt_us(&self) -> Option<u64> {
         self.last_twcc_rtt_us
+    }
+
+    /// Returns the current transmit pacer ceiling in bits per second, if a pacer is attached.
+    #[inline]
+    pub fn pacer_target_bps(&self) -> Option<u64> {
+        self.pacer.as_deref().map(MicrosecondPacer::target_bps)
+    }
+
+    /// Returns the latest sender-side CC feedback calibration snapshot:
+    /// `(raw_owd_us, calibrated_owd_us, subtracted_sender_jitter_us, recv_rate_kbps, congestion_warning)`.
+    #[inline]
+    pub const fn last_feedback_diag(&self) -> (i32, u32, u32, u32, bool) {
+        (
+            self.last_raw_owd_us,
+            self.last_cal_owd_us,
+            self.last_sender_jitter_us,
+            self.last_recv_rate_kbps,
+            self.last_congestion_warning,
+        )
     }
 
     /// Returns the recommended frame-rate divisor driven by receiver `decode_queue_depth` backpressure
@@ -2308,9 +2337,9 @@ impl UspSender {
         let half_cap =
             tx_queue_capacity > 0 && tx_queue_len.saturating_mul(2) >= tx_queue_capacity;
         if is_settle_frame {
-            tx_queue_len > 96 || half_cap
+            tx_queue_len > 48 || half_cap
         } else {
-            tx_queue_len >= 192 || half_cap
+            tx_queue_len >= 96 || half_cap
         }
     }
 
@@ -2879,35 +2908,75 @@ impl UspSender {
         }
 
         // 2. Consume receiver decode-pipeline backpressure (`decode_queue_depth`) and calibrate
-        //    OWD queuing delay with sender-side TWCC transmit timestamps so hardware encode
-        //    latency spikes (e.g., IDR frames) are not misclassified as network congestion.
+        //    OWD queuing delay with sender-side TWCC transmit timestamps + receiver-matched
+        //    transport pacing wait (`0.85 * min_group_wait + 0.15 * latest_wait`, `0.30` EWMA)
+        //    so MicrosecondPacer queueing never deadlocks WAN bitrate while genuine network
+        //    congestion above pacing wait stays fully visible.
         self.cc.on_decode_queue_depth(ack.decode_queue_depth);
-        let twcc_cal = self.twcc.calibrate_feedback(
+        let rx_ctrl_interval_us = if self.config.cc.profile == LinkProfile::WanRelay {
+            100_000
+        } else {
+            16_000
+        };
+        let transport = self.transport.as_ref();
+        let twcc_cal = self.twcc.calibrate_feedback_with_tx_wait(
             ack.highest_packet_seq,
             ack.echo_capture_ts_us,
             f64::from(ack.owd_gradient_us.max(0)),
+            rx_ctrl_interval_us,
             now_us,
+            |seq| transport.tx_queue_wait_us(seq),
         );
         if let Some(rtt_us) = twcc_cal.tx_rtt_us {
             self.last_twcc_rtt_us = Some(rtt_us);
         }
         let queue_delay_us = twcc_cal.calibrated_queue_delay_us;
-        let delay_gradient = if ack.flags.contains(FeedbackFlags::CONGESTION_WARNING) {
+        let congestion_warning = ack.flags.contains(FeedbackFlags::CONGESTION_WARNING);
+        self.last_raw_owd_us = ack.owd_gradient_us;
+        self.last_cal_owd_us = queue_delay_us.round().clamp(0.0, f64::from(u32::MAX)) as u32;
+        self.last_sender_jitter_us = twcc_cal.encode_jitter_us;
+        self.last_recv_rate_kbps = ack.recv_rate_kbps;
+        self.last_congestion_warning = congestion_warning;
+        // When receiver raised `CONGESTION_WARNING` strictly from uncalibrated sender-side encode
+        // or pacer wait (calibrated network queue well below target), suppress the synthetic
+        // positive gradient so congestion control ramps freely on clean links.
+        let pacer_explained_warning =
+            twcc_cal.encode_jitter_us > 0 && queue_delay_us <= self.cc.target_queue_us() * 0.65;
+        let delay_gradient = if congestion_warning && !pacer_explained_warning {
             0.12
         } else {
             0.0
         };
         let delivery_rate_bps = u64::from(ack.recv_rate_kbps).saturating_mul(1_000);
-        // Only advance congestion control on fresh media feedback windows — periodic idle
-        // heartbeats repeating the exact same `(highest_packet_seq, sack_bitmap, echo_capture_ts_us)`
-        // still update SACK / decode backlog / LTR / keyframe above without re-triggering rate cuts.
-        let cc_sig = (
-            ack.highest_packet_seq,
-            ack.sack_bitmap,
+        // Only advance congestion control on fresh media feedback observations — periodic idle
+        // heartbeats or 5 ms audio-only ACKs repeating the exact same frozen receiver CC metrics
+        // (`echo_capture_ts_us`, `owd_gradient_us`, `recv_rate_kbps`, `CONGESTION_WARNING`) still
+        // update SACK / decode backlog / LTR / keyframe above without re-triggering stale cuts
+        // once `residual_pacer_us` ages out.
+        let media_metrics = (
             ack.echo_capture_ts_us,
+            ack.owd_gradient_us,
+            ack.recv_rate_kbps,
+            congestion_warning,
         );
-        if self.last_cc_feedback_sig != Some(cc_sig) {
-            self.last_cc_feedback_sig = Some(cc_sig);
+        let is_fresh_media_feedback = match self.last_cc_feedback_sig {
+            Some((prev_seq, prev_cap, prev_owd, prev_rate, prev_warn))
+                if media_metrics == (prev_cap, prev_owd, prev_rate, prev_warn) =>
+            {
+                twcc_cal
+                    .matched_media_seq
+                    .is_some_and(|seq| prev_seq != Some(seq))
+            }
+            _ => true,
+        };
+        if is_fresh_media_feedback {
+            self.last_cc_feedback_sig = Some((
+                twcc_cal.matched_media_seq,
+                media_metrics.0,
+                media_metrics.1,
+                media_metrics.2,
+                media_metrics.3,
+            ));
             self.cc
                 .on_rate_feedback(now_us, queue_delay_us, delay_gradient, delivery_rate_bps);
         }
@@ -5225,6 +5294,598 @@ mod tests {
         assert!(
             r6.damage_tile_count > 0,
             "post-resync typing frame must emit crisp 4:4:4 DamageTiles"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wan_pacer_queue_wait_does_not_poison_cc_into_min_bitrate_deadlock() {
+        #[derive(Debug)]
+        struct MockPacedTransport {
+            inner: Arc<QuicDatagramFallback<InMemoryQuicDatagramPair>>,
+            wait_us: std::sync::atomic::AtomicU32,
+        }
+        impl MediaDatagramTransport for MockPacedTransport {
+            fn kind(&self) -> unbezel_stream_transport::TransportKind {
+                self.inner.kind()
+            }
+            fn pool(&self) -> &unbezel_stream_transport::PacketPool {
+                self.inner.pool()
+            }
+            fn max_datagram_payload(&self) -> usize {
+                self.inner.max_datagram_payload()
+            }
+            fn active_mtu(&self) -> usize {
+                self.inner.active_mtu()
+            }
+            fn send_packet(
+                &self,
+                packet: unbezel_stream_transport::PacketBuf,
+            ) -> Result<(), unbezel_stream_transport::TransportError> {
+                self.inner.send_packet(packet)
+            }
+            fn tx_queue_wait_us(&self, _packet_seq: u16) -> Option<u32> {
+                Some(self.wait_us.load(std::sync::atomic::Ordering::Relaxed))
+            }
+            fn try_recv_packet(
+                &self,
+            ) -> Result<
+                Option<unbezel_stream_transport::ReceivedPacket>,
+                unbezel_stream_transport::TransportError,
+            > {
+                self.inner.try_recv_packet()
+            }
+            fn recv_packet_timeout(
+                &self,
+                timeout: Duration,
+            ) -> Result<
+                Option<unbezel_stream_transport::ReceivedPacket>,
+                unbezel_stream_transport::TransportError,
+            > {
+                self.inner.recv_packet_timeout(timeout)
+            }
+            fn try_recv_batch(
+                &self,
+                out: &mut Vec<unbezel_stream_transport::ReceivedPacket>,
+                max: usize,
+            ) -> Result<usize, unbezel_stream_transport::TransportError> {
+                self.inner.try_recv_batch(out, max)
+            }
+            fn telemetry(&self) -> unbezel_stream_transport::TelemetrySnapshot {
+                self.inner.telemetry()
+            }
+            fn shutdown(&self) {
+                self.inner.shutdown();
+            }
+        }
+
+        let (tx_ep, _rx_ep) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let inner = Arc::new(QuicDatagramFallback::new(
+            tx_ep,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mock = Arc::new(MockPacedTransport {
+            inner,
+            wait_us: std::sync::atomic::AtomicU32::new(120_000),
+        });
+        let mut cfg = SenderConfig::new(1280, 720, 60, StreamMode::HybridAdaptive);
+        cfg.cc.profile = LinkProfile::WanRelay;
+        cfg.cc.min_bitrate_bps = 2_000_000;
+        cfg.cc.initial_bitrate_bps = 2_500_000;
+        cfg.cc.max_bitrate_bps = 32_000_000;
+        cfg.cc.control_interval_us = 250_000;
+        cfg.cc.probe_gain_per_sec = 0.35;
+        let mut sender = UspSender::with_transport(
+            cfg,
+            Arc::clone(&mock) as Arc<dyn MediaDatagramTransport>,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Simulate 12 consecutive frames where the sender's MicrosecondPacer held packets for
+        // 120 ms (causing the uncalibrated receiver to report EWMA-smoothed OWD +
+        // CONGESTION_WARNING) on a clean 12 ms RTT link, followed by tiny frames (0 ms pacer wait)
+        // whose receiver EWMA still carries residual 0.7x/step memory, plus contiguous AudioFrame
+        // advancing seq + 1!
+        let mut seq = 10u16;
+        let mut now_us = 1_000_000u64;
+        let mut rx_smoothed_owd = 0.0_f64;
+        for step in 0..12u64 {
+            let cap_ts = (now_us.saturating_sub(5_000)) as u32;
+            sender.twcc.record_send(seq, cap_ts, now_us);
+            let pacer_wait_us = if step < 8 { 120_000 } else { 0 };
+            mock.wait_us
+                .store(pacer_wait_us, std::sync::atomic::Ordering::Relaxed);
+            // Exact receiver estimator (`0.30` EWMA of `pacer_wait_us` on clean link).
+            rx_smoothed_owd += 0.30 * (f64::from(pacer_wait_us) - rx_smoothed_owd);
+            // On odd steps, advance `highest_packet_seq` by +1 to simulate a contiguous urgent
+            // AudioFrame arriving right after the media packet while `echo_capture_ts_us` still
+            // references `seq`.
+            let ack_high = if step % 2 == 1 {
+                seq.wrapping_add(1)
+            } else {
+                seq
+            };
+            let ack_ts = now_us + u64::from(pacer_wait_us) + 12_000;
+            sender.handle_feedback_ack(
+                FeedbackAck {
+                    highest_packet_seq: ack_high,
+                    flags: FeedbackFlags::CONGESTION_WARNING,
+                    echo_capture_ts_us: cap_ts,
+                    sack_bitmap: u64::MAX,
+                    owd_gradient_us: rx_smoothed_owd.round() as i32,
+                    recv_rate_kbps: 2_500,
+                    ..FeedbackAck::default()
+                },
+                ack_ts,
+            );
+            assert_eq!(
+                sender.last_twcc_rtt_us(),
+                Some(12_000),
+                "true wire RTT must exclude sender pacer wait even when AudioFrame advances seq"
+            );
+            seq = seq.wrapping_add(4);
+            now_us += 300_000;
+        }
+
+        assert!(
+            sender.cc.target_bitrate_bps() > 3_500_000,
+            "sender-side pacer wait must NOT deadlock WAN bitrate at 2 Mbps; got {} bps",
+            sender.cc.target_bitrate_bps()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pacing_calibration_preserves_real_network_congestion_and_handles_over_1024_packets() {
+        #[derive(Debug)]
+        struct PerSeqWaitTransport {
+            inner: Arc<QuicDatagramFallback<InMemoryQuicDatagramPair>>,
+            waits: std::sync::Mutex<std::collections::HashMap<u16, u32>>,
+        }
+        impl MediaDatagramTransport for PerSeqWaitTransport {
+            fn kind(&self) -> unbezel_stream_transport::TransportKind {
+                self.inner.kind()
+            }
+            fn pool(&self) -> &unbezel_stream_transport::PacketPool {
+                self.inner.pool()
+            }
+            fn max_datagram_payload(&self) -> usize {
+                self.inner.max_datagram_payload()
+            }
+            fn active_mtu(&self) -> usize {
+                self.inner.active_mtu()
+            }
+            fn send_packet(
+                &self,
+                packet: unbezel_stream_transport::PacketBuf,
+            ) -> Result<(), unbezel_stream_transport::TransportError> {
+                self.inner.send_packet(packet)
+            }
+            fn tx_queue_wait_us(&self, packet_seq: u16) -> Option<u32> {
+                self.waits.lock().unwrap().get(&packet_seq).copied()
+            }
+            fn try_recv_packet(
+                &self,
+            ) -> Result<
+                Option<unbezel_stream_transport::ReceivedPacket>,
+                unbezel_stream_transport::TransportError,
+            > {
+                self.inner.try_recv_packet()
+            }
+            fn recv_packet_timeout(
+                &self,
+                timeout: Duration,
+            ) -> Result<
+                Option<unbezel_stream_transport::ReceivedPacket>,
+                unbezel_stream_transport::TransportError,
+            > {
+                self.inner.recv_packet_timeout(timeout)
+            }
+            fn try_recv_batch(
+                &self,
+                out: &mut Vec<unbezel_stream_transport::ReceivedPacket>,
+                max: usize,
+            ) -> Result<usize, unbezel_stream_transport::TransportError> {
+                self.inner.try_recv_batch(out, max)
+            }
+            fn telemetry(&self) -> unbezel_stream_transport::TelemetrySnapshot {
+                self.inner.telemetry()
+            }
+            fn shutdown(&self) {
+                self.inner.shutdown();
+            }
+        }
+
+        let (tx_ep, _rx_ep) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let inner = Arc::new(QuicDatagramFallback::new(
+            tx_ep,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mock = Arc::new(PerSeqWaitTransport {
+            inner,
+            waits: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+        let mut cfg = SenderConfig::new(1280, 720, 60, StreamMode::HybridAdaptive);
+        cfg.cc.profile = LinkProfile::WanRelay;
+        cfg.cc.min_bitrate_bps = 2_000_000;
+        cfg.cc.initial_bitrate_bps = 12_000_000;
+        cfg.cc.max_bitrate_bps = 32_000_000;
+        cfg.cc.control_interval_us = 150_000;
+        let mut sender = UspSender::with_transport(
+            cfg,
+            Arc::clone(&mock) as Arc<dyn MediaDatagramTransport>,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 1. Burst into an empty pacer (`group_start_wait = 0 ms`, `tail_wait = 120 ms`) PLUS a
+        //    genuine 50 ms network queue (`group_min = 50 ms`, `latest = 170 ms` -> receiver obs =
+        //    `0.85*50 + 0.15*170 = 68 ms`), WITH a real intermediate mid-block ACK sent 20 ms
+        //    before block EOF (must NOT double-step sender EWMA). Sender must subtract only the
+        //    pacer's true `18 ms` contribution so the genuine 50 ms network queue cuts bitrate!
+        let mut seq = 0u16;
+        let mut now_us = 1_000_000u64;
+        let mut rx_smoothed = 0.0_f64;
+        for _ in 0..8 {
+            let cap_ts = (now_us - 4_000) as u32;
+            let start_seq = seq;
+            let mid_seq = seq.wrapping_add(31);
+            let tail_seq = seq.wrapping_add(39);
+            sender.twcc.record_range(start_seq, 40, cap_ts, now_us);
+            {
+                let mut w = mock.waits.lock().unwrap();
+                for off in 0u16..40 {
+                    let wait = if off == 39 {
+                        120_000
+                    } else {
+                        u32::from(off) * 3_000
+                    };
+                    w.insert(start_seq.wrapping_add(off), wait);
+                }
+            }
+            // Intermediate 32-pkt ACK before block EOF (receiver did not step on EOF yet).
+            sender.handle_feedback_ack(
+                FeedbackAck {
+                    highest_packet_seq: mid_seq,
+                    flags: FeedbackFlags::NONE,
+                    echo_capture_ts_us: cap_ts,
+                    sack_bitmap: u64::MAX,
+                    owd_gradient_us: rx_smoothed.round() as i32,
+                    recv_rate_kbps: 7_000,
+                    ..FeedbackAck::default()
+                },
+                now_us + 108_000,
+            );
+            let obs_rx = 0.85 * 50_000.0 + 0.15 * 170_000.0; // 68 ms
+            rx_smoothed += 0.30 * (obs_rx - rx_smoothed);
+            sender.handle_feedback_ack(
+                FeedbackAck {
+                    highest_packet_seq: tail_seq,
+                    flags: FeedbackFlags::CONGESTION_WARNING,
+                    echo_capture_ts_us: cap_ts,
+                    sack_bitmap: u64::MAX,
+                    owd_gradient_us: rx_smoothed.round() as i32,
+                    recv_rate_kbps: 7_000,
+                    ..FeedbackAck::default()
+                },
+                now_us + 132_000,
+            );
+            seq = seq.wrapping_add(40);
+            now_us += 200_000;
+        }
+        assert!(
+            sender.cc.target_bitrate_bps() < 10_000_000,
+            "genuine 50ms network queue behind empty-pacer 120ms tail burst must cut bitrate; got {} bps",
+            sender.cc.target_bitrate_bps()
+        );
+
+        // 2. Real receiver `UspCc` driven packet-by-packet across a 3-block (3 x 128 = 384 pkt)
+        //    multi-block keyframe sharing one `capture_ts_us`, paced at 4 ms/packet on a clean
+        //    12 ms RTT link with intermediate 32-pkt ACKs: sender's per-block control-window
+        //    tracking must mirror the receiver's `frame_changed` window resets so bitrate ramps
+        //    up instead of collapsing!
+        let mut wan_cfg = SenderConfig::new(2560, 1440, 60, StreamMode::HybridAdaptive);
+        wan_cfg.cc.profile = LinkProfile::WanRelay;
+        wan_cfg.cc.min_bitrate_bps = 2_000_000;
+        wan_cfg.cc.initial_bitrate_bps = 2_500_000;
+        wan_cfg.cc.max_bitrate_bps = 32_000_000;
+        wan_cfg.cc.control_interval_us = 150_000;
+        wan_cfg.cc.probe_gain_per_sec = 0.35;
+        let (tx_ep2, _rx_ep2) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let inner2 = Arc::new(QuicDatagramFallback::new(
+            tx_ep2,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mock2 = Arc::new(PerSeqWaitTransport {
+            inner: inner2,
+            waits: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+        let mut mb_sender = UspSender::with_transport(
+            wan_cfg,
+            Arc::clone(&mock2) as Arc<dyn MediaDatagramTransport>,
+            None,
+            None,
+        )
+        .unwrap();
+        let rx_cc_cfg = unbezel_stream_core::UspCcConfig {
+            profile: LinkProfile::WanRelay,
+            control_interval_us: 100_000,
+            ..unbezel_stream_core::UspCcConfig::default()
+        };
+        let mut real_rx_cc = UspCc::new(rx_cc_cfg);
+
+        // Prime baseline OWD on a clean 1-packet frame first (wait = 0 ms).
+        let t_base = 1_000_000u64;
+        mb_sender
+            .twcc
+            .record_range(0, 1, (t_base - 4_000) as u32, t_base);
+        mock2.waits.lock().unwrap().insert(0, 0);
+        real_rx_cc.on_packet_received(
+            unbezel_stream_core::PacketMeta {
+                packet_seq: 0,
+                frame_id: 0,
+                slice_id: 0,
+                sym_idx: 0,
+                data_k: 1,
+                parity_m: 0,
+                flags: unbezel_stream_transport::FLAG_END_OF_FRAME,
+                capture_ts_us: (t_base - 4_000) as u32,
+            },
+            t_base + 6_000,
+            1200,
+        );
+
+        // Now send a 3-block (3 x 128 = 384 pkts) multi-block keyframe sharing `kf_cap_ts`,
+        // paced at 4 ms/pkt across `frame_id` 1, 2, 3, emitting intermediate ACKs every 32 pkts
+        // plus block-EOF ACKs.
+        let kf_enq = t_base + 150_000;
+        let kf_cap_ts = (kf_enq - 4_000) as u32;
+        for blk in 0u32..3 {
+            let blk_start = 1u16 + (blk as u16) * 128;
+            mb_sender
+                .twcc
+                .record_range(blk_start, 128, kf_cap_ts, kf_enq);
+            for offset in 0u16..128 {
+                let s = blk_start.wrapping_add(offset);
+                let global_idx = blk * 128 + u32::from(offset);
+                let wait_us = global_idx * 4_000;
+                mock2.waits.lock().unwrap().insert(s, wait_us);
+                let rx_ts = kf_enq + u64::from(wait_us) + 6_000;
+                let flags = if offset == 127 {
+                    unbezel_stream_transport::FLAG_END_OF_FRAME
+                } else {
+                    0
+                };
+                real_rx_cc.on_packet_received(
+                    unbezel_stream_core::PacketMeta {
+                        packet_seq: s,
+                        frame_id: 1 + blk,
+                        slice_id: 0,
+                        sym_idx: offset as u8,
+                        data_k: 128,
+                        parity_m: 0,
+                        flags,
+                        capture_ts_us: kf_cap_ts,
+                    },
+                    rx_ts,
+                    1200,
+                );
+                if (offset + 1) % 32 == 0 {
+                    let snap = real_rx_cc.snapshot();
+                    let mut fb_flags = FeedbackFlags::NONE;
+                    if snap.state == unbezel_stream_core::BandwidthState::Overusing {
+                        fb_flags |= FeedbackFlags::CONGESTION_WARNING;
+                    }
+                    mb_sender.handle_feedback_ack(
+                        FeedbackAck {
+                            highest_packet_seq: s,
+                            flags: fb_flags,
+                            echo_capture_ts_us: kf_cap_ts,
+                            sack_bitmap: u64::MAX,
+                            owd_gradient_us: snap.smoothed_queue_us.round() as i32,
+                            recv_rate_kbps: 2_500,
+                            ..FeedbackAck::default()
+                        },
+                        rx_ts + 6_000,
+                    );
+                }
+            }
+        }
+        assert!(
+            mb_sender.cc.target_bitrate_bps() >= 2_500_000,
+            "clean 3-block paced keyframe with real UspCc receiver must not collapse bitrate; got {} bps",
+            mb_sender.cc.target_bitrate_bps()
+        );
+
+        // 3. Ring capacity (>1024 packets in a large multi-block keyframe) must retain slot 0's
+        //    timestamp & block_start_seq without wrap-around overwrite!
+        let big_start = 10_000u16;
+        let big_cap = 9_999_000u32;
+        sender
+            .twcc
+            .record_range(big_start, 1_500, big_cap, 10_000_000);
+        assert_eq!(
+            sender.twcc.resolve_matching_group(big_start, big_cap),
+            Some((big_start, big_start))
+        );
+        assert_eq!(
+            sender
+                .twcc
+                .resolve_matching_group(big_start.wrapping_add(1_499), big_cap),
+            Some((big_start.wrapping_add(1_499), big_start))
+        );
+    }
+
+    #[test]
+    fn mixed_slow_damage_tile_and_fast_video_does_not_collapse_wan_bitrate() {
+        let (tx_ep, _rx_ep) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            tx_ep,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = SenderConfig::new(2560, 1440, 60, StreamMode::HybridAdaptive);
+        cfg.cc.profile = LinkProfile::WanRelay;
+        cfg.cc.min_bitrate_bps = 2_000_000;
+        cfg.cc.initial_bitrate_bps = 12_000_000;
+        cfg.cc.max_bitrate_bps = 32_000_000;
+        cfg.cc.control_interval_us = 150_000;
+        let mut sender = UspSender::with_transport(cfg, transport, None, None).unwrap();
+
+        let mut real_rx_cc = UspCc::new(unbezel_stream_core::UspCcConfig {
+            profile: LinkProfile::WanRelay,
+            control_interval_us: 100_000,
+            ..unbezel_stream_core::UspCcConfig::default()
+        });
+
+        // Prime fast 2 ms NVENC video baseline, then alternate 35 ms CPU DamageTile readback
+        // bursts and fast 2 ms GPU frames across 4 seconds (> 2 s legacy baseline window!) on a
+        // clean 12 ms RTT link. Unified EWMA calibration must absorb the 33 ms encode jitter tail
+        // so WAN bitrate never collapses.
+        let mut now_us = 1_000_000u64;
+        let mut seq = 0u16;
+        for frame_idx in 0u32..24 {
+            let encode_us = if frame_idx == 0 || frame_idx % 4 == 3 {
+                2_000
+            } else {
+                35_000
+            };
+            let cap_ts = now_us as u32;
+            let tx_ts = now_us + encode_us;
+            let pkts = 16u16;
+            sender
+                .twcc
+                .record_range(seq, usize::from(pkts), cap_ts, tx_ts);
+            for off in 0..pkts {
+                let s = seq.wrapping_add(off);
+                let flags = if off + 1 == pkts {
+                    unbezel_stream_transport::FLAG_END_OF_FRAME
+                } else {
+                    0
+                };
+                real_rx_cc.on_packet_received(
+                    unbezel_stream_core::PacketMeta {
+                        packet_seq: s,
+                        frame_id: frame_idx,
+                        slice_id: 0,
+                        sym_idx: off as u8,
+                        data_k: pkts as u8,
+                        parity_m: 0,
+                        flags,
+                        capture_ts_us: cap_ts,
+                    },
+                    tx_ts + 6_000,
+                    1100,
+                );
+            }
+            let snap = real_rx_cc.snapshot();
+            let mut flags = FeedbackFlags::NONE;
+            if snap.state == unbezel_stream_core::BandwidthState::Overusing {
+                flags |= FeedbackFlags::CONGESTION_WARNING;
+            }
+            sender.handle_feedback_ack(
+                FeedbackAck {
+                    highest_packet_seq: seq.wrapping_add(pkts - 1),
+                    flags,
+                    echo_capture_ts_us: cap_ts,
+                    sack_bitmap: u64::MAX,
+                    owd_gradient_us: snap.smoothed_queue_us.round() as i32,
+                    recv_rate_kbps: 2_500,
+                    ..FeedbackAck::default()
+                },
+                tx_ts + 12_000,
+            );
+            seq = seq.wrapping_add(pkts);
+            now_us += 170_000;
+        }
+
+        assert!(
+            sender.cc.target_bitrate_bps() >= 11_000_000,
+            "mixed 35ms DamageTile and 2ms GPU frames on a clean WAN must not collapse bitrate; got {} bps",
+            sender.cc.target_bitrate_bps()
+        );
+    }
+
+    #[test]
+    fn audio_only_idle_acks_beyond_residual_window_never_trigger_stale_cc_cuts() {
+        let (tx_ep, _rx_ep) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            tx_ep,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = SenderConfig::new(2560, 1440, 60, StreamMode::HybridAdaptive);
+        cfg.cc.profile = LinkProfile::WanRelay;
+        cfg.cc.min_bitrate_bps = 2_000_000;
+        cfg.cc.initial_bitrate_bps = 12_000_000;
+        cfg.cc.max_bitrate_bps = 32_000_000;
+        cfg.cc.control_interval_us = 150_000;
+        let mut sender = UspSender::with_transport(cfg, transport, None, None).unwrap();
+
+        // Prime a baseline frame, then a paced/slow media frame that raised `CONGESTION_WARNING`
+        // on the receiver strictly due to sender delay (`calibrated == 0`).
+        let t0 = 1_000_000u64;
+        sender.twcc.record_range(0, 1, (t0 - 2_000) as u32, t0);
+        sender.handle_feedback_ack(
+            FeedbackAck {
+                highest_packet_seq: 0,
+                flags: FeedbackFlags::NONE,
+                echo_capture_ts_us: (t0 - 2_000) as u32,
+                sack_bitmap: u64::MAX,
+                owd_gradient_us: 0,
+                recv_rate_kbps: 10_000,
+                ..FeedbackAck::default()
+            },
+            t0 + 12_000,
+        );
+
+        let t1 = t0 + 200_000;
+        let media_cap_ts = (t1 - 120_000) as u32;
+        sender.twcc.record_range(1, 1, media_cap_ts, t1);
+        sender.handle_feedback_ack(
+            FeedbackAck {
+                highest_packet_seq: 1,
+                flags: FeedbackFlags::CONGESTION_WARNING,
+                echo_capture_ts_us: media_cap_ts,
+                sack_bitmap: u64::MAX,
+                owd_gradient_us: 35_400,
+                recv_rate_kbps: 2_500,
+                ..FeedbackAck::default()
+            },
+            t1 + 12_000,
+        );
+        let bitrate_after_media = sender.cc.target_bitrate_bps();
+        assert!(bitrate_after_media >= 11_000_000);
+
+        // Now deliver 2.5 seconds of 5 ms audio-only ACKs (500 packets advancing
+        // `highest_packet_seq` past the 16-packet TWCC lookback and past the 1 s residual window)
+        // while `echo_capture_ts_us`, `owd_gradient_us`, `recv_rate_kbps`, and `CONGESTION_WARNING`
+        // stay frozen on the idle receiver. Bitrate must NOT budge!
+        for audio_idx in 1u16..=500 {
+            let ack_ts = t1 + 12_000 + u64::from(audio_idx) * 5_000;
+            sender.handle_feedback_ack(
+                FeedbackAck {
+                    highest_packet_seq: 1u16.wrapping_add(audio_idx),
+                    flags: FeedbackFlags::CONGESTION_WARNING,
+                    echo_capture_ts_us: media_cap_ts,
+                    sack_bitmap: u64::MAX,
+                    owd_gradient_us: 35_400,
+                    recv_rate_kbps: 2_500,
+                    ..FeedbackAck::default()
+                },
+                ack_ts,
+            );
+        }
+        assert_eq!(
+            sender.cc.target_bitrate_bps(),
+            bitrate_after_media,
+            "audio-only idle ACKs repeating frozen receiver CC metrics must never cut WAN bitrate"
         );
     }
 }

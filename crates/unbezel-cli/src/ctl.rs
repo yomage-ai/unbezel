@@ -62,6 +62,7 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "escape" => rt.block_on(cmd_escape()),
         "workspace-mode" => rt.block_on(cmd_workspace_mode(&args[1..])),
         "wake" => rt.block_on(cmd_wake(&args[1..])),
+        "stream" => rt.block_on(cmd_stream(&args[1..])),
         _ => {
             print_ctl_help();
             Ok(())
@@ -120,6 +121,11 @@ fn print_ctl_help() {
          \x20 focus --target <local|peer|<id>>                Switch KVM focus explicitly\n\
          \x20 workspace-mode --mode <desk|portable>           Switch host workspace mode (Desk vs Portable)\n\
          \x20 wake --target <id|fp:fingerprint> [--slide-in]  Wake a sleeping remote display\n\
+         \x20 stream start --target <id> [--mode hybrid|video|sharp] [--max-width <px>] [--display <idx>]\n\
+         \x20              [--audio true|false] [--wait-secs <1..30>]\n\
+         \x20 stream stop [--target <id>]                     Stop active USP stream and close viewer\n\
+         \x20 stream stats [--target <id>] [--watch-secs <1..120>]\n\
+         \x20                                                 Inspect live USP stream telemetry & GPU/CPU switches\n\
          \x20 escape                                          Trigger emergency escape & release all keys"
     );
 }
@@ -912,6 +918,157 @@ async fn cmd_wake(args: &[String]) -> Result<(), String> {
         serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
     );
     Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+async fn cmd_stream(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map_or("help", String::as_str);
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    let caller = cli_caller(rest);
+    match sub {
+        "start" => {
+            let target = parse_flag(rest, "--target")
+                .or_else(|| rest.first().filter(|a| !a.starts_with("--")).cloned())
+                .ok_or_else(|| "missing --target <device_id|peer|local>".to_owned())?;
+            let mode = parse_flag(rest, "--mode");
+            let max_width = parse_flag(rest, "--max-width")
+                .map(|s| {
+                    s.parse::<u32>()
+                        .map_err(|e| format!("invalid --max-width: {e}"))
+                })
+                .transpose()?;
+            let display_index = parse_flag(rest, "--display")
+                .map(|s| {
+                    s.parse::<u32>()
+                        .map_err(|e| format!("invalid --display: {e}"))
+                })
+                .transpose()?;
+            let audio = parse_bool_flag(rest, "--audio")?;
+            let wait_secs = parse_flag(rest, "--wait-secs")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid --wait-secs: {e}"))
+                        .map(|n| n.clamp(1, 30))
+                })
+                .transpose()?;
+
+            let started = call_daemon_as(
+                IpcCommand::StreamStart {
+                    target: target.clone(),
+                    mode,
+                    max_width,
+                    display_index,
+                    audio,
+                },
+                caller.clone(),
+                None,
+            )
+            .await?;
+
+            if let Some(secs) = wait_secs {
+                let resolved = started
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&target)
+                    .to_owned();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+                let mut latest = started;
+                while std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    let stats = call_daemon_as(
+                        IpcCommand::StreamStats {
+                            target: Some(resolved.clone()),
+                        },
+                        caller.clone(),
+                        None,
+                    )
+                    .await?;
+                    let stream = stats.get("stream");
+                    let state = stream
+                        .and_then(|s| s.get("state"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let frames = stream
+                        .and_then(|s| s.get("frames_received"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let done =
+                        (state == "active" && frames > 0) || state == "error" || state == "stopped";
+                    latest = stats;
+                    if done {
+                        break;
+                    }
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&latest).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&started).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(())
+        }
+        "stop" => {
+            let target = parse_flag(rest, "--target")
+                .or_else(|| rest.first().filter(|a| !a.starts_with("--")).cloned());
+            let val = call_daemon_as(IpcCommand::StreamStop { target }, caller, None).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "stats" => {
+            let target = parse_flag(rest, "--target")
+                .or_else(|| rest.first().filter(|a| !a.starts_with("--")).cloned());
+            let watch_secs = parse_flag(rest, "--watch-secs")
+                .map(|s| {
+                    s.parse::<u64>()
+                        .map_err(|e| format!("invalid --watch-secs: {e}"))
+                        .map(|n| n.clamp(1, 120))
+                })
+                .transpose()?;
+            if let Some(secs) = watch_secs {
+                let mut samples = Vec::with_capacity(secs as usize);
+                let mut last = serde_json::Value::Null;
+                for i in 0..secs {
+                    if i > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    let val = call_daemon_as(
+                        IpcCommand::StreamStats {
+                            target: target.clone(),
+                        },
+                        caller.clone(),
+                        None,
+                    )
+                    .await?;
+                    last = val.clone();
+                    samples.push(val);
+                }
+                let out = serde_json::json!({
+                    "watch_secs": secs,
+                    "samples": samples,
+                    "final": last,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                let val = call_daemon_as(IpcCommand::StreamStats { target }, caller, None).await?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+                );
+            }
+            Ok(())
+        }
+        _ => Err("usage: unbezel-cli ctl stream <start|stop|stats> [--target <id>] ...".to_owned()),
+    }
 }
 
 fn parse_bool_flag(args: &[String], flag: &str) -> Result<Option<bool>, String> {

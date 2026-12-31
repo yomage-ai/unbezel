@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use unbezel_stream_core::{
     BandwidthState, CompletedFrame, FrameRingReassembler, IngestEvent, LinkProfile, PacketMeta,
     ReassemblerConfig, UspCc, VsyncPll, VsyncPllSample, VsyncPllSnapshot, frame_id_diff,
-    frame_id_wrapping_add,
+    frame_id_wrapping_add, seq_diff,
 };
 use unbezel_stream_hw::{
     BitstreamFormat, DecodedFrame, EncodedSlice, FrameSurface, HardwareVideoDecoder, HwError,
@@ -30,7 +30,7 @@ use unbezel_stream_proto::{
 };
 use unbezel_stream_transport::{
     LAN_JUMBO_MTU_BYTES, MediaDatagramTransport, MtuConfig, ReceivedPacket, SessionRole,
-    UdpMediaTransport, UdpTransportConfig,
+    TxPriority, UdpMediaTransport, UdpTransportConfig, classify_usp_packet_priority,
 };
 
 use crate::audio::{
@@ -333,6 +333,24 @@ pub struct UspReceiver {
     last_feedback_sent_us: u64,
     packets_since_feedback: u32,
     last_echo_capture_ts_us: u32,
+    /// Zero-alloc parking table for non-bulk priority packets (`AudioFrame`, `CursorShape`,
+    /// `VideoRegionRect`, `BlitOp`, small interactive `DamageTile`) that jumped ahead of
+    /// still-paced bulk media packets. Holding them until bulk `packet_seq` catches up (or
+    /// expires after 1.5 s) prevents `GilbertElliottTracker` from falsely marking 100+ in-flight
+    /// bulk packets lost.
+    deferred_urgent_seqs: [(u16, u64); 256],
+    deferred_urgent_len: usize,
+    /// Last `highest_packet_seq` actually transmitted in a `FeedbackAck` so long deferred-seq
+    /// drains emit overlapping <=32-step SACK checkpoints instead of skipping past the 64-bit SACK
+    /// window and hiding real static-desktop audio loss from the sender.
+    last_acked_highest_seq: Option<u16>,
+    /// Zero-alloc FIFO of intermediate `(highest_packet_seq, sack_bitmap)` checkpoints captured
+    /// when a deferred-seq drain advances >=32 packets while control TX is temporarily saturated.
+    /// Drained in FIFO order ahead of newer live snapshots once control TX clears so the sender's
+    /// 64-bit SACK window never skips over genuine lost packets.
+    pending_sack_checkpoints: [(u16, u64); 16],
+    pending_sack_head: usize,
+    pending_sack_len: usize,
     last_ltr_frame_id: Option<u32>,
     last_ltr_slot_id: u8,
     fec_recovered_pending: bool,
@@ -500,6 +518,12 @@ impl UspReceiver {
             last_feedback_sent_us: 0,
             packets_since_feedback: 0,
             last_echo_capture_ts_us: 0,
+            deferred_urgent_seqs: [(0, 0); 256],
+            deferred_urgent_len: 0,
+            last_acked_highest_seq: None,
+            pending_sack_checkpoints: [(0, 0); 16],
+            pending_sack_head: 0,
+            pending_sack_len: 0,
             last_ltr_frame_id: None,
             last_ltr_slot_id: 0xFF,
             fec_recovered_pending: false,
@@ -934,13 +958,33 @@ impl UspReceiver {
                 let is_hybrid_retransmit =
                     matches!(hdr.packet_type, PacketType::BlitOp | PacketType::DamageTile)
                         && hdr.flags.contains(PacketFlags::RETRANSMIT_HINT);
-                if is_hybrid_retransmit {
-                    // Record the fresh `packet_seq` in the SACK loss tracker without letting an
-                    // older `capture_ts_us` (1+ RTT old) skew OWD queuing delay or Kalman gradient.
-                    self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                let can_preempt_bulk = classify_usp_packet_priority(bytes) != TxPriority::Bulk;
+                if can_preempt_bulk {
+                    // `BlitOp` and small single-packet interactive `DamageTile` can overtake
+                    // queued bulk video frames just like urgent audio/cursor packets: defer
+                    // sequence advancement if `seq` jumped ahead of unseen bulk packets while
+                    // still applying visual updates immediately below.
+                    let admitted_now = self.record_urgent_packet_seq(hdr.packet_seq, rx_ts_us);
+                    if !is_hybrid_retransmit && admitted_now {
+                        self.last_echo_capture_ts_us = hdr.capture_ts_us;
+                        self.cc
+                            .on_packet_timing_and_rate(meta, rx_ts_us, payload.len());
+                    }
                 } else {
-                    self.last_echo_capture_ts_us = hdr.capture_ts_us;
-                    self.cc.on_packet_received(meta, rx_ts_us, payload.len());
+                    // Replay any earlier parked urgent/interactive packets strictly preceding
+                    // `hdr.packet_seq` in ascending order BEFORE advancing `highest_seq` so a
+                    // real missing packet on an idle desktop never turns 100 parked packets into
+                    // fabricated losses when video resumes.
+                    self.replay_deferred_seqs_before(hdr.packet_seq, rx_ts_us);
+                    if is_hybrid_retransmit {
+                        // Record the fresh `packet_seq` in the SACK loss tracker without letting an
+                        // older `capture_ts_us` (1+ RTT old) skew OWD queuing delay or Kalman gradient.
+                        self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                    } else {
+                        self.last_echo_capture_ts_us = hdr.capture_ts_us;
+                        self.cc.on_packet_received(meta, rx_ts_us, payload.len());
+                    }
+                    self.flush_deferred_urgent_seqs(rx_ts_us);
                 }
 
                 let idx = meta.frame_id_u24() as usize & (self.slot_meta.len() - 1);
@@ -981,12 +1025,12 @@ impl UspReceiver {
             }
             PacketType::AudioFrame => {
                 self.packets_received += 1;
-                self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                let _ = self.record_urgent_packet_seq(hdr.packet_seq, rx_ts_us);
                 self.handle_audio_packet(payload, rx_ts_us);
             }
             PacketType::CursorShape => {
                 self.packets_received += 1;
-                self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                let _ = self.record_urgent_packet_seq(hdr.packet_seq, rx_ts_us);
                 self.handle_cursor_packet(&hdr, payload, rx_ts_us);
             }
             PacketType::FeedbackAck => {}
@@ -1040,7 +1084,11 @@ impl UspReceiver {
                 effective_frame_id,
             }) => {
                 self.packets_received += 1;
+                // ResolutionChange must be SACKed immediately to satisfy ResolutionRetry
+                // convergence even on an idle desktop with prior dropped retries.
+                self.replay_deferred_seqs_before(hdr.packet_seq, rx_ts_us);
                 self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                self.flush_deferred_urgent_seqs(rx_ts_us);
                 self.apply_resolution_change(
                     u32::from(width),
                     u32::from(height),
@@ -1062,7 +1110,7 @@ impl UspReceiver {
                 ..
             }) => {
                 self.packets_received += 1;
-                self.cc.loss_tracker_mut().on_packet_seq(hdr.packet_seq);
+                let _ = self.record_urgent_packet_seq(hdr.packet_seq, rx_ts_us);
                 self.apply_video_region_rect(
                     reset_regions,
                     clear_all,
@@ -2941,20 +2989,289 @@ impl UspReceiver {
         }
     }
 
+    fn sack_checkpoint_base(&self) -> u16 {
+        if self.pending_sack_len > 0 {
+            let cap = self.pending_sack_checkpoints.len();
+            let tail = (self.pending_sack_head + self.pending_sack_len - 1) % cap;
+            self.pending_sack_checkpoints[tail].0
+        } else {
+            self.last_acked_highest_seq
+                .unwrap_or_else(|| self.cc.loss_tracker().sack_snapshot().0)
+        }
+    }
+
+    fn push_pending_sack_checkpoint(&mut self, highest: u16, sack: u64) {
+        let cap = self.pending_sack_checkpoints.len();
+        if self.pending_sack_len == cap {
+            self.pending_sack_checkpoints[self.pending_sack_head] = (highest, sack);
+            self.pending_sack_head = (self.pending_sack_head + 1) % cap;
+        } else {
+            let idx = (self.pending_sack_head + self.pending_sack_len) % cap;
+            self.pending_sack_checkpoints[idx] = (highest, sack);
+            self.pending_sack_len += 1;
+        }
+    }
+
+    fn maybe_emit_sack_checkpoint(
+        &mut self,
+        now_us: u64,
+        checkpoint_base: &mut u16,
+        checkpoint_blocked: &mut bool,
+    ) {
+        if !self.cc.loss_tracker().is_initialized() {
+            return;
+        }
+        let (highest, sack) = self.cc.loss_tracker().sack_snapshot();
+        let base = if self.pending_sack_len > 0 {
+            self.sack_checkpoint_base()
+        } else {
+            self.last_acked_highest_seq.unwrap_or(*checkpoint_base)
+        };
+        if seq_diff(highest, base) >= 32 {
+            if *checkpoint_blocked || self.pending_sack_len > 0 {
+                self.push_pending_sack_checkpoint(highest, sack);
+                *checkpoint_base = highest;
+                return;
+            }
+            if self.emit_feedback_ack(now_us).is_ok()
+                && self.last_acked_highest_seq == Some(highest)
+            {
+                *checkpoint_base = highest;
+            } else {
+                // Control TX budget/queue blocked sending: capture this snapshot so
+                // overlapping <=64-bit SACK visibility survives until TX recovers.
+                self.push_pending_sack_checkpoint(highest, sack);
+                *checkpoint_base = highest;
+                *checkpoint_blocked = true;
+            }
+        }
+    }
+
+    fn record_urgent_packet_seq(&mut self, seq: u16, rx_ts_us: u64) -> bool {
+        if !self.cc.loss_tracker().is_initialized() {
+            self.cc.loss_tracker_mut().on_packet_seq(seq);
+            return true;
+        }
+        let highest = self.cc.loss_tracker().sack_snapshot().0;
+        let diff = seq_diff(seq, highest);
+        if diff <= 1 {
+            self.cc.loss_tracker_mut().on_packet_seq(seq);
+            self.flush_deferred_urgent_seqs(rx_ts_us);
+            return true;
+        }
+        // Priority packet jumped ahead of unseen sequence numbers (almost always bulk video/hybrid
+        // packets still draining through the sender's MicrosecondPacer). Park it without advancing
+        // `highest_seq` so in-flight bulk packets are never falsely finalized as lost.
+        for &(existing, _) in &self.deferred_urgent_seqs[..self.deferred_urgent_len] {
+            if existing == seq {
+                return false;
+            }
+        }
+        if self.deferred_urgent_len == self.deferred_urgent_seqs.len() {
+            // Table full (>256 priority packets without bulk progress): release the lowest-seq
+            // parked entry and drain with <=32-step SACK checkpoints so genuine prolonged audio
+            // loss on an idle desktop stays visible to the sender's 64-bit SACK window.
+            self.flush_lowest_deferred_urgent_seq(rx_ts_us);
+        }
+        self.deferred_urgent_seqs[self.deferred_urgent_len] = (seq, rx_ts_us);
+        self.deferred_urgent_len += 1;
+        false
+    }
+
+    fn replay_deferred_seqs_before(&mut self, target_seq: u16, now_us: u64) {
+        if self.deferred_urgent_len == 0 || !self.cc.loss_tracker().is_initialized() {
+            return;
+        }
+        let mut checkpoint_base = self.sack_checkpoint_base();
+        let mut checkpoint_blocked = self.pending_sack_len > 0;
+        loop {
+            let highest = self.cc.loss_tracker().sack_snapshot().0;
+            if seq_diff(target_seq, highest) <= 1 {
+                break;
+            }
+            let mut best_idx: Option<usize> = None;
+            let mut best_diff = i32::MAX;
+            for (i, &(seq, _)) in self.deferred_urgent_seqs[..self.deferred_urgent_len]
+                .iter()
+                .enumerate()
+            {
+                if seq_diff(seq, target_seq) < 0 {
+                    let d = seq_diff(seq, highest);
+                    if d < best_diff {
+                        best_diff = d;
+                        best_idx = Some(i);
+                    }
+                }
+            }
+            let Some(idx) = best_idx else {
+                break;
+            };
+            let (seq, _) = self.deferred_urgent_seqs[idx];
+            self.deferred_urgent_len -= 1;
+            self.deferred_urgent_seqs[idx] = self.deferred_urgent_seqs[self.deferred_urgent_len];
+            self.cc.loss_tracker_mut().on_packet_seq(seq);
+            self.maybe_emit_sack_checkpoint(now_us, &mut checkpoint_base, &mut checkpoint_blocked);
+        }
+    }
+
+    fn flush_lowest_deferred_urgent_seq(&mut self, now_us: u64) {
+        if self.deferred_urgent_len == 0 || !self.cc.loss_tracker().is_initialized() {
+            return;
+        }
+        let highest = self.cc.loss_tracker().sack_snapshot().0;
+        let mut checkpoint_base = self.sack_checkpoint_base();
+        let mut checkpoint_blocked = self.pending_sack_len > 0;
+        let mut best_idx = 0usize;
+        let mut best_diff = seq_diff(self.deferred_urgent_seqs[0].0, highest);
+        for (i, &(seq, _)) in self.deferred_urgent_seqs[..self.deferred_urgent_len]
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
+            let d = seq_diff(seq, highest);
+            if d < best_diff {
+                best_diff = d;
+                best_idx = i;
+            }
+        }
+        let (seq, _) = self.deferred_urgent_seqs[best_idx];
+        self.deferred_urgent_len -= 1;
+        self.deferred_urgent_seqs[best_idx] = self.deferred_urgent_seqs[self.deferred_urgent_len];
+        self.cc.loss_tracker_mut().on_packet_seq(seq);
+        self.maybe_emit_sack_checkpoint(now_us, &mut checkpoint_base, &mut checkpoint_blocked);
+        self.flush_deferred_urgent_seqs(now_us);
+    }
+
+    fn flush_deferred_urgent_seqs(&mut self, now_us: u64) {
+        /// Maximum time (1.5 s) an out-of-order priority seq stays parked waiting for paced bulk
+        /// media to catch up before expiring so genuine audio/cursor loss on a static desktop is
+        /// still detected.
+        const URGENT_DEFER_MAX_AGE_US: u64 = 1_500_000;
+
+        if self.deferred_urgent_len == 0 || !self.cc.loss_tracker().is_initialized() {
+            return;
+        }
+        let mut checkpoint_base = self.sack_checkpoint_base();
+        let mut checkpoint_blocked = self.pending_sack_len > 0;
+        loop {
+            let highest = self.cc.loss_tracker().sack_snapshot().0;
+            // Pass 1: flush every entry at or behind `highest` first so in-window SACK bits are
+            // recorded before `highest` advances.
+            let mut progressed = false;
+            let mut i = 0;
+            while i < self.deferred_urgent_len {
+                let (seq, _) = self.deferred_urgent_seqs[i];
+                if seq_diff(seq, highest) <= 0 {
+                    self.deferred_urgent_len -= 1;
+                    self.deferred_urgent_seqs[i] =
+                        self.deferred_urgent_seqs[self.deferred_urgent_len];
+                    self.cc.loss_tracker_mut().on_packet_seq(seq);
+                    progressed = true;
+                } else {
+                    i += 1;
+                }
+            }
+            // Pass 2: advance contiguously whenever `highest + 1` is parked.
+            let mut j = 0;
+            while j < self.deferred_urgent_len {
+                let (seq, _) = self.deferred_urgent_seqs[j];
+                if seq_diff(seq, highest) == 1 {
+                    self.deferred_urgent_len -= 1;
+                    self.deferred_urgent_seqs[j] =
+                        self.deferred_urgent_seqs[self.deferred_urgent_len];
+                    self.cc.loss_tracker_mut().on_packet_seq(seq);
+                    self.maybe_emit_sack_checkpoint(
+                        now_us,
+                        &mut checkpoint_base,
+                        &mut checkpoint_blocked,
+                    );
+                    progressed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if progressed {
+                continue;
+            }
+            // Pass 3: if any parked urgent seq exceeded the max wait window (e.g. genuine audio
+            // drop on an idle desktop), release the globally earliest parked seq (even if an
+            // out-of-order higher seq arrived first and expired first) so earlier already-received
+            // packets are never jumped over and falsely finalized as lost.
+            let any_expired = self.deferred_urgent_seqs[..self.deferred_urgent_len]
+                .iter()
+                .any(|&(_, ts_us)| now_us.saturating_sub(ts_us) >= URGENT_DEFER_MAX_AGE_US);
+            if any_expired {
+                let mut earliest_idx = 0usize;
+                let mut earliest_diff = seq_diff(self.deferred_urgent_seqs[0].0, highest);
+                for (k, &(seq, _)) in self.deferred_urgent_seqs[..self.deferred_urgent_len]
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                {
+                    let d = seq_diff(seq, highest);
+                    if d < earliest_diff {
+                        earliest_diff = d;
+                        earliest_idx = k;
+                    }
+                }
+                let (seq, _) = self.deferred_urgent_seqs[earliest_idx];
+                self.deferred_urgent_len -= 1;
+                self.deferred_urgent_seqs[earliest_idx] =
+                    self.deferred_urgent_seqs[self.deferred_urgent_len];
+                self.cc.loss_tracker_mut().on_packet_seq(seq);
+                self.maybe_emit_sack_checkpoint(
+                    now_us,
+                    &mut checkpoint_base,
+                    &mut checkpoint_blocked,
+                );
+                continue;
+            }
+            break;
+        }
+    }
+
     fn maybe_send_periodic_feedback(&mut self, force: bool) -> StreamResult<()> {
         if !self.cc.loss_tracker().is_initialized() {
             return Ok(());
         }
         let now_us = monotonic_now_us();
+        self.flush_deferred_urgent_seqs(now_us);
         let interval_us = u64::try_from(self.config.feedback_interval.as_micros()).unwrap_or(5_000);
-        if force || now_us.saturating_sub(self.last_feedback_sent_us) >= interval_us {
+        if force
+            || self.pending_sack_len > 0
+            || now_us.saturating_sub(self.last_feedback_sent_us) >= interval_us
+        {
             self.emit_feedback_ack(now_us)?;
         }
         Ok(())
     }
 
     fn emit_feedback_ack(&mut self, now_us: u64) -> StreamResult<()> {
+        // Drain any preserved intermediate SACK checkpoints in strict FIFO order before sending
+        // the current live snapshot so a transient control-TX queue stall never skips past the
+        // sender's 64-bit SACK window.
+        while self.pending_sack_len > 0 {
+            let (cp_highest, cp_sack) = self.pending_sack_checkpoints[self.pending_sack_head];
+            if self.send_feedback_ack_snapshot(now_us, cp_highest, cp_sack, false)? {
+                self.pending_sack_head =
+                    (self.pending_sack_head + 1) % self.pending_sack_checkpoints.len();
+                self.pending_sack_len -= 1;
+            } else {
+                return Ok(());
+            }
+        }
         let (highest_packet_seq, sack_bitmap) = self.cc.loss_tracker().sack_snapshot();
+        let _ = self.send_feedback_ack_snapshot(now_us, highest_packet_seq, sack_bitmap, true)?;
+        Ok(())
+    }
+
+    fn send_feedback_ack_snapshot(
+        &mut self,
+        now_us: u64,
+        highest_packet_seq: u16,
+        sack_bitmap: u64,
+        clear_pending_flags: bool,
+    ) -> StreamResult<bool> {
         let cc_snap = self.cc.snapshot();
 
         let mut flags = FeedbackFlags::NONE;
@@ -3012,16 +3329,20 @@ impl UspReceiver {
             now_us as u32,
         );
         if self.send_poll_control_packet(&hdr, &payload)? {
-            // Clear pending feedback flags ONLY after the ACK was actually enqueued so queue
+            // Clear pending feedback flags ONLY after the live ACK was actually enqueued so queue
             // saturation or pool exhaustion never silently drops recovery/keyframe requests.
-            self.fec_recovered_pending = false;
-            self.unrecoverable_pending = false;
-            self.keyframe_requested_pending = false;
+            if clear_pending_flags {
+                self.fec_recovered_pending = false;
+                self.unrecoverable_pending = false;
+                self.keyframe_requested_pending = false;
+                self.packets_since_feedback = 0;
+            }
             self.last_feedback_sent_us = now_us;
-            self.packets_since_feedback = 0;
+            self.last_acked_highest_seq = Some(highest_packet_seq);
             self.feedback_acks_sent += 1;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     #[inline]
@@ -5282,5 +5603,457 @@ mod tests {
         assert!(!rx.fec_recovered_pending);
         assert!(!rx.unrecoverable_pending);
         assert!(!rx.keyframe_requested_pending);
+    }
+
+    #[test]
+    fn urgent_packet_preempting_paced_bulk_burst_does_not_trigger_fake_loss() {
+        let (rx_pair, _peer) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            rx_pair,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = ReceiverConfig::new(64, 64, 60, StreamMode::SharpDesktop);
+        let mut rx =
+            UspReceiver::with_transport(cfg, transport as Arc<dyn MediaDatagramTransport>, None)
+                .unwrap();
+
+        // Bulk video/hybrid packets 0..=15 arrive first.
+        for seq in 0u16..=15 {
+            rx.cc.loss_tracker_mut().on_packet_seq(seq);
+            rx.flush_deferred_urgent_seqs(10_000);
+        }
+        // Sender enqueues 180 bulk packets (seq 16..=195) into MicrosecondPacer, then urgent
+        // AudioFrame / CursorShape / VideoRegionRect packets (196, 197, 198) bypass the pacer
+        // and arrive while bulk 16..=195 are still draining!
+        rx.record_urgent_packet_seq(196, 15_000);
+        rx.record_urgent_packet_seq(197, 20_000);
+        rx.record_urgent_packet_seq(198, 25_000);
+
+        // Loss rate must remain 0% and highest_seq must stay at 15 (not jump +183 and mark 100+
+        // in-flight packets permanently lost!).
+        assert_eq!(rx.cc.loss_tracker().sack_snapshot().0, 15);
+        assert_eq!(rx.cc.loss_tracker().total_lost(), 0);
+        assert_eq!(rx.cc.loss_tracker().estimated_loss_rate(), 0.0);
+
+        // Now all 180 paced bulk packets arrive sequentially.
+        for seq in 16u16..=195 {
+            rx.cc.loss_tracker_mut().on_packet_seq(seq);
+            rx.flush_deferred_urgent_seqs(40_000);
+        }
+        // Parked urgent seqs 196..=198 flush contiguously with zero loss!
+        assert_eq!(rx.cc.loss_tracker().sack_snapshot().0, 198);
+        assert_eq!(rx.cc.loss_tracker().total_lost(), 0);
+        assert_eq!(rx.cc.loss_tracker().estimated_loss_rate(), 0.0);
+        assert_eq!(rx.deferred_urgent_len, 0);
+
+        // On an idle desktop (no bulk media), if urgent packet 199 is genuinely dropped and
+        // 200..=202 arrive, expiring after 1.5s flushes them in order and records only seq 199.
+        rx.record_urgent_packet_seq(200, 100_000);
+        rx.record_urgent_packet_seq(201, 120_000);
+        rx.record_urgent_packet_seq(202, 140_000);
+        assert_eq!(rx.deferred_urgent_len, 3);
+        rx.flush_deferred_urgent_seqs(2_000_000);
+        assert_eq!(rx.deferred_urgent_len, 0);
+        assert_eq!(rx.cc.loss_tracker().sack_snapshot().0, 202);
+        let (_, sack) = rx.cc.loss_tracker().sack_snapshot();
+        // seq 201 (bit 0) and 200 (bit 1) received; seq 199 (bit 2) missing; seq 198 (bit 3) received.
+        assert_eq!(sack & 0b1111, 0b1011);
+    }
+
+    #[test]
+    fn missing_audio_followed_by_100_parked_audio_and_resumed_video_only_loses_one() {
+        use unbezel_stream_transport::QuicDatagramBackend;
+        let (rx_pair, peer) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            rx_pair,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = ReceiverConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+        cfg.cc.loss_tracker.reorder_window = 64;
+        let mut rx =
+            UspReceiver::with_transport(cfg, transport as Arc<dyn MediaDatagramTransport>, None)
+                .unwrap();
+
+        // Prime up to seq 100 and emit baseline ACK.
+        for seq in 0u16..=100 {
+            rx.cc.loss_tracker_mut().on_packet_seq(seq);
+        }
+        rx.emit_feedback_ack(50_000).unwrap();
+        let _ = peer.try_recv_datagram().unwrap();
+
+        // Genuine drop of audio seq 101, followed by 100 received audio frames (102..=201).
+        for seq in 102u16..=201 {
+            assert!(!rx.record_urgent_packet_seq(seq, 60_000 + u64::from(seq) * 5_000));
+        }
+        assert_eq!(rx.deferred_urgent_len, 100);
+
+        // Video resumes at seq 202: replaying 102..=201 before admitting 202 must finalize ONLY
+        // the single genuinely lost packet (101) — zero fabricated losses — AND emit overlapping
+        // SACK checkpoints so the sender sees seq 101 missing!
+        rx.replay_deferred_seqs_before(202, 600_000);
+        rx.cc.loss_tracker_mut().on_packet_seq(202);
+        rx.flush_deferred_urgent_seqs(600_000);
+        rx.emit_feedback_ack(600_000).unwrap();
+
+        assert_eq!(rx.deferred_urgent_len, 0);
+        assert_eq!(rx.cc.loss_tracker().sack_snapshot().0, 202);
+        assert_eq!(
+            rx.cc.loss_tracker().total_lost(),
+            1,
+            "only the single genuinely dropped audio packet 101 should be counted lost"
+        );
+
+        // Feed every emitted FeedbackAck into a sender-side GilbertElliottTracker and verify the
+        // sender also observes seq 101 lost without any >64-packet SACK window skip!
+        let mut sender_tracker = unbezel_stream_core::GilbertElliottTracker::new(
+            unbezel_stream_core::GilbertElliottConfig {
+                reorder_window: 12,
+                ..unbezel_stream_core::GilbertElliottConfig::default()
+            },
+        );
+        for seq in 0u16..=100 {
+            sender_tracker.on_packet_seq(seq);
+        }
+        let mut last_high = 100u16;
+        let mut ack_count = 0usize;
+        while let Some(raw) = peer.try_recv_datagram().unwrap() {
+            let ack = unbezel_stream_proto::decode_feedback_ack(&raw[HEADER_LEN..]).unwrap();
+            let jump = seq_diff(ack.highest_packet_seq, last_high);
+            assert!(
+                jump <= 64,
+                "SACK checkpoint jump {jump} exceeded 64-bit window (last={last_high}, cur={})",
+                ack.highest_packet_seq
+            );
+            for back in (1u16..=64).rev() {
+                if ((ack.sack_bitmap >> (back - 1)) & 1) != 0 {
+                    sender_tracker.on_packet_seq(ack.highest_packet_seq.wrapping_sub(back));
+                }
+            }
+            sender_tracker.on_packet_seq(ack.highest_packet_seq);
+            last_high = ack.highest_packet_seq;
+            ack_count += 1;
+        }
+        assert!(
+            ack_count >= 3,
+            "expected overlapping <=32-step SACK checkpoints, got {ack_count}"
+        );
+        assert_eq!(
+            sender_tracker.total_lost(),
+            1,
+            "sender must observe the exact 1 genuine lost audio packet across overlapping SACKs"
+        );
+    }
+
+    #[test]
+    fn blit_and_interactive_damage_tile_preempting_bulk_burst_do_not_fabricate_loss() {
+        let (rx_pair, _peer) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            rx_pair,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = ReceiverConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+        cfg.cc.loss_tracker.reorder_window = 64;
+        let mut rx =
+            UspReceiver::with_transport(cfg, transport as Arc<dyn MediaDatagramTransport>, None)
+                .unwrap();
+
+        for seq in 0u16..=10 {
+            rx.cc.loss_tracker_mut().on_packet_seq(seq);
+        }
+
+        // Send a BlitOp (seq 95) and small interactive uncoded DamageTile (seq 96) that overtook
+        // 84 queued bulk video packets (seq 11..=94), exceeding the 64-packet WAN reorder window.
+        let make_pkt = |pkt_type: PacketType, seq: u16, fid: u32, payload: &[u8]| {
+            let mut buf = rx.transport.pool().try_acquire().unwrap();
+            let hdr = PacketHeader::new(
+                pkt_type,
+                PacketFlags::END_OF_FRAME,
+                0,
+                0,
+                0,
+                if pkt_type == PacketType::BlitOp {
+                    CodecMode::BlitOps
+                } else {
+                    CodecMode::YCoCgRLossless
+                },
+                seq,
+                fid,
+                0,
+                1,
+                0,
+                50_000,
+            );
+            unbezel_stream_proto::encode_header_into(&hdr, &mut buf.as_full_mut()[..HEADER_LEN])
+                .unwrap();
+            buf.as_full_mut()[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
+            buf.set_len(HEADER_LEN + payload.len());
+            ReceivedPacket {
+                buf,
+                from: "127.0.0.1:9000".parse().unwrap(),
+                recv_at: Instant::now(),
+            }
+        };
+
+        let blit_pkt = make_pkt(PacketType::BlitOp, 95, 1, &[0u8; 16]);
+        let tile_pkt = make_pkt(PacketType::DamageTile, 96, 2, &[0u8; 64]);
+        rx.process_received_packet(&blit_pkt).unwrap();
+        rx.process_received_packet(&tile_pkt).unwrap();
+
+        assert_eq!(rx.cc.loss_tracker().sack_snapshot().0, 10);
+        assert_eq!(rx.cc.loss_tracker().total_lost(), 0);
+        assert_eq!(rx.deferred_urgent_len, 2);
+
+        // Bulk packets 11..=94 catch up -> 95 & 96 flush cleanly with zero loss.
+        for seq in 11u16..=94 {
+            rx.replay_deferred_seqs_before(seq, 80_000);
+            rx.cc.loss_tracker_mut().on_packet_seq(seq);
+            rx.flush_deferred_urgent_seqs(80_000);
+        }
+        assert_eq!(rx.cc.loss_tracker().sack_snapshot().0, 96);
+        assert_eq!(rx.cc.loss_tracker().total_lost(), 0);
+        assert_eq!(rx.deferred_urgent_len, 0);
+    }
+
+    #[test]
+    fn static_desktop_sustained_audio_after_one_loss_preserves_sender_loss_visibility() {
+        use unbezel_stream_transport::QuicDatagramBackend;
+        let (rx_pair, peer) = InMemoryQuicDatagramPair::connected(128, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            rx_pair,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = ReceiverConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+        cfg.cc.loss_tracker.reorder_window = 64;
+        let mut rx =
+            UspReceiver::with_transport(cfg, transport as Arc<dyn MediaDatagramTransport>, None)
+                .unwrap();
+
+        for seq in 0u16..=10 {
+            rx.cc.loss_tracker_mut().on_packet_seq(seq);
+        }
+        rx.emit_feedback_ack(10_000).unwrap();
+        let _ = peer.try_recv_datagram().unwrap();
+
+        // Drop audio seq 11, then receive 260 consecutive audio packets (12..=271) on an idle
+        // desktop (overflowing the 256-slot parking table without any video packet arriving).
+        for seq in 12u16..=271 {
+            let _ = rx.record_urgent_packet_seq(seq, 20_000 + u64::from(seq) * 5_000);
+        }
+        rx.emit_feedback_ack(2_000_000).unwrap();
+
+        let mut sender_tracker = unbezel_stream_core::GilbertElliottTracker::new(
+            unbezel_stream_core::GilbertElliottConfig {
+                reorder_window: 12,
+                ..unbezel_stream_core::GilbertElliottConfig::default()
+            },
+        );
+        for seq in 0u16..=10 {
+            sender_tracker.on_packet_seq(seq);
+        }
+        let mut last_high = 10u16;
+        while let Some(raw) = peer.try_recv_datagram().unwrap() {
+            let ack = unbezel_stream_proto::decode_feedback_ack(&raw[HEADER_LEN..]).unwrap();
+            let jump = seq_diff(ack.highest_packet_seq, last_high);
+            assert!(
+                jump <= 64,
+                "static-desktop audio drain jumped {jump} > 64 packets"
+            );
+            for back in (1u16..=64).rev() {
+                if ((ack.sack_bitmap >> (back - 1)) & 1) != 0 {
+                    sender_tracker.on_packet_seq(ack.highest_packet_seq.wrapping_sub(back));
+                }
+            }
+            sender_tracker.on_packet_seq(ack.highest_packet_seq);
+            last_high = ack.highest_packet_seq;
+        }
+        assert_eq!(rx.cc.loss_tracker().total_lost(), 1);
+        assert_eq!(
+            sender_tracker.total_lost(),
+            1,
+            "sender must still observe static-desktop audio loss across >256 parked audio frames"
+        );
+    }
+
+    #[test]
+    fn out_of_order_expiry_replays_earlier_parked_packets_before_expired_seq() {
+        let (rx_pair, _peer) = InMemoryQuicDatagramPair::connected(128, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            rx_pair,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut cfg = ReceiverConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+        cfg.cc.loss_tracker.reorder_window = 64;
+        let mut rx =
+            UspReceiver::with_transport(cfg, transport as Arc<dyn MediaDatagramTransport>, None)
+                .unwrap();
+
+        for seq in 0u16..=100 {
+            rx.cc.loss_tracker_mut().on_packet_seq(seq);
+        }
+        // Seq 101 is genuinely lost; seq 201 arrives first (t = 10_000), followed by 102..=200
+        // arriving later (t = 500_000).
+        assert!(!rx.record_urgent_packet_seq(201, 10_000));
+        for seq in 102u16..=200 {
+            assert!(!rx.record_urgent_packet_seq(seq, 500_000));
+        }
+        assert_eq!(rx.deferred_urgent_len, 100);
+
+        // At t = 1_600_000, ONLY seq 201 has expired (>= 1.5 s). Flushing must release 102..=201
+        // in ascending modular order so ONLY seq 101 is finalized lost (zero fabricated losses).
+        rx.flush_deferred_urgent_seqs(1_600_000);
+        assert_eq!(rx.deferred_urgent_len, 0);
+        assert_eq!(rx.cc.loss_tracker().sack_snapshot().0, 201);
+        assert_eq!(
+            rx.cc.loss_tracker().total_lost(),
+            1,
+            "out-of-order expiry must replay 102..=200 before 201 and count only seq 101 lost"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn saturated_control_tx_preserves_sack_checkpoints_until_recovery() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use unbezel_stream_transport::{
+            PacketBuf, PacketPool, QuicDatagramBackend, ReceivedPacket, TelemetrySnapshot,
+            TransportError, TransportKind,
+        };
+
+        #[derive(Debug)]
+        struct GatedControlTx {
+            inner: Arc<QuicDatagramFallback<InMemoryQuicDatagramPair>>,
+            reject: Arc<AtomicBool>,
+        }
+        impl MediaDatagramTransport for GatedControlTx {
+            fn kind(&self) -> TransportKind {
+                self.inner.kind()
+            }
+            fn pool(&self) -> &PacketPool {
+                self.inner.pool()
+            }
+            fn max_datagram_payload(&self) -> usize {
+                self.inner.max_datagram_payload()
+            }
+            fn active_mtu(&self) -> usize {
+                self.inner.active_mtu()
+            }
+            fn send_packet(&self, buf: PacketBuf) -> Result<(), TransportError> {
+                if self.reject.load(Ordering::Relaxed) {
+                    return Err(TransportError::QueueFull);
+                }
+                self.inner.send_packet(buf)
+            }
+            fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
+                self.inner.try_recv_packet()
+            }
+            fn recv_packet_timeout(
+                &self,
+                timeout: Duration,
+            ) -> Result<Option<ReceivedPacket>, TransportError> {
+                self.inner.recv_packet_timeout(timeout)
+            }
+            fn try_recv_batch(
+                &self,
+                out: &mut Vec<ReceivedPacket>,
+                max: usize,
+            ) -> Result<usize, TransportError> {
+                self.inner.try_recv_batch(out, max)
+            }
+            fn telemetry(&self) -> TelemetrySnapshot {
+                self.inner.telemetry()
+            }
+            fn shutdown(&self) {
+                self.inner.shutdown();
+            }
+        }
+
+        let (rx_pair, peer) = InMemoryQuicDatagramPair::connected(128, 1500);
+        let fallback = Arc::new(QuicDatagramFallback::new(
+            rx_pair,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let reject = Arc::new(AtomicBool::new(false));
+        let transport: Arc<dyn MediaDatagramTransport> = Arc::new(GatedControlTx {
+            inner: fallback,
+            reject: Arc::clone(&reject),
+        });
+        let mut cfg = ReceiverConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
+        cfg.cc.loss_tracker.reorder_window = 64;
+        let mut rx = UspReceiver::with_transport(cfg, transport, None).unwrap();
+
+        for seq in 0u16..=100 {
+            rx.cc.loss_tracker_mut().on_packet_seq(seq);
+        }
+        rx.emit_feedback_ack(50_000).unwrap();
+        let _ = peer.try_recv_datagram().unwrap();
+
+        // Drop audio seq 101, park 102..=201.
+        for seq in 102u16..=201 {
+            assert!(!rx.record_urgent_packet_seq(seq, 60_000 + u64::from(seq) * 5_000));
+        }
+
+        // Saturate control TX (within the poll control budget, matching production `poll()`)
+        // while video seq 202 forces replay of 102..=201!
+        reject.store(true, Ordering::Relaxed);
+        rx.poll_control_budget = Some((Instant::now() + Duration::from_millis(5), false));
+        rx.replay_deferred_seqs_before(202, 600_000);
+        rx.cc.loss_tracker_mut().on_packet_seq(202);
+        rx.flush_deferred_urgent_seqs(600_000);
+        rx.emit_feedback_ack(600_000).unwrap();
+        rx.poll_control_budget = None;
+        assert!(peer.try_recv_datagram().unwrap().is_none());
+        assert!(
+            rx.pending_sack_len >= 3,
+            "intermediate SACK checkpoints must be preserved while control TX is saturated"
+        );
+
+        // Control TX recovers: next feedback drains preserved checkpoints in FIFO order before
+        // the live snapshot so the sender still observes seq 101 missing with <=64-pkt jumps.
+        reject.store(false, Ordering::Relaxed);
+        rx.poll_control_budget = Some((Instant::now() + HYBRID_NACK_SEND_BUDGET, false));
+        rx.emit_feedback_ack(610_000).unwrap();
+        rx.poll_control_budget = None;
+        assert_eq!(rx.pending_sack_len, 0);
+
+        let mut sender_tracker = unbezel_stream_core::GilbertElliottTracker::new(
+            unbezel_stream_core::GilbertElliottConfig {
+                reorder_window: 12,
+                ..unbezel_stream_core::GilbertElliottConfig::default()
+            },
+        );
+        for seq in 0u16..=100 {
+            sender_tracker.on_packet_seq(seq);
+        }
+        let mut last_high = 100u16;
+        let mut acks = 0usize;
+        while let Some(raw) = peer.try_recv_datagram().unwrap() {
+            let ack = unbezel_stream_proto::decode_feedback_ack(&raw[HEADER_LEN..]).unwrap();
+            let jump = seq_diff(ack.highest_packet_seq, last_high);
+            assert!(
+                jump <= 64,
+                "recovered SACK checkpoint jumped {jump} > 64 packets (last={last_high}, cur={})",
+                ack.highest_packet_seq
+            );
+            for back in (1u16..=64).rev() {
+                if ((ack.sack_bitmap >> (back - 1)) & 1) != 0 {
+                    sender_tracker.on_packet_seq(ack.highest_packet_seq.wrapping_sub(back));
+                }
+            }
+            sender_tracker.on_packet_seq(ack.highest_packet_seq);
+            last_high = ack.highest_packet_seq;
+            acks += 1;
+        }
+        assert!(acks >= 4);
+        assert_eq!(
+            sender_tracker.total_lost(),
+            1,
+            "sender must still observe the single lost audio packet after control TX saturation clears"
+        );
     }
 }

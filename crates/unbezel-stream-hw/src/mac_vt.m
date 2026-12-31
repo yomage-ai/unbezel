@@ -4318,7 +4318,7 @@ void unbezel_sck_stream_stop_and_destroy(void *raw_handle) {
  * 5. Zero-Copy Metal IOSurface -> CVMetalTextureCache -> MTLTexture Presenter
  * ========================================================================= */
 
-#define UNBEZEL_METAL_OUT_RING_SIZE 4
+#define UNBEZEL_METAL_OUT_RING_SIZE 6
 
 typedef struct UnbezelMetalPresenter {
     void *mtl_device_retained;
@@ -4547,16 +4547,38 @@ static int32_t metal_presenter_acquire_out_slot_locked(
     UnbezelMetalPresenter *p,
     uint32_t busy_mask
 ) {
-    for (size_t step = 0; step < UNBEZEL_METAL_OUT_RING_SIZE; step++) {
-        size_t idx = (p->out_ring_next + step) % UNBEZEL_METAL_OUT_RING_SIZE;
-        if ((busy_mask & (1u << idx)) != 0u) {
-            continue;
+    const uint32_t full_mask = (1u << UNBEZEL_METAL_OUT_RING_SIZE) - 1u;
+    const bool has_unleased_slot = (busy_mask & full_mask) != full_mask;
+    // Fast path: pick the first slot that is neither Rust-leased nor externally scanned out.
+    // If all unleased slots are transiently `IOSurfaceIsInUse` (e.g. WindowServer mid-scanout),
+    // wait up to a strict 3 ms monotonic wall-clock deadline before returning unavailable so we
+    // avoid unnecessary GPU->CPU fallback flicker without overrunning under scheduler contention.
+    // When all slots are Rust-leased, fail immediately without sleeping.
+    const uint64_t deadline_ns = has_unleased_slot ? (monotonic_now_ns() + 3000000ULL) : 0ULL;
+    for (;;) {
+        for (size_t step = 0; step < UNBEZEL_METAL_OUT_RING_SIZE; step++) {
+            size_t idx = (p->out_ring_next + step) % UNBEZEL_METAL_OUT_RING_SIZE;
+            if ((busy_mask & (1u << idx)) != 0u) {
+                continue;
+            }
+            IOSurfaceRef surf = p->out_ring_iosurf[idx];
+            // System-wide cross-process WindowServer scanout check + explicit Rust lease mask.
+            if (surf != NULL && !IOSurfaceIsInUse(surf)) {
+                p->out_ring_next = (uint32_t)((idx + 1) % UNBEZEL_METAL_OUT_RING_SIZE);
+                return (int32_t)idx;
+            }
         }
-        IOSurfaceRef surf = p->out_ring_iosurf[idx];
-        // System-wide cross-process WindowServer scanout check + explicit Rust lease mask.
-        if (surf != NULL && !IOSurfaceIsInUse(surf)) {
-            p->out_ring_next = (uint32_t)((idx + 1) % UNBEZEL_METAL_OUT_RING_SIZE);
-            return (int32_t)idx;
+        if (!has_unleased_slot) {
+            break;
+        }
+        uint64_t now_ns = monotonic_now_ns();
+        if (now_ns >= deadline_ns) {
+            break;
+        }
+        uint64_t remaining_us = (deadline_ns - now_ns + 999ULL) / 1000ULL;
+        useconds_t sleep_us = (useconds_t)((remaining_us < 200ULL) ? remaining_us : 200ULL);
+        if (sleep_us > 0) {
+            usleep(sleep_us);
         }
     }
     return -1;
@@ -5283,6 +5305,153 @@ int32_t unbezel_metal_presenter_compose_to_surface(
     }
 }
 
+int32_t unbezel_metal_presenter_upload_bgra_to_surface(
+    UnbezelMetalPresenter *p,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint32_t width,
+    uint32_t height,
+    uint64_t expected_ring_gen,
+    uint32_t busy_mask,
+    CVPixelBufferRef *out_surface_pb,
+    uint64_t *out_ring_gen,
+    uint32_t *out_slot_index,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (out_surface_pb != NULL) {
+        *out_surface_pb = NULL;
+    }
+    if (out_ring_gen != NULL) {
+        *out_ring_gen = 0;
+    }
+    if (out_slot_index != NULL) {
+        *out_slot_index = 0;
+    }
+    if (p == NULL || bgra == NULL || width == 0 || height == 0 ||
+        out_surface_pb == NULL || out_ring_gen == NULL || out_slot_index == NULL) {
+        write_err(err_buf, err_buf_len, "invalid argument to upload_bgra_to_surface");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    if ((size_t)width > SIZE_MAX / 4u || (size_t)height > (SIZE_MAX / 4u) / (size_t)width) {
+        write_err(err_buf, err_buf_len, "BGRA dimensions overflow byte size");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+    size_t src_bpr = (size_t)width * 4u;
+    size_t expected_bytes = src_bpr * (size_t)height;
+    if (bgra_len < expected_bytes) {
+        write_err(err_buf, err_buf_len, "BGRA input buffer shorter than width*height*4");
+        return UNBEZEL_VT_INVALID_ARG;
+    }
+
+    @autoreleasepool {
+        BOOL mutex_locked = NO;
+        IOSurfaceRef locked_surf = NULL;
+        @try {
+            pthread_mutex_lock(&p->lock);
+            mutex_locked = YES;
+
+            if (!metal_presenter_ensure_out_ring_locked(p, width, height)) {
+                mutex_locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                write_err(err_buf, err_buf_len, "failed to allocate BGRA8 IOSurface output ring");
+                return UNBEZEL_VT_ERROR;
+            }
+            uint64_t selected_ring_gen = p->out_ring_gen;
+            uint32_t effective_busy_mask =
+                (selected_ring_gen == expected_ring_gen) ? busy_mask : 0u;
+            int32_t selected_slot_idx =
+                metal_presenter_acquire_out_slot_locked(p, effective_busy_mask);
+            if (selected_slot_idx < 0) {
+                mutex_locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                write_err(err_buf, err_buf_len, "all Metal output ring surfaces are currently leased or in use");
+                return UNBEZEL_VT_UNAVAILABLE;
+            }
+            IOSurfaceRef surf = p->out_ring_iosurf[(size_t)selected_slot_idx];
+            if (surf == NULL) {
+                mutex_locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                write_err(err_buf, err_buf_len, "selected IOSurface ring slot is null");
+                return UNBEZEL_VT_ERROR;
+            }
+
+            kern_return_t kr = IOSurfaceLock(surf, 0, NULL);
+            if (kr != kIOReturnSuccess) {
+                mutex_locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                write_osstatus_err(err_buf, err_buf_len, "IOSurfaceLock failed for BGRA upload", (OSStatus)kr);
+                return UNBEZEL_VT_ERROR;
+            }
+            locked_surf = surf;
+            uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(surf);
+            size_t dst_bpr = IOSurfaceGetBytesPerRow(surf);
+            size_t surf_h = IOSurfaceGetHeight(surf);
+            if (base == NULL || dst_bpr < src_bpr || surf_h < (size_t)height) {
+                IOSurfaceUnlock(surf, 0, NULL);
+                locked_surf = NULL;
+                mutex_locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                write_err(err_buf, err_buf_len, "IOSurface layout mismatch during BGRA upload");
+                return UNBEZEL_VT_ERROR;
+            }
+            // Copy packed BGRA8 rows directly into the unified-memory IOSurface while normalizing
+            // alpha to 0xFF (Windows DXGI desktop frames can leave alpha=0 in DWM regions).
+            for (uint32_t y = 0; y < height; y++) {
+                const uint8_t *src_row = bgra + (size_t)y * src_bpr;
+                uint8_t *dst_row = base + (size_t)y * dst_bpr;
+                for (uint32_t x = 0; x < width; x++) {
+                    size_t off = (size_t)x * 4u;
+                    dst_row[off + 0] = src_row[off + 0];
+                    dst_row[off + 1] = src_row[off + 1];
+                    dst_row[off + 2] = src_row[off + 2];
+                    dst_row[off + 3] = 0xFFu;
+                }
+            }
+            IOSurfaceUnlock(surf, 0, NULL);
+            locked_surf = NULL;
+
+            NSDictionary *wrap_attrs = @{
+                (NSString *)kCVPixelBufferMetalCompatibilityKey : @YES,
+            };
+            CVPixelBufferRef wrapped_pb = NULL;
+            CVReturn wrap_ret = CVPixelBufferCreateWithIOSurface(
+                kCFAllocatorDefault,
+                surf,
+                (__bridge CFDictionaryRef)wrap_attrs,
+                &wrapped_pb
+            );
+            if (wrap_ret != kCVReturnSuccess || wrapped_pb == NULL) {
+                mutex_locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                write_osstatus_err(
+                    err_buf,
+                    err_buf_len,
+                    "CVPixelBufferCreateWithIOSurface failed for BGRA upload",
+                    (OSStatus)wrap_ret
+                );
+                return UNBEZEL_VT_ERROR;
+            }
+            *out_surface_pb = wrapped_pb;
+            *out_ring_gen = selected_ring_gen;
+            *out_slot_index = (uint32_t)selected_slot_idx;
+
+            mutex_locked = NO;
+            pthread_mutex_unlock(&p->lock);
+            return UNBEZEL_VT_OK;
+        } @catch (NSException *ex) {
+            if (locked_surf != NULL) {
+                IOSurfaceUnlock(locked_surf, 0, NULL);
+            }
+            if (mutex_locked) {
+                pthread_mutex_unlock(&p->lock);
+            }
+            write_nsexception(err_buf, err_buf_len, "Metal upload_bgra_to_surface threw exception", ex);
+            return UNBEZEL_VT_ERROR;
+        }
+    }
+}
+
 uint8_t unbezel_iosurface_id_is_in_use(uint32_t surface_id) {
     if (surface_id == 0) {
         return 0;
@@ -5618,7 +5787,9 @@ typedef struct UnbezelMacVideoLayerHost {
     void *backdrop_layer_retained;
     void *video_layer_retained;
     void *attached_view_ptr;
+    const void *last_pb_ptr;
     uint32_t last_iosurface_id;
+    uint32_t last_iosurface_seed;
     uint32_t last_backdrop_rgb;
     bool visible;
 } UnbezelMacVideoLayerHost;
@@ -5692,7 +5863,9 @@ int32_t unbezel_macos_video_layer_create(
             h->backdrop_layer_retained = (void *)CFBridgingRetain(backdrop_layer);
             h->video_layer_retained = (void *)CFBridgingRetain(video_layer);
             h->attached_view_ptr = NULL;
+            h->last_pb_ptr = NULL;
             h->last_iosurface_id = 0;
+            h->last_iosurface_seed = 0;
             h->last_backdrop_rgb = 0x0F131Cu;
             h->visible = false;
             *out_host = h;
@@ -5792,12 +5965,22 @@ int32_t unbezel_macos_video_layer_sync(
                 video_layer.frame = CGRectMake(vid_x, vid_y, vid_w, vid_h);
 
                 uint32_t sid = (uint32_t)IOSurfaceGetID(surf);
-                if (sid != 0 && sid == h->last_iosurface_id) {
-                    // Force CoreAnimation refresh when presenting an updated IOSurface with identical ID.
-                    video_layer.contents = nil;
+                uint32_t seed = IOSurfaceGetSeed(surf);
+                // Never blank `video_layer.contents = nil` while visible: doing so on UI repaints,
+                // mouse moves, or HUD polls tears down and re-latches the IOSurface 60-120x/s,
+                // producing visible flashing. Skip redundant `contents` writes when the exact same
+                // retained surface + seed is already presented.
+                bool same_surface = h->visible
+                    && sid != 0
+                    && sid == h->last_iosurface_id
+                    && seed == h->last_iosurface_seed
+                    && h->last_pb_ptr == (const void *)pb;
+                if (!same_surface) {
+                    video_layer.contents = (__bridge id)surf;
+                    h->last_iosurface_id = sid;
+                    h->last_iosurface_seed = seed;
+                    h->last_pb_ptr = (const void *)pb;
                 }
-                video_layer.contents = (__bridge id)surf;
-                h->last_iosurface_id = sid;
                 h->visible = true;
             } @finally {
                 [CATransaction commit];
@@ -5832,7 +6015,9 @@ void unbezel_macos_video_layer_hide(UnbezelMacVideoLayerHost *h) {
             } @finally {
                 [CATransaction commit];
             }
+            h->last_pb_ptr = NULL;
             h->last_iosurface_id = 0;
+            h->last_iosurface_seed = 0;
             h->visible = false;
         } @catch (NSException *ex) {
             (void)ex;

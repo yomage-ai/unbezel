@@ -35,8 +35,8 @@ use crate::{
     pool::{PacketBuf, PacketPool},
     udp::{
         BoundedRing, NoopPacer, PacerHook, PriorityTxQueue, RX_BURST_MAX, ReceivedPacket,
-        TelemetrySnapshot, TransportTelemetry, bind_tuned_udp_socket, classify_usp_packet_priority,
-        usp_packet_bypasses_pacer,
+        TelemetrySnapshot, TransportTelemetry, TxQueueWaitRing, bind_tuned_udp_socket,
+        classify_usp_packet_priority, usp_packet_bypasses_pacer,
     },
 };
 
@@ -402,6 +402,7 @@ pub struct RelayMediaTransport {
     pool: PacketPool,
     tx_queue: Arc<PriorityTxQueue<PacketBuf>>,
     rx_queue: Arc<BoundedRing<ReceivedPacket>>,
+    tx_wait_ring: Arc<TxQueueWaitRing>,
     telemetry: Arc<TransportTelemetry>,
     shutdown: Arc<AtomicBool>,
     tx_thread: std::sync::Mutex<Option<thread::JoinHandle<()>>>,
@@ -446,12 +447,13 @@ impl RelayMediaTransport {
         let _ = tx_socket.send_to(&reg_pkt, config.relay_addr);
 
         let pool = PacketPool::new(config.pool_capacity.max(32), SAFE_MIN_MTU + 64);
-        let tx_queue = Arc::new(PriorityTxQueue::<PacketBuf>::with_capacity(
+        let tx_queue = Arc::new(PriorityTxQueue::<PacketBuf>::with_capacity_replay_guarded(
             config.tx_queue_capacity.max(16),
         ));
         let rx_queue = Arc::new(BoundedRing::<ReceivedPacket>::with_capacity(
             config.rx_queue_capacity.max(16),
         ));
+        let tx_wait_ring = Arc::new(TxQueueWaitRing::new());
         let telemetry = Arc::new(TransportTelemetry::new());
         let shutdown = Arc::new(AtomicBool::new(false));
         let (tx_cipher, rx_cipher) = cipher.split();
@@ -459,6 +461,7 @@ impl RelayMediaTransport {
         let tx_thread = spawn_relay_tx_thread(
             tx_socket,
             Arc::clone(&tx_queue),
+            Arc::clone(&tx_wait_ring),
             Arc::clone(&telemetry),
             Arc::clone(&shutdown),
             tx_cipher,
@@ -485,6 +488,7 @@ impl RelayMediaTransport {
             pool,
             tx_queue,
             rx_queue,
+            tx_wait_ring,
             telemetry,
             shutdown,
             tx_thread: std::sync::Mutex::new(Some(tx_thread)),
@@ -512,6 +516,7 @@ fn send_relay_packet_now(
     tx_cipher: &mut crate::crypto::MediaTxCipher,
     mut pkt: PacketBuf,
     wire: &mut [u8],
+    tx_wait_ring: &TxQueueWaitRing,
     tel: &TransportTelemetry,
 ) {
     let plain_len = pkt.len();
@@ -522,6 +527,7 @@ fn send_relay_packet_now(
     let payload_len = plain_len - USP_HEADER_LEN;
     match tx_cipher.seal_in_place(pkt.as_full_mut(), payload_len) {
         Ok(sealed_len) => {
+            tx_wait_ring.record_depart(&pkt.as_full_slice()[..sealed_len]);
             write_relay_header(
                 &mut wire[..RELAY_HEADER_LEN],
                 RELAY_OP_DATA,
@@ -552,6 +558,7 @@ fn send_relay_packet_now(
 fn spawn_relay_tx_thread(
     tx_socket: UdpSocket,
     tx_q: Arc<PriorityTxQueue<PacketBuf>>,
+    tx_wait_ring: Arc<TxQueueWaitRing>,
     tel: Arc<TransportTelemetry>,
     stop: Arc<AtomicBool>,
     mut tx_cipher: crate::crypto::MediaTxCipher,
@@ -592,7 +599,7 @@ fn spawn_relay_tx_thread(
                 // already-popped urgent packets must preserve strict FIFO order (e.g. multi-rect
                 // ROI updates starting with `reset_regions`).
                 if !bypass_pacer {
-                    while let Some(urgent) = tx_q.try_pop_urgent() {
+                    while let Some(urgent) = tx_q.try_pop_urgent_for_pkt(Some(pkt.as_slice())) {
                         send_relay_packet_now(
                             &tx_socket,
                             relay_addr,
@@ -601,13 +608,18 @@ fn spawn_relay_tx_thread(
                             &mut tx_cipher,
                             urgent,
                             &mut wire,
+                            &tx_wait_ring,
                             &tel,
                         );
                     }
                     let delay = pacer.pace_delay(projected_wire_len, Instant::now());
                     if !delay.is_zero() {
                         let deadline = Instant::now() + delay;
-                        while let Some(urgent) = tx_q.wait_urgent_or_deadline(deadline, &stop) {
+                        while let Some(urgent) = tx_q.wait_urgent_or_deadline_for_pkt(
+                            deadline,
+                            &stop,
+                            Some(pkt.as_slice()),
+                        ) {
                             send_relay_packet_now(
                                 &tx_socket,
                                 relay_addr,
@@ -616,6 +628,7 @@ fn spawn_relay_tx_thread(
                                 &mut tx_cipher,
                                 urgent,
                                 &mut wire,
+                                &tx_wait_ring,
                                 &tel,
                             );
                         }
@@ -632,6 +645,7 @@ fn spawn_relay_tx_thread(
                     &mut tx_cipher,
                     pkt,
                     &mut wire,
+                    &tx_wait_ring,
                     &tel,
                 );
             }
@@ -742,6 +756,7 @@ impl MediaDatagramTransport for RelayMediaTransport {
             ));
         }
         let priority = classify_usp_packet_priority(packet.as_slice());
+        self.tx_wait_ring.record_enqueue(packet.as_slice());
         if self.tx_queue.try_push(priority, packet).is_err() {
             self.telemetry
                 .tx_queue_drops
@@ -749,6 +764,21 @@ impl MediaDatagramTransport for RelayMediaTransport {
             return Err(TransportError::QueueFull);
         }
         Ok(())
+    }
+
+    #[inline]
+    fn tx_queue_len(&self) -> usize {
+        self.tx_queue.len()
+    }
+
+    #[inline]
+    fn tx_queue_capacity(&self) -> usize {
+        self.tx_queue.capacity()
+    }
+
+    #[inline]
+    fn tx_queue_wait_us(&self, packet_seq: u16) -> Option<u32> {
+        self.tx_wait_ring.lookup_wait_us(packet_seq)
     }
 
     fn try_recv_packet(&self) -> Result<Option<ReceivedPacket>, TransportError> {
