@@ -28,7 +28,8 @@ use unbezel_proto::{
 #[cfg(target_os = "macos")]
 use unbezel_runtime::MacVideoLayerHost;
 use unbezel_runtime::{
-    FrameSurface, StreamTelemetrySnapshot, TraceStatus, UspStreamMode, UspViewerPresentation,
+    FrameSurface, RuntimeTrafficSnapshot, StreamTelemetrySnapshot, TraceStatus, UspStreamMode,
+    UspViewerPresentation,
 };
 
 use crate::a_card_shadow;
@@ -699,10 +700,50 @@ pub(crate) fn format_usp_latency_hud(
     parts.join(" · ")
 }
 
+/// Formats cumulative wire bytes for the active USP session and optional lifetime peer total.
+pub(crate) fn format_usp_session_traffic_line(
+    tel: &StreamTelemetrySnapshot,
+    peer_total_bytes: Option<u64>,
+) -> Option<String> {
+    let session_total = tel.rx_bytes.saturating_add(tel.tx_bytes);
+    let peer_total = peer_total_bytes.unwrap_or(0);
+    if session_total == 0 && peer_total == 0 {
+        return None;
+    }
+    if session_total == 0 {
+        return Some(format!("本机累计流量 {}", format_bytes(peer_total)));
+    }
+    if peer_total > session_total {
+        Some(format!(
+            "本次流量 {} (↓{} · ↑{}) · 累计 {}",
+            format_bytes(session_total),
+            format_bytes(tel.rx_bytes),
+            format_bytes(tel.tx_bytes),
+            format_bytes(peer_total),
+        ))
+    } else {
+        Some(format!(
+            "本次流量 {} (↓{} · ↑{})",
+            format_bytes(session_total),
+            format_bytes(tel.rx_bytes),
+            format_bytes(tel.tx_bytes),
+        ))
+    }
+}
+
 /// Formats full USP telemetry details for hover tooltips & diagnostics summary.
 pub(crate) fn format_usp_telemetry_detail(tel: &StreamTelemetrySnapshot) -> String {
     let idle_pct = (tel.idle_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
     let transport = tel.transport_label();
+    let traffic_part = if tel.rx_bytes > 0 || tel.tx_bytes > 0 {
+        format!(
+            " · 流量 ↓{} ↑{}",
+            format_bytes(tel.rx_bytes),
+            format_bytes(tel.tx_bytes)
+        )
+    } else {
+        String::new()
+    };
     let audio_part = if tel.audio_active {
         format!(
             " · 音频 {} 帧 (PLC {})",
@@ -719,7 +760,7 @@ pub(crate) fn format_usp_telemetry_detail(tel: &StreamTelemetrySnapshot) -> Stri
         ""
     };
     format!(
-        "{} ({transport}) · {:.1} fps · {} · RTT {} · 丢包 {:.1}% · FEC 恢复 {} · 静默省流 {idle_pct}% · 帧准备 {}{audio_part}{gpu_part}",
+        "{} ({transport}) · {:.1} fps · {} · RTT {} · 丢包 {:.1}% · FEC 恢复 {} · 静默省流 {idle_pct}% · 帧准备 {}{traffic_part}{audio_part}{gpu_part}",
         tel.mode_label,
         tel.fps.max(0.0),
         format_bitrate_kbps(tel.bitrate_kbps),
@@ -1027,6 +1068,7 @@ pub(crate) struct RemoteViewerState {
     pub(crate) stream_telemetry: Option<StreamTelemetrySnapshot>,
     pub(crate) latency_hud_enabled: bool,
     pub(crate) trace_status: TraceStatus,
+    pub(crate) traffic_summary: RuntimeTrafficSnapshot,
     /// `(edge_to_enter_ms, enter_to_first_frame_ms, had_prewarm_frame)` from the most recent slide-in.
     pub(crate) last_slide_startup_ms: Option<(u64, u64, bool)>,
     pub(crate) audio_enabled: bool,
@@ -1129,6 +1171,7 @@ impl Default for RemoteViewerState {
             stream_telemetry: None,
             latency_hud_enabled: false,
             trace_status: TraceStatus::default(),
+            traffic_summary: RuntimeTrafficSnapshot::default(),
             last_slide_startup_ms: None,
             audio_enabled: true,
             audio_muted: false,
@@ -2944,6 +2987,27 @@ pub(crate) fn render_telemetry_quality_popover(
 
                         let secondary_line = format_usp_telemetry_secondary(tel, true);
                         ui.text(secondary_line).text_sm().mono().muted().truncate();
+
+                        let peer_total_bytes = match viewer.target.as_ref() {
+                            Some(UiTarget::Peer(peer_id)) => viewer
+                                .traffic_summary
+                                .usp
+                                .peers
+                                .iter()
+                                .find(|p| p.peer_id == *peer_id)
+                                .map(|p| p.totals.total_bytes()),
+                            _ => None,
+                        };
+                        if let Some(traffic_line) =
+                            format_usp_session_traffic_line(tel, peer_total_bytes)
+                        {
+                            ui.text(&traffic_line)
+                                .text_sm()
+                                .mono()
+                                .muted()
+                                .truncate()
+                                .tooltip(&traffic_line);
+                        }
 
                         let mut stage_parts = Vec::with_capacity(5);
                         if !tel.codec_label.is_empty() {
@@ -8263,5 +8327,126 @@ mod tests {
         assert!(app.viewer.last_frame.is_none());
         assert!(!app.viewer.is_live_control_active());
         assert!(!app.viewer.kb_passthrough_active);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn telemetry_popover_formats_and_renders_session_and_lifetime_traffic_within_bounds() {
+        use unbezel_runtime::{PeerUspTrafficStats, UspTrafficBucket, UspTrafficSummary};
+
+        struct TrafficViewerApp(AppSnapshot, RemoteViewerState, Vec<UiCommand>);
+        impl cpui::App for TrafficViewerApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                render_viewer_window(ui, &self.0, &mut self.1, &mut self.2);
+            }
+        }
+
+        let empty = StreamTelemetrySnapshot::default();
+        assert_eq!(format_usp_session_traffic_line(&empty, None), None);
+        assert!(!format_usp_telemetry_detail(&empty).contains("流量"));
+
+        let tel = StreamTelemetrySnapshot {
+            session_id: 99,
+            fps: 60.0,
+            bitrate_kbps: 3_500,
+            rtt_us: 14_200,
+            mode_label: "混合自适应".to_owned(),
+            quic_fallback: true,
+            rx_bytes: 18_000_000,
+            tx_bytes: 256_000,
+            ..StreamTelemetrySnapshot::default()
+        };
+        let detail = format_usp_telemetry_detail(&tel);
+        assert!(detail.contains("流量 ↓") && detail.contains("↑"), "detail={detail}");
+        let single_line = format_usp_session_traffic_line(&tel, Some(18_256_000)).unwrap();
+        assert!(single_line.starts_with("本次流量 ") && !single_line.contains("累计"));
+        let multi_line = format_usp_session_traffic_line(&tel, Some(150_000_000)).unwrap();
+        assert!(multi_line.starts_with("本次流量 ") && multi_line.contains("累计 "));
+
+        let mut snap = AppSnapshot::default();
+        snap.connected_peers.push(crate::state::test_hub_peer(
+            unbezel_proto::DeviceInfo::new(
+                unbezel_proto::DeviceId::new("qianding"),
+                "qianding",
+                unbezel_proto::Platform::Windows,
+                unbezel_proto::DeviceRole::Control,
+                unbezel_proto::DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+                unbezel_proto::DeviceCapabilities::desktop_full(),
+            ),
+            "a".repeat(64),
+            344.0,
+            0.0,
+            true,
+        ));
+        let mut app = TrafficViewerApp(snap, RemoteViewerState::default(), Vec::new());
+        let target = UiTarget::Peer("qianding".to_owned());
+        app.1.select_target(target.clone());
+        let start = app.1.start_stream().expect("start stream");
+        let UiCommand::StartUspStream { request_id, .. } = start else {
+            panic!("expected StartUspStream");
+        };
+        app.1
+            .on_usp_started(request_id, 99, &target, UspStreamMode::HybridAdaptive);
+        app.1.on_usp_frame(UspUiFrame {
+            request_id,
+            session_id: 99,
+            target: target.clone(),
+            width: 16,
+            height: 9,
+            logical_width: 1600,
+            logical_height: 900,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from(vec![0xFFu8; 16 * 9 * 4]),
+            gpu_surface: None,
+            telemetry: tel.clone(),
+        });
+        app.1.traffic_summary = RuntimeTrafficSnapshot {
+            usp: UspTrafficSummary {
+                total: UspTrafficBucket {
+                    rx_bytes: 148_000_000,
+                    tx_bytes: 2_000_000,
+                    direct_bytes: 150_000_000,
+                    relay_bytes: 0,
+                    sessions: 12,
+                },
+                peers: vec![PeerUspTrafficStats {
+                    peer_id: "qianding".to_owned(),
+                    totals: UspTrafficBucket {
+                        rx_bytes: 148_000_000,
+                        tx_bytes: 2_000_000,
+                        direct_bytes: 150_000_000,
+                        relay_bytes: 0,
+                        sessions: 12,
+                    },
+                }],
+                ..UspTrafficSummary::default()
+            },
+            bulk_bytes_rx: 0,
+            bulk_bytes_tx: 0,
+        };
+
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(960., 600., 1.).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        let pill = format_usp_telemetry_compact(&tel);
+        click_label(&mut ctx, &mut surface, &mut app, pill.as_str());
+        assert!(app.1.popover_open);
+
+        let nodes = ctx.accessibility().nodes;
+        let traffic_node = nodes
+            .iter()
+            .find(|(_, n)| {
+                n.label() == Some(multi_line.as_str()) || n.value() == Some(multi_line.as_str())
+            })
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("expected traffic line {multi_line:?} in popover"));
+        assert!(
+            traffic_node.x0 >= 0.0 && traffic_node.x1 <= 960.5 && traffic_node.y1 <= 600.5,
+            "traffic line overflowed popover bounds: {traffic_node:?}"
+        );
     }
 }

@@ -1452,6 +1452,7 @@ impl LivePeerRuntime {
                     self.config.permission_policy.clone(),
                     self.config.inbox_dir.clone(),
                     *req,
+                    None,
                 );
             }
             ControlMessage::FileOpResp(resp) => {

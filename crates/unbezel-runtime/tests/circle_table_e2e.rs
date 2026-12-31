@@ -1413,6 +1413,7 @@ async fn assert_private_table_hidden(
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn phone_gateway_download_post_relay_and_revoke() {
     use serde_json::json;
     use unbezel_runtime::RuntimeCommand;
@@ -1501,6 +1502,26 @@ async fn phone_gateway_download_post_relay_and_revoke() {
         std::fs::read(saved["paths"][0].as_str().unwrap()).unwrap(),
         b"from android"
     );
+    // Verify both staged table downloads (other -> hub) and desktop-to-phone table sends
+    // (hub -> ios) are accounted in lifetime bulk traffic totals and diagnostics.
+    let expected_photo = b"hello third party".len() as u64;
+    let expected_uploaded = b"from android".len() as u64;
+    let hub_traffic = hub.client().traffic_summary().await.unwrap();
+    assert!(
+        hub_traffic.bulk_bytes_rx >= expected_photo + expected_uploaded,
+        "staged table receives must increment bulk_bytes_rx: got {} expected >= {}",
+        hub_traffic.bulk_bytes_rx,
+        expected_photo + expected_uploaded
+    );
+    assert!(
+        hub_traffic.bulk_bytes_tx >= expected_photo + expected_uploaded,
+        "desktop-to-mobile table sends must increment bulk_bytes_tx: got {} expected >= {}",
+        hub_traffic.bulk_bytes_tx,
+        expected_photo + expected_uploaded
+    );
+    let hub_diag = hub.client().diagnostics().await.unwrap();
+    assert_eq!(hub_diag.counters.bulk_bytes_rx, hub_traffic.bulk_bytes_rx);
+    assert_eq!(hub_diag.counters.bulk_bytes_tx, hub_traffic.bulk_bytes_tx);
     pol.shared_table = false;
     hub.client()
         .set_peer_policy(DeviceId::new("ios"), pol)

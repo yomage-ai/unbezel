@@ -73,7 +73,7 @@ use crate::{
     table_drop::{DropReply, TableDrops},
     telemetry::{
         ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder,
-        TraceAnomalySnapshot, TraceEventKind, TraceSample, TraceStatus,
+        RuntimeTrafficSnapshot, TraceAnomalySnapshot, TraceEventKind, TraceSample, TraceStatus,
     },
     usp_stream::{
         IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PeerQuicMediaInbox,
@@ -760,6 +760,9 @@ pub enum HubCommand {
     GetTraceStatus {
         reply: oneshot::Sender<TraceStatus>,
     },
+    GetTrafficSummary {
+        reply: oneshot::Sender<RuntimeTrafficSnapshot>,
+    },
     GetTraceSamples {
         reply: oneshot::Sender<(TraceStatus, Vec<TraceSample>)>,
     },
@@ -1271,6 +1274,14 @@ pub enum HubNotification {
         target: Option<DeviceId>,
         reason: String,
         is_error: bool,
+    },
+    /// Final exact wire-byte totals emitted after the USP receiver transport finishes shutting down.
+    UspStreamFinalBytes {
+        request_id: u64,
+        session_id: u64,
+        target: Option<DeviceId>,
+        rx_bytes: u64,
+        tx_bytes: u64,
     },
     /// Emitted on the controlled host whenever a remote peer starts, updates, or stops live
     /// remote viewing / remote control of this device.
@@ -1965,6 +1976,13 @@ impl DeskHubClient {
         self.send(HubCommand::GetTraceStatus { reply: tx })?;
         rx.await
             .map_err(|_| "hub closed before trace_status reply".to_owned())
+    }
+
+    pub async fn traffic_summary(&self) -> Result<RuntimeTrafficSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::GetTrafficSummary { reply: tx })?;
+        rx.await
+            .map_err(|_| "hub closed before traffic_summary reply".to_owned())
     }
 
     pub async fn trace_samples(&self) -> Result<(TraceStatus, Vec<TraceSample>), String> {
@@ -3270,6 +3288,7 @@ impl DeskHubRuntime {
             Arc::clone(&self.shared_inbox_dir),
             table_drops.clone(),
             quic_media_inbox.clone(),
+            self.flight.bulk_bytes_rx_counter(),
             self.wire_tx.clone(),
         );
         let (control, writer_task) = spawn_peer_control_writer(session.clone(), {
@@ -5698,6 +5717,14 @@ impl DeskHubRuntime {
             HubCommand::GetTraceStatus { reply } => {
                 let _ = reply.send(self.usp_streams.diag().trace().status());
             }
+            HubCommand::GetTrafficSummary { reply } => {
+                let (bulk_bytes_rx, bulk_bytes_tx) = self.flight.bulk_bytes();
+                let _ = reply.send(RuntimeTrafficSnapshot {
+                    usp: self.usp_streams.diag().snapshot_traffic(),
+                    bulk_bytes_rx,
+                    bulk_bytes_tx,
+                });
+            }
             HubCommand::GetTraceSamples { reply } => {
                 let trace = self.usp_streams.diag().trace();
                 let _ = reply.send((trace.status(), trace.snapshot_samples()));
@@ -6708,6 +6735,7 @@ impl DeskHubRuntime {
                         effective_policy,
                         self.config.inbox_dir.clone(),
                         *req,
+                        Some(self.flight.bulk_bytes_tx_counter()),
                     );
                 }
             }
@@ -7624,6 +7652,7 @@ impl DeskHubRuntime {
             .file_path()
             .map(|p| p.display().to_string());
         snap.usp_streams = self.usp_streams.diag().snapshot_streams();
+        snap.usp_traffic = self.usp_streams.diag().snapshot_traffic();
         let trace = self.usp_streams.diag().trace();
         snap.trace_status = trace.status();
         snap.trace_anomalies = trace.anomaly_summaries();
@@ -9015,12 +9044,20 @@ impl DeskHubRuntime {
                 if self
                     .enqueue_control_with_expiry(&peer_id, inline_msg.clone(), expires_at)
                     .is_ok()
-                    && want_ack
                 {
-                    let (tx, rx) = oneshot::channel();
-                    self.pending_inline_acks
-                        .insert((peer_id, conn_gen, offer.id), (ack_deadline, tx));
-                    waiters.push((fp, rx));
+                    let now_ms = self.now_ms();
+                    self.flight.record_bulk_tx(
+                        now_ms,
+                        peer_id.as_str(),
+                        text.len() as u64,
+                        "clipboard_inline",
+                    );
+                    if want_ack {
+                        let (tx, rx) = oneshot::channel();
+                        self.pending_inline_acks
+                            .insert((peer_id, conn_gen, offer.id), (ack_deadline, tx));
+                        waiters.push((fp, rx));
+                    }
                 }
             } else {
                 legacy_recipients.insert(peer_id.clone());
@@ -11823,6 +11860,7 @@ async fn collect_transfer_files(paths: &[PathBuf], directories: bool) -> Result<
     Ok((entries, staged))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_peer_readers(
     peer_id: DeviceId,
     conn_gen: u64,
@@ -11830,6 +11868,7 @@ fn spawn_peer_readers(
     inbox_dir: Arc<OrderedMutex<PathBuf>>,
     table_drops: TableDrops,
     quic_media_inbox: PeerQuicMediaInbox,
+    bulk_bytes_rx: Arc<AtomicU64>,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
 ) -> [JoinHandle<()>; 3] {
     let dg_session = session.clone();
@@ -11910,8 +11949,15 @@ fn spawn_peer_readers(
         }
     });
 
-    let bulk_task =
-        spawn_peer_bulk_reader(peer_id, conn_gen, session, inbox_dir, table_drops, wire_tx);
+    let bulk_task = spawn_peer_bulk_reader(
+        peer_id,
+        conn_gen,
+        session,
+        inbox_dir,
+        table_drops,
+        bulk_bytes_rx,
+        wire_tx,
+    );
 
     [dg_task, ctrl_task, bulk_task]
 }
@@ -11923,6 +11969,7 @@ fn spawn_peer_bulk_reader(
     session: PeerSession,
     inbox_dir: Arc<OrderedMutex<PathBuf>>,
     table_drops: TableDrops,
+    bulk_bytes_rx: Arc<AtomicU64>,
     wire_tx: mpsc::UnboundedSender<PeerWireEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -11942,6 +11989,7 @@ fn spawn_peer_bulk_reader(
                     let tx = wire_tx.clone();
                     let pid = peer_id.clone();
                     let drops = table_drops.clone();
+                    let bulk_rx = Arc::clone(&bulk_bytes_rx);
                     in_flight.spawn(async move {
                         let _permit = permit;
                         let mut staged = None;
@@ -12017,6 +12065,21 @@ fn spawn_peer_bulk_reader(
                             }
                         }
                         if let Some((id, temp)) = staged {
+                            if let Ok(ref payload) = result {
+                                let received_bytes = match payload {
+                                    ReceivedBulkPayload::ShelfFile {
+                                        bytes_transferred, ..
+                                    }
+                                    | ReceivedBulkPayload::DirectFile {
+                                        bytes_transferred, ..
+                                    } => *bytes_transferred,
+                                    ReceivedBulkPayload::Clipboard { bytes, .. }
+                                    | ReceivedBulkPayload::Screenshot { bytes, .. } => {
+                                        bytes.len() as u64
+                                    }
+                                };
+                                bulk_rx.fetch_add(received_bytes, Ordering::Relaxed);
+                            }
                             drops.finish(id, temp, &result);
                             return;
                         }

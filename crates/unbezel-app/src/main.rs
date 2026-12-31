@@ -32,7 +32,9 @@ use tokio::sync::mpsc as tokio_mpsc;
 use unbezel_proto::{
     CirclePreset, DeviceUpdateStatus, Edge, PermissionPolicy, Platform, UpdateStage,
 };
-use unbezel_runtime::{CrossingMode, DiagnosticBundleReport, TraceStatus};
+use unbezel_runtime::{
+    CrossingMode, DiagnosticBundleReport, RuntimeTrafficSnapshot, TraceStatus,
+};
 
 use crate::backend::{
     LaunchOptions, NotifyHudDismissEvent, SecretRelayToken, SecretRelayUri, TraySnapshot,
@@ -275,6 +277,7 @@ struct UnbezelApp {
     diag_exporting: bool,
     last_diag_export: Option<DiagnosticBundleReport>,
     trace_status: TraceStatus,
+    traffic_summary: RuntimeTrafficSnapshot,
     edge_approach_started: Option<(usize, String, Instant)>,
     recent_edge_approach_ended: Option<(usize, String, Instant, Instant)>,
     edge_approach_burst: Option<(usize, String, Instant, u32, Instant)>,
@@ -428,6 +431,7 @@ impl UnbezelApp {
             diag_exporting: false,
             last_diag_export: None,
             trace_status: TraceStatus::default(),
+            traffic_summary: RuntimeTrafficSnapshot::default(),
             edge_approach_started: None,
             recent_edge_approach_ended: None,
             edge_approach_burst: None,
@@ -503,6 +507,7 @@ impl UnbezelApp {
 
     pub(crate) fn slide_viewport_mut(&mut self, monitor_index: usize) -> &mut SlideViewportState {
         let trace_status = self.trace_status.clone();
+        let traffic_summary = self.traffic_summary.clone();
         self.slide_viewports
             .entry(monitor_index)
             .or_insert_with(|| {
@@ -511,6 +516,7 @@ impl UnbezelApp {
                     ..SlideViewportState::default()
                 };
                 vp.viewer.trace_status = trace_status;
+                vp.viewer.traffic_summary = traffic_summary;
                 vp
             })
     }
@@ -865,6 +871,7 @@ impl UnbezelApp {
             }
         }
         let trace_status = self.trace_status.clone();
+        let traffic_summary = self.traffic_summary.clone();
         let vp = self
             .slide_viewports
             .entry(monitor_index)
@@ -874,6 +881,7 @@ impl UnbezelApp {
                     ..SlideViewportState::default()
                 };
                 vp.viewer.trace_status = trace_status;
+                vp.viewer.traffic_summary = traffic_summary;
                 vp
             });
         let cmds = vp.handoff_from_viewer(
@@ -1607,6 +1615,7 @@ impl UnbezelApp {
                     }
                     if self.viewer.target.as_ref() == Some(&target) && self.viewer.is_usp_active() {
                         let trace_status = self.trace_status.clone();
+                        let traffic_summary = self.traffic_summary.clone();
                         let dst_vp =
                             self.slide_viewports
                                 .entry(monitor_index)
@@ -1616,6 +1625,7 @@ impl UnbezelApp {
                                         ..SlideViewportState::default()
                                     };
                                     vp.viewer.trace_status = trace_status;
+                                    vp.viewer.traffic_summary = traffic_summary;
                                     vp
                                 });
                         let handoff_cmds = self.viewer.handoff_stream_to(&mut dst_vp.viewer);
@@ -2363,6 +2373,15 @@ impl UnbezelApp {
                         vp.viewer.trace_status = status.clone();
                     }
                     self.trace_status = status;
+                }
+            }
+            "traffic_summary" => {
+                if let Ok(summary) = serde_json::from_value::<RuntimeTrafficSnapshot>(data) {
+                    self.viewer.traffic_summary = summary.clone();
+                    for vp in self.slide_viewports.values_mut() {
+                        vp.viewer.traffic_summary = summary.clone();
+                    }
+                    self.traffic_summary = summary;
                 }
             }
             "command_result" => {
@@ -7493,6 +7512,30 @@ impl UnbezelApp {
                                         .text_sm()
                                         .mono()
                                         .muted();
+                                    if let Some(peer_traffic) = self
+                                        .traffic_summary
+                                        .usp
+                                        .peers
+                                        .iter()
+                                        .find(|p| p.peer_id == peer.device.id.as_str())
+                                        .filter(|p| p.totals.total_bytes() > 0)
+                                    {
+                                        let t = &peer_traffic.totals;
+                                        let tip = format!(
+                                            "本次运行远控累计 {}（↓{} · ↑{}，{} 次串流，直连 {} / 中继 {}）",
+                                            format_bytes(t.total_bytes()),
+                                            format_bytes(t.rx_bytes),
+                                            format_bytes(t.tx_bytes),
+                                            t.sessions,
+                                            format_bytes(t.direct_bytes),
+                                            format_bytes(t.relay_bytes),
+                                        );
+                                        ui.text(format!("流量 {}", format_bytes(t.total_bytes())))
+                                            .text_sm()
+                                            .mono()
+                                            .muted()
+                                            .tooltip(&tip);
+                                    }
                                     ui.spacer();
                                     if !peer.remote_addr.is_empty() {
                                         ui.text(&peer.remote_addr)
@@ -7530,6 +7573,156 @@ impl UnbezelApp {
                         ui.text(relay_summary).text_sm().muted();
                     }
                 });
+
+                // Lifetime traffic summary across USP real-time streams (direct vs relay) and bulk transfers
+                ui.column()
+                    .w_fill()
+                    .p(12)
+                    .gap(6)
+                    .rounded(12)
+                    .bg(theme.background)
+                    .children(|ui| {
+                        let ts = &self.traffic_summary;
+                        let usp = &ts.usp.total;
+                        let bulk_total = ts.bulk_bytes_rx.saturating_add(ts.bulk_bytes_tx);
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(8)
+                            .children(|ui| {
+                                ui.text("本次运行流量统计").text_sm().font_semibold();
+                                if let Some(pct) = usp.direct_ratio_pct() {
+                                    if usp.relay_bytes == 0 {
+                                        ui.badge("直连占比 100%").success();
+                                    } else if pct >= 50.0 {
+                                        ui.badge(format!("直连占比 {pct:.0}%")).success();
+                                    } else {
+                                        ui.badge(format!("直连占比 {pct:.0}%")).primary();
+                                    }
+                                } else {
+                                    ui.badge("暂无串流流量");
+                                }
+                            });
+                        if ts.total_bytes() == 0 && usp.sessions == 0 {
+                            ui.text("本次运行尚未产生远程画面或文件传输流量。")
+                                .text_sm()
+                                .muted();
+                        } else {
+                            ui.text(format!(
+                                "总计 {}（↓{} · ↑{}）",
+                                format_bytes(ts.total_bytes()),
+                                format_bytes(ts.total_rx_bytes()),
+                                format_bytes(ts.total_tx_bytes()),
+                            ))
+                            .text_sm()
+                            .mono()
+                            .selectable();
+                            let bulk_part = if bulk_total > 0 {
+                                format!(
+                                    " · 文件/剪贴板 {}（↓{} · ↑{}）",
+                                    format_bytes(bulk_total),
+                                    format_bytes(ts.bulk_bytes_rx),
+                                    format_bytes(ts.bulk_bytes_tx),
+                                )
+                            } else {
+                                String::new()
+                            };
+                            ui.text(format!(
+                                "远控画面 {}（{} 次串流 · 直连 {} · 中继 {}）{bulk_part}",
+                                format_bytes(usp.total_bytes()),
+                                usp.sessions,
+                                format_bytes(usp.direct_bytes),
+                                format_bytes(usp.relay_bytes),
+                            ))
+                            .text_sm()
+                            .mono()
+                            .muted()
+                            .selectable();
+
+                            let offline_peers: Vec<_> = ts
+                                .usp
+                                .peers
+                                .iter()
+                                .filter(|pt| {
+                                    pt.totals.total_bytes() > 0
+                                        && !self.snap.connected_peers.iter().any(|cp| {
+                                            (cp.connected || cp.reachable)
+                                                && cp.device.id.as_str() == pt.peer_id
+                                        })
+                                })
+                                .collect();
+                            if !offline_peers.is_empty() || !ts.usp.overflow.is_empty() {
+                                let header = if offline_peers.is_empty() {
+                                    "历史设备累计流量".to_owned()
+                                } else {
+                                    format!("已断开设备累计流量（{} 台）", offline_peers.len())
+                                };
+                                ui.collapsible(header).children(|ui| {
+                                    ui.column().w_fill().gap(4).pt(4).children(|ui| {
+                                        for pt in &offline_peers {
+                                            let t = &pt.totals;
+                                            let tip = format!(
+                                                "{}：本次运行远控累计 {}（↓{} · ↑{}，{} 次串流，直连 {} / 中继 {}）",
+                                                pt.peer_id,
+                                                format_bytes(t.total_bytes()),
+                                                format_bytes(t.rx_bytes),
+                                                format_bytes(t.tx_bytes),
+                                                t.sessions,
+                                                format_bytes(t.direct_bytes),
+                                                format_bytes(t.relay_bytes),
+                                            );
+                                            ui.row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(8)
+                                                .children(|ui| {
+                                                    ui.text(&pt.peer_id)
+                                                        .text_sm()
+                                                        .muted()
+                                                        .truncate()
+                                                        .tooltip(&tip);
+                                                    ui.text(format_bytes(t.total_bytes()))
+                                                        .text_sm()
+                                                        .mono()
+                                                        .muted()
+                                                        .tooltip(&tip);
+                                                });
+                                        }
+                                        if !ts.usp.overflow.is_empty() {
+                                            let o = &ts.usp.overflow;
+                                            let tip = format!(
+                                                "其余历史设备累计 {}（↓{} · ↑{}，{} 次串流，直连 {} / 中继 {}）",
+                                                format_bytes(o.total_bytes()),
+                                                format_bytes(o.rx_bytes),
+                                                format_bytes(o.tx_bytes),
+                                                o.sessions,
+                                                format_bytes(o.direct_bytes),
+                                                format_bytes(o.relay_bytes),
+                                            );
+                                            ui.row()
+                                                .w_fill()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(8)
+                                                .children(|ui| {
+                                                    ui.text("其余历史设备")
+                                                        .text_sm()
+                                                        .muted()
+                                                        .tooltip(&tip);
+                                                    ui.text(format_bytes(o.total_bytes()))
+                                                        .text_sm()
+                                                        .mono()
+                                                        .muted()
+                                                        .tooltip(&tip);
+                                                });
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    });
 
                 ui.separator();
 
@@ -13203,5 +13396,198 @@ mod tests {
         let _ = app.drain_backend_events_inner();
         assert!(app.notify_hud.is_empty());
         assert!(!app.open_notify_hud_requested);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn diagnostics_tab_renders_traffic_summary_and_peer_traffic_within_bounds() {
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+        use unbezel_runtime::{PeerUspTrafficStats, UspTrafficBucket, UspTrafficSummary};
+
+        let mut theme = unbezel_theme();
+        theme.motion = 0.0;
+
+        for (w, h) in [(1180.0_f32, 780.0_f32), (920.0_f32, 620.0_f32)] {
+            let (sink, rx) = UiEventSink::new();
+            let (tx, mut cmds) = tokio_mpsc::unbounded_channel();
+            let mut app = UnbezelApp::new(tx, rx, sink.clone());
+            assert!(matches!(cmds.try_recv(), Ok(UiCommand::Init)));
+
+            let mut win_peer = crate::state::test_hub_peer(
+                DeviceInfo::new(
+                    DeviceId::new("qianding"),
+                    "qianding",
+                    Platform::Windows,
+                    DeviceRole::Control,
+                    DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+                    DeviceCapabilities::desktop_full(),
+                ),
+                "a".repeat(64),
+                344.0,
+                0.0,
+                true,
+            );
+            win_peer.generation = 1;
+            win_peer.rtt_ms = 13.5;
+            win_peer.remote_addr = "114.94.161.1:51555".into();
+            win_peer.connection_path = unbezel_transport::ConnectionPath::DirectWan;
+            let snap = AppSnapshot {
+                local_device: Some(DeviceInfo::new(
+                    DeviceId::new("MacBook-Pro"),
+                    "MacBook Pro",
+                    Platform::MacOs,
+                    DeviceRole::Control,
+                    DisplaySpec::from_diagonal_inches(1728, 1117, 16.0, 2.0),
+                    DeviceCapabilities::desktop_full(),
+                )),
+                personal_joined: true,
+                connected_peers: vec![win_peer],
+                ..AppSnapshot::default()
+            };
+            app.apply_snapshot(snap);
+
+            let mut offline_peers: Vec<PeerUspTrafficStats> = (1..=5)
+                .map(|idx| PeerUspTrafficStats {
+                    peer_id: format!("offline-laptop-{idx}"),
+                    totals: UspTrafficBucket {
+                        rx_bytes: 6_000_000,
+                        tx_bytes: 2_000_000,
+                        direct_bytes: 0,
+                        relay_bytes: 8_000_000,
+                        sessions: 1,
+                    },
+                })
+                .collect();
+            let mut peers = vec![PeerUspTrafficStats {
+                peer_id: "qianding".to_owned(),
+                totals: UspTrafficBucket {
+                    rx_bytes: 150_000_000,
+                    tx_bytes: 10_000_000,
+                    direct_bytes: 160_000_000,
+                    relay_bytes: 0,
+                    sessions: 4,
+                },
+            }];
+            peers.append(&mut offline_peers);
+            let summary = RuntimeTrafficSnapshot {
+                usp: UspTrafficSummary {
+                    total: UspTrafficBucket {
+                        rx_bytes: 180_000_000,
+                        tx_bytes: 20_000_000,
+                        direct_bytes: 160_000_000,
+                        relay_bytes: 40_000_000,
+                        sessions: 9,
+                    },
+                    peers,
+                    overflow: UspTrafficBucket::default(),
+                },
+                bulk_bytes_rx: 53_890,
+                bulk_bytes_tx: 5_908_590,
+            };
+            sink.send_event(UiPushEvent::Json(
+                serde_json::json!({
+                    "type": "traffic_summary",
+                    "data": summary,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+            let _ = app.drain_backend_events_inner();
+            assert_eq!(app.traffic_summary.usp.total.sessions, 9);
+            assert_eq!(app.viewer.traffic_summary.usp.total.sessions, 9);
+
+            app.active_tab = NavTab::Settings;
+            app.settings_tab = SettingsTab::Diagnostics;
+            let mut ctx = cpui::Context::new(theme);
+            let mut surf = cpui::Offscreen::new(w, h, 1.0).unwrap();
+            ctx.frame(&mut surf, &mut app);
+            ctx.frame(&mut surf, &mut app);
+
+            let nodes = ctx.accessibility().nodes;
+            let labels: Vec<String> = nodes
+                .iter()
+                .flat_map(|(_, n)| [n.label(), n.value()])
+                .flatten()
+                .map(str::to_owned)
+                .collect();
+            assert!(
+                labels.iter().any(|l| l == "本次运行流量统计"),
+                "missing traffic card header at {w}x{h}: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|l| l == "直连占比 80%"),
+                "missing direct ratio badge at {w}x{h}: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|l| l.starts_with("流量 ")),
+                "missing inline peer traffic badge at {w}x{h}: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|l| l.starts_with("总计 ")),
+                "missing lifetime total line at {w}x{h}: {labels:?}"
+            );
+            assert!(
+                labels
+                    .iter()
+                    .any(|l| l.starts_with("远控画面 ") && l.contains("文件/剪贴板")),
+                "missing USP + bulk breakdown line at {w}x{h}: {labels:?}"
+            );
+            assert!(
+                labels.iter().any(|l| l == "已断开设备累计流量（5 台）"),
+                "missing expandable offline peer traffic section at {w}x{h}: {labels:?}"
+            );
+
+            // Expand the offline traffic collapsible and verify all 5 offline peers are shown.
+            let toggle_rect = nodes
+                .iter()
+                .find(|(_, n)| n.label() == Some("已断开设备累计流量（5 台）"))
+                .and_then(|(_, n)| n.bounds())
+                .expect("offline traffic collapsible toggle bounds");
+            let pt = (
+                f64::midpoint(toggle_rect.x0, toggle_rect.x1) as f32,
+                f64::midpoint(toggle_rect.y0, toggle_rect.y1) as f32,
+            );
+            for down in [false, true, false] {
+                ctx.input.pointer = Some(pt);
+                ctx.input.pressed = down && !ctx.input.down;
+                ctx.input.released = !down && ctx.input.down;
+                ctx.input.down = down;
+                ctx.frame(&mut surf, &mut app);
+            }
+            ctx.input.pressed = false;
+            ctx.input.released = false;
+            ctx.frame(&mut surf, &mut app);
+            let expanded_labels: Vec<String> = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .flat_map(|(_, n)| [n.label(), n.value()])
+                .flatten()
+                .map(str::to_owned)
+                .collect();
+            for idx in 1..=5 {
+                let name = format!("offline-laptop-{idx}");
+                assert!(
+                    expanded_labels.iter().any(|l| l == &name),
+                    "expected expanded offline peer {name:?} at {w}x{h}: {expanded_labels:?}"
+                );
+            }
+
+            for (_, node) in &nodes {
+                for text in [node.label(), node.value()].into_iter().flatten() {
+                    if (text == "本次运行流量统计"
+                        || text == "直连占比 80%"
+                        || text.starts_with("总计 ")
+                        || text.starts_with("远控画面 "))
+                        && let Some(rect) = node.bounds()
+                    {
+                        assert!(
+                            rect.x0 >= 0.0 && rect.x1 <= f64::from(w) + 1.0,
+                            "diagnostics traffic node {text:?} overflowed {w}x{h}: {rect:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

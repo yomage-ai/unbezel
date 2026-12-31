@@ -245,7 +245,9 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
         .expect("conflict response");
     assert!(!conflict.ok);
 
-    // 7. Pull remote file back over Lane-3 Bulk and verify identical bytes
+    // 7. Pull remote file back over Lane-3 Bulk and verify identical bytes + symmetric TX/RX totals
+    let mac_before_pull = mac_hub.client().traffic_summary().await.expect("mac traffic before pull");
+    let win_before_pull = win_hub.client().traffic_summary().await.expect("win traffic before pull");
     let pulled_dest = base.join("pulled/artifact-copy.bin");
     let pulled = mac_hub
         .client()
@@ -259,6 +261,18 @@ async fn p0_p1_capabilities_command_exec_and_bidirectional_files_over_quic() {
         .expect("pull response");
     assert!(pulled.ok, "pull error: {:?}", pulled.error);
     assert_eq!(std::fs::read(&pulled_dest).unwrap(), payload);
+    let mac_after_pull = mac_hub.client().traffic_summary().await.expect("mac traffic after pull");
+    let win_after_pull = win_hub.client().traffic_summary().await.expect("win traffic after pull");
+    assert_eq!(
+        mac_after_pull.bulk_bytes_rx - mac_before_pull.bulk_bytes_rx,
+        payload.len() as u64,
+        "requester must record pulled file bytes in bulk_bytes_rx"
+    );
+    assert_eq!(
+        win_after_pull.bulk_bytes_tx - win_before_pull.bulk_bytes_tx,
+        payload.len() as u64,
+        "serving desktop must record served file pull bytes in bulk_bytes_tx"
+    );
 
     let _ = mac_hub.shutdown().await;
     let _ = win_hub.shutdown().await;

@@ -395,8 +395,22 @@ pub fn build_diagnostic_zip_bytes_with_crashes(
             "latest_frame_interval_us": s.latest_frame_interval_us,
             "frames_dropped": s.frames_dropped,
             "fec_recovered": s.fec_recovered,
+            "rx_bytes": s.rx_bytes,
+            "tx_bytes": s.tx_bytes,
+            "relayed": s.relayed,
+            "loopback": s.loopback,
             "stop_reason": s.stop_reason,
         })).collect::<Vec<_>>(),
+        "usp_traffic": {
+            "total": input.local_diagnostics.usp_traffic.total,
+            "direct_ratio_pct": input.local_diagnostics.usp_traffic.total.direct_ratio_pct(),
+            "peers": input.local_diagnostics.usp_traffic.peers,
+            "overflow": input.local_diagnostics.usp_traffic.overflow,
+        },
+        "bulk_traffic": {
+            "rx_bytes": input.local_diagnostics.counters.bulk_bytes_rx,
+            "tx_bytes": input.local_diagnostics.counters.bulk_bytes_tx,
+        },
         "peers": peer_summaries,
         "trace_status": input.trace_status,
         "trace_sample_count": input.trace_samples.len(),
@@ -1075,5 +1089,73 @@ mod tests {
             "two distinct CJK peers of equal length must produce distinct ZIP entries: {peer_diag_files:?}"
         );
         assert_ne!(peer_diag_files[0], peer_diag_files[1]);
+    }
+
+    #[test]
+    fn diagnostic_bundle_summary_includes_usp_and_bulk_traffic_totals() {
+        use std::io::Read as _;
+        use crate::telemetry::{PeerUspTrafficStats, UspTrafficBucket, UspTrafficSummary};
+
+        let mut local_diag = DiagnosticsSnapshot::idle("mac-local", 1);
+        local_diag.counters.bulk_bytes_rx = 53_890;
+        local_diag.counters.bulk_bytes_tx = 5_908_590;
+        local_diag.usp_streams.push(UspStreamDiagnostics {
+            role: "receiver".to_owned(),
+            peer_id: "qianding".to_owned(),
+            session_id: 77,
+            active: true,
+            transport: "QUIC".to_owned(),
+            rx_bytes: 18_400_000,
+            tx_bytes: 320_000,
+            relayed: false,
+            ..UspStreamDiagnostics::default()
+        });
+        local_diag.usp_traffic = UspTrafficSummary {
+            total: UspTrafficBucket {
+                rx_bytes: 180_000_000,
+                tx_bytes: 20_000_000,
+                direct_bytes: 160_000_000,
+                relay_bytes: 40_000_000,
+                sessions: 5,
+            },
+            peers: vec![PeerUspTrafficStats {
+                peer_id: "qianding".to_owned(),
+                totals: UspTrafficBucket {
+                    rx_bytes: 180_000_000,
+                    tx_bytes: 20_000_000,
+                    direct_bytes: 160_000_000,
+                    relay_bytes: 40_000_000,
+                    sessions: 5,
+                },
+            }],
+            ..UspTrafficSummary::default()
+        };
+
+        let input = DiagnosticBundleInput {
+            exported_at_ms: 1_700_000_000_000,
+            local_diagnostics: local_diag,
+            local_logs: Vec::new(),
+            net_doctor: None,
+            peers: Vec::new(),
+            trace_status: TraceStatus::default(),
+            trace_samples: Vec::new(),
+            trace_anomalies: Vec::new(),
+        };
+        let zip_bytes = build_diagnostic_zip_bytes_with_crashes(&input, &[]).expect("zip");
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).expect("open zip");
+        let mut summary_raw = String::new();
+        archive
+            .by_name("summary.json")
+            .expect("summary.json")
+            .read_to_string(&mut summary_raw)
+            .expect("read summary");
+        let summary: Value = serde_json::from_str(&summary_raw).expect("parse summary");
+        assert_eq!(summary["local_usp_streams"][0]["rx_bytes"], 18_400_000);
+        assert_eq!(summary["local_usp_streams"][0]["tx_bytes"], 320_000);
+        assert_eq!(summary["local_usp_streams"][0]["relayed"], false);
+        assert_eq!(summary["usp_traffic"]["total"]["direct_bytes"], 160_000_000);
+        assert_eq!(summary["usp_traffic"]["total"]["relay_bytes"], 40_000_000);
+        assert!((summary["usp_traffic"]["direct_ratio_pct"].as_f64().unwrap() - 80.0).abs() < 0.01);
+        assert_eq!(summary["bulk_traffic"]["tx_bytes"], 5_908_590);
     }
 }

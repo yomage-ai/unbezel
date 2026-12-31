@@ -1051,6 +1051,12 @@ pub struct StreamTelemetrySnapshot {
     /// source `height` or presented directly via a native GPU layer).
     #[serde(default)]
     pub presented_height: u32,
+    /// Cumulative wire bytes received on the USP media transport in this session.
+    #[serde(default)]
+    pub rx_bytes: u64,
+    /// Cumulative wire bytes transmitted on the USP media transport in this session.
+    #[serde(default)]
+    pub tx_bytes: u64,
 }
 
 /// Pre-converted alpha-preserving RGBA8 hardware cursor bitmap ready for zero-copy CPUI `Bitmap`.
@@ -1314,6 +1320,7 @@ struct PendingViewerStream {
     /// RTT so Windows D3D11 + Media Foundation MFT init does not stall receiver startup.
     prebuild_decoder: Option<PrebuiltReceiverDecoder>,
     rtt_us: Arc<AtomicU64>,
+    peer_relayed: bool,
     offer_started_at: Instant,
     deadline: Instant,
     reply: Option<oneshot::Sender<Result<u64, String>>>,
@@ -1905,6 +1912,7 @@ impl UspStreamManager {
             codec: loopback_codec.clone(),
             width,
             height,
+            loopback: true,
             ..UspStreamDiagnostics::default()
         });
         let finished = Arc::new(AtomicBool::new(false));
@@ -1944,6 +1952,8 @@ impl UspStreamManager {
             Err(err) => {
                 stop.cancel();
                 let _ = tx_thread.join();
+                self.diag
+                    .mark_stream_stopped("receiver", session_id, Some(err.clone()));
                 remove_usp_viewer_presentation_slot(session_id);
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                     request_id: request.request_id,
@@ -1997,7 +2007,7 @@ impl UspStreamManager {
         bind_policy: UdpBindPolicy,
         quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
     ) -> Result<PreparedRemoteOffer, String> {
-        self.start_remote_offer_internal(params, bind_policy, quic_fallback, None, None)
+        self.start_remote_offer_internal(params, bind_policy, quic_fallback, None, None, false)
     }
 
     /// Initiates a relayed USP stream offer using a pre-validated `UBR3` `"media"` circuit (when
@@ -2016,6 +2026,7 @@ impl UspStreamManager {
                 None,
                 prebound_ubr3,
                 Some(quic_backup),
+                true,
             )
         } else {
             self.start_remote_offer_internal(
@@ -2024,6 +2035,7 @@ impl UspStreamManager {
                 Some(quic_backup),
                 None,
                 None,
+                true,
             )
         }
     }
@@ -2052,6 +2064,7 @@ impl UspStreamManager {
         quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
         mut quic_backup: Option<Arc<dyn MediaDatagramTransport>>,
+        peer_relayed: bool,
     ) -> Result<PreparedRemoteOffer, String> {
         let RemoteOfferParams {
             viewer_id,
@@ -2327,6 +2340,7 @@ impl UspStreamManager {
                 quic_backup,
                 prebuild_decoder,
                 rtt_us: Arc::new(AtomicU64::new(initial_rtt_us)),
+                peer_relayed,
                 offer_started_at: Instant::now(),
                 deadline: Instant::now() + OFFER_NEGOTIATION_TTL,
                 reply: Some(reply),
@@ -2378,7 +2392,7 @@ impl UspStreamManager {
         bind_policy: UdpBindPolicy,
         quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
     ) {
-        self.handle_incoming_offer_internal(params, bind_policy, quic_fallback, None);
+        self.handle_incoming_offer_internal(params, bind_policy, quic_fallback, None, false);
     }
 
     /// Handles an authorized `ControlMessage::StreamOffer` arriving over a relayed `PeerSession`,
@@ -2395,6 +2409,7 @@ impl UspStreamManager {
             UdpBindPolicy::QuicFallbackOnly,
             Some(quic_fallback),
             prebound_ubr3,
+            true,
         );
     }
 
@@ -2405,6 +2420,7 @@ impl UspStreamManager {
         bind_policy: UdpBindPolicy,
         quic_fallback: Option<Arc<dyn MediaDatagramTransport>>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
+        peer_relayed: bool,
     ) {
         let session_id = params.session_id;
         let reject_early = |reason: String, fallback: Option<Arc<dyn MediaDatagramTransport>>| {
@@ -2491,6 +2507,7 @@ impl UspStreamManager {
             screen_capture: params.screen_capture,
             wan_relay_server: self.wan_relay_server,
             prebound_ubr3,
+            peer_relayed,
             pending_resize: pending_resize_for_thread,
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
@@ -2760,6 +2777,7 @@ impl UspStreamManager {
             codec: codec_label.clone(),
             width,
             height,
+            relayed: pending.peer_relayed || rx_transport_kind == TransportKind::EncryptedRelay,
             startup: UspStartupTiming {
                 offer_to_accept_ms,
                 receiver_decoder_setup_ms,
@@ -2829,6 +2847,8 @@ impl UspStreamManager {
             Ok(t) => t,
             Err(e) => {
                 self.keep_warm_deadlines.remove(&session_id);
+                self.diag
+                    .mark_stream_stopped("receiver", session_id, Some(e.clone()));
                 remove_usp_viewer_presentation_slot(session_id);
                 shutdown_transport_in_background(rx_transport);
                 if let Some(reply) = pending.reply.take() {
@@ -4663,6 +4683,7 @@ struct SenderLifecycleParams {
     screen_capture: Arc<dyn ScreenCapture>,
     wan_relay_server: Option<SocketAddr>,
     prebound_ubr3: Option<PreboundUbr3Relay>,
+    peer_relayed: bool,
     pending_resize: PendingSenderResize,
     diag: Arc<UspDiagnosticsRegistry>,
     log_store: Option<Arc<UnbezelLogStore>>,
@@ -5166,6 +5187,7 @@ fn run_remote_sender_lifecycle<F>(
         codec: selected_codec_label.clone(),
         width,
         height,
+        relayed: params.peer_relayed || tx_transport_kind == TransportKind::EncryptedRelay,
         startup: UspStartupTiming {
             sender_encoder_setup_ms,
             sender_offer_to_accept_ms,
@@ -5192,10 +5214,9 @@ fn run_remote_sender_lifecycle<F>(
     }
 
     let send_err = Arc::clone(&send_control);
-    let diag_for_stop = Arc::clone(&params.diag);
     // Adaptive DisplayProfileRequest can switch a host display either smaller or larger than
     // the initial offer width; clamp dynamic resizes to the protocol's MAX_STREAM_WIDTH envelope.
-    run_sender_loop(
+    let stop_reason = run_sender_loop(
         width,
         height,
         MAX_STREAM_WIDTH,
@@ -5213,14 +5234,15 @@ fn run_remote_sender_lifecycle<F>(
             params.log_store.as_deref(),
         )),
         Some(&move |err_reason: String| {
-            diag_for_stop.mark_stream_stopped("sender", session_id, Some(err_reason.clone()));
             let _ = send_err(ControlMessage::StreamStop {
                 session_id,
                 reason: Some(err_reason),
             });
         }),
     );
-    params.diag.mark_stream_stopped("sender", session_id, None);
+    params
+        .diag
+        .mark_stream_stopped("sender", session_id, stop_reason);
 }
 
 struct SenderWorkerArgs {
@@ -5244,7 +5266,7 @@ fn spawn_sender_worker(args: SenderWorkerArgs) -> Result<JoinHandle<()>, String>
         .name(format!("unbezel-usp-tx-{}", args.session_id))
         .spawn(move || {
             let _guard = WorkerCountGuard(active_workers);
-            run_sender_loop(
+            let _ = run_sender_loop(
                 args.target_width,
                 args.target_height,
                 args.target_width,
@@ -5545,7 +5567,8 @@ fn run_sender_loop(
     pending_resize: Option<&PendingSenderResize>,
     tx_diag: Option<(&UspDiagnosticsRegistry, u64, &str, Option<&UnbezelLogStore>)>,
     on_fatal_error: Option<&(dyn Fn(String) + Send)>,
-) {
+) -> Option<String> {
+    let mut fatal_reason: Option<String> = None;
     let nominal_interval_us = 1_000_000.0 / f64::from(fps.max(1));
     let capture_timeout = Duration::from_millis(4);
     let mut consecutive_errors = 0u32;
@@ -5606,8 +5629,10 @@ fn run_sender_loop(
         if frames_since_feedback >= SENDER_FEEDBACK_SILENCE_MIN_FRAMES
             && unacked_since.is_some_and(|since| since.elapsed() >= SENDER_FEEDBACK_SILENCE_TIMEOUT)
         {
+            let reason = "receiver_feedback_timeout: viewer stopped responding".to_owned();
+            fatal_reason = Some(reason.clone());
             if let Some(cb) = on_fatal_error {
-                cb("receiver_feedback_timeout: viewer stopped responding".to_owned());
+                cb(reason);
             }
             break;
         }
@@ -5792,16 +5817,20 @@ fn run_sender_loop(
                                         break;
                                     }
                                     if is_fatal_stream_error(&e) {
+                                        let reason = format!("stream_send_error: {e}");
+                                        fatal_reason = Some(reason.clone());
                                         if let Some(cb) = on_fatal_error {
-                                            cb(format!("stream_send_error: {e}"));
+                                            cb(reason);
                                         }
                                         break;
                                     }
                                     consecutive_send_errors =
                                         consecutive_send_errors.saturating_add(1);
                                     if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                                        let reason = format!("stream_send_error: {e}");
+                                        fatal_reason = Some(reason.clone());
                                         if let Some(cb) = on_fatal_error {
-                                            cb(format!("stream_send_error: {e}"));
+                                            cb(reason);
                                         }
                                         break;
                                     }
@@ -5823,16 +5852,20 @@ fn run_sender_loop(
                                         break;
                                     }
                                     if is_fatal_stream_error(&e) {
+                                        let reason = format!("stream_send_error: {e}");
+                                        fatal_reason = Some(reason.clone());
                                         if let Some(cb) = on_fatal_error {
-                                            cb(format!("stream_send_error: {e}"));
+                                            cb(reason);
                                         }
                                         break;
                                     }
                                     consecutive_send_errors =
                                         consecutive_send_errors.saturating_add(1);
                                     if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                                        let reason = format!("stream_send_error: {e}");
+                                        fatal_reason = Some(reason.clone());
                                         if let Some(cb) = on_fatal_error {
-                                            cb(format!("stream_send_error: {e}"));
+                                            cb(reason);
                                         }
                                         break;
                                     }
@@ -5850,18 +5883,20 @@ fn run_sender_loop(
                     }
                 }
                 Err(HwError::PermissionDenied(msg)) => {
+                    let reason = format!("missing_os_permission: 屏幕录制权限已失效（{msg}）");
+                    fatal_reason = Some(reason.clone());
                     if let Some(cb) = on_fatal_error {
-                        cb(format!(
-                            "missing_os_permission: 屏幕录制权限已失效（{msg}）"
-                        ));
+                        cb(reason);
                     }
                     break;
                 }
                 Err(e) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
                     if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                        let reason = format!("stream_capture_error: {e}");
+                        fatal_reason = Some(reason.clone());
                         if let Some(cb) = on_fatal_error {
-                            cb(format!("stream_capture_error: {e}"));
+                            cb(reason);
                         }
                         break;
                     }
@@ -5930,15 +5965,19 @@ fn run_sender_loop(
                                     break;
                                 }
                                 if is_fatal_stream_error(&e) {
+                                    let reason = format!("stream_send_error: {e}");
+                                    fatal_reason = Some(reason.clone());
                                     if let Some(cb) = on_fatal_error {
-                                        cb(format!("stream_send_error: {e}"));
+                                        cb(reason);
                                     }
                                     break;
                                 }
                                 consecutive_send_errors = consecutive_send_errors.saturating_add(1);
                                 if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
+                                    let reason = format!("stream_send_error: {e}");
+                                    fatal_reason = Some(reason.clone());
                                     if let Some(cb) = on_fatal_error {
-                                        cb(format!("stream_send_error: {e}"));
+                                        cb(reason);
                                     }
                                     break;
                                 }
@@ -5954,8 +5993,10 @@ fn run_sender_loop(
                 Err(e) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
                     if consecutive_errors >= MAX_CONSECUTIVE_CAPTURE_ERRORS {
+                        let reason = format!("stream_capture_error: {e}");
+                        fatal_reason = Some(reason.clone());
                         if let Some(cb) = on_fatal_error {
-                            cb(format!("stream_capture_error: {e}"));
+                            cb(reason);
                         }
                         break;
                     }
@@ -6072,6 +6113,8 @@ fn run_sender_loop(
                 total_frames,
                 s_stats.transport.tx_queue_drops,
                 s_stats.video_keyframes_sent + s_stats.desktop_keyframes_sent,
+                s_stats.transport.rx_bytes,
+                s_stats.transport.tx_bytes,
                 true,
             );
             diag_seconds = diag_seconds.saturating_add(1);
@@ -6116,6 +6159,16 @@ fn run_sender_loop(
     }
     let _ = capture.stop();
     sender.shutdown();
+    if let Some((diag, sid, _, _)) = tx_diag {
+        let final_stats = sender.stats();
+        diag.update_stream_bytes(
+            "sender",
+            sid,
+            final_stats.transport.rx_bytes,
+            final_stats.transport.tx_bytes,
+        );
+    }
+    fatal_reason
 }
 
 /// Lifecycle for external hardware-encoded Annex-B video streams (such as Android Enhanced Mode
@@ -6493,6 +6546,7 @@ fn run_external_encoded_sender_lifecycle(
         low_latency_active,
         width,
         height,
+        relayed: params.peer_relayed || tx_transport_kind == TransportKind::EncryptedRelay,
         startup: UspStartupTiming {
             sender_encoder_setup_ms,
             sender_offer_to_accept_ms,
@@ -6525,8 +6579,7 @@ fn run_external_encoded_sender_lifecycle(
         );
     }
 
-    let diag_for_stop = Arc::clone(&params.diag);
-    run_external_encoded_sender_loop(
+    let stop_reason = run_external_encoded_sender_loop(
         session_id,
         params.viewer_peer.as_str(),
         width,
@@ -6538,14 +6591,15 @@ fn run_external_encoded_sender_lifecycle(
         &params.diag,
         params.log_store.as_deref(),
         &move |reason: String| {
-            diag_for_stop.mark_stream_stopped("sender", session_id, Some(reason.clone()));
             let _ = send_control(ControlMessage::StreamStop {
                 session_id,
                 reason: Some(reason),
             });
         },
     );
-    params.diag.mark_stream_stopped("sender", session_id, None);
+    params
+        .diag
+        .mark_stream_stopped("sender", session_id, stop_reason);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6562,7 +6616,8 @@ fn run_external_encoded_sender_loop(
     diag: &UspDiagnosticsRegistry,
     log_store: Option<&UnbezelLogStore>,
     on_stop_reason: &(dyn Fn(String) + Send),
-) {
+) -> Option<String> {
+    let mut stop_reason: Option<String> = None;
     let poll_timeout = Duration::from_millis(20);
     let mut consecutive_send_errors = 0u32;
     let mut last_keyframe_req: Option<Instant> = None;
@@ -6589,7 +6644,9 @@ fn run_external_encoded_sender_loop(
         if frames_since_feedback >= SENDER_FEEDBACK_SILENCE_MIN_FRAMES
             && unacked_since.is_some_and(|since| since.elapsed() >= SENDER_FEEDBACK_SILENCE_TIMEOUT)
         {
-            on_stop_reason("receiver_feedback_timeout: viewer stopped responding".to_owned());
+            let reason = "receiver_feedback_timeout: viewer stopped responding".to_owned();
+            stop_reason = Some(reason.clone());
+            on_stop_reason(reason);
             break;
         }
         // Keep asking at a bounded rate until a complete IDR reaches the transport.
@@ -6614,7 +6671,9 @@ fn run_external_encoded_sender_loop(
                     break;
                 }
                 if frame.width != stream_w || frame.height != stream_h {
-                    on_stop_reason("orientation_changed".to_owned());
+                    let reason = "orientation_changed".to_owned();
+                    stop_reason = Some(reason.clone());
+                    on_stop_reason(reason);
                     break;
                 }
                 let encode_wait_us =
@@ -6697,12 +6756,16 @@ fn run_external_encoded_sender_loop(
                             break;
                         }
                         if is_fatal_stream_error(&e) {
-                            on_stop_reason(format!("stream_send_error: {e}"));
+                            let reason = format!("stream_send_error: {e}");
+                            stop_reason = Some(reason.clone());
+                            on_stop_reason(reason);
                             break;
                         }
                         consecutive_send_errors = consecutive_send_errors.saturating_add(1);
                         if consecutive_send_errors >= MAX_CONSECUTIVE_STREAM_ERRORS {
-                            on_stop_reason(format!("stream_send_error: {e}"));
+                            let reason = format!("stream_send_error: {e}");
+                            stop_reason = Some(reason.clone());
+                            on_stop_reason(reason);
                             break;
                         }
                         sender.request_keyframe();
@@ -6714,11 +6777,13 @@ fn run_external_encoded_sender_loop(
             Err(err) => {
                 if !stop.load(Ordering::Acquire) {
                     let msg = err.to_string();
-                    if msg.contains("orientation_changed") {
-                        on_stop_reason("orientation_changed".to_owned());
+                    let reason = if msg.contains("orientation_changed") {
+                        "orientation_changed".to_owned()
                     } else {
-                        on_stop_reason(format!("external_video_error: {msg}"));
-                    }
+                        format!("external_video_error: {msg}")
+                    };
+                    stop_reason = Some(reason.clone());
+                    on_stop_reason(reason);
                 }
                 break;
             }
@@ -6753,6 +6818,8 @@ fn run_external_encoded_sender_loop(
                 total_frames_sent,
                 s_stats.transport.tx_queue_drops,
                 total_keyframes_sent,
+                s_stats.transport.rx_bytes,
+                s_stats.transport.tx_bytes,
                 true,
             );
             window_frames = 0;
@@ -6763,6 +6830,14 @@ fn run_external_encoded_sender_loop(
 
     handle.stop();
     sender.shutdown();
+    let final_stats = sender.stats();
+    diag.update_stream_bytes(
+        "sender",
+        session_id,
+        final_stats.transport.rx_bytes,
+        final_stats.transport.tx_bytes,
+    );
+    stop_reason
 }
 
 #[inline]
@@ -8285,6 +8360,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     startup_first_frame_ms: first_frame_ms,
                     presented_width: 0,
                     presented_height: 0,
+                    rx_bytes: stats.transport.rx_bytes,
+                    tx_bytes: stats.transport.tx_bytes,
                 }
             };
 
@@ -9122,6 +9199,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     visual_frames,
                                     telemetry.frames_dropped,
                                     visual_keyframes,
+                                    telemetry.rx_bytes,
+                                    telemetry.tx_bytes,
                                     push_hist,
                                 );
                                 let pixels = PresentedPixels {
@@ -9279,6 +9358,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                         visual_frames,
                         telemetry.frames_dropped,
                         visual_keyframes,
+                        telemetry.rx_bytes,
+                        telemetry.tx_bytes,
                         push_hist,
                     );
                     if let Some(pixels) = refresh {
@@ -9301,8 +9382,21 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                 }
             }
 
+            // Shut down the transport first so background workers join before snapshotting exact
+            // final wire counters (`into_decoder()` below reuses the idempotent shutdown guard).
+            receiver.shutdown();
+            let final_rx = receiver.stats().transport;
+            args.diag
+                .update_stream_bytes("receiver", session_id, final_rx.rx_bytes, final_rx.tx_bytes);
             args.diag
                 .mark_stream_stopped("receiver", session_id, stop_reason.clone());
+            let _ = args.notify_tx.send(HubNotification::UspStreamFinalBytes {
+                request_id: args.request_id,
+                session_id,
+                target: args.target.clone(),
+                rx_bytes: final_rx.rx_bytes,
+                tx_bytes: final_rx.tx_bytes,
+            });
             remove_usp_viewer_presentation_slot(session_id);
             if let Some(mut sink) = audio_sink {
                 let _ = sink.stop();
@@ -9311,12 +9405,9 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             // Phone Drawer collapse -> reopen); discard on fatal decoder/stream error.
             if stop_reason.is_none()
                 && let Some((cache_key, cache)) = args.decoder_cache_slot
+                && let Some(dec) = receiver.into_decoder()
             {
-                if let Some(dec) = receiver.into_decoder() {
-                    store_cached_decoder(&cache, cache_key, dec);
-                }
-            } else {
-                receiver.shutdown();
+                store_cached_decoder(&cache, cache_key, dec);
             }
         })
         .map_err(|e| {
@@ -9650,6 +9741,7 @@ mod tests {
                     screen_capture: bundle.screen_capture,
                     wan_relay_server: None,
                     prebound_ubr3: None,
+                    peer_relayed: false,
                     pending_resize: Arc::new(OrderedMutex::new(
                         None,
                         LockRank::LEAF,
@@ -10022,6 +10114,7 @@ mod tests {
             screen_capture: bundle.screen_capture,
             wan_relay_server: Some(relay_server.local_addr()),
             prebound_ubr3: None,
+            peer_relayed: true,
             pending_resize: Arc::new(OrderedMutex::new(
                 None,
                 LockRank::LEAF,
@@ -10349,6 +10442,7 @@ mod tests {
                     screen_capture: capture,
                     wan_relay_server: None,
                     prebound_ubr3: None,
+                    peer_relayed: false,
                     pending_resize: Arc::new(OrderedMutex::new(
                         None,
                         LockRank::LEAF,
@@ -10658,6 +10752,7 @@ mod tests {
                     screen_capture: capture,
                     wan_relay_server: None,
                     prebound_ubr3: None,
+                    peer_relayed: false,
                     pending_resize: pending_resize_for_sender,
                     diag: Arc::new(UspDiagnosticsRegistry::new()),
                     log_store: None,
@@ -12275,5 +12370,385 @@ mod tests {
         );
         assert_eq!((rw, rh), (32, 18));
         assert_eq!(&buf.unwrap()[..4], &[0x11, 0x22, 0x33, 0xFE]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn paced_quic_sender_transport_tx_bytes_matches_wire_and_excludes_shutdown_drops() {
+        use unbezel_stream::{HybridFrameView, HybridPixelFormat, SenderConfig};
+        use unbezel_stream_transport::QuicDatagramBackend;
+
+        #[derive(Debug)]
+        struct RecordingQuicBackend {
+            sent_wire_bytes: Arc<AtomicU64>,
+            sent_packets: Arc<AtomicU64>,
+            closed: Arc<AtomicBool>,
+        }
+
+        impl QuicDatagramBackend for RecordingQuicBackend {
+            fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(TransportError::Closed);
+                }
+                self.sent_wire_bytes
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                self.sent_packets.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn try_recv_datagram(&self) -> Result<Option<Bytes>, TransportError> {
+                Ok(None)
+            }
+
+            fn recv_datagram_timeout(&self, timeout: Duration) -> Result<Option<Bytes>, TransportError> {
+                std::thread::sleep(timeout.min(Duration::from_millis(5)));
+                Ok(None)
+            }
+
+            fn max_datagram_size(&self) -> usize {
+                1_200
+            }
+
+            fn peer_addr(&self) -> SocketAddr {
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 44_780))
+            }
+
+            fn close(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+
+        let make_sender = |pace_bps: u64, burst_us: u64| {
+            let sent_wire_bytes = Arc::new(AtomicU64::new(0));
+            let sent_packets = Arc::new(AtomicU64::new(0));
+            let backend = RecordingQuicBackend {
+                sent_wire_bytes: Arc::clone(&sent_wire_bytes),
+                sent_packets: Arc::clone(&sent_packets),
+                closed: Arc::new(AtomicBool::new(false)),
+            };
+            let pacer = Arc::new(MicrosecondPacer::new(pace_bps, burst_us));
+            let tx_cfg =
+                QuicPacedTxConfig::with_microsecond_pacer(128, Arc::clone(&pacer), 0);
+            let transport: Arc<dyn MediaDatagramTransport> = Arc::new(
+                QuicDatagramFallback::new_paced(
+                    backend,
+                    QuicDatagramConfig {
+                        pool_capacity: 128,
+                        pool_buf_size: 1_400,
+                    },
+                    None,
+                    tx_cfg,
+                ),
+            );
+            let cfg = SenderConfig::new(64, 64, 30, StreamMode::SharpDesktop);
+            let sender = UspSender::with_transport(cfg, transport, Some(pacer), None)
+                .expect("create paced QUIC UspSender");
+            (sender, sent_wire_bytes, sent_packets)
+        };
+
+        // 1. Successful unencrypted-inner QUIC transmission: `transport.tx_bytes` matches exact
+        // wire datagrams sent, whereas `wire_bytes_sent` overcounts by 16B AEAD tag per packet.
+        let (mut fast_sender, fast_wire, fast_pkts) = make_sender(100_000_000, 4_000);
+        let bgra = vec![0x7Fu8; 64 * 64 * 4];
+        let view = HybridFrameView::new(&bgra, 64, 64, HybridPixelFormat::Bgra8).unwrap();
+        fast_sender
+            .send_desktop_frame(view, &[], 100_000)
+            .expect("send frame");
+        let wait_start = Instant::now();
+        while fast_sender.transport().tx_queue_len() > 0 && wait_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fast_sender.shutdown();
+        let fast_stats = fast_sender.stats();
+        let actual_fast_wire = fast_wire.load(Ordering::Relaxed);
+        assert!(actual_fast_wire > 0 && fast_pkts.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            fast_stats.transport.tx_bytes, actual_fast_wire,
+            "transport.tx_bytes must match actual QUIC datagram bytes transmitted"
+        );
+        assert!(
+            fast_stats.wire_bytes_sent > fast_stats.transport.tx_bytes,
+            "packetizer wire_bytes_sent includes 16B AEAD overhead absent on inner-plaintext QUIC"
+        );
+
+        // 2. Slow paced QUIC with queued packets discarded on shutdown: discarded queue items must
+        // NEVER inflate post-shutdown `transport.tx_bytes`.
+        let (mut slow_sender, slow_wire, _) = make_sender(8_000, 0);
+        let mut frame = vec![0u8; 64 * 64 * 4];
+        for i in 0..8u8 {
+            for (idx, chunk) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                chunk[0] = ((idx as u8).wrapping_mul(37)).wrapping_add(i.wrapping_mul(29));
+                chunk[1] = ((idx as u8).wrapping_mul(73)).wrapping_add(i.wrapping_mul(13));
+                chunk[2] = ((idx as u8).wrapping_mul(19)).wrapping_add(i.wrapping_mul(53));
+                chunk[3] = 0xFF;
+            }
+            let view = HybridFrameView::new(&frame, 64, 64, HybridPixelFormat::Bgra8).unwrap();
+            let _ = slow_sender.send_desktop_frame(view, &[], 200_000 + u32::from(i) * 33_333);
+        }
+        assert!(
+            slow_sender.transport().tx_queue_len() > 0,
+            "slow pacer must leave queued packets pending before shutdown"
+        );
+        slow_sender.shutdown();
+        let slow_stats = slow_sender.stats();
+        let actual_slow_wire = slow_wire.load(Ordering::Relaxed);
+        assert_eq!(
+            slow_stats.transport.tx_bytes, actual_slow_wire,
+            "post-shutdown transport.tx_bytes must exclude queued packets discarded on shutdown"
+        );
+        assert!(
+            slow_stats.transport.tx_bytes < slow_stats.wire_bytes_sent,
+            "discarded queued packets must not inflate transport.tx_bytes"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sender_loops_commit_final_traffic_and_preserve_error_reason_on_fatal_failure() {
+        use unbezel_platform::{EncodedVideoFrame, PlatformError};
+        use unbezel_stream::SenderConfig;
+        use unbezel_stream_transport::QuicDatagramBackend;
+
+        #[derive(Debug)]
+        struct CountingQuicBackend {
+            sent_wire_bytes: Arc<AtomicU64>,
+            closed: Arc<AtomicBool>,
+        }
+        impl QuicDatagramBackend for CountingQuicBackend {
+            fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
+                if self.closed.load(Ordering::Acquire) {
+                    return Err(TransportError::Closed);
+                }
+                self.sent_wire_bytes
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
+                Ok(())
+            }
+            fn try_recv_datagram(&self) -> Result<Option<Bytes>, TransportError> {
+                Ok(None)
+            }
+            fn recv_datagram_timeout(&self, timeout: Duration) -> Result<Option<Bytes>, TransportError> {
+                std::thread::sleep(timeout.min(Duration::from_millis(2)));
+                Ok(None)
+            }
+            fn max_datagram_size(&self) -> usize {
+                1_200
+            }
+            fn peer_addr(&self) -> SocketAddr {
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 44_781))
+            }
+            fn close(&self) {
+                self.closed.store(true, Ordering::Release);
+            }
+        }
+
+        #[derive(Debug)]
+        struct OneFrameThenFailCapture {
+            emitted: bool,
+        }
+        impl VideoCaptureSource for OneFrameThenFailCapture {
+            fn start(&mut self) -> HwResult<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> HwResult<()> {
+                Ok(())
+            }
+            fn next_frame(&mut self, _timeout: Duration) -> HwResult<CapturedFrame> {
+                if !self.emitted {
+                    self.emitted = true;
+                    return Ok(CapturedFrame {
+                        frame_id: 1,
+                        capture_ts_us: monotonic_now_us(),
+                        width: 64,
+                        height: 64,
+                        pixel_format: PixelFormat::Bgra8,
+                        dirty_rects: Vec::new(),
+                        move_rects: Vec::new(),
+                        surface: Arc::new(CpuFrameSurface::from_bgra(
+                            64,
+                            64,
+                            vec![0x5Au8; 64 * 64 * 4],
+                        )?),
+                        is_idle: false,
+                    });
+                }
+                Err(HwError::PermissionDenied("screen recording revoked".into()))
+            }
+            fn is_running(&self) -> bool {
+                true
+            }
+        }
+
+        #[derive(Debug)]
+        struct OneIdrThenRotateHandle {
+            emitted: bool,
+        }
+        impl EncodedVideoStreamHandle for OneIdrThenRotateHandle {
+            fn negotiated_codec(&self) -> EncodedVideoCodec {
+                EncodedVideoCodec::H264
+            }
+            fn negotiated_dimensions(&self) -> (u32, u32) {
+                (64, 64)
+            }
+            fn next_frame(
+                &mut self,
+                _timeout: Duration,
+            ) -> Result<Option<EncodedVideoFrame>, PlatformError> {
+                if !self.emitted {
+                    self.emitted = true;
+                    return Ok(Some(EncodedVideoFrame {
+                        codec: EncodedVideoCodec::H264,
+                        width: 64,
+                        height: 64,
+                        pts_us: 16_666,
+                        is_keyframe: true,
+                        annex_b: vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21],
+                    }));
+                }
+                Ok(Some(EncodedVideoFrame {
+                    codec: EncodedVideoCodec::H264,
+                    width: 128,
+                    height: 64,
+                    pts_us: 33_332,
+                    is_keyframe: true,
+                    annex_b: vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21],
+                }))
+            }
+            fn request_keyframe(&self) {}
+            fn set_bitrate(&self, _bitrate_bps: u32) {}
+            fn stop(&mut self) {}
+        }
+
+        let make_direct_sender = || {
+            let sent_wire_bytes = Arc::new(AtomicU64::new(0));
+            let backend = CountingQuicBackend {
+                sent_wire_bytes: Arc::clone(&sent_wire_bytes),
+                closed: Arc::new(AtomicBool::new(false)),
+            };
+            let transport: Arc<dyn MediaDatagramTransport> = Arc::new(QuicDatagramFallback::new(
+                backend,
+                QuicDatagramConfig {
+                    pool_capacity: 64,
+                    pool_buf_size: 1_400,
+                },
+                None,
+            ));
+            let cfg = SenderConfig::new(64, 64, 30, StreamMode::SharpDesktop);
+            let sender = UspSender::with_transport(cfg, transport, None, None)
+                .expect("create UspSender");
+            (sender, sent_wire_bytes)
+        };
+
+        // 1. Standard `run_sender_loop`: emit 1 frame then hit fatal PermissionDenied before
+        //    any 1-second sample fires. Final wire bytes MUST reach lifetime & per-peer totals
+        //    AND the error reason MUST be preserved on the stopped diagnostics record.
+        let diag = UspDiagnosticsRegistry::new();
+        diag.register_stream(UspStreamDiagnostics {
+            role: "sender".to_owned(),
+            peer_id: "viewer-std".to_owned(),
+            session_id: 501,
+            transport: "QUIC".to_owned(),
+            ..UspStreamDiagnostics::default()
+        });
+        let (sender_std, wire_std) = make_direct_sender();
+        let stop_std = AtomicBool::new(false);
+        let cb_called = Arc::new(AtomicBool::new(false));
+        let cb_called_clone = Arc::clone(&cb_called);
+        let reason_std = run_sender_loop(
+            64,
+            64,
+            MAX_STREAM_WIDTH,
+            30,
+            Box::new(OneFrameThenFailCapture { emitted: false }),
+            None,
+            None,
+            sender_std,
+            &stop_std,
+            None,
+            Some((&diag, 501, "viewer-std", None)),
+            Some(&move |_| {
+                cb_called_clone.store(true, Ordering::Release);
+            }),
+        );
+        diag.mark_stream_stopped("sender", 501, reason_std.clone());
+
+        assert!(cb_called.load(Ordering::Acquire));
+        assert!(
+            reason_std
+                .as_deref()
+                .is_some_and(|r| r.contains("missing_os_permission")),
+            "unexpected std stop reason: {reason_std:?}"
+        );
+        let expected_std_wire = wire_std.load(Ordering::Relaxed);
+        assert!(expected_std_wire > 0, "first frame must have emitted wire bytes");
+        let streams_after_std = diag.snapshot_streams();
+        let rec_std = streams_after_std
+            .iter()
+            .find(|s| s.session_id == 501)
+            .expect("std sender record");
+        assert!(!rec_std.active);
+        assert_eq!(rec_std.stop_reason, reason_std);
+        assert_eq!(rec_std.tx_bytes, expected_std_wire);
+
+        // 2. External encoded `run_external_encoded_sender_loop`: emit 1 IDR frame then trigger
+        //    orientation change before any 1-second sample fires.
+        diag.register_stream(UspStreamDiagnostics {
+            role: "sender".to_owned(),
+            peer_id: "viewer-ext".to_owned(),
+            session_id: 502,
+            transport: "Relay".to_owned(),
+            relayed: true,
+            ..UspStreamDiagnostics::default()
+        });
+        let (sender_ext, wire_ext) = make_direct_sender();
+        let stop_ext = AtomicBool::new(false);
+        let ext_cb_called = Arc::new(AtomicBool::new(false));
+        let ext_cb_clone = Arc::clone(&ext_cb_called);
+        let reason_ext = run_external_encoded_sender_loop(
+            502,
+            "viewer-ext",
+            64,
+            64,
+            Box::new(OneIdrThenRotateHandle { emitted: false }),
+            sender_ext,
+            &stop_ext,
+            Instant::now(),
+            &diag,
+            None,
+            &move |_| {
+                ext_cb_clone.store(true, Ordering::Release);
+            },
+        );
+        diag.mark_stream_stopped("sender", 502, reason_ext.clone());
+
+        assert!(ext_cb_called.load(Ordering::Acquire));
+        assert_eq!(reason_ext.as_deref(), Some("orientation_changed"));
+        let expected_ext_wire = wire_ext.load(Ordering::Relaxed);
+        assert!(expected_ext_wire > 0, "external IDR frame must have emitted wire bytes");
+
+        let streams = diag.snapshot_streams();
+        let rec_ext = streams
+            .iter()
+            .find(|s| s.session_id == 502)
+            .expect("external sender record");
+        assert!(!rec_ext.active);
+        assert_eq!(rec_ext.stop_reason.as_deref(), Some("orientation_changed"));
+        assert_eq!(rec_ext.tx_bytes, expected_ext_wire);
+
+        let traffic = diag.snapshot_traffic();
+        assert_eq!(traffic.total.tx_bytes, expected_std_wire + expected_ext_wire);
+        assert_eq!(traffic.total.direct_bytes, expected_std_wire);
+        assert_eq!(traffic.total.relay_bytes, expected_ext_wire);
+        let std_peer = traffic
+            .peers
+            .iter()
+            .find(|p| p.peer_id == "viewer-std")
+            .expect("viewer-std bucket");
+        assert_eq!(std_peer.totals.tx_bytes, expected_std_wire);
+        let ext_peer = traffic
+            .peers
+            .iter()
+            .find(|p| p.peer_id == "viewer-ext")
+            .expect("viewer-ext bucket");
+        assert_eq!(ext_peer.totals.tx_bytes, expected_ext_wire);
     }
 }

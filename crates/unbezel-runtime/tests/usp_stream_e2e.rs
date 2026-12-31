@@ -238,6 +238,10 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
         assert_eq!(last.logical_height, 360);
         assert!(last.width >= 64 && last.width % 2 == 0);
         assert!(last.height >= 64 && last.height % 2 == 0);
+        assert!(
+            last.telemetry.rx_bytes > 0,
+            "live USP telemetry must report non-zero cumulative rx_bytes"
+        );
 
         // Stop cleanly via StreamStop and verify ZERO leaked workers on both hubs.
         viewer_hub
@@ -246,7 +250,72 @@ async fn usp_stream_negotiation_permissions_encrypted_udp_and_clean_teardown() {
             .unwrap();
         wait_for_zero_workers(&viewer_hub, "viewer after StreamStop").await;
         wait_for_zero_workers(&sender_hub, "sender after StreamStop").await;
+
+        let final_bytes = timeout(Duration::from_secs(3), async {
+            while let Some(note) = viewer_hub.notifications.recv().await {
+                if let HubNotification::UspStreamFinalBytes {
+                    session_id,
+                    rx_bytes,
+                    tx_bytes,
+                    ..
+                } = note
+                    && session_id == sid
+                {
+                    return (rx_bytes, tx_bytes);
+                }
+            }
+            panic!("notifications closed before UspStreamFinalBytes for sid={sid}");
+        })
+        .await
+        .expect("viewer must emit UspStreamFinalBytes after stream teardown");
+        let diag_after = viewer_hub
+            .client()
+            .diagnostics()
+            .await
+            .expect("viewer diagnostics after stop");
+        let stream_diag = diag_after
+            .usp_streams
+            .iter()
+            .find(|s| s.role == "receiver" && s.session_id == sid)
+            .expect("stopped receiver stream entry in diagnostics");
+        assert_eq!(
+            final_bytes,
+            (stream_diag.rx_bytes, stream_diag.tx_bytes),
+            "stopped CLI/backend final bytes must match final diagnostics registry counters"
+        );
     }
+
+    let viewer_traffic = viewer_hub
+        .client()
+        .traffic_summary()
+        .await
+        .expect("viewer traffic_summary");
+    assert!(viewer_traffic.usp.total.sessions >= 2);
+    assert!(viewer_traffic.usp.total.rx_bytes > 0);
+    assert!(viewer_traffic.usp.total.direct_bytes > 0);
+    assert_eq!(viewer_traffic.usp.total.relay_bytes, 0);
+    assert!(
+        viewer_traffic
+            .usp
+            .peers
+            .iter()
+            .any(|p| p.peer_id == sender_peer_id.as_str() && p.totals.rx_bytes > 0),
+        "viewer per-peer traffic must attribute bytes to sender: {:?}",
+        viewer_traffic.usp.peers
+    );
+    let viewer_diag = viewer_hub
+        .client()
+        .diagnostics()
+        .await
+        .expect("viewer diagnostics");
+    assert_eq!(viewer_diag.usp_traffic, viewer_traffic.usp);
+    let sender_traffic = sender_hub
+        .client()
+        .traffic_summary()
+        .await
+        .expect("sender traffic_summary");
+    assert!(sender_traffic.usp.total.tx_bytes > 0);
+    assert!(sender_traffic.usp.total.direct_bytes > 0);
 
     // 3. Live permission revocation mid-stream tears down sender & notifies viewer immediately.
     let sid_revoke = viewer_hub

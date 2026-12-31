@@ -2540,6 +2540,9 @@ impl Actor {
                 }));
                 return;
             }
+            HubNotification::UspStreamFinalBytes { .. } => {
+                return;
+            }
             HubNotification::UspStreamStopped {
                 request_id,
                 session_id,

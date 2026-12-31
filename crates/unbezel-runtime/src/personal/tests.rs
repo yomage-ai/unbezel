@@ -519,6 +519,18 @@ async fn clipboard_exact_threshold_oversized_png_manual_pull_and_inline_manual_f
         Some(b"741852".as_slice())
     );
 
+    // Inline clipboard payloads must be accounted symmetrically in sender TX and receiver RX.
+    let tx_snap = hub_a.client().traffic_summary().await.unwrap();
+    let rx_snap = hub_b.client().traffic_summary().await.unwrap();
+    assert!(
+        tx_snap.bulk_bytes_tx >= b"741852".len() as u64,
+        "sender must account inline clipboard bytes in bulk_bytes_tx: {tx_snap:?}"
+    );
+    assert_eq!(
+        tx_snap.bulk_bytes_tx, rx_snap.bulk_bytes_rx,
+        "inline clipboard TX on sender must match RX on receiver"
+    );
+
     // Manual retrieval materializes the retained inline OTP even after sender shuts down.
     let _ = hub_a.shutdown().await;
     tokio::time::sleep(Duration::from_millis(80)).await;

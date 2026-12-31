@@ -4,7 +4,10 @@ use std::{
     collections::HashMap,
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -910,6 +913,7 @@ pub fn spawn_serve_file_read(
     policy: PermissionPolicy,
     inbox_dir: PathBuf,
     req: FileReadRequest,
+    bulk_bytes_tx: Option<Arc<AtomicU64>>,
 ) {
     tokio::spawn(async move {
         if !policy.file_read {
@@ -981,7 +985,7 @@ pub fn spawn_serve_file_read(
             }
         }
 
-        if let Err(e) = session
+        match session
             .send_direct_file_bulk(
                 req.request_id,
                 validated.display().to_string(),
@@ -991,17 +995,24 @@ pub fn spawn_serve_file_read(
             )
             .await
         {
-            let _ = session
-                .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
-                    request_id: req.request_id,
-                    ok: false,
-                    path: validated.display().to_string(),
-                    bytes_len: 0,
-                    blake3_hex: None,
-                    denial_reason: None,
-                    error: Some(format!("bulk send failed: {e}")),
-                })))
-                .await;
+            Ok(summary) => {
+                if let Some(counter) = bulk_bytes_tx {
+                    counter.fetch_add(summary.bytes_transferred, Ordering::Relaxed);
+                }
+            }
+            Err(e) => {
+                let _ = session
+                    .send_control(&ControlMessage::FileOpResp(Box::new(FileOpResponse {
+                        request_id: req.request_id,
+                        ok: false,
+                        path: validated.display().to_string(),
+                        bytes_len: 0,
+                        blake3_hex: None,
+                        denial_reason: None,
+                        error: Some(format!("bulk send failed: {e}")),
+                    })))
+                    .await;
+            }
         }
     });
 }

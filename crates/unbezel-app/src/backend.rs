@@ -56,7 +56,8 @@ use unbezel_runtime::{
     AppIpcRequest, CrossingMode, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState,
     DeskHubClient, DeskHubRuntime, DiagnosticBundleInput, DiagnosticsSnapshot, HubCommand,
     HubConfig, HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard, PeerBundleSection,
-    StreamTelemetrySnapshot, TraceStatus, UnbezelLogStore, UspStreamMode, UspStreamRequest,
+    RuntimeTrafficSnapshot, StreamTelemetrySnapshot, TraceStatus, UnbezelLogStore, UspStreamMode,
+    UspStreamRequest,
     WorkspaceMode, collect_net_doctor_json, default_alignment_for_edge, default_control_path,
     default_diag_bundle_filename, default_log_file_path, execute_agent_action, list_ssh_hosts,
     run_ssh_command, split_platform_bundle, start_ipc_server, stream_mode_label, strip_ssh_prefix,
@@ -1156,6 +1157,8 @@ struct UspStreamStatsRecord {
     max_fps: Option<f32>,
     min_bitrate_kbps: Option<u32>,
     max_bitrate_kbps: Option<u32>,
+    rx_bytes: u64,
+    tx_bytes: u64,
     max_loss_pct: f32,
     max_rtt_us: u64,
     last_stop_reason: Option<String>,
@@ -1186,6 +1189,8 @@ impl UspStreamStatsRecord {
             max_fps: None,
             min_bitrate_kbps: None,
             max_bitrate_kbps: None,
+            rx_bytes: 0,
+            tx_bytes: 0,
             max_loss_pct: 0.0,
             max_rtt_us: 0,
             last_stop_reason: None,
@@ -1236,11 +1241,23 @@ impl UspStreamStatsRecord {
                     .map_or(tel.bitrate_kbps, |m| m.max(tel.bitrate_kbps)),
             );
         }
+        self.rx_bytes = self.rx_bytes.max(tel.rx_bytes);
+        self.tx_bytes = self.tx_bytes.max(tel.tx_bytes);
         self.max_loss_pct = self.max_loss_pct.max(tel.loss_pct);
         self.max_rtt_us = self.max_rtt_us.max(tel.rtt_us);
         self.updated_at_ms = now_ms;
         self.elapsed_ms = now_ms.saturating_sub(self.started_at_ms);
         self.telemetry = Some(tel.clone());
+    }
+
+    fn on_telemetry(&mut self, request_id: u64, tel: &StreamTelemetrySnapshot, now_ms: u64) {
+        if self.request_id != request_id
+            || (tel.session_id > 0 && self.session_id.is_some_and(|sid| sid != tel.session_id))
+            || matches!(self.state.as_str(), "stopped" | "error" | "reconnecting")
+        {
+            return;
+        }
+        self.observe_telemetry(tel, now_ms);
     }
 
     fn on_frame(
@@ -1311,6 +1328,28 @@ impl UspStreamStatsRecord {
         self.elapsed_ms = now_ms.saturating_sub(self.started_at_ms);
     }
 
+    /// Commits exact post-shutdown wire bytes emitted by `HubNotification::UspStreamFinalBytes`,
+    /// even after `on_stopped` has already transitioned the record to `"stopped"` / `"error"`.
+    fn apply_final_bytes(
+        &mut self,
+        request_id: u64,
+        session_id: u64,
+        rx_bytes: u64,
+        tx_bytes: u64,
+    ) {
+        if self.request_id != request_id || self.session_id != Some(session_id) {
+            return;
+        }
+        self.rx_bytes = self.rx_bytes.max(rx_bytes);
+        self.tx_bytes = self.tx_bytes.max(tx_bytes);
+        if let Some(ref mut tel) = self.telemetry
+            && tel.session_id == session_id
+        {
+            tel.rx_bytes = tel.rx_bytes.max(rx_bytes);
+            tel.tx_bytes = tel.tx_bytes.max(tx_bytes);
+        }
+    }
+
     fn snapshot_at(&self, now_ms: u64) -> Self {
         let mut copy = self.clone();
         if copy.state == "active" || copy.state == "starting" {
@@ -1318,6 +1357,55 @@ impl UspStreamStatsRecord {
         }
         copy
     }
+}
+
+fn should_reset_stats_for_hub_prewarm(
+    existing: &UspStreamStatsRecord,
+    request_id: u64,
+    session_id: u64,
+) -> bool {
+    if !unbezel_runtime::hub::is_usp_prewarm_request_id(request_id) {
+        return false;
+    }
+    if unbezel_runtime::hub::is_usp_prewarm_request_id(existing.request_id) {
+        if existing.request_id == request_id && existing.session_id == Some(session_id) {
+            return false;
+        }
+        if request_id != unbezel_runtime::USP_PREWARM_REQUEST_ID
+            && existing.request_id != unbezel_runtime::USP_PREWARM_REQUEST_ID
+        {
+            return request_id > existing.request_id;
+        }
+        return existing.session_id != Some(session_id);
+    }
+    existing.request_id == 0
+        || matches!(existing.state.as_str(), "stopped" | "error" | "reconnecting")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_usp_stream_started(
+    stats: &mut BTreeMap<String, UspStreamStatsRecord>,
+    label: String,
+    request_id: u64,
+    session_id: u64,
+    width: u32,
+    height: u32,
+    mode: &str,
+    now_ms: u64,
+) {
+    if stats
+        .get(&label)
+        .is_some_and(|existing| should_reset_stats_for_hub_prewarm(existing, request_id, session_id))
+    {
+        stats.insert(
+            label.clone(),
+            UspStreamStatsRecord::new_starting(label.clone(), request_id, mode, now_ms),
+        );
+    }
+    stats
+        .entry(label.clone())
+        .or_insert_with(|| UspStreamStatsRecord::new_starting(label, request_id, mode, now_ms))
+        .on_started(request_id, session_id, width, height, mode, now_ms);
 }
 
 fn resolve_ipc_stream_target(
@@ -1428,6 +1516,7 @@ struct BackendState {
     keep_warm_deadlines: HashMap<u64, time::Instant>,
     trace_watch_gen: Arc<AtomicU64>,
     last_pushed_trace_status: Option<TraceStatus>,
+    last_pushed_traffic_summary: Option<RuntimeTrafficSnapshot>,
     relay: relay::RelayState,
     _shortcut_manager: Option<GlobalShortcutManager>,
     app_alert_watcher: Option<AppAlertWatcher>,
@@ -1658,6 +1747,7 @@ async fn run_backend(
         keep_warm_deadlines: HashMap::new(),
         trace_watch_gen: Arc::new(AtomicU64::new(0)),
         last_pushed_trace_status: None,
+        last_pushed_traffic_summary: None,
         relay: relay::RelayState::load(),
         _shortcut_manager: Some(shortcut_mgr),
         app_alert_watcher: None,
@@ -1813,7 +1903,7 @@ async fn run_backend(
                         st.push_diag_log("info", "power", msg);
                     }
                 }
-                if let Some(ref hub) = st.hub_client {
+                if let Some(hub) = st.hub_client.clone() {
                     let screen_active = !unbezel_platform::local_screen_state().display_asleep;
                     if last_screen_active != Some(screen_active) {
                         last_screen_active = Some(screen_active);
@@ -1822,9 +1912,13 @@ async fn run_backend(
                     if let Ok(trace_status) = hub.trace_status().await {
                         st.maybe_push_trace_status(trace_status);
                     }
+                    if let Ok(traffic) = hub.traffic_summary().await {
+                        st.maybe_push_traffic_summary(traffic);
+                    }
                 } else {
                     last_screen_active = None;
                     st.last_pushed_trace_status = None;
+                    st.last_pushed_traffic_summary = None;
                 }
             }
         }
@@ -1916,10 +2010,13 @@ impl BackendState {
                             self.hub_task = Some(forward);
                             self.platform_ready = true;
                             self.platform_error = None;
-                            if let Some(ref hub) = self.hub_client
-                                && let Ok(ts) = hub.trace_status().await
-                            {
-                                self.maybe_push_trace_status(ts);
+                            if let Some(hub) = self.hub_client.clone() {
+                                if let Ok(ts) = hub.trace_status().await {
+                                    self.maybe_push_trace_status(ts);
+                                }
+                                if let Ok(traffic) = hub.traffic_summary().await {
+                                    self.maybe_push_traffic_summary(traffic);
+                                }
                             }
                             self.sync_all_peer_slide_modes();
                             self.sync_reachable_peers_to_hub();
@@ -2270,6 +2367,16 @@ impl BackendState {
                 &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
             );
             self.last_pushed_trace_status = Some(status);
+        }
+    }
+
+    fn maybe_push_traffic_summary(&mut self, summary: RuntimeTrafficSnapshot) {
+        if self.last_pushed_traffic_summary.as_ref() != Some(&summary) {
+            self.push_event(
+                "traffic_summary",
+                &serde_json::to_value(&summary).unwrap_or_else(|_| json!({})),
+            );
+            self.last_pushed_traffic_summary = Some(summary);
         }
     }
 
@@ -3035,6 +3142,16 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         UiCommand::Init => {
             st.sync_all_peer_slide_modes();
             st.sync_local_app_alert_watcher();
+            if let Some(hub) = st.hub_client.clone() {
+                if let Ok(ts) = hub.trace_status().await {
+                    st.last_pushed_trace_status = None;
+                    st.maybe_push_trace_status(ts);
+                }
+                if let Ok(traffic) = hub.traffic_summary().await {
+                    st.last_pushed_traffic_summary = None;
+                    st.maybe_push_traffic_summary(traffic);
+                }
+            }
             st.push_state();
         }
         UiCommand::RefreshPermissions => {
@@ -7499,24 +7616,16 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
                 let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
                 let now = now_epoch_ms();
-                st.usp_stream_stats
-                    .entry(label.clone())
-                    .or_insert_with(|| {
-                        UspStreamStatsRecord::new_starting(
-                            label.clone(),
-                            request_id,
-                            stream_mode_label(mode),
-                            now,
-                        )
-                    })
-                    .on_started(
-                        request_id,
-                        session_id,
-                        width,
-                        height,
-                        stream_mode_label(mode),
-                        now,
-                    );
+                record_usp_stream_started(
+                    &mut st.usp_stream_stats,
+                    label.clone(),
+                    request_id,
+                    session_id,
+                    width,
+                    height,
+                    stream_mode_label(mode),
+                    now,
+                );
                 st.push_diag_log(
                     "ok",
                     "usp",
@@ -7638,10 +7747,8 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     .display_label(st.local_device.id.as_str())
                     .to_owned();
                 let now = now_epoch_ms();
-                if let Some(rec) = st.usp_stream_stats.get_mut(&label)
-                    && (rec.request_id == 0 || request_id >= rec.request_id)
-                {
-                    rec.observe_telemetry(&telemetry, now);
+                if let Some(rec) = st.usp_stream_stats.get_mut(&label) {
+                    rec.on_telemetry(request_id, &telemetry, now);
                 }
                 let _ = st.proxy.send_event(UiPushEvent::UspStreamTelemetry {
                     request_id,
@@ -7701,6 +7808,11 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         now_epoch_ms(),
                     );
                 }
+                if let Some(hub) = st.hub_client.clone()
+                    && let Ok(traffic) = hub.traffic_summary().await
+                {
+                    st.maybe_push_traffic_summary(traffic);
+                }
                 let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
                     request_id,
                     session_id: (session_id > 0).then_some(session_id),
@@ -7708,6 +7820,27 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     reason: display_reason,
                     is_error,
                 });
+            }
+            HubNotification::UspStreamFinalBytes {
+                request_id,
+                session_id,
+                target,
+                rx_bytes,
+                tx_bytes,
+            } => {
+                let ui_target =
+                    target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let label = ui_target
+                    .display_label(st.local_device.id.as_str())
+                    .to_owned();
+                if let Some(rec) = st.usp_stream_stats.get_mut(&label) {
+                    rec.apply_final_bytes(request_id, session_id, rx_bytes, tx_bytes);
+                }
+                if let Some(hub) = st.hub_client.clone()
+                    && let Ok(traffic) = hub.traffic_summary().await
+                {
+                    st.maybe_push_traffic_summary(traffic);
+                }
             }
             HubNotification::Warning(w) => {
                 st.push_log("warn", &w);
@@ -8961,6 +9094,8 @@ mod tests {
             gpu_zero_copy: true,
             gpu_cas_active: true,
             codec_label: "HEVC".to_owned(),
+            rx_bytes: 1_500_000,
+            tx_bytes: 32_000,
             ..StreamTelemetrySnapshot::default()
         };
         rec.on_frame(10, 42, (2560, 1440), true, &tel, 1200);
@@ -8968,12 +9103,16 @@ mod tests {
         assert_eq!(rec.gpu_frames, 2);
         assert_eq!(rec.cpu_frames, 0);
         assert_eq!(rec.gpu_cpu_switches, 0);
+        assert_eq!(rec.rx_bytes, 1_500_000);
+        assert_eq!(rec.tx_bytes, 32_000);
 
         // One GPU->CPU transition and back counts 2 switches and preserves min/max bounds.
         tel.fps = 55.0;
         tel.bitrate_kbps = 16_800;
         tel.loss_pct = 0.25;
         tel.rtt_us = 18_500;
+        tel.rx_bytes = 4_200_000;
+        tel.tx_bytes = 64_000;
         rec.on_frame(10, 42, (2560, 1440), false, &tel, 1250);
         rec.on_frame(10, 42, (2560, 1440), true, &tel, 1266);
         assert_eq!(rec.gpu_frames, 3);
@@ -8983,6 +9122,8 @@ mod tests {
         assert_eq!(rec.max_fps, Some(60.0));
         assert_eq!(rec.min_bitrate_kbps, Some(12_400));
         assert_eq!(rec.max_bitrate_kbps, Some(16_800));
+        assert_eq!(rec.rx_bytes, 4_200_000);
+        assert_eq!(rec.tx_bytes, 64_000);
         assert!((rec.max_loss_pct - 0.25).abs() < 1e-6);
         assert_eq!(rec.max_rtt_us, 18_500);
 
@@ -9006,6 +9147,116 @@ mod tests {
         rec.on_started(10, 42, 2560, 1440, "hybrid", 1501);
         assert_eq!(rec.state, "error");
         assert_eq!(rec.elapsed_ms, 370);
+
+        // Post-shutdown final bytes for the matching session update stopped records monotonically,
+        // while mismatched session/request IDs are ignored.
+        rec.apply_final_bytes(10, 99, 99_000_000, 99_000);
+        assert_eq!(rec.rx_bytes, 4_200_000);
+        rec.apply_final_bytes(10, 42, 5_100_000, 72_000);
+        assert_eq!(rec.state, "error");
+        assert_eq!(rec.rx_bytes, 5_100_000);
+        assert_eq!(rec.tx_bytes, 72_000);
+        assert_eq!(rec.telemetry.as_ref().unwrap().rx_bytes, 5_100_000);
+        assert_eq!(rec.telemetry.as_ref().unwrap().tx_bytes, 72_000);
+    }
+
+    #[test]
+    fn usp_stream_stats_isolates_consecutive_hub_prewarms_and_rejects_mismatched_telemetry() {
+        let mut stats: BTreeMap<String, UspStreamStatsRecord> = BTreeMap::new();
+        let peer = "win-prewarm".to_owned();
+
+        // 1. First hub-initiated prewarm (no prior UI record insertion).
+        let req1 = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        record_usp_stream_started(&mut stats, peer.clone(), req1, 101, 1920, 1080, "hybrid", 1000);
+        let rec1 = stats.get_mut(&peer).expect("prewarm 1 record");
+        assert_eq!(rec1.request_id, req1);
+        assert_eq!(rec1.session_id, Some(101));
+        assert_eq!(rec1.state, "active");
+
+        let tel1 = StreamTelemetrySnapshot {
+            session_id: 101,
+            fps: 60.0,
+            bitrate_kbps: 8_000,
+            rx_bytes: 500_000,
+            tx_bytes: 12_000,
+            ..StreamTelemetrySnapshot::default()
+        };
+        rec1.on_telemetry(req1, &tel1, 1200);
+        // Mismatched request_id or session_id telemetry MUST be ignored.
+        rec1.on_telemetry(
+            req1 + 1,
+            &StreamTelemetrySnapshot {
+                session_id: 102,
+                rx_bytes: 9_999_999,
+                tx_bytes: 999_999,
+                ..StreamTelemetrySnapshot::default()
+            },
+            1250,
+        );
+        assert_eq!(rec1.rx_bytes, 500_000);
+        assert_eq!(rec1.tx_bytes, 12_000);
+
+        rec1.on_stopped(req1, 101, Some("retreat".to_owned()), false, 1500);
+        rec1.apply_final_bytes(req1, 101, 620_000, 14_000);
+        assert_eq!(rec1.state, "stopped");
+        assert_eq!(rec1.rx_bytes, 620_000);
+        assert_eq!(rec1.tx_bytes, 14_000);
+
+        // 2. Second consecutive hub-initiated prewarm on the SAME peer MUST reset cleanly to a
+        //    fresh record rather than sticking to prewarm 1 or mixing counters.
+        let req2 = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        assert!(req2 > req1);
+        record_usp_stream_started(&mut stats, peer.clone(), req2, 102, 2560, 1440, "hybrid", 2000);
+        let rec2 = stats.get_mut(&peer).expect("prewarm 2 record");
+        assert_eq!(rec2.request_id, req2);
+        assert_eq!(rec2.session_id, Some(102));
+        assert_eq!(rec2.state, "active");
+        assert_eq!(rec2.rx_bytes, 0);
+        assert_eq!(rec2.tx_bytes, 0);
+
+        // Delayed notifications from prewarm 1 MUST NOT alter prewarm 2.
+        rec2.on_telemetry(req1, &tel1, 2050);
+        rec2.on_stopped(req1, 101, Some("late".to_owned()), true, 2060);
+        rec2.apply_final_bytes(req1, 101, 999_999, 99_999);
+        assert_eq!(rec2.state, "active");
+        assert_eq!(rec2.rx_bytes, 0);
+
+        let tel2 = StreamTelemetrySnapshot {
+            session_id: 102,
+            fps: 58.0,
+            bitrate_kbps: 10_000,
+            rx_bytes: 210_000,
+            tx_bytes: 6_000,
+            ..StreamTelemetrySnapshot::default()
+        };
+        rec2.on_telemetry(req2, &tel2, 2200);
+        assert_eq!(rec2.rx_bytes, 210_000);
+        assert_eq!(rec2.tx_bytes, 6_000);
+
+        rec2.on_stopped(req2, 102, Some("retreat".to_owned()), false, 2400);
+        // Post-stop periodic telemetry MUST NOT mutate the stopped record.
+        rec2.on_telemetry(
+            req2,
+            &StreamTelemetrySnapshot {
+                session_id: 102,
+                rx_bytes: 300_000,
+                tx_bytes: 8_000,
+                ..StreamTelemetrySnapshot::default()
+            },
+            2450,
+        );
+        assert_eq!(rec2.rx_bytes, 210_000);
+        // Exact post-shutdown final bytes for prewarm 2 MUST be accepted.
+        rec2.apply_final_bytes(req2, 102, 285_000, 7_500);
+        assert_eq!(rec2.rx_bytes, 285_000);
+        assert_eq!(rec2.tx_bytes, 7_500);
+
+        // Late start from older prewarm 1 MUST NOT clobber prewarm 2.
+        record_usp_stream_started(&mut stats, peer.clone(), req1, 101, 1920, 1080, "hybrid", 2500);
+        let rec_after = stats.get(&peer).unwrap();
+        assert_eq!(rec_after.request_id, req2);
+        assert_eq!(rec_after.session_id, Some(102));
+        assert_eq!(rec_after.rx_bytes, 285_000);
     }
 
     #[test]

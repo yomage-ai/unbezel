@@ -24,6 +24,9 @@ pub const DEFAULT_FLIGHT_RING_CAPACITY: usize = 256;
 pub const USP_HISTORY_RING_CAPACITY: usize = 60;
 /// Maximum concurrent/recent USP stream records retained in [`UspDiagnosticsRegistry`].
 pub const MAX_USP_STREAM_DIAG_ENTRIES: usize = 8;
+/// Maximum distinct per-peer buckets retained before folding oldest/smallest inactive peers into
+/// [`UspTrafficSummary::overflow`]. Active peers are always prioritized.
+pub const MAX_USP_TRAFFIC_PEERS: usize = 256;
 /// Maximum high-frequency media/event trace samples retained in the always-on rolling ring
 /// (~68 seconds at 60 fps, or tens of minutes on mostly static desktops).
 pub const MAX_TRACE_SAMPLES: usize = 4_096;
@@ -208,7 +211,128 @@ pub struct UspStreamDiagnostics {
     pub frames_completed: u64,
     pub frames_dropped: u64,
     pub keyframes: u64,
+    /// Cumulative wire bytes received on this USP stream transport.
+    pub rx_bytes: u64,
+    /// Cumulative wire bytes transmitted on this USP stream transport.
+    pub tx_bytes: u64,
+    /// `true` when this stream rode a relayed path (`EncryptedRelay` or relayed QUIC fallback).
+    pub relayed: bool,
+    /// `true` for local loopback self-test streams (excluded from remote-peer traffic totals).
+    pub loopback: bool,
     pub history_1s: Vec<UspSecondSample>,
+}
+
+/// Cumulative USP stream wire-byte totals for one peer or across the entire process.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UspTrafficBucket {
+    /// Cumulative wire bytes received on USP media transports.
+    pub rx_bytes: u64,
+    /// Cumulative wire bytes transmitted on USP media transports.
+    pub tx_bytes: u64,
+    /// Subset of `rx_bytes + tx_bytes` carried over direct paths (LAN UDP / P2P WAN QUIC).
+    pub direct_bytes: u64,
+    /// Subset of `rx_bytes + tx_bytes` carried over relay paths (`Relay` / relayed QUIC fallback).
+    pub relay_bytes: u64,
+    /// Total USP stream sessions counted in this bucket.
+    pub sessions: u64,
+}
+
+impl UspTrafficBucket {
+    /// Returns `true` when no bytes and no sessions have been recorded in this bucket.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rx_bytes == 0
+            && self.tx_bytes == 0
+            && self.direct_bytes == 0
+            && self.relay_bytes == 0
+            && self.sessions == 0
+    }
+
+    /// Total bidirectional wire bytes (`rx_bytes + tx_bytes`).
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.rx_bytes.saturating_add(self.tx_bytes)
+    }
+
+    /// Percentage (`0.0..=100.0`) of USP media bytes carried over direct paths (`None` if 0 bytes).
+    #[must_use]
+    pub fn direct_ratio_pct(&self) -> Option<f32> {
+        let denom = self.direct_bytes.saturating_add(self.relay_bytes);
+        if denom == 0 {
+            return None;
+        }
+        Some(((self.direct_bytes as f64) * 100.0 / (denom as f64)) as f32)
+    }
+
+    fn record_delta(&mut self, delta_rx: u64, delta_tx: u64, relayed: bool) {
+        self.rx_bytes = self.rx_bytes.saturating_add(delta_rx);
+        self.tx_bytes = self.tx_bytes.saturating_add(delta_tx);
+        let delta_total = delta_rx.saturating_add(delta_tx);
+        if relayed {
+            self.relay_bytes = self.relay_bytes.saturating_add(delta_total);
+        } else {
+            self.direct_bytes = self.direct_bytes.saturating_add(delta_total);
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        self.rx_bytes = self.rx_bytes.saturating_add(other.rx_bytes);
+        self.tx_bytes = self.tx_bytes.saturating_add(other.tx_bytes);
+        self.direct_bytes = self.direct_bytes.saturating_add(other.direct_bytes);
+        self.relay_bytes = self.relay_bytes.saturating_add(other.relay_bytes);
+        self.sessions = self.sessions.saturating_add(other.sessions);
+    }
+}
+
+/// Cumulative USP stream traffic attributed to a single remote peer during this process lifetime.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerUspTrafficStats {
+    pub peer_id: String,
+    #[serde(flatten)]
+    pub totals: UspTrafficBucket,
+}
+
+/// Lifetime cumulative USP media traffic summary (survives rolling eviction of individual streams).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UspTrafficSummary {
+    pub total: UspTrafficBucket,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<PeerUspTrafficStats>,
+    /// Explicit bucket for historical inactive peers folded when exceeding `MAX_USP_TRAFFIC_PEERS`.
+    #[serde(default, skip_serializing_if = "UspTrafficBucket::is_empty")]
+    pub overflow: UspTrafficBucket,
+}
+
+/// Combined lifetime traffic snapshot exposed to UI and diagnostics (USP media + QUIC bulk transfers).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeTrafficSnapshot {
+    pub usp: UspTrafficSummary,
+    pub bulk_bytes_rx: u64,
+    pub bulk_bytes_tx: u64,
+}
+
+impl RuntimeTrafficSnapshot {
+    /// Total lifetime received bytes across USP media and QUIC bulk transfers.
+    #[must_use]
+    pub const fn total_rx_bytes(&self) -> u64 {
+        self.usp.total.rx_bytes.saturating_add(self.bulk_bytes_rx)
+    }
+
+    /// Total lifetime transmitted bytes across USP media and QUIC bulk transfers.
+    #[must_use]
+    pub const fn total_tx_bytes(&self) -> u64 {
+        self.usp.total.tx_bytes.saturating_add(self.bulk_bytes_tx)
+    }
+
+    /// Total lifetime bidirectional bytes across USP media and QUIC bulk transfers.
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_rx_bytes().saturating_add(self.total_tx_bytes())
+    }
 }
 
 /// Event kind recorded inside the always-on flight recorder and manual high-density latency traces.
@@ -902,10 +1026,112 @@ impl StreamTraceRecorder {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ActiveStreamAccounting {
+    peer_id: String,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    relayed: bool,
+    loopback: bool,
+}
+
+#[derive(Debug, Default)]
+struct UspDiagState {
+    streams: VecDeque<UspStreamDiagnostics>,
+    /// Independent baseline tracker for every active stream so evicting an active stream from the
+    /// 8-entry `streams` ring never drops lifetime byte accounting.
+    active_accounting: HashMap<(String, u64), ActiveStreamAccounting>,
+    total: UspTrafficBucket,
+    peers: HashMap<String, UspTrafficBucket>,
+    overflow: UspTrafficBucket,
+}
+
+impl UspDiagState {
+    fn is_peer_active(&self, peer_id: &str) -> bool {
+        self.active_accounting
+            .values()
+            .any(|a| !a.loopback && a.peer_id == peer_id)
+    }
+
+    fn prune_inactive_peers(&mut self) {
+        while self.peers.len() > MAX_USP_TRAFFIC_PEERS {
+            // Evict the smallest inactive historical peer into `overflow` so every active peer
+            // retains a dedicated, unsplit bucket even when concurrent active peers exceed
+            // `MAX_USP_TRAFFIC_PEERS`.
+            let Some(victim_id) = self
+                .peers
+                .iter()
+                .filter(|(id, _)| !self.is_peer_active(id))
+                .min_by(|(id_a, a), (id_b, b)| {
+                    a.total_bytes()
+                        .cmp(&b.total_bytes())
+                        .then_with(|| id_a.cmp(id_b))
+                })
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.peers.remove(&victim_id) {
+                self.overflow.merge_from(&evicted);
+            }
+        }
+    }
+
+    fn record_peer_session(&mut self, peer_id: &str) {
+        self.total.sessions = self.total.sessions.saturating_add(1);
+        if peer_id.is_empty() {
+            return;
+        }
+        let bucket = self.peers.entry(peer_id.to_owned()).or_default();
+        bucket.sessions = bucket.sessions.saturating_add(1);
+        self.prune_inactive_peers();
+    }
+
+    fn record_delta(&mut self, peer_id: &str, delta_rx: u64, delta_tx: u64, relayed: bool) {
+        if delta_rx == 0 && delta_tx == 0 {
+            return;
+        }
+        self.total.record_delta(delta_rx, delta_tx, relayed);
+        if peer_id.is_empty() {
+            return;
+        }
+        self.peers
+            .entry(peer_id.to_owned())
+            .or_default()
+            .record_delta(delta_rx, delta_tx, relayed);
+        self.prune_inactive_peers();
+    }
+
+    fn apply_active_bytes(
+        &mut self,
+        role: &str,
+        session_id: u64,
+        rx_bytes: u64,
+        tx_bytes: u64,
+    ) -> bool {
+        let key = (role.to_owned(), session_id);
+        let Some((peer_id, delta_rx, delta_tx, relayed, loopback)) =
+            self.active_accounting.get_mut(&key).map(|acc| {
+                let drx = rx_bytes.saturating_sub(acc.rx_bytes);
+                let dtx = tx_bytes.saturating_sub(acc.tx_bytes);
+                acc.rx_bytes = acc.rx_bytes.max(rx_bytes);
+                acc.tx_bytes = acc.tx_bytes.max(tx_bytes);
+                (acc.peer_id.clone(), drx, dtx, acc.relayed, acc.loopback)
+            })
+        else {
+            return false;
+        };
+        if !loopback {
+            self.record_delta(&peer_id, delta_rx, delta_tx, relayed);
+        }
+        delta_rx > 0 || delta_tx > 0
+    }
+}
+
 /// Shared registry collecting live/recent USP sender & receiver diagnostics plus always-on trace.
 #[derive(Debug)]
 pub struct UspDiagnosticsRegistry {
-    streams: OrderedMutex<VecDeque<UspStreamDiagnostics>>,
+    state: OrderedMutex<UspDiagState>,
     trace: Arc<StreamTraceRecorder>,
 }
 
@@ -918,10 +1144,16 @@ impl Default for UspDiagnosticsRegistry {
 impl UspDiagnosticsRegistry {
     pub fn new() -> Self {
         Self {
-            streams: OrderedMutex::new(
-                VecDeque::with_capacity(MAX_USP_STREAM_DIAG_ENTRIES),
+            state: OrderedMutex::new(
+                UspDiagState {
+                    streams: VecDeque::with_capacity(MAX_USP_STREAM_DIAG_ENTRIES),
+                    active_accounting: HashMap::new(),
+                    total: UspTrafficBucket::default(),
+                    peers: HashMap::new(),
+                    overflow: UspTrafficBucket::default(),
+                },
                 LockRank::TELEMETRY,
-                "UspDiagnosticsRegistry::streams",
+                "UspDiagnosticsRegistry::state",
             ),
             trace: Arc::new(StreamTraceRecorder::new()),
         }
@@ -943,19 +1175,60 @@ impl UspDiagnosticsRegistry {
         }
         entry.updated_ts_ms = now;
         entry.active = true;
+        if entry.transport == "Relay" {
+            entry.relayed = true;
+        }
         let mut guard = self
-            .streams
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|s| !(s.role == entry.role && s.session_id == entry.session_id));
-        while guard.len() >= MAX_USP_STREAM_DIAG_ENTRIES {
-            if let Some(pos) = guard.iter().position(|s| !s.active) {
-                guard.remove(pos);
+        let key = (entry.role.clone(), entry.session_id);
+        let prev = guard
+            .active_accounting
+            .get(&key)
+            .map(|a| (a.rx_bytes, a.tx_bytes))
+            .or_else(|| {
+                guard
+                    .streams
+                    .iter()
+                    .find(|s| s.role == entry.role && s.session_id == entry.session_id)
+                    .map(|s| (s.rx_bytes, s.tx_bytes))
+            });
+        let existed = prev.is_some();
+        let (prev_rx, prev_tx) = prev.unwrap_or((0, 0));
+        guard
+            .streams
+            .retain(|s| !(s.role == entry.role && s.session_id == entry.session_id));
+        while guard.streams.len() >= MAX_USP_STREAM_DIAG_ENTRIES {
+            if let Some(pos) = guard.streams.iter().position(|s| !s.active) {
+                guard.streams.remove(pos);
             } else {
-                guard.pop_front();
+                guard.streams.pop_front();
             }
         }
-        guard.push_back(entry);
+        let next_rx = entry.rx_bytes.max(prev_rx);
+        let next_tx = entry.tx_bytes.max(prev_tx);
+        entry.rx_bytes = next_rx;
+        entry.tx_bytes = next_tx;
+        guard.active_accounting.insert(
+            key,
+            ActiveStreamAccounting {
+                peer_id: entry.peer_id.clone(),
+                rx_bytes: next_rx,
+                tx_bytes: next_tx,
+                relayed: entry.relayed,
+                loopback: entry.loopback,
+            },
+        );
+        if !entry.loopback {
+            if !existed {
+                guard.record_peer_session(&entry.peer_id);
+            }
+            let delta_rx = next_rx.saturating_sub(prev_rx);
+            let delta_tx = next_tx.saturating_sub(prev_tx);
+            guard.record_delta(&entry.peer_id, delta_rx, delta_tx, entry.relayed);
+        }
+        guard.streams.push_back(entry);
     }
 
     /// Updates live stats and appends a 1-second rolling history sample (capped at 60 seconds).
@@ -968,16 +1241,19 @@ impl UspDiagnosticsRegistry {
         frames_completed: u64,
         frames_dropped: u64,
         keyframes: u64,
+        rx_bytes: u64,
+        tx_bytes: u64,
         push_history: bool,
     ) {
         let mut guard = self
-            .streams
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(entry) = guard
-            .iter_mut()
-            .rev()
-            .find(|s| s.role == role && s.session_id == session_id)
+        let _ = guard.apply_active_bytes(role, session_id, rx_bytes, tx_bytes);
+        let Some(pos) = guard
+            .streams
+            .iter()
+            .rposition(|s| s.role == role && s.session_id == session_id)
         else {
             return;
         };
@@ -987,6 +1263,7 @@ impl UspDiagnosticsRegistry {
             now_epoch_ms()
         };
         sample.ts_ms = ts_ms;
+        let entry = &mut guard.streams[pos];
         entry.updated_ts_ms = ts_ms;
         entry.latest_fps = sample.fps;
         entry.latest_bitrate_kbps = sample.bitrate_kbps;
@@ -1002,12 +1279,38 @@ impl UspDiagnosticsRegistry {
         entry.frames_completed = frames_completed;
         entry.frames_dropped = frames_dropped;
         entry.keyframes = keyframes;
+        entry.rx_bytes = entry.rx_bytes.max(rx_bytes);
+        entry.tx_bytes = entry.tx_bytes.max(tx_bytes);
         if push_history {
             if entry.history_1s.len() >= USP_HISTORY_RING_CAPACITY {
                 let overflow = entry.history_1s.len() + 1 - USP_HISTORY_RING_CAPACITY;
                 entry.history_1s.drain(0..overflow);
             }
             entry.history_1s.push(sample);
+        }
+    }
+
+    /// Updates cumulative wire bytes for an existing stream without pushing a 1s sample
+    /// (typically called right after transport shutdown so short or evicted streams report exact
+    /// final totals).
+    pub fn update_stream_bytes(&self, role: &str, session_id: u64, rx_bytes: u64, tx_bytes: u64) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = guard.apply_active_bytes(role, session_id, rx_bytes, tx_bytes);
+        if let Some(entry) = guard
+            .streams
+            .iter_mut()
+            .rev()
+            .find(|s| s.role == role && s.session_id == session_id)
+        {
+            let entry_changed = rx_bytes > entry.rx_bytes || tx_bytes > entry.tx_bytes;
+            entry.rx_bytes = entry.rx_bytes.max(rx_bytes);
+            entry.tx_bytes = entry.tx_bytes.max(tx_bytes);
+            if changed || entry_changed {
+                entry.updated_ts_ms = now_epoch_ms();
+            }
         }
     }
 
@@ -1019,10 +1322,11 @@ impl UspDiagnosticsRegistry {
         update: impl FnOnce(&mut UspStartupTiming),
     ) {
         let mut guard = self
-            .streams
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = guard
+            .streams
             .iter_mut()
             .rev()
             .find(|s| s.role == role && s.session_id == session_id)
@@ -1035,10 +1339,15 @@ impl UspDiagnosticsRegistry {
     /// Marks an existing USP stream as finished while preserving its final metrics & 60s history.
     pub fn mark_stream_stopped(&self, role: &str, session_id: u64, reason: Option<String>) {
         let mut guard = self
-            .streams
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .active_accounting
+            .remove(&(role.to_owned(), session_id));
+        guard.prune_inactive_peers();
         if let Some(entry) = guard
+            .streams
             .iter_mut()
             .rev()
             .find(|s| s.role == role && s.session_id == session_id)
@@ -1052,12 +1361,40 @@ impl UspDiagnosticsRegistry {
     }
 
     pub fn snapshot_streams(&self) -> Vec<UspStreamDiagnostics> {
-        self.streams
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .streams
             .iter()
             .cloned()
             .collect()
+    }
+
+    /// Returns lifetime cumulative USP wire-byte totals (overall and per-peer sorted by bytes desc).
+    pub fn snapshot_traffic(&self) -> UspTrafficSummary {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut peers: Vec<PeerUspTrafficStats> = guard
+            .peers
+            .iter()
+            .map(|(peer_id, totals)| PeerUspTrafficStats {
+                peer_id: peer_id.clone(),
+                totals: totals.clone(),
+            })
+            .collect();
+        peers.sort_by(|a, b| {
+            b.totals
+                .total_bytes()
+                .cmp(&a.totals.total_bytes())
+                .then_with(|| a.peer_id.cmp(&b.peer_id))
+        });
+        UspTrafficSummary {
+            total: guard.total.clone(),
+            peers,
+            overflow: guard.overflow.clone(),
+        }
     }
 }
 
@@ -1079,6 +1416,8 @@ pub struct DiagnosticsSnapshot {
     pub log_file_path: Option<String>,
     pub peer_rtt: Vec<PeerRttStats>,
     pub usp_streams: Vec<UspStreamDiagnostics>,
+    #[serde(default)]
+    pub usp_traffic: UspTrafficSummary,
     pub trace_status: TraceStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace_anomalies: Vec<TraceAnomalySummary>,
@@ -1109,6 +1448,7 @@ impl DiagnosticsSnapshot {
             log_file_path: None,
             peer_rtt: Vec::new(),
             usp_streams: Vec::new(),
+            usp_traffic: UspTrafficSummary::default(),
             trace_status: TraceStatus::default(),
             trace_anomalies: Vec::new(),
             recent_events: Vec::new(),
@@ -1162,6 +1502,7 @@ pub struct FlightRecorder {
     events: VecDeque<FlightEvent>,
     counters: TelemetryCounters,
     interval_pointer_rx_max_gap_ms: u64,
+    bulk_bytes_rx_atomic: Arc<AtomicU64>,
     bulk_bytes_tx_atomic: Arc<AtomicU64>,
     rtt_stats: HashMap<String, RttAccumulator>,
 }
@@ -1186,9 +1527,16 @@ impl FlightRecorder {
             events: VecDeque::with_capacity(capacity),
             counters: TelemetryCounters::default(),
             interval_pointer_rx_max_gap_ms: 0,
+            bulk_bytes_rx_atomic: Arc::new(AtomicU64::new(0)),
             bulk_bytes_tx_atomic: Arc::new(AtomicU64::new(0)),
             rtt_stats: HashMap::new(),
         }
+    }
+
+    /// Returns a shared atomic counter incremented by spawned async bulk receive tasks (e.g.
+    /// staged table downloads that return directly to `TableDrops`).
+    pub fn bulk_bytes_rx_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.bulk_bytes_rx_atomic)
     }
 
     /// Returns a shared atomic counter incremented by spawned async bulk send tasks.
@@ -1301,6 +1649,19 @@ impl FlightRecorder {
         &self.counters
     }
 
+    /// Returns cumulative `(bulk_bytes_rx, bulk_bytes_tx)` including lock-free atomic updates.
+    #[must_use]
+    pub fn bulk_bytes(&self) -> (u64, u64) {
+        (
+            self.counters
+                .bulk_bytes_rx
+                .saturating_add(self.bulk_bytes_rx_atomic.load(Ordering::Relaxed)),
+            self.counters
+                .bulk_bytes_tx
+                .saturating_add(self.bulk_bytes_tx_atomic.load(Ordering::Relaxed)),
+        )
+    }
+
     /// Records an input coalescing batch when `merged_count > 1` consecutive events were folded.
     pub fn record_coalesced_batch(&mut self, merged_count: usize) {
         if merged_count > 1 {
@@ -1388,7 +1749,7 @@ impl FlightRecorder {
         );
     }
 
-    /// Records completed incoming bulk payload bytes.
+    /// Records completed incoming bulk / inline payload bytes.
     pub fn record_bulk_rx(&mut self, ts_ms: u64, peer_id: &str, bytes: u64, kind: &str) {
         self.counters.bulk_bytes_rx = self.counters.bulk_bytes_rx.saturating_add(bytes);
         self.record_event(
@@ -1396,6 +1757,17 @@ impl FlightRecorder {
             FlightEventKind::BulkCompleted,
             Some(peer_id),
             format!("rx {kind} ({bytes} B)"),
+        );
+    }
+
+    /// Records completed outgoing bulk / inline payload bytes symmetrically with [`Self::record_bulk_rx`].
+    pub fn record_bulk_tx(&mut self, ts_ms: u64, peer_id: &str, bytes: u64, kind: &str) {
+        self.counters.bulk_bytes_tx = self.counters.bulk_bytes_tx.saturating_add(bytes);
+        self.record_event(
+            ts_ms,
+            FlightEventKind::BulkCompleted,
+            Some(peer_id),
+            format!("tx {kind} ({bytes} B)"),
         );
     }
 
@@ -1472,6 +1844,9 @@ impl FlightRecorder {
         active_peers: &[ActivePeerRttInput<'_>],
     ) -> DiagnosticsSnapshot {
         let mut counters = self.counters.clone();
+        counters.bulk_bytes_rx = counters
+            .bulk_bytes_rx
+            .saturating_add(self.bulk_bytes_rx_atomic.load(Ordering::Relaxed));
         counters.bulk_bytes_tx = counters
             .bulk_bytes_tx
             .saturating_add(self.bulk_bytes_tx_atomic.load(Ordering::Relaxed));
@@ -1524,6 +1899,7 @@ impl FlightRecorder {
             log_file_path: None,
             peer_rtt,
             usp_streams: Vec::new(),
+            usp_traffic: UspTrafficSummary::default(),
             trace_status: TraceStatus::default(),
             trace_anomalies: Vec::new(),
             recent_events: self.events.iter().cloned().collect(),
@@ -1657,6 +2033,8 @@ mod tests {
                 sec + 1,
                 0,
                 1,
+                (sec + 1) * 562_500,
+                (sec + 1) * 1_024,
                 true,
             );
         }
@@ -1724,6 +2102,8 @@ mod tests {
             100,
             0,
             2,
+            80 * 562_500 + 10_000,
+            80 * 1_024 + 512,
             true,
         );
         let latest = reg.snapshot_streams();
@@ -1919,5 +2299,292 @@ mod tests {
         let stall_anomalies = stall_rec.snapshot_anomalies();
         assert_eq!(stall_anomalies.len(), 1);
         assert_eq!(stall_anomalies[0].reason, "ui_main_stall");
+    }
+
+    #[test]
+    fn usp_traffic_summary_accumulates_across_evictions_and_splits_direct_vs_relay() {
+        let reg = UspDiagnosticsRegistry::new();
+
+        // Register 12 distinct streams (> MAX_USP_STREAM_DIAG_ENTRIES = 8):
+        // - 8 direct WAN QUIC sessions with `qianding` (1_000_000 rx + 20_000 tx each)
+        // - 2 direct LAN UDP sessions with `superbia` (500_000 rx + 10_000 tx each)
+        // - 1 Relay session with `studio-relay` (2_000_000 rx + 50_000 tx)
+        // - 1 relayed QUIC fallback session (`relayed = true`, `transport = "QUIC"`) with `studio-relay`
+        //   (1_000_000 rx + 30_000 tx)
+        for sid in 1..=8u64 {
+            reg.register_stream(UspStreamDiagnostics {
+                role: "receiver".to_owned(),
+                peer_id: "qianding".to_owned(),
+                session_id: sid,
+                transport: "QUIC".to_owned(),
+                relayed: false,
+                ..UspStreamDiagnostics::default()
+            });
+            reg.update_stream_sample(
+                "receiver",
+                sid,
+                UspSecondSample {
+                    bitrate_kbps: 4_000,
+                    ..UspSecondSample::default()
+                },
+                30,
+                0,
+                1,
+                600_000,
+                10_000,
+                true,
+            );
+            // Stale lower counter must never subtract or double-count.
+            reg.update_stream_bytes("receiver", sid, 400_000, 5_000);
+            reg.update_stream_bytes("receiver", sid, 1_000_000, 20_000);
+            reg.mark_stream_stopped("receiver", sid, None);
+        }
+
+        for sid in 9..=10u64 {
+            reg.register_stream(UspStreamDiagnostics {
+                role: "receiver".to_owned(),
+                peer_id: "superbia".to_owned(),
+                session_id: sid,
+                transport: "UDP".to_owned(),
+                ..UspStreamDiagnostics::default()
+            });
+            reg.update_stream_bytes("receiver", sid, 500_000, 10_000);
+            reg.mark_stream_stopped("receiver", sid, None);
+        }
+
+        reg.register_stream(UspStreamDiagnostics {
+            role: "receiver".to_owned(),
+            peer_id: "studio-relay".to_owned(),
+            session_id: 11,
+            transport: "Relay".to_owned(),
+            ..UspStreamDiagnostics::default()
+        });
+        reg.update_stream_bytes("receiver", 11, 2_000_000, 50_000);
+        reg.mark_stream_stopped("receiver", 11, None);
+
+        reg.register_stream(UspStreamDiagnostics {
+            role: "receiver".to_owned(),
+            peer_id: "studio-relay".to_owned(),
+            session_id: 12,
+            transport: "QUIC".to_owned(),
+            relayed: true,
+            ..UspStreamDiagnostics::default()
+        });
+        reg.update_stream_bytes("receiver", 12, 1_000_000, 30_000);
+
+        // Stream ring stays bounded while lifetime traffic summary retains all 12 sessions.
+        assert_eq!(reg.snapshot_streams().len(), MAX_USP_STREAM_DIAG_ENTRIES);
+        let summary = reg.snapshot_traffic();
+        let expected_direct = 8 * (1_000_000 + 20_000) + 2 * (500_000 + 10_000);
+        let expected_relay = (2_000_000 + 50_000) + (1_000_000 + 30_000);
+        assert_eq!(summary.total.sessions, 12);
+        assert_eq!(summary.total.rx_bytes, 8 * 1_000_000 + 2 * 500_000 + 3_000_000);
+        assert_eq!(summary.total.tx_bytes, 8 * 20_000 + 2 * 10_000 + 80_000);
+        assert_eq!(summary.total.direct_bytes, expected_direct);
+        assert_eq!(summary.total.relay_bytes, expected_relay);
+        assert_eq!(summary.total.total_bytes(), expected_direct + expected_relay);
+        let ratio = summary.total.direct_ratio_pct().expect("non-zero ratio");
+        assert!((ratio - 74.88).abs() < 0.2, "unexpected direct ratio: {ratio}");
+
+        // Peers are sorted by total_bytes descending: qianding > studio-relay > superbia.
+        let ids: Vec<&str> = summary.peers.iter().map(|p| p.peer_id.as_str()).collect();
+        assert_eq!(ids, vec!["qianding", "studio-relay", "superbia"]);
+        assert_eq!(summary.peers[1].totals.relay_bytes, expected_relay);
+        assert_eq!(summary.peers[1].totals.direct_bytes, 0);
+
+        // Legacy DiagnosticsSnapshot JSON without `usp_traffic` or stream `rx_bytes`/`tx_bytes`/`relayed`
+        // still deserializes cleanly via `#[serde(default)]`.
+        let legacy_json = r#"{"local_device_id":"old-host","os":"macos","app_version":"0.3.10","usp_streams":[{"role":"receiver","peer_id":"win","session_id":1,"active":false,"transport":"UDP"}]}"#;
+        let decoded: DiagnosticsSnapshot =
+            serde_json::from_str(legacy_json).expect("legacy DiagnosticsSnapshot must decode");
+        assert_eq!(decoded.usp_traffic, UspTrafficSummary::default());
+        assert_eq!(decoded.usp_streams[0].rx_bytes, 0);
+        assert_eq!(decoded.usp_streams[0].tx_bytes, 0);
+        assert!(!decoded.usp_streams[0].relayed);
+        assert!(!decoded.usp_streams[0].loopback);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn usp_traffic_tracks_evicted_active_streams_excludes_loopback_and_conserves_overflow() {
+        let reg = UspDiagnosticsRegistry::new();
+
+        // 1. Register 9 CONCURRENT active streams (exceeding the 8-entry diagnostics ring).
+        // Stream 1 is evicted from `streams` when stream 9 registers, yet subsequent samples and
+        // final byte updates for stream 1 MUST still be accounted in lifetime & per-peer totals.
+        for sid in 1..=9u64 {
+            reg.register_stream(UspStreamDiagnostics {
+                role: "receiver".to_owned(),
+                peer_id: format!("peer-{sid}"),
+                session_id: sid,
+                transport: "UDP".to_owned(),
+                ..UspStreamDiagnostics::default()
+            });
+            reg.update_stream_bytes("receiver", sid, 100_000, 1_000);
+        }
+        assert_eq!(reg.snapshot_streams().len(), MAX_USP_STREAM_DIAG_ENTRIES);
+        assert!(
+            !reg.snapshot_streams().iter().any(|s| s.session_id == 1),
+            "stream 1 must have been evicted from the bounded 8-entry diagnostics ring"
+        );
+
+        // Stream 1 continues generating samples and final shutdown bytes after eviction.
+        reg.update_stream_sample(
+            "receiver",
+            1,
+            UspSecondSample {
+                bitrate_kbps: 2_400,
+                ..UspSecondSample::default()
+            },
+            15,
+            0,
+            1,
+            400_000,
+            4_000,
+            true,
+        );
+        reg.update_stream_bytes("receiver", 1, 550_000, 5_500);
+        reg.mark_stream_stopped("receiver", 1, None);
+
+        // 2. Local loopback self-test traffic MUST NOT pollute remote totals, peer list, or direct ratio.
+        reg.register_stream(UspStreamDiagnostics {
+            role: "receiver".to_owned(),
+            peer_id: "local-loopback".to_owned(),
+            session_id: 999,
+            transport: "UDP".to_owned(),
+            loopback: true,
+            ..UspStreamDiagnostics::default()
+        });
+        reg.update_stream_bytes("receiver", 999, 99_000_000, 1_000_000);
+        reg.mark_stream_stopped("receiver", 999, None);
+
+        let snap = reg.snapshot_traffic();
+        assert_eq!(snap.total.sessions, 9);
+        assert_eq!(snap.total.rx_bytes, 550_000 + 8 * 100_000);
+        assert_eq!(snap.total.tx_bytes, 5_500 + 8 * 1_000);
+        assert!(
+            !snap.peers.iter().any(|p| p.peer_id == "local-loopback"),
+            "loopback stream must never appear in remote peer traffic summary"
+        );
+        let peer1 = snap
+            .peers
+            .iter()
+            .find(|p| p.peer_id == "peer-1")
+            .expect("evicted active peer-1 must preserve full cumulative bytes");
+        assert_eq!(peer1.totals.rx_bytes, 550_000);
+        assert_eq!(peer1.totals.tx_bytes, 5_500);
+
+        for sid in 2..=9u64 {
+            reg.mark_stream_stopped("receiver", sid, None);
+        }
+
+        // 3. Exceed MAX_USP_TRAFFIC_PEERS: active peers always keep individual buckets while the
+        // smallest inactive historical peers fold cleanly into `overflow` with exact conservation.
+        let overflow_reg = UspDiagnosticsRegistry::new();
+        for idx in 1..=(MAX_USP_TRAFFIC_PEERS as u64) {
+            overflow_reg.register_stream(UspStreamDiagnostics {
+                role: "receiver".to_owned(),
+                peer_id: format!("hist-{idx:04}"),
+                session_id: idx,
+                transport: "UDP".to_owned(),
+                ..UspStreamDiagnostics::default()
+            });
+            overflow_reg.update_stream_bytes("receiver", idx, idx * 1_000, 100);
+            overflow_reg.mark_stream_stopped("receiver", idx, None);
+        }
+        // Now register 3 brand-new active peers past the cap.
+        for extra in 1..=3u64 {
+            let sid = 10_000 + extra;
+            overflow_reg.register_stream(UspStreamDiagnostics {
+                role: "receiver".to_owned(),
+                peer_id: format!("active-new-{extra}"),
+                session_id: sid,
+                transport: "Relay".to_owned(),
+                ..UspStreamDiagnostics::default()
+            });
+            overflow_reg.update_stream_bytes("receiver", sid, 500, 50);
+        }
+        let ov = overflow_reg.snapshot_traffic();
+        assert_eq!(ov.peers.len(), MAX_USP_TRAFFIC_PEERS);
+        for extra in 1..=3u64 {
+            let id = format!("active-new-{extra}");
+            assert!(
+                ov.peers.iter().any(|p| p.peer_id == id),
+                "active peer {id} must not lose its dedicated bucket on cap overflow"
+            );
+        }
+        assert_eq!(ov.overflow.sessions, 3);
+        let peer_rx_sum: u64 = ov.peers.iter().map(|p| p.totals.rx_bytes).sum();
+        let peer_tx_sum: u64 = ov.peers.iter().map(|p| p.totals.tx_bytes).sum();
+        assert_eq!(ov.total.rx_bytes, peer_rx_sum + ov.overflow.rx_bytes);
+        assert_eq!(ov.total.tx_bytes, peer_tx_sum + ov.overflow.tx_bytes);
+
+        // 4. Full concurrency past MAX_USP_TRAFFIC_PEERS (257 simultaneously active peers):
+        // peer 257 must keep a complete dedicated bucket (sessions == 1, no split into overflow),
+        // and when peer 1 stops, peer 1 folds atomically into `overflow` while peer 257 retains
+        // both its earlier and subsequent bytes.
+        let conc_reg = UspDiagnosticsRegistry::new();
+        let total_conc = (MAX_USP_TRAFFIC_PEERS as u64) + 1;
+        for idx in 1..=total_conc {
+            conc_reg.register_stream(UspStreamDiagnostics {
+                role: "receiver".to_owned(),
+                peer_id: format!("conc-{idx:04}"),
+                session_id: idx,
+                transport: "UDP".to_owned(),
+                ..UspStreamDiagnostics::default()
+            });
+            conc_reg.update_stream_bytes("receiver", idx, idx * 1_000, idx * 10);
+        }
+        let all_active = conc_reg.snapshot_traffic();
+        assert_eq!(all_active.peers.len(), total_conc as usize);
+        assert!(
+            all_active.overflow.is_empty(),
+            "active peers must never be split into overflow while live"
+        );
+        let last_id = format!("conc-{total_conc:04}");
+        let last_live = all_active
+            .peers
+            .iter()
+            .find(|p| p.peer_id == last_id)
+            .expect("257th active peer must have a dedicated bucket");
+        assert_eq!(last_live.totals.sessions, 1);
+        assert_eq!(last_live.totals.rx_bytes, total_conc * 1_000);
+
+        // Stop peer 1, then send more traffic on peer 257.
+        conc_reg.mark_stream_stopped("receiver", 1, None);
+        conc_reg.update_stream_bytes(
+            "receiver",
+            total_conc,
+            total_conc * 1_000 + 50_000,
+            total_conc * 10 + 500,
+        );
+        let after_stop = conc_reg.snapshot_traffic();
+        assert_eq!(after_stop.peers.len(), MAX_USP_TRAFFIC_PEERS);
+        assert_eq!(after_stop.overflow.sessions, 1);
+        assert_eq!(after_stop.overflow.rx_bytes, 1_000);
+        assert_eq!(after_stop.overflow.tx_bytes, 10);
+        let last_after = after_stop
+            .peers
+            .iter()
+            .find(|p| p.peer_id == last_id)
+            .expect("257th active peer must stay intact after peer 1 stops");
+        assert_eq!(last_after.totals.sessions, 1);
+        assert_eq!(last_after.totals.rx_bytes, total_conc * 1_000 + 50_000);
+        assert_eq!(last_after.totals.tx_bytes, total_conc * 10 + 500);
+        let conc_sessions: u64 = after_stop.peers.iter().map(|p| p.totals.sessions).sum();
+        let conc_rx: u64 = after_stop.peers.iter().map(|p| p.totals.rx_bytes).sum();
+        let conc_tx: u64 = after_stop.peers.iter().map(|p| p.totals.tx_bytes).sum();
+        assert_eq!(
+            after_stop.total.sessions,
+            conc_sessions + after_stop.overflow.sessions
+        );
+        assert_eq!(
+            after_stop.total.rx_bytes,
+            conc_rx + after_stop.overflow.rx_bytes
+        );
+        assert_eq!(
+            after_stop.total.tx_bytes,
+            conc_tx + after_stop.overflow.tx_bytes
+        );
     }
 }

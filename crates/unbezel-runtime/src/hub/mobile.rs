@@ -398,6 +398,7 @@ impl DeskHubRuntime {
         let p = &self.peers[peer];
         let session = p.session.clone();
         let tx = p.control.clone();
+        let bulk_tx = self.flight.bulk_bytes_tx_counter();
         let active = self.active_shelf_sends.clone();
         let key = (peer.clone(), transfer);
         {
@@ -409,11 +410,12 @@ impl DeskHubRuntime {
         tokio::spawn(async move {
             let _keep = staging;
             for (name, path) in files {
-                if session
-                    .send_shelf_file_bulk(transfer, name, &path)
-                    .await
-                    .is_err()
-                {
+                if let Ok(summary) = session.send_shelf_file_bulk(transfer, name, &path).await {
+                    bulk_tx.fetch_add(
+                        summary.bytes_transferred,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                } else {
                     let _ = tx.try_send(ControlMessage::MobileTable(Box::new(Msg::Result {
                         transfer,
                         error: Some("传输中断，请重试".into()),
