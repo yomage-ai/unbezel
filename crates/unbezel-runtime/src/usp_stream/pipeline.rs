@@ -107,25 +107,42 @@ impl FrameSurface for Surface {
     }
 }
 
+fn visible_buffer(p: &PresentedPixels) -> (*const u8, u32, u32, bool) {
+    (
+        p.rgba.as_ptr(),
+        p.rgba_width,
+        p.rgba_height,
+        p.gpu_surface.is_some(),
+    )
+}
+
+fn presentation_surface(
+    frame_id: u32,
+    from_desktop_compositor: bool,
+    unavailable: &Arc<AtomicBool>,
+) -> PresentedPixels {
+    PresentedPixels {
+        revision: 0,
+        frame_id,
+        width: 64,
+        height: 32,
+        rgba_width: 0,
+        rgba_height: 0,
+        rgba: Arc::from([]),
+        from_desktop_compositor,
+        gpu_surface: Some(Arc::new(Surface {
+            color: 50 + frame_id as u8,
+            unavailable: Arc::clone(unavailable),
+        })),
+    }
+}
+
 #[test]
 #[ignore = "scripts/verify-usp.py supplies the TLC table"]
 fn tlc_presentation() {
     replay::check("Presentation", |[path, gpu, desktop, size, epoch]| {
         let unavailable = Arc::new(AtomicBool::new(false));
-        let surface = |frame_id, from_desktop_compositor| PresentedPixels {
-            revision: 0,
-            frame_id,
-            width: 64,
-            height: 32,
-            rgba_width: 0,
-            rgba_height: 0,
-            rgba: Arc::from([]),
-            from_desktop_compositor,
-            gpu_surface: Some(Arc::new(Surface {
-                color: 50 + frame_id as u8,
-                unavailable: unavailable.clone(),
-            })),
-        };
+        let surface = |id, desktop| presentation_surface(id, desktop, &unavailable);
         let mut p = surface(0, true);
         let mut cache = Arc::new(Vec::new());
         let mut dims = (0, 0);
@@ -169,6 +186,8 @@ fn tlc_presentation() {
             };
             let fb = vec![color; 64 * 32 * 4];
             let fail = op == b'4';
+            let source = (p.frame_id, p.from_desktop_compositor, p.width, p.height);
+            let previous = visible_buffer(&p);
             unavailable.store(fail, Ordering::Relaxed);
             let changed = refresh_idle_presented_pixels(
                 &mut p,
@@ -184,6 +203,19 @@ fn tlc_presentation() {
                 &mut cas,
             );
             unavailable.store(false, Ordering::Relaxed);
+            // A presentation refresh is not a new visual event. A failed
+            // readback must leave the last delivered image available.
+            assert_eq!(
+                source,
+                (p.frame_id, p.from_desktop_compositor, p.width, p.height)
+            );
+            if !changed {
+                assert_eq!(
+                    previous,
+                    visible_buffer(&p),
+                    "redraw replaced the visible image {path}"
+                );
+            }
             if fail || op == b'5' {
                 assert!(!changed, "redraw {path}");
             }

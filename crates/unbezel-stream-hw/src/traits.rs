@@ -21,6 +21,13 @@ pub trait VideoCaptureSource: Send + fmt::Debug {
     /// Blocks up to `timeout` for the next captured frame.
     fn next_frame(&mut self, timeout: Duration) -> HwResult<CapturedFrame>;
 
+    /// Returns true for sources that generate a new frame on every poll,
+    /// even when rendering takes as long as a display refresh. The sender
+    /// must schedule these polls itself.
+    fn is_demand_driven(&self) -> bool {
+        false
+    }
+
     /// Drains any synchronized 48 kHz stereo interleaved `i16` PCM audio samples captured by
     /// the same OS capture session (e.g. macOS `ScreenCaptureKit` audio). Returns sample count appended.
     fn drain_audio_pcm(&mut self, _out_pcm_i16: &mut Vec<i16>) -> usize {

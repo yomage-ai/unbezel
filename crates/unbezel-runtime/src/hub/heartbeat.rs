@@ -13,6 +13,7 @@ pub(super) struct Heartbeat {
     pub(super) negotiated: bool,
     last_work: Instant,
     last_reply: Instant,
+    viewer_since: Option<Instant>,
     checked: Instant,
     bulk: u64,
 }
@@ -23,6 +24,7 @@ impl Heartbeat {
             negotiated: false,
             last_work: now,
             last_reply: now,
+            viewer_since: None,
             checked: now,
             bulk: 0,
         }
@@ -34,6 +36,23 @@ impl Heartbeat {
         } else {
             self.last_work = now;
         }
+    }
+
+    // Viewing forces fast heartbeat probes even for an unchanged desktop.
+    // Start a fresh deadline on entry, never charge a prior idle period.
+    pub(super) fn viewer_timed_out(
+        &mut self,
+        now: Instant,
+        viewing: bool,
+        last_activity: Instant,
+        timeout: Duration,
+    ) -> bool {
+        if !self.negotiated || !viewing {
+            self.viewer_since = None;
+            return false;
+        }
+        let since = *self.viewer_since.get_or_insert(now);
+        now.saturating_duration_since(since.max(self.last_reply).max(last_activity)) >= timeout
     }
 
     pub(super) fn due(
@@ -88,6 +107,23 @@ mod tests {
         assert!(hb.due(at(74), true, false, || 0));
         assert!(hb.due(at(74), false, true, || unreachable!()));
         assert!(hb.due(at(77), true, false, || 0));
+    }
+
+    #[test]
+    fn static_desktop_needs_heartbeat_silence_for_a_full_active_window() {
+        let start = Instant::now();
+        let at = |n| start + Duration::from_secs(n);
+        let mut hb = Heartbeat::new(start);
+        let timeout = Duration::from_secs(8);
+        assert!(!hb.viewer_timed_out(at(15), true, start, timeout));
+        hb.negotiated = true;
+        assert!(!hb.viewer_timed_out(at(30), true, start, timeout));
+        hb.received(at(37), true);
+        assert!(!hb.viewer_timed_out(at(44), true, start, timeout));
+        assert!(!hb.viewer_timed_out(at(45), true, at(42), timeout));
+        assert!(hb.viewer_timed_out(at(50), true, at(42), timeout));
+        assert!(!hb.viewer_timed_out(at(51), false, at(42), timeout));
+        assert!(!hb.viewer_timed_out(at(90), true, at(42), timeout));
     }
 
     #[test]

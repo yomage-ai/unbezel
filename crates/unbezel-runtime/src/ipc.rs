@@ -1033,14 +1033,49 @@ async fn dispatch_ipc(
                         let dev = state.local_device.read().await.clone();
                         let fp = state.local_fingerprint.read().await.clone();
                         let pol = state.permission_policy.read().await.clone();
-                        build_local_capability_report(&dev, &fp, &pol)
+                        let mut report = build_local_capability_report(&dev, &fp, &pol);
+                        crate::shell::describe_file_scope(
+                            &mut report,
+                            &state.inbox_dir.read().await,
+                        );
+                        report
                     }
                 }
                 ResolvedTarget::HubRemote(hub, id) => hub.remote_capabilities(id).await?,
                 ResolvedTarget::LegacyRemote(peer) => peer.remote_capabilities().await?,
                 ResolvedTarget::Ssh(host) => build_ssh_capability_report(&host),
             };
-            serde_json::to_value(report).map_err(|e| e.to_string())
+            let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+            let roots: Vec<_> = report
+                .policy
+                .allowed_file_roots
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            for cap in &report.capabilities {
+                let field = match cap.capability {
+                    unbezel_proto::CapabilityKind::FileRead => "read",
+                    unbezel_proto::CapabilityKind::FileWrite => "write",
+                    _ => continue,
+                };
+                let scope = if !cap.available {
+                    json!({"scope":"denied","roots":[]})
+                } else if !roots.is_empty() {
+                    json!({"scope":"restricted","roots":roots})
+                } else if let Some(inbox) = cap
+                    .detail
+                    .as_deref()
+                    .and_then(|d| d.strip_prefix("inbox_only:"))
+                {
+                    json!({"scope":"inbox_only","roots":[inbox]})
+                } else {
+                    json!({"scope":"unknown","roots":null})
+                };
+                value["file_access"][field] = scope;
+            }
+            value["daemon_version"] = json!(env!("CARGO_PKG_VERSION"));
+            Ok(value)
         }
         IpcCommand::SetPolicy { policy } => {
             state.set_policy(policy.clone()).await;

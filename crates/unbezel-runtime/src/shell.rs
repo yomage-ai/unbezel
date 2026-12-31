@@ -81,6 +81,28 @@ pub fn build_local_capability_report_with_shell(
     }
 }
 
+/// Keep the configured policy intact. Older peers ignore this optional status
+/// detail. Never infer a remote inbox from the controlling machine's home.
+pub(crate) fn describe_file_scope(report: &mut DeviceCapabilityReport, inbox: &Path) {
+    if report
+        .policy
+        .allowed_file_roots
+        .iter()
+        .all(|r| r.trim().is_empty())
+    {
+        for cap in &mut report.capabilities {
+            if cap.available
+                && matches!(
+                    cap.capability,
+                    CapabilityKind::FileRead | CapabilityKind::FileWrite
+                )
+            {
+                cap.detail = Some(format!("inbox_only:{}", inbox.display()));
+            }
+        }
+    }
+}
+
 fn eval_screenshot(policy: &PermissionPolicy, os_granted: bool) -> CapabilityStatus {
     if !os_granted {
         return CapabilityStatus {
@@ -421,7 +443,15 @@ where
         #[cfg(target_os = "windows")]
         {
             let mut c = Command::new("powershell");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", &req.command]);
+            // Windows PowerShell 5 defaults to the OEM code page on pipes and
+            // UTF-16LE for redirection. Normalize the child process only.
+            let script = format!(
+                "[Console]::OutputEncoding = $OutputEncoding = [Text.UTF8Encoding]::new($false); \
+                 $PSDefaultParameterValues['Out-File:Encoding']='utf8'; {}",
+                req.command
+            );
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            c.env("PYTHONIOENCODING", "utf-8");
             c
         }
         #[cfg(not(target_os = "windows"))]
@@ -488,10 +518,14 @@ where
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let cb_out = Arc::clone(&on_output);
-    let stdout_task = tokio::spawn(async move { drain_pipe(stdout_pipe, false, cb_out).await });
-    let cb_err = Arc::clone(&on_output);
-    let stderr_task = tokio::spawn(async move { drain_pipe(stderr_pipe, true, cb_err).await });
+    let (exited, rx) = watch::channel(false);
+    let stdout_task = tokio::spawn(drain_pipe(
+        stdout_pipe,
+        false,
+        Arc::clone(&on_output),
+        rx.clone(),
+    ));
+    let stderr_task = tokio::spawn(drain_pipe(stderr_pipe, true, on_output, rx));
 
     let deadline = tokio::time::sleep(Duration::from_millis(timeout_ms));
     tokio::pin!(deadline);
@@ -520,7 +554,10 @@ where
     };
 
     // A detached grandchild can keep inherited pipe handles open indefinitely.
-    let (stdout, stderr) = tokio::join!(finish_pipe(stdout_task), finish_pipe(stderr_task));
+    exited.send_replace(true);
+    let (stdout, stderr) = tokio::join!(stdout_task, stderr_task);
+    let stdout = stdout.unwrap_or_default();
+    let stderr = stderr.unwrap_or_default();
 
     RemoteCommandResult {
         request_id: req.request_id,
@@ -534,15 +571,6 @@ where
         duration_ms: started.elapsed().as_millis() as u64,
         denial_reason: None,
         error: err_msg,
-    }
-}
-
-async fn finish_pipe(mut task: tokio::task::JoinHandle<String>) -> String {
-    if let Ok(result) = tokio::time::timeout(Duration::from_secs(1), &mut task).await {
-        result.unwrap_or_default()
-    } else {
-        task.abort();
-        "...[pipe still open after process exit]".to_owned()
     }
 }
 
@@ -579,7 +607,12 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn drain_pipe<R, F>(pipe: Option<R>, is_stderr: bool, on_output: Arc<F>) -> String
+async fn drain_pipe<R, F>(
+    pipe: Option<R>,
+    is_stderr: bool,
+    on_output: Arc<F>,
+    mut exited: watch::Receiver<bool>,
+) -> String
 where
     R: tokio::io::AsyncRead + Unpin,
     F: Fn(bool, Vec<u8>) + Send + Sync + 'static,
@@ -590,8 +623,20 @@ where
     let mut captured = Vec::new();
     let mut truncated = false;
     let mut buf = [0u8; 4096];
+    // A child may have detached after emitting valid JSON. Bound the drain
+    // without discarding collected bytes or appending a non-JSON warning.
+    let deadline = async {
+        let _ = exited.changed().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    tokio::pin!(deadline);
     loop {
-        match reader.read(&mut buf).await {
+        let read = tokio::select! {
+            biased;
+            () = &mut deadline => break,
+            result = reader.read(&mut buf) => result,
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let slice = &buf[..n];
@@ -1076,6 +1121,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "third");
+    }
+
+    #[tokio::test]
+    async fn detached_child_does_not_erase_parent_output() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let (tx, rx) = watch::channel(false);
+        writer.write_all("跨机".as_bytes()).await.unwrap();
+        tx.send_replace(true);
+        let result = drain_pipe(Some(reader), false, Arc::new(|_, _| {}), rx).await;
+        assert_eq!(result, "跨机");
+        drop(writer);
     }
 
     #[tokio::test]

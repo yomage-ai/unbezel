@@ -3435,6 +3435,23 @@ impl UspReceiver {
         Ok(())
     }
 
+    // poll_frame drains one whole packet batch before returning its first
+    // image. That image is immediately consumable, not a queued frame behind
+    // it. Audio and cursor events never consume a video decoder slot.
+    fn visual_backlog(&self) -> u8 {
+        self.ready_frames
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f,
+                    ReceivedFrame::Video { .. } | ReceivedFrame::Desktop { .. }
+                )
+            })
+            .take(usize::from(u8::MAX) + 1)
+            .count()
+            .saturating_sub(1) as u8
+    }
+
     fn send_feedback_ack_snapshot(
         &mut self,
         now_us: u64,
@@ -3466,7 +3483,7 @@ impl UspReceiver {
 
         let ack = FeedbackAck {
             highest_packet_seq,
-            decode_queue_depth: self.ready_frames.len().min(usize::from(u8::MAX)) as u8,
+            decode_queue_depth: self.visual_backlog(),
             flags,
             echo_capture_ts_us: self.last_echo_capture_ts_us,
             sack_bitmap,
@@ -3679,6 +3696,46 @@ mod tests {
             buf,
             from: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1234),
             recv_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn receiver_feedback_excludes_cursor_bursts_and_current_image() {
+        let (client, _peer) = InMemoryQuicDatagramPair::connected(16, 1500);
+        let wire = Arc::new(QuicDatagramFallback::new(
+            client,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let mut rx = UspReceiver::with_transport(
+            ReceiverConfig::new(64, 64, 60, StreamMode::SharpDesktop),
+            wire,
+            None,
+        )
+        .unwrap();
+        for n in 0..6 {
+            rx.ready_frames.push_back(ReceivedFrame::Cursor {
+                capture_ts_us: n,
+                recv_ts_us: 0,
+                x: 0,
+                y: 0,
+                visible: true,
+                shape_id: 0,
+                shape: None,
+            });
+        }
+        assert_eq!(rx.visual_backlog(), 0);
+        for n in 0..6 {
+            rx.ready_frames.push_back(ReceivedFrame::Desktop {
+                frame_id: n,
+                is_keyframe: false,
+                capture_ts_us: n,
+                complete_ts_us: 0,
+                recovered_symbols: 0,
+                blits_applied: 0,
+                tiles_applied: 0,
+            });
+            assert_eq!(u32::from(rx.visual_backlog()), n);
         }
     }
 

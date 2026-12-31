@@ -71,7 +71,12 @@ pub(crate) fn run_ctl_command(args: &[String]) {
 
     if let Err(err) = res {
         eprintln!("ctl error: {err}");
-        std::process::exit(1);
+        std::process::exit(match err.as_str() {
+            "stream_timeout" => 3,
+            "stream_denied" => 4,
+            "stream_interrupted" => 5,
+            _ => 1,
+        });
     }
 }
 
@@ -924,10 +929,72 @@ async fn cmd_wake(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_stream_args(sub: &str, args: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut iter = args.iter().peekable();
+    if iter.peek().is_some_and(|v| !v.starts_with('-')) {
+        iter.next();
+        seen.insert("--target");
+    }
+    while let Some(flag) = iter.next() {
+        let flag = match (sub, flag.as_str()) {
+            (_, name @ ("--caller-id" | "--target"))
+            | (
+                "start",
+                name @ ("--mode" | "--max-width" | "--display" | "--audio" | "--wait-secs"),
+            ) => name,
+            ("stats", "--watch-secs") => "--watch-secs",
+            _ => return Err(format!("unknown stream {sub} option: {flag}")),
+        };
+        if !seen.insert(flag) {
+            return Err(format!("duplicate option: {flag}"));
+        }
+        let Some(value) = iter
+            .next()
+            .filter(|v| !v.starts_with("--") && !v.trim().is_empty())
+        else {
+            return Err(format!("missing value for {flag}"));
+        };
+        let valid = match flag {
+            "--mode" => matches!(
+                value.to_ascii_lowercase().as_str(),
+                "hybrid"
+                    | "hybrid_adaptive"
+                    | "video"
+                    | "ultra_low_latency_video"
+                    | "sharp"
+                    | "sharp_desktop"
+            ),
+            "--display" => value.parse().is_ok_and(|n: u32| n <= 15),
+            "--wait-secs" => value.parse().is_ok_and(|n: u64| (1..=30).contains(&n)),
+            "--watch-secs" => value.parse().is_ok_and(|n: u64| (1..=120).contains(&n)),
+            "--max-width" => value.parse().is_ok_and(|n: u32| (64..=3840).contains(&n)),
+            _ => true,
+        };
+        if !valid {
+            return Err(format!("out of range: {flag} {value}"));
+        }
+    }
+    Ok(())
+}
+
+fn stream_ready(stats: &serde_json::Value) -> Option<Result<(), &'static str>> {
+    let stream = &stats["stream"];
+    match stream["state"].as_str()? {
+        "active" if stream["frames_received"].as_u64()? > 0 => Some(Ok(())),
+        "error" | "stopped" if stream["failure_code"] == "permission_denied" => {
+            Some(Err("stream_denied"))
+        }
+        "error" | "stopped" => Some(Err("stream_interrupted")),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn cmd_stream(args: &[String]) -> Result<(), String> {
     let sub = args.first().map_or("help", String::as_str);
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    validate_stream_args(sub, rest)?;
     let caller = cli_caller(rest);
     match sub {
         "start" => {
@@ -975,38 +1042,31 @@ async fn cmd_stream(args: &[String]) -> Result<(), String> {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(&target)
                     .to_owned();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
                 let mut latest = started;
-                while std::time::Instant::now() < deadline {
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    let stats = call_daemon_as(
-                        IpcCommand::StreamStats {
-                            target: Some(resolved.clone()),
-                        },
-                        caller.clone(),
-                        None,
-                    )
-                    .await?;
-                    let stream = stats.get("stream");
-                    let state = stream
-                        .and_then(|s| s.get("state"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    let frames = stream
-                        .and_then(|s| s.get("frames_received"))
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let done =
-                        (state == "active" && frames > 0) || state == "error" || state == "stopped";
-                    latest = stats;
-                    if done {
-                        break;
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(secs), async {
+                    loop {
+                        latest = call_daemon_as(
+                            IpcCommand::StreamStats {
+                                target: Some(resolved.clone()),
+                            },
+                            caller.clone(),
+                            None,
+                        )
+                        .await?;
+                        if let Some(result) = stream_ready(&latest) {
+                            return result.map_err(str::to_owned);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
+                })
+                .await
+                .unwrap_or_else(|_| Err("stream_timeout".to_owned()));
+                latest["ok"] = outcome.is_ok().into();
+                if let Err(err) = &outcome {
+                    latest["error"] = err.as_str().into();
                 }
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&latest).map_err(|e| e.to_string())?
-                );
+                println!("{latest:#}");
+                outcome?;
             } else {
                 println!(
                     "{}",
@@ -1246,4 +1306,47 @@ fn opt_f32(args: &[String], flag: &str) -> Result<Option<f32>, String> {
                 .map_err(|e| format!("invalid float for {flag} (`{raw}`): {e}"))
         })
         .transpose()
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stream_flags_cannot_be_silently_ignored() {
+        for args in [
+            ["--display-index", "0"],
+            ["--display", "16"],
+            ["--mode", "not-a-mode"],
+            ["--audio", "--mode"],
+            ["--wait-secs", "0"],
+            ["--target", ""],
+        ] {
+            assert!(validate_stream_args("start", &args.map(str::to_owned)).is_err());
+        }
+        assert!(validate_stream_args("stop", &["--typo".into()]).is_err());
+        assert!(validate_stream_args("start", &["--display".into(), "1".into()]).is_ok());
+    }
+
+    #[test]
+    fn only_active_with_first_frame_is_ready() {
+        for (state, frames, want) in [
+            ("active", 0, None),
+            ("starting", 1, None),
+            ("reconnecting", 4, None),
+            ("active", 1, Some(Ok(()))),
+            ("stopped", 2, Some(Err("stream_interrupted"))),
+            ("error", 0, Some(Err("stream_interrupted"))),
+        ] {
+            assert_eq!(
+                stream_ready(&json!({"stream":{"state":state,"frames_received":frames}})),
+                want
+            );
+        }
+        assert_eq!(
+            stream_ready(&json!({"stream":{"state":"error","failure_code":"permission_denied"}})),
+            Some(Err("stream_denied"))
+        );
+    }
 }

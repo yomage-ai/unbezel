@@ -10,6 +10,8 @@
 State lives in target/verify/<name>/, evidence in target/verify/evidence/<name>/.
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime
 import json

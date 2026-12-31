@@ -113,8 +113,15 @@ async fn handle_jsonrpc_message(msg: Value, caller: &mut CallerIdentity) -> Opti
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            if matches!(name, "unbezel_exec" | "unbezel_inspect" | "unbezel_peers") || name.starts_with("unbezel_task_") {
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if matches!(
+                name,
+                "unbezel_exec" | "unbezel_inspect" | "unbezel_peers" | "unbezel_capabilities"
+            ) || name.starts_with("unbezel_task_")
+            {
                 let result = call_desktop_tool(name, &args, caller).await;
                 return Some(jsonrpc_ok(&id, &desktop_response(name, result)));
             }
@@ -148,12 +155,6 @@ async fn call_tool(name: &str, args: &Value, caller: &CallerIdentity) -> Result<
         "unbezel_state" => {
             let target = str_arg(args, "target").unwrap_or("local").to_owned();
             let val = call_daemon_as(IpcCommand::State { target }, caller.clone(), None).await?;
-            Ok(vec![text_content(&pretty(&val))])
-        }
-        "unbezel_capabilities" => {
-            let target = str_arg(args, "target").unwrap_or("local").to_owned();
-            let val =
-                call_daemon_as(IpcCommand::Capabilities { target }, caller.clone(), None).await?;
             Ok(vec![text_content(&pretty(&val))])
         }
         "unbezel_file_push" => call_file_push_tool(args, caller).await,
@@ -265,6 +266,11 @@ fn desktop_request(name: &str, args: &Value) -> Result<IpcCommand, String> {
             IpcCommand::PeerSummary
         });
     }
+    if name == "unbezel_capabilities" {
+        return Ok(IpcCommand::Capabilities {
+            target: str_arg(args, "target").unwrap_or("local").to_owned(),
+        });
+    }
     let target = required("target")?;
     let operation = match name {
         "unbezel_exec" => {
@@ -325,7 +331,17 @@ async fn call_desktop_tool(
     args: &Value,
     caller: &CallerIdentity,
 ) -> Result<Value, String> {
-    call_daemon_as(desktop_request(name, args)?, caller.clone(), None).await
+    let mut val = call_daemon_as(desktop_request(name, args)?, caller.clone(), None).await?;
+    if name == "unbezel_capabilities" {
+        let version = env!("CARGO_PKG_VERSION");
+        val["mcp_version"] = json!(version);
+        val["version_match"] = json!(val["daemon_version"].as_str().map(|s| s == version));
+        if val.get("file_access").is_none() {
+            val["scope_warning"] =
+                json!("Legacy daemon. Empty allowed_file_roots never grants unrestricted access.");
+        }
+    }
+    Ok(val)
 }
 
 async fn call_file_push_tool(args: &Value, caller: &CallerIdentity) -> Result<Vec<Value>, String> {
@@ -900,7 +916,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "unbezel_capabilities",
-            "description": "Query effective capabilities, OS privacy permissions, trust status, and typed denial reasons for a local, QUIC peer, or SSH host.",
+            "description": "Check effective permissions, file_access.read/write roots and MCP/daemon versions. Empty policy roots mean inbox only on native desktop. Never assume unrestricted access. Use inspect to check target task support.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

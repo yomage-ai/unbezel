@@ -16,6 +16,7 @@
 
 | 规则 | 由什么保证 |
 | --- | --- |
+| 连接路径升级只重开仍在查看的设备，保持原参数。命令行等待首帧时须区分超时、权限拒绝和中断 | [画面状态机](crates/unbezel-app/src/remote_viewer.rs)、[命令行断言](crates/unbezel-cli/src/ctl.rs) 与 [跨机验收](docs/cross-machine-test.md) |
 | 保存状态用 `storage::write_atomic`，移动文件用 `storage::rename`。Windows 上杀毒软件会短暂占用文件，直接改名会失败 | [clippy.toml](clippy.toml) |
 | 本机数据的路径从 `storage::data_dir` 取，隔离实例才不会碰到用户的数据（合理例外需在白名单登记原因） | [static_invariants.rs](crates/unbezel-core/tests/static_invariants.rs) 的路径隔离门禁与白名单检查，`instance.py doctor` 检查控制文件和收件目录 |
 | 任何事件顺序下，失去焦点的设备都不残留按键 | [focus_properties.rs](crates/unbezel-core/tests/focus_properties.rs) |

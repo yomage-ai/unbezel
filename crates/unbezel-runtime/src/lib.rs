@@ -29,6 +29,8 @@ const META_PROBE: &str = "\0unbezel/table-metadata/1";
 pub use table_drop::{DropReply, StagedTableFiles, TableMeter};
 pub mod telemetry;
 pub mod usp_stream;
+#[cfg(feature = "verify-stream")]
+pub mod verify_stream;
 pub mod wan_relay;
 pub mod watchdog;
 

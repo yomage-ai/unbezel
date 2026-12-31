@@ -597,12 +597,24 @@ pub struct SendFrameReport {
 pub struct SenderStats {
     /// Total frames submitted to the sender.
     pub frames_submitted: u64,
+    /// Captures skipped because the receiver reported sustained decode backlog.
+    pub decode_backpressure_skips: u64,
+    /// Captures deferred before encoding because the WAN transmit queue was full.
+    pub wan_queue_skips: u64,
+    /// Verified rate-control skips without reference loss.
+    pub clean_encoder_skips: u64,
+    /// Last bitrate requested of the encoder, including local backlog limits.
+    pub encoder_bitrate_bps: u64,
     /// Static-idle frames that emitted zero wire bytes.
     pub idle_frames: u64,
     /// Hybrid desktop frames transmitted (`BlitOp` / `DamageTile`).
     pub hybrid_frames_sent: u64,
     /// Hardware/synthetic video frames transmitted (`VideoSlice`).
     pub video_frames_sent: u64,
+    /// Complete encoded video keyframes, independent of recovery reason.
+    pub video_keyframes_sent: u64,
+    /// Committed multi-block lossless desktop keyframes.
+    pub desktop_keyframes_sent: u64,
     /// Video frames split cleanly across multiple consecutive `VideoSlice` FEC blocks.
     pub video_multi_block_frames: u64,
     /// Audio frames transmitted (`PacketType::AudioFrame`).

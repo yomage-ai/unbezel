@@ -81,6 +81,12 @@ use crate::{
     },
 };
 
+/// Stop notification emitted when the same paired peer replaces a lower-ranked path.
+pub const USP_PATH_UPGRADED: &str = "peer disconnected: upgraded connection path";
+
+const PATH_UPGRADE_CLOSE: &str = "upgraded connection path";
+const PATH_UPGRADE_GRACE: Duration = Duration::from_millis(500);
+
 const PENDING_RPC_TTL: Duration = Duration::from_secs(20);
 const PENDING_FILE_TTL: Duration = Duration::from_secs(120);
 /// Time window during which opposite-direction simultaneous connects are treated as glare.
@@ -2107,6 +2113,11 @@ enum PeerWireEvent {
         conn_gen: u64,
         reason: String,
     },
+    UpgradeExpired {
+        peer_id: DeviceId,
+        conn_gen: u64,
+        reason: String,
+    },
     RelayedViewerOfferPrepared {
         nonce: u64,
         peer_id: DeviceId,
@@ -2370,6 +2381,13 @@ struct ActiveUspViewerEntry {
     display_index: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingRelayViewer {
+    nonce: u64,
+    display_index: u32,
+    request_id: u64,
+}
+
 struct PendingUspCapStart {
     peer_id: DeviceId,
     conn_gen: u64,
@@ -2470,7 +2488,7 @@ pub struct DeskHubRuntime {
     last_local_cursor_px: Option<(f32, f32)>,
     active_usp_viewers: HashMap<DeviceId, ActiveUspViewerEntry>,
     relayed_offer_nonce: u64,
-    in_flight_relayed_offers: HashMap<DeviceId, (u64, u32)>,
+    in_flight_relayed_offers: HashMap<DeviceId, PendingRelayViewer>,
     usp_prewarm_pending_nonces: HashMap<DeviceId, u64>,
     usp_prewarm_sessions: HashMap<DeviceId, u64>,
     usp_prewarm_retreat_deadlines: HashMap<DeviceId, (u64, Instant)>,
@@ -3331,7 +3349,7 @@ impl DeskHubRuntime {
         if incoming_rank > existing_rank {
             // Seamless path upgrade (Relay -> DirectWan P2P, or WAN -> DirectLan): always win
             // cleanly without firing spurious disconnect or releasing remote inputs.
-            self.replace_existing_peer(peer_id, now_ms, "upgraded connection path", false);
+            self.replace_existing_peer(peer_id, now_ms, PATH_UPGRADE_CLOSE, false);
             return false;
         }
         let within_glare_window = now.saturating_duration_since(existing.connected_at) < GLARE_WINDOW;
@@ -3399,6 +3417,7 @@ impl DeskHubRuntime {
                 .retain(|(id, _, _, _), _| id != peer_id);
             self.fail_pending_inline_acks_for_peer(peer_id);
             self.fail_pending_rpcs_for_peer(peer_id, reason);
+            self.interrupt_relay_viewer_setup(peer_id, reason);
             self.usp_streams.stop_all_for_peer(peer_id, reason);
             self.clear_usp_viewer_for_peer(peer_id);
             if release_inputs {
@@ -3605,9 +3624,7 @@ impl DeskHubRuntime {
         } else {
             return;
         }
-        if self.in_flight_relayed_offers.remove(peer_id).is_some() {
-            self.usp_prewarm_pending_nonces.remove(peer_id);
-        }
+        self.interrupt_relay_viewer_setup(peer_id, reason);
 
         // A bystander disconnect must not release another peer's held keys.
         self.last_busy_sent_at.remove(peer_id);
@@ -3935,6 +3952,40 @@ impl DeskHubRuntime {
                 });
             }
             PeerWireEvent::Disconnected {
+                peer_id,
+                conn_gen,
+                reason,
+            } => {
+                let Some(peer) = self.peers.get(&peer_id).filter(|p| p.conn_gen == conn_gen) else {
+                    return;
+                };
+                // The authenticated QUIC close can beat AddPeer on another
+                // channel. Only an actual higher-ranked replacement can trigger
+                // recovery. A close reason alone must never start a stream.
+                if peer
+                    .session
+                    .remote_closed_with(PATH_UPGRADE_CLOSE.as_bytes())
+                    && (self.in_flight_relayed_offers.contains_key(&peer_id)
+                        || self.active_usp_viewers.contains_key(&peer_id)
+                        || self.pending_usp_cap_starts.contains_key(&peer_id))
+                {
+                    if self.controlling_peer.as_ref() == Some(&peer_id) {
+                        self.release_control_lease_internal(false, false);
+                    }
+                    let wire = self.wire_tx.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(PATH_UPGRADE_GRACE).await;
+                        let _ = wire.send(PeerWireEvent::UpgradeExpired {
+                            peer_id,
+                            conn_gen,
+                            reason,
+                        });
+                    });
+                } else {
+                    self.remove_peer_internal(&peer_id, &reason, false);
+                }
+            }
+            PeerWireEvent::UpgradeExpired {
                 peer_id,
                 conn_gen,
                 reason,
@@ -4943,12 +4994,13 @@ impl DeskHubRuntime {
             }
             HubCommand::GetLocalCapabilities { reply } => {
                 let shell_support = self.injector.custom_command_support();
-                let report = build_local_capability_report_with_shell(
+                let mut report = build_local_capability_report_with_shell(
                     &self.local_device,
                     &self.config.local_fingerprint,
                     &self.config.permission_policy,
                     &shell_support,
                 );
+                crate::shell::describe_file_scope(&mut report, &self.config.inbox_dir);
                 let _ = reply.send(report);
             }
             HubCommand::GetRemoteCapabilities { target, reply } => {
@@ -6080,12 +6132,13 @@ impl DeskHubRuntime {
             ControlMessage::CapabilitiesRequest { request_id } => {
                 let effective_policy = self.effective_agent_policy_for(peer_id);
                 let shell_support = self.injector.custom_command_support();
-                let report = build_local_capability_report_with_shell(
+                let mut report = build_local_capability_report_with_shell(
                     &self.local_device,
                     &self.config.local_fingerprint,
                     &effective_policy,
                     &shell_support,
                 );
+                crate::shell::describe_file_scope(&mut report, &self.config.inbox_dir);
                 let _ = self.enqueue_control(
                     peer_id,
                     ControlMessage::CapabilitiesResponse {
@@ -7218,8 +7271,14 @@ impl DeskHubRuntime {
             let remote_cert_fp = peer.session.remote_fingerprint();
             let local_fp = self.local_full_fingerprint();
             let wan_relay_control = self.config.wan_relay_control.clone();
-            self.in_flight_relayed_offers
-                .insert(peer_id.clone(), (offer_nonce, request.display_index));
+            self.in_flight_relayed_offers.insert(
+                peer_id.clone(),
+                PendingRelayViewer {
+                    nonce: offer_nonce,
+                    display_index: request.display_index,
+                    request_id: request.request_id,
+                },
+            );
             if let (Some(endpoint), Some(local_fp)) = (wan_relay_control, local_fp) {
                 let wire_tx = self.wire_tx.clone();
                 let peer_id_task = peer_id.clone();
@@ -7382,7 +7441,7 @@ impl DeskHubRuntime {
         let valid_nonce = self
             .in_flight_relayed_offers
             .get(&peer_id)
-            .is_some_and(|&(expected, _)| expected == nonce);
+            .is_some_and(|pending| pending.nonce == nonce);
         if valid_nonce {
             self.in_flight_relayed_offers.remove(&peer_id);
         }
@@ -7971,12 +8030,14 @@ impl DeskHubRuntime {
             .collect();
         let remote_window_peer = self.engine.remote_window_target().cloned();
         let mut relayed_timeouts: Vec<(DeviceId, u64)> = Vec::new();
+        let mut silent_viewers = Vec::new();
         for (peer_id, peer) in &mut self.peers {
+            let viewing = self.active_usp_viewers.contains_key(peer_id);
             let input = active_focus == *peer_id
                 || self.controlling_peer.as_ref() == Some(peer_id)
                 || active_slide_peers.contains(peer_id)
                 || remote_window_peer.as_ref() == Some(peer_id)
-                || self.active_usp_viewers.contains_key(peer_id)
+                || viewing
                 || self.in_flight_relayed_offers.contains_key(peer_id);
             if peer.heartbeat.due(now, peer.is_outbound, input, || {
                 peer.session.bulk_stream_frames()
@@ -7994,11 +8055,21 @@ impl DeskHubRuntime {
                     .observe_peer_rtt(peer_id.as_str(), rtt.as_secs_f64() * 1000.0);
                 self.usp_streams
                     .observe_peer_rtt(peer_id, u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX));
-                if peer.session.connection_path().is_wan() {
-                    relayed_timeouts
-                        .push((peer_id.clone(), relayed_active_heartbeat_timeout_ms(rtt)));
+                let timeout_ms = relayed_active_heartbeat_timeout_ms(rtt);
+                if peer.heartbeat.viewer_timed_out(
+                    now,
+                    viewing,
+                    peer.last_activity,
+                    Duration::from_millis(timeout_ms),
+                ) {
+                    silent_viewers.push(peer_id.clone());
+                } else if peer.session.connection_path().is_wan() {
+                    relayed_timeouts.push((peer_id.clone(), timeout_ms));
                 }
             }
+        }
+        for peer_id in silent_viewers {
+            self.remove_peer_internal(&peer_id, "stream peer heartbeat timed out", true);
         }
         for (peer_id, timeout_ms) in relayed_timeouts {
             self.engine.set_active_timeout(&peer_id, Some(timeout_ms));
@@ -10522,7 +10593,7 @@ impl DeskHubRuntime {
                     && self
                         .in_flight_relayed_offers
                         .get(&target)
-                        .is_some_and(|&(n, _)| n == pending_nonce)
+                        .is_some_and(|pending| pending.nonce == pending_nonce)
                 {
                     self.in_flight_relayed_offers.remove(&target);
                 }
@@ -10560,6 +10631,24 @@ impl DeskHubRuntime {
                 },
             );
         }
+    }
+
+    // Relay setup precedes session allocation, so stop_all_for_peer cannot
+    // notify this viewer. Invalidate its nonce before asking the UI to reoffer.
+    fn interrupt_relay_viewer_setup(&mut self, peer_id: &DeviceId, reason: &str) {
+        let Some(pending) = self.in_flight_relayed_offers.remove(peer_id) else {
+            return;
+        };
+        if self.usp_prewarm_pending_nonces.remove(peer_id) == Some(pending.nonce) {
+            return;
+        }
+        let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+            request_id: pending.request_id,
+            session_id: 0,
+            target: Some(peer_id.clone()),
+            reason: format!("peer disconnected: {reason}"),
+            is_error: true,
+        });
     }
 
     fn clear_usp_viewer_for_peer(&mut self, peer_id: &DeviceId) {
@@ -10649,7 +10738,7 @@ impl DeskHubRuntime {
             || self
                 .in_flight_relayed_offers
                 .get(target)
-                .is_some_and(|&(_, idx)| idx == display_index)
+                .is_some_and(|pending| pending.display_index == display_index)
         {
             return;
         }
@@ -10698,9 +10787,9 @@ impl DeskHubRuntime {
             if let Some(entry) = self.active_usp_viewers.get(target) {
                 self.usp_prewarm_sessions
                     .insert(target.clone(), entry.session_id);
-            } else if let Some(&(nonce, _)) = self.in_flight_relayed_offers.get(target) {
+            } else if let Some(pending) = self.in_flight_relayed_offers.get(target) {
                 self.usp_prewarm_pending_nonces
-                    .insert(target.clone(), nonce);
+                    .insert(target.clone(), pending.nonce);
             }
         }
     }
@@ -11292,6 +11381,130 @@ mod tests {
     use crate::split_platform_bundle;
 
     #[tokio::test]
+    async fn remote_upgrade_close_without_replacement_expires_only_its_own_generation() {
+        let local = make_device("viewer", Platform::Windows, 640, 360, 14.0);
+        let peer = make_device("sender", Platform::MacOs, 640, 360, 14.0);
+        let a = bind_test_node(&local);
+        let b = bind_test_node(&peer);
+        let (incoming, remote) = tokio::join!(a.accept(), b.connect(a.local_addr().unwrap()));
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HubConfig::new(Edge::Right, dir.path().to_owned());
+        let (mut hub, _client, _cmd, mut wire, mut notify) =
+            DeskHubRuntime::build(local, services, cfg).unwrap();
+        hub.add_peer(incoming.unwrap().unwrap(), Some(Edge::Right), None);
+        let id = peer.id;
+        let conn_gen = hub.peers[&id].conn_gen;
+        hub.in_flight_relayed_offers.insert(
+            id.clone(),
+            PendingRelayViewer {
+                nonce: 1,
+                display_index: 0,
+                request_id: 27,
+            },
+        );
+        remote.unwrap().close(PATH_UPGRADE_CLOSE);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !hub.peers[&id]
+                .session
+                .remote_closed_with(PATH_UPGRADE_CLOSE.as_bytes())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        hub.handle_wire_event(PeerWireEvent::Disconnected {
+            peer_id: id.clone(),
+            conn_gen,
+            reason: "control stream closed".into(),
+        })
+        .await;
+        hub.handle_wire_event(PeerWireEvent::UpgradeExpired {
+            peer_id: id.clone(),
+            conn_gen: conn_gen.wrapping_sub(1),
+            reason: "stale".into(),
+        })
+        .await;
+        assert!(hub.in_flight_relayed_offers.contains_key(&id));
+        let timeout = tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some(event) = wire.recv().await {
+                if matches!(event, PeerWireEvent::UpgradeExpired { .. }) {
+                    return event;
+                }
+            }
+            panic!("missing upgrade timeout");
+        })
+        .await
+        .unwrap();
+        hub.handle_wire_event(timeout).await;
+        assert!(!hub.peers.contains_key(&id));
+        let mut stops = 0;
+        while let Ok(event) = notify.try_recv() {
+            if let HubNotification::UspStreamStopped {
+                request_id: 27,
+                reason,
+                ..
+            } = event
+            {
+                assert_ne!(reason, USP_PATH_UPGRADED);
+                stops += 1;
+            }
+        }
+        assert_eq!(stops, 1);
+    }
+
+    #[tokio::test]
+    async fn upgrade_during_relay_setup_notifies_once_and_ignores_late_completion() {
+        let device = make_device("viewer", Platform::Windows, 640, 360, 14.0);
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HubConfig::new(Edge::Right, dir.path().to_owned());
+        let (mut hub, _client, _cmd, _wire, mut notify) =
+            DeskHubRuntime::build(device, services, cfg).unwrap();
+        let peer = DeviceId::new("sender");
+        let first = PendingRelayViewer {
+            nonce: 1,
+            display_index: 1,
+            request_id: 42,
+        };
+        hub.in_flight_relayed_offers.insert(peer.clone(), first);
+        hub.interrupt_relay_viewer_setup(&peer, "upgraded connection path");
+        assert!(
+            matches!(notify.try_recv(), Ok(HubNotification::UspStreamStopped {
+            request_id: 42, session_id: 0, target: Some(id), reason, is_error: true,
+        }) if id == peer && reason == USP_PATH_UPGRADED)
+        );
+        let current = PendingRelayViewer {
+            nonce: 2,
+            request_id: 43,
+            ..first
+        };
+        hub.in_flight_relayed_offers.insert(peer.clone(), current);
+        let (reply, rx) = oneshot::channel();
+        hub.finish_relayed_viewer_offer(
+            first.nonce,
+            peer.clone(),
+            1,
+            UspStreamRequest::default(),
+            reply,
+            None,
+            None,
+        );
+        assert!(rx.await.unwrap().is_err());
+        assert_eq!(hub.in_flight_relayed_offers.get(&peer), Some(&current));
+        hub.clear_usp_viewer_for_peer(&peer);
+        hub.interrupt_relay_viewer_setup(&peer, "upgraded connection path");
+        hub.in_flight_relayed_offers.insert(peer.clone(), first);
+        hub.usp_prewarm_pending_nonces
+            .insert(peer.clone(), first.nonce);
+        hub.interrupt_relay_viewer_setup(&peer, "upgraded connection path");
+        assert!(notify.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn usp_stale_control_does_not_cancel_preparation_or_clear_active_viewer() {
         let device = make_device("viewer", Platform::MacOs, 640, 360, 14.0);
         let (_mock, bundle) = MockPlatform::create();
@@ -11340,10 +11553,14 @@ mod tests {
         assert!(response.try_recv().unwrap().is_err());
 
         let nonce = hub.relayed_offer_nonce;
-        hub.in_flight_relayed_offers
-            .insert(peer.clone(), (nonce, 0));
+        let pending = PendingRelayViewer {
+            nonce,
+            display_index: 0,
+            request_id: 42,
+        };
+        hub.in_flight_relayed_offers.insert(peer.clone(), pending);
         hub.handle_command(stop(Some(1))).await;
-        assert_eq!(hub.in_flight_relayed_offers.get(&peer), Some(&(nonce, 0)));
+        assert_eq!(hub.in_flight_relayed_offers.get(&peer), Some(&pending));
         assert_eq!(hub.relayed_offer_nonce, nonce);
         hub.handle_command(stop(None)).await;
         assert!(hub.in_flight_relayed_offers.is_empty());
@@ -15172,7 +15389,13 @@ mod tests {
         hub.usp_prewarm_sessions.insert(peer_c.clone(), 101);
         hub.usp_prewarm_retreat_deadlines
             .insert(peer_c.clone(), (101, now + Duration::from_secs(5)));
-        hub.in_flight_relayed_offers.insert(peer_c.clone(), (11, 0));
+        let pending_c = PendingRelayViewer {
+            nonce: 11,
+            display_index: 0,
+            request_id: 701,
+        };
+        hub.in_flight_relayed_offers
+            .insert(peer_c.clone(), pending_c);
         hub.usp_prewarm_pending_nonces.insert(peer_c.clone(), 11);
         let (reply_c, mut rx_c) = oneshot::channel();
         hub.pending_usp_cap_starts.insert(
@@ -15199,7 +15422,14 @@ mod tests {
         hub.usp_prewarm_sessions.insert(peer_d.clone(), 202);
         hub.usp_prewarm_retreat_deadlines
             .insert(peer_d.clone(), (202, now + Duration::from_secs(5)));
-        hub.in_flight_relayed_offers.insert(peer_d.clone(), (22, 1));
+        hub.in_flight_relayed_offers.insert(
+            peer_d.clone(),
+            PendingRelayViewer {
+                nonce: 22,
+                display_index: 1,
+                request_id: 702,
+            },
+        );
         hub.usp_prewarm_pending_nonces.insert(peer_d.clone(), 22);
         let (reply_d, mut rx_d) = oneshot::channel();
         hub.pending_usp_cap_starts.insert(
@@ -15257,7 +15487,7 @@ mod tests {
         );
         assert_eq!(hub.usp_prewarm_sessions.get(&peer_c), Some(&101));
         assert!(hub.usp_prewarm_retreat_deadlines.contains_key(&peer_c));
-        assert_eq!(hub.in_flight_relayed_offers.get(&peer_c), Some(&(11, 0)));
+        assert_eq!(hub.in_flight_relayed_offers.get(&peer_c), Some(&pending_c));
         assert_eq!(hub.usp_prewarm_pending_nonces.get(&peer_c), Some(&11));
         assert!(hub.pending_usp_cap_starts.contains_key(&peer_c));
 

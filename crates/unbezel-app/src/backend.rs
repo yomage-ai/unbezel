@@ -1064,6 +1064,7 @@ struct UspStreamStatsRecord {
     max_loss_pct: f32,
     max_rtt_us: u64,
     last_stop_reason: Option<String>,
+    failure_code: Option<&'static str>,
     telemetry: Option<StreamTelemetrySnapshot>,
 }
 
@@ -1093,6 +1094,7 @@ impl UspStreamStatsRecord {
             max_loss_pct: 0.0,
             max_rtt_us: 0,
             last_stop_reason: None,
+            failure_code: None,
             telemetry: None,
         }
     }
@@ -1106,8 +1108,11 @@ impl UspStreamStatsRecord {
         mode: &str,
         now_ms: u64,
     ) {
-        if self.session_id != Some(session_id) && self.state != "starting" {
-            *self = Self::new_starting(self.target.clone(), request_id, mode, now_ms);
+        if self.request_id != request_id
+            || self.session_id.is_some_and(|id| id != session_id)
+            || !matches!(self.state.as_str(), "starting" | "active")
+        {
+            return;
         }
         self.request_id = request_id;
         self.session_id = Some(session_id);
@@ -1152,7 +1157,10 @@ impl UspStreamStatsRecord {
         tel: &StreamTelemetrySnapshot,
         now_ms: u64,
     ) {
-        if self.session_id.is_some_and(|sid| sid != session_id) && request_id < self.request_id {
+        if self.request_id != request_id
+            || self.session_id.is_some_and(|sid| sid != session_id)
+            || matches!(self.state.as_str(), "stopped" | "error" | "reconnecting")
+        {
             return;
         }
         self.request_id = request_id;
@@ -1181,13 +1189,28 @@ impl UspStreamStatsRecord {
         is_error: bool,
         now_ms: u64,
     ) {
-        let stale_session = session_id > 0
-            && self.session_id.is_some_and(|cur| cur != session_id)
-            && request_id < self.request_id;
-        if stale_session {
+        if self.request_id != request_id
+            || (session_id > 0 && self.session_id.is_some_and(|cur| cur != session_id))
+        {
             return;
         }
-        if is_error { "error" } else { "stopped" }.clone_into(&mut self.state);
+        if matches!(self.state.as_str(), "stopped" | "error") {
+            return;
+        }
+        let upgrading =
+            is_error && reason.as_deref() == Some(unbezel_runtime::hub::USP_PATH_UPGRADED);
+        match (upgrading, is_error) {
+            (true, _) => "reconnecting",
+            (_, true) => "error",
+            _ => "stopped",
+        }
+        .clone_into(&mut self.state);
+        self.failure_code = reason.as_deref().and_then(|raw| {
+            ["user_denied", "permission_revoked", "missing_os_permission"]
+                .iter()
+                .any(|code| raw.contains(code))
+                .then_some("permission_denied")
+        });
         self.last_stop_reason = reason;
         self.updated_at_ms = now_ms;
         self.elapsed_ms = now_ms.saturating_sub(self.started_at_ms);
@@ -1713,17 +1736,25 @@ impl BackendState {
         }
         let viewer_only =
             std::env::var_os("UNBEZEL_VIEWER_ONLY").is_some_and(|v| !v.is_empty() && v != "0");
-        let platform_bundle = match start_native_platform() {
-            Ok(bundle) => Ok(bundle),
-            Err(unbezel_platform::PlatformError::PermissionDenied(_)) if viewer_only => {
-                self.push_diag_log(
-                    "info",
-                    "platform",
-                    "以 viewer-only 模式初始化网络与串流引擎（本地输入捕获/注入保持关闭）",
-                );
-                Ok(start_passive_viewer_platform())
-            }
-            Err(e) => Err(e),
+        let platform_bundle = if viewer_only {
+            self.push_diag_log(
+                "info",
+                "platform",
+                "以 viewer-only 模式初始化网络与串流引擎（本地输入捕获/注入保持关闭）",
+            );
+            let bundle = start_passive_viewer_platform();
+            #[cfg(feature = "verify-stream")]
+            let bundle = if unbezel_runtime::verify_stream::enabled() {
+                unbezel_platform::PlatformBundle {
+                    injector: Arc::new(unbezel_runtime::verify_stream::VirtualInput),
+                    ..bundle
+                }
+            } else {
+                bundle
+            };
+            Ok(bundle)
+        } else {
+            start_native_platform()
         };
         match platform_bundle {
             Ok(bundle) => match split_platform_bundle(bundle) {
@@ -4599,7 +4630,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 .map(PathBuf::from)
                 .collect();
             if let Some(dial_fp) = send_files_to_pinned_peer(st, recipient, paths) {
-                st.connect_peer_via_relay(dial_fp, false, true).await;
+                st.connect_peer_via_relay(dial_fp, None, true).await;
             }
         }
         UiCommand::PickAndSendFiles { recipient } => {
@@ -4873,7 +4904,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             fingerprint,
             open_viewer,
         } => {
-            st.connect_peer_via_relay(fingerprint, open_viewer, true)
+            st.connect_peer_via_relay(fingerprint, open_viewer.then(|| json!({})), true)
                 .await;
         }
         UiCommand::SetWorkspaceMode { mode } => {
@@ -5050,7 +5081,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 // `pending_wan_slide` owns auto-opening either slide-in or standalone viewer once
                 // connected (including wake-if-asleep); pass `open_viewer = false` to avoid
                 // duplicate `open_remote_viewer` pushes from `flush_pending_open_viewer`.
-                st.connect_peer_via_relay(fp, false, true).await;
+                st.connect_peer_via_relay(fp, None, true).await;
             }
         }
         UiCommand::TriggerDragEdgeSlide { device_id, edge } => {
@@ -5067,7 +5098,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                             fp.clone(),
                             (device_id.clone(), false, time::Instant::now()),
                         );
-                        st.connect_peer_via_relay(fp, false, true).await;
+                        st.connect_peer_via_relay(fp, None, true).await;
                     } else if p.screen_off {
                         let _ = hub.wake_remote_display(DeviceId::new(device_id.as_str()), true);
                     } else {
@@ -5472,6 +5503,20 @@ async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
                 },
             )
             .await;
+            #[cfg(feature = "verify-stream")]
+            if unbezel_runtime::verify_stream::lease_secs().is_some()
+                && device_id.starts_with("verify-")
+                && st.local_device.id.as_str().starts_with("verify-")
+                && let Some(endpoint) = st.build_relay_endpoint()
+            {
+                let result = unbezel_runtime::verify_stream::release_circuits(&endpoint).await;
+                let _ = req.reply.send(result.map(|count| {
+                    json!({
+                        "ok":true, "disconnected":device_id,"released_test_circuits":count
+                    })
+                }));
+                return;
+            }
             let _ = req
                 .reply
                 .send(Ok(json!({ "ok": true, "disconnected": device_id })));
@@ -5608,22 +5653,21 @@ async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
                 resolved_label.clone(),
                 UspStreamStatsRecord::new_starting(resolved_label.clone(), 0, mode_str, now),
             );
+            let opts = json!({
+                "device_id": resolved_label,
+                "is_local": is_local,
+                "mode": mode,
+                "restart_stream": true,
+                "max_width": max_width,
+                "display_index": display_index,
+                "audio": audio,
+            });
             if let Some(fp) = dormant_wan_fp {
-                // Explicit `ctl stream start` must pass `manual = true` so the relay replaces any
-                // stale circuit lease instead of reusing an old bound lease and timing out.
-                st.connect_peer_via_relay(fp, true, true).await;
+                // Manual dial replaces stale circuits. Queue the complete viewer request.
+                st.connect_peer_via_relay(fp, Some(opts), true).await;
             } else {
-                st.push_event(
-                    "open_remote_viewer",
-                    &json!({
-                        "device_id": resolved_label,
-                        "is_local": is_local,
-                        "mode": mode,
-                        "max_width": max_width,
-                        "display_index": display_index,
-                        "audio": audio,
-                    }),
-                );
+                st.cancel_pending_viewer(Some(&resolved_label));
+                st.push_event("open_remote_viewer", &opts);
             }
             let _ = req.reply.send(Ok(json!({
                 "ok": true,
@@ -5642,6 +5686,20 @@ async fn handle_app_ipc_request(st: &mut BackendState, req: AppIpcRequest) {
                     resolve_ipc_stream_target(&st.connected_peers, st.local_device.id.as_str(), raw)
                         .map_or_else(|_| raw.to_owned(), |(_, label)| label)
                 });
+            st.cancel_pending_viewer(resolved_label.as_deref());
+            for (id, rec) in &mut st.usp_stream_stats {
+                if resolved_label.as_ref().is_none_or(|target| id == target)
+                    && matches!(rec.state.as_str(), "starting" | "reconnecting" | "active")
+                {
+                    rec.on_stopped(
+                        rec.request_id,
+                        0,
+                        Some("ctl stream stop".into()),
+                        false,
+                        now_epoch_ms(),
+                    );
+                }
+            }
             st.push_event(
                 "close_remote_viewer",
                 &json!({ "device_id": resolved_label }),
@@ -5914,7 +5972,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
         }
         InternalEvent::FilesPicked { recipient, paths } => {
             if let Some(dial_fp) = send_files_to_pinned_peer(st, recipient, paths) {
-                st.connect_peer_via_relay(dial_fp, false, true).await;
+                st.connect_peer_via_relay(dial_fp, None, true).await;
             }
         }
         InternalEvent::TableFilesPicked {
@@ -6549,7 +6607,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         fp_lower.clone(),
                         (dev_id_str.clone(), false, time::Instant::now()),
                     );
-                    st.connect_peer_via_relay(fp_lower, false, true).await;
+                    st.connect_peer_via_relay(fp_lower, None, true).await;
                 }
                 let _ = device_name;
                 let _ = st.proxy.send_event(UiPushEvent::SlideFocusEntered {
@@ -6616,7 +6674,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     && let Some(fp) = st.peer_fingerprint_for_device(&dev_id_str)
                 {
                     let fp_lower = fp.to_ascii_lowercase();
-                    st.connect_peer_via_relay(fp_lower, false, true).await;
+                    st.connect_peer_via_relay(fp_lower, None, true).await;
                 }
                 let _ = st.proxy.send_event(UiPushEvent::WakeDisplayRequested {
                     device_id: dev_id_str,
@@ -7189,9 +7247,21 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 } else {
                     st.keep_warm_deadlines.remove(&session_id);
                 }
-                let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
-                let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
-                let display_reason = if is_error {
+                let ui_target =
+                    target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let label = ui_target
+                    .display_label(st.local_device.id.as_str())
+                    .to_owned();
+                let display_reason = if is_error
+                    && reason == unbezel_runtime::hub::USP_PATH_UPGRADED
+                {
+                    st.push_diag_log(
+                        "info",
+                        "usp",
+                        &format!("USP 连接路径已升级（{label}, session={session_id}）"),
+                    );
+                    Some(reason.clone())
+                } else if is_error {
                     let formatted = format_usp_stream_error(&reason);
                     let diag_msg = if formatted == reason {
                         format!("USP 串流中断（{label}, session={session_id}）：{formatted}")
@@ -7212,7 +7282,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     rec.on_stopped(
                         request_id,
                         session_id,
-                        display_reason.clone().or_else(|| Some(reason.clone())),
+                        Some(reason.clone()),
                         is_error,
                         now_epoch_ms(),
                     );
@@ -8335,10 +8405,22 @@ mod tests {
         rec.on_stopped(9, 41, Some("old".to_owned()), true, 1300);
         assert_eq!(rec.state, "active");
 
-        // Matching stop closes it cleanly.
+        rec.on_stopped(
+            10,
+            42,
+            Some(unbezel_runtime::hub::USP_PATH_UPGRADED.into()),
+            true,
+            1350,
+        );
+        rec.on_frame(10, 42, (2560, 1440), true, &tel, 1360);
+        assert_eq!(rec.state, "reconnecting");
+        rec.on_stopped(10, 42, Some("user_denied".into()), true, 1370);
+        assert_eq!(rec.failure_code, Some("permission_denied"));
+        // Late cleanup or start notifications must not erase a terminal failure.
         rec.on_stopped(10, 42, Some("ctl stream stop".to_owned()), false, 1500);
-        assert_eq!(rec.state, "stopped");
-        assert_eq!(rec.elapsed_ms, 500);
+        rec.on_started(10, 42, 2560, 1440, "hybrid", 1501);
+        assert_eq!(rec.state, "error");
+        assert_eq!(rec.elapsed_ms, 370);
     }
 
     #[test]

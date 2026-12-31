@@ -481,7 +481,9 @@ const WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME: usize = 48;
 /// Strict per-frame wire byte cap (`48 KiB`, ~40 packets @ 1200 B MTU) for WAN/QUIC `SettleRefine`
 /// bursts so lossless desktop sharpening stays inside a single FEC block without saturating QUIC
 /// or relay buffers.
-const WAN_RELAY_MAX_SETTLE_BYTES_PER_FRAME: usize = 48 * 1024;
+// At the minimum WAN bitrate 48 KiB monopolizes the wire for ~200 ms.
+// Preserve one full 64x64 tile of progress per tick, then yield to fresh input.
+const WAN_RELAY_MAX_SETTLE_BYTES_PER_FRAME: usize = 16 * 1024 + 16;
 /// WAN relay receiver/sender packet reordering tolerance and FEC parity overhead ceiling.
 const WAN_RELAY_REORDER_WINDOW: u8 = 64;
 const WAN_RELAY_FEC_MAX_OVERHEAD_RATIO: f64 = 0.35;
@@ -620,16 +622,21 @@ pub(crate) async fn prepare_ubr3_media_socket(
     wait_for_peer: bool,
     validate_timeout: Duration,
 ) -> Result<PreboundUbr3Relay, String> {
+    let ttl_secs = 3600;
+    #[cfg(feature = "verify-stream")]
+    let ttl_secs = crate::verify_stream::lease_secs().unwrap_or(ttl_secs);
     let lease = unbezel_transport::rendezvous_via_relay_purpose(
         endpoint,
         local_fp,
         peer_fp,
         "media",
-        Some(3600),
+        Some(ttl_secs),
         replace,
     )
     .await
     .map_err(|e| format!("relay media rendezvous failed: {e}"))?;
+    #[cfg(feature = "verify-stream")]
+    crate::verify_stream::record_media(lease.circuit.id);
     let bind_addr = match lease.udp_addr {
         SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         SocketAddr::V6(_) => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
@@ -782,6 +789,8 @@ pub(crate) struct PeerQuicDatagramBackend {
     inbox: PeerQuicMediaInbox,
     epoch: u64,
     closed: AtomicBool,
+    #[cfg(feature = "verify-stream")]
+    faults: Option<(Instant, AtomicU64)>,
 }
 
 impl std::fmt::Debug for PeerQuicDatagramBackend {
@@ -798,6 +807,10 @@ impl PeerQuicDatagramBackend {
     fn new(session: PeerSession, inbox: PeerQuicMediaInbox) -> Self {
         let epoch = inbox.activate();
         Self {
+            #[cfg(feature = "verify-stream")]
+            faults: (std::env::var_os("UNBEZEL_HOME").is_some()
+                && std::env::var("UNBEZEL_TEST_NET").as_deref() == Ok("impaired"))
+            .then(|| (Instant::now(), AtomicU64::new(0))),
             session,
             inbox,
             epoch,
@@ -810,6 +823,20 @@ impl QuicDatagramBackend for PeerQuicDatagramBackend {
     fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
         if self.closed.load(Ordering::Acquire) || self.session.is_closed() {
             return Err(TransportError::Closed);
+        }
+        #[cfg(feature = "verify-stream")]
+        if let Some((start, counter)) = &self.faults {
+            // Isolated media only. Never disrupt the control channel or the host network.
+            let elapsed = start.elapsed().as_millis();
+            let n = counter.fetch_add(1, Ordering::Relaxed);
+            if (2000..8000).contains(&elapsed) {
+                if n.is_multiple_of(100) || (6000..6250).contains(&elapsed) {
+                    return Ok(());
+                }
+                if n.is_multiple_of(37) {
+                    std::thread::sleep(Duration::from_millis(n % 6));
+                }
+            }
         }
         self.session
             .send_raw_datagram(data)
@@ -995,7 +1022,13 @@ pub struct StreamTelemetrySnapshot {
     /// 99th-percentile transport RTT in microseconds (`0` when unavailable).
     #[serde(default)]
     pub rtt_p99_us: u64,
-    /// Cumulative completed frames reassembled in this session.
+    /// Completed visual events ready for presentation, excluding FEC fragments.
+    #[serde(default)]
+    pub visual_events: u64,
+    /// Number of those events carrying a verified video or desktop keyframe.
+    #[serde(default)]
+    pub visual_keyframes: u64,
+    /// Completed reassembly blocks, including multi-block frames. Retained for compatibility.
     #[serde(default)]
     pub frames_completed: u64,
     /// Cumulative incomplete frames evicted/dropped in this session.
@@ -4558,6 +4591,13 @@ fn build_and_start_capture(
         UspCaptureMode::Synthetic => {
             let mut src = SyntheticCaptureSource::new(&cap_cfg)
                 .map_err(|e| format!("synthetic capture init failed: {e}"))?;
+            #[cfg(feature = "verify-stream")]
+            if std::env::var("UNBEZEL_SYNTHETIC_CAPTURE").as_deref() == Ok("mixed") {
+                src.exercise_transitions();
+                if crate::verify_stream::enabled() {
+                    src.set_input_marker(crate::verify_stream::marker);
+                }
+            }
             stop.admit_capture()?;
             src.start()
                 .map_err(|e| format!("synthetic capture start failed: {e}"))?;
@@ -4994,6 +5034,20 @@ fn run_remote_sender_lifecycle<F>(
         payload.offer.initial_bitrate_kbps,
         resolved_pacer.as_deref(),
     );
+    #[cfg(feature = "verify-stream")]
+    let initial_target_bitrate_bps = if std::env::var_os("UNBEZEL_HOME").is_some()
+        && std::env::var("UNBEZEL_TEST_NET").as_deref() == Ok("low")
+    {
+        sender_cfg.cc.min_bitrate_bps = 2_000_000;
+        sender_cfg.cc.max_bitrate_bps = 2_000_000;
+        sender_cfg.cc.initial_bitrate_bps = 2_000_000;
+        if let Some(p) = resolved_pacer.as_deref() {
+            p.set_target_bps(2_500_000);
+        }
+        2_000_000
+    } else {
+        initial_target_bitrate_bps
+    };
     let initial_encoder_bitrate_bps =
         Some(u32::try_from(initial_target_bitrate_bps).unwrap_or(u32::MAX));
 
@@ -5499,7 +5553,10 @@ fn run_sender_loop(
     let mut last_captured_frame: Option<(CapturedFrame, Instant)> = None;
     let mut pending_coalesced: Option<CapturedFrame> = None;
     let mut next_submit_deadline: Option<Instant> = None;
-    let mut synthetic_fast_source = false;
+    // Synthetic rendering and a surface copy can take several milliseconds.
+    // Polling such a source again while waiting skips parts of its workload.
+    let demand_driven = capture.is_demand_driven();
+    let mut pace_capture = demand_driven;
     let mut last_settle_tick_at = Instant::now();
     let mut last_idle_retry: Option<Instant> = None;
     let mut last_cursor: Option<(i32, i32, bool, u64)> = None;
@@ -5512,7 +5569,7 @@ fn run_sender_loop(
     let mut diag_prev_wire_bytes = 0u64;
     let mut diag_prev_frames = 0u64;
     let mut diag_prev_acks = 0u64;
-    let mut diag_prev_idr_fallbacks = 0u64;
+    let mut diag_prev_video_keys = 0u64;
     let mut diag_peak_cc_bps = 0u64;
     let mut diag_seconds = 0u64;
     let mut diag_rtt_samples_us: VecDeque<u64> = VecDeque::with_capacity(64);
@@ -5574,10 +5631,10 @@ fn run_sender_loop(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        // For immediate/synthetic capture sources (`cap_wait < 1 ms`), wait to the absolute
+        // For demand-driven or immediate capture sources, wait to the absolute
         // next-submission deadline before requesting the next frame, recomputing remaining time
         // after servicing cursor/audio/feedback so auxiliary work never stretches frame cadence.
-        if synthetic_fast_source
+        if pace_capture
             && pending_coalesced.is_none()
             && let Some(deadline) = next_submit_deadline
         {
@@ -5634,7 +5691,7 @@ fn run_sender_loop(
                 Ok(raw_frame) => {
                     let cap_wait = cap_start.elapsed();
                     let captured_at = Instant::now();
-                    synthetic_fast_source = cap_wait < Duration::from_millis(1);
+                    pace_capture = demand_driven || cap_wait < Duration::from_millis(1);
                     consecutive_errors = 0;
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -5651,7 +5708,7 @@ fn run_sender_loop(
                             .checked_duration_since(captured_at)
                             .is_some_and(|early_by| {
                                 pending_coalesced.is_some()
-                                    || synthetic_fast_source
+                                    || pace_capture
                                     || early_by > early_tolerance
                             })
                     });
@@ -5937,8 +5994,8 @@ fn run_sender_loop(
                 .feedback_acks_received
                 .saturating_sub(diag_prev_acks);
             let delta_idr = s_stats
-                .idr_fallbacks
-                .saturating_sub(diag_prev_idr_fallbacks);
+                .video_keyframes_sent
+                .saturating_sub(diag_prev_video_keys);
             let fps_1s = (delta_frames as f32) / secs;
             let kbps_1s =
                 (((delta_bytes as f64) * 8.0) / (f64::from(secs) * 1000.0)).round() as u32;
@@ -5954,7 +6011,7 @@ fn run_sender_loop(
                     let _ = diag.trace().trigger_anomaly(
                         "tx_idr_storm",
                         format!(
-                            "peer={peer_id} sid={sid} idr_fallbacks=+{delta_idr}/s loss={loss_pct:.1}% rtt={}ms",
+                            "peer={peer_id} sid={sid} video_keyframes=+{delta_idr}/s loss={loss_pct:.1}% rtt={}ms",
                             rtt_us / 1_000,
                         ),
                         false,
@@ -6010,11 +6067,11 @@ fn run_sender_loop(
                     frame_interval_us: 0,
                     encode_wait_us: 0,
                     send_us: 0,
-                    keyframes: s_stats.idr_fallbacks,
+                    keyframes: s_stats.video_keyframes_sent + s_stats.desktop_keyframes_sent,
                 },
                 total_frames,
                 s_stats.transport.tx_queue_drops,
-                s_stats.idr_fallbacks,
+                s_stats.video_keyframes_sent + s_stats.desktop_keyframes_sent,
                 true,
             );
             diag_seconds = diag_seconds.saturating_add(1);
@@ -6027,7 +6084,7 @@ fn run_sender_loop(
                     "info",
                     "usp",
                     format!(
-                        "tx_diag sid={sid} fps={fps_1s:.1} wire={kbps_1s}kbps cc={}kbps pacer={pacer_kbps}kbps tx_q={} raw_owd={}ms cal_owd={}ms jit={}ms rx_rate={rx_rate_kbps}kbps warn={warn} vid={} hyb={} idle={}",
+                        "tx_diag sid={sid} fps={fps_1s:.1} wire={kbps_1s}kbps cc={}kbps pacer={pacer_kbps}kbps tx_q={} raw_owd={}ms cal_owd={}ms jit={}ms rx_rate={rx_rate_kbps}kbps warn={warn} vid={} hyb={} idle={} submitted={} video_keys={} desktop_keys={} encode_kbps={} wan_defer={} vbv_skip={} decode_skip={}",
                         cur_cc_bps / 1_000,
                         sender.transport().tx_queue_len(),
                         raw_owd_us / 1_000,
@@ -6036,13 +6093,20 @@ fn run_sender_loop(
                         s_stats.video_frames_sent,
                         s_stats.hybrid_frames_sent,
                         s_stats.idle_frames,
+                        s_stats.frames_submitted,
+                        s_stats.video_keyframes_sent,
+                        s_stats.desktop_keyframes_sent,
+                        s_stats.encoder_bitrate_bps / 1_000,
+                        s_stats.wan_queue_skips,
+                        s_stats.clean_encoder_skips,
+                        s_stats.decode_backpressure_skips,
                     ),
                 );
             }
             diag_prev_wire_bytes = s_stats.wire_bytes_sent;
             diag_prev_frames = total_frames;
             diag_prev_acks = s_stats.feedback_acks_received;
-            diag_prev_idr_fallbacks = s_stats.idr_fallbacks;
+            diag_prev_video_keys = s_stats.video_keyframes_sent;
             diag_window_start = Instant::now();
         }
     }
@@ -8147,6 +8211,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut smoothed_fps = 0.0f32;
             let mut smoothed_kbps = 0u32;
             let mut last_frame_prep_us = 0u64;
+            let mut visual_keyframes = 0_u64;
+            let mut visual_frames = 0_u64;
             let mut last_decode_us = 0u64;
             let mut last_frame_interval_us = 0u64;
             let mut startup_first_frame_ms = 0u64;
@@ -8164,6 +8230,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut consec_slow_decode = 0u32;
 
             let build_telemetry = |rx: &UspReceiver,
+                                   visual_events: u64,
+                                   visual_keyframes: u64,
                                    fps: f32,
                                    kbps: u32,
                                    frame_prep_us: u64,
@@ -8208,6 +8276,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     decode_us,
                     frame_interval_us,
                     rtt_p99_us,
+                    visual_events,
+                    visual_keyframes,
                     frames_completed: stats.frames_completed,
                     frames_dropped: stats.reassembler.frames_evicted_incomplete,
                     codec_label: codec_label.clone(),
@@ -8235,6 +8305,9 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                 }
                 usp_viewer_presentation()
             };
+            #[cfg(feature = "verify-stream")]
+            let observer = crate::verify_stream::enabled()
+                .then(|| std::cell::RefCell::new(crate::verify_stream::Observer::default()));
             let present = |rx: &UspReceiver,
                            pixels: &PresentedPixels,
                            mut telemetry: StreamTelemetrySnapshot| {
@@ -8253,6 +8326,10 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                 } else {
                     telemetry.presented_width = pixels.rgba_width;
                     telemetry.presented_height = pixels.rgba_height;
+                }
+                #[cfg(feature = "verify-stream")]
+                if let Some(observer) = &observer {
+                    observer.borrow_mut().frame(session_id, (pixels.width, pixels.height), pixels.rgba_width, &pixels.rgba, pixels.gpu_surface.as_deref());
                 }
                 args.notify_tx
                     .send(HubNotification::UspStreamFrame(UspDecodedFrame {
@@ -8921,8 +8998,12 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
 
                             if let Some(rgba) = rgba_opt {
                                 last_frame_prep_us = frame_prep_us;
+                                visual_frames += 1;
+                                visual_keyframes += u64::from(is_keyframe);
                                 let telemetry = build_telemetry(
                                     &receiver,
+                                    visual_frames,
+                                    visual_keyframes,
                                     smoothed_fps,
                                     smoothed_kbps,
                                     frame_prep_us,
@@ -8935,7 +9016,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     last_gpu_cas_active,
                                 );
                                 args.diag.trace().record_fast(
-                                    TraceEventKind::VideoRx,
+                                    if visual_from_desktop {TraceEventKind::DesktopRx} else {TraceEventKind::VideoRx},
                                     session_id,
                                     Some(&peer_label),
                                     frame_id,
@@ -9036,11 +9117,11 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         frame_interval_us: telemetry.frame_interval_us,
                                         encode_wait_us: 0,
                                         send_us: 0,
-                                        keyframes: 0,
+                                        keyframes: visual_keyframes,
                                     },
-                                    telemetry.frames_completed,
+                                    visual_frames,
                                     telemetry.frames_dropped,
-                                    0,
+                                    visual_keyframes,
                                     push_hist,
                                 );
                                 let pixels = PresentedPixels {
@@ -9159,6 +9240,8 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                     }
                     let telemetry = build_telemetry(
                         &receiver,
+                        visual_frames,
+                        visual_keyframes,
                         smoothed_fps,
                         smoothed_kbps,
                         last_frame_prep_us,
@@ -9191,11 +9274,11 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                             frame_interval_us: telemetry.frame_interval_us,
                             encode_wait_us: 0,
                             send_us: 0,
-                            keyframes: 0,
+                            keyframes: visual_keyframes,
                         },
-                        telemetry.frames_completed,
+                        visual_frames,
                         telemetry.frames_dropped,
-                        0,
+                        visual_keyframes,
                         push_hist,
                     );
                     if let Some(pixels) = refresh {

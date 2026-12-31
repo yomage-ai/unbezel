@@ -89,7 +89,7 @@ pub(super) struct RelayState {
     in_flight_dials: HashSet<String>,
     auto_dial_attempts: HashMap<String, RelayRetry>,
     pub(super) lan_upgrade_attempts: HashMap<String, RelayRetry>,
-    pending_open_viewer: HashMap<String, time::Instant>,
+    pending_open_viewer: HashMap<String, (time::Instant, serde_json::Value)>,
     pub(super) last_probe: Option<RelayProbeReport>,
     /// Tracks active peer fingerprints connected via relay (normalized lowercase full hex).
     /// Also synchronized with authoritative `HubPeerSnapshot::connection_path` once available.
@@ -108,6 +108,15 @@ pub(super) struct RelayState {
 impl RelayState {
     pub(super) fn load() -> Self {
         let secret = RelaySecretStore::load().unwrap_or_default();
+        #[cfg(feature = "verify-stream")]
+        let secret = if std::env::var_os("UNBEZEL_HOME").is_some()
+            && let Some(path) = std::env::var_os("UNBEZEL_TEST_RELAY_FILE")
+        {
+            // Read an existing test credential in place. Never persist it to the ephemeral home.
+            RelaySecretStore::load_from(std::path::Path::new(&path)).unwrap_or_default()
+        } else {
+            secret
+        };
         Self {
             secret,
             presence_handle: None,
@@ -607,18 +616,60 @@ impl BackendState {
         }
     }
 
+    pub(super) fn cancel_pending_viewer(&mut self, target: Option<&str>) {
+        self.relay.pending_open_viewer.retain(|fp, (_, opts)| {
+            target.is_some_and(|id| {
+                opts["device_id"].as_str() != Some(id)
+                    && !self.connected_peers.iter().any(|p| {
+                        p.device.id.as_str() == id && p.fingerprint.eq_ignore_ascii_case(fp)
+                    })
+            })
+        });
+    }
+
+    fn fail_pending_viewer(&mut self, opts: Option<&serde_json::Value>, reason: &str) {
+        if let Some(id) = opts.and_then(|v| v["device_id"].as_str())
+            && let Some(rec) = self.usp_stream_stats.get_mut(id)
+        {
+            rec.on_stopped(0, 0, Some(reason.to_owned()), true, super::now_epoch_ms());
+        }
+    }
+
+    fn expire_pending_viewers(&mut self, now: time::Instant) {
+        let stats = &mut self.usp_stream_stats;
+        self.relay.pending_open_viewer.retain(|_, (ts, opts)| {
+            if now.saturating_duration_since(*ts) <= PENDING_VIEWER_TTL {
+                return true;
+            }
+            if let Some(id) = opts["device_id"].as_str()
+                && let Some(rec) = stats.get_mut(id)
+            {
+                rec.on_stopped(
+                    0,
+                    0,
+                    Some("relay dial timed out".into()),
+                    true,
+                    super::now_epoch_ms(),
+                );
+            }
+            false
+        });
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(super) async fn connect_peer_via_relay(
         &mut self,
         fingerprint: String,
-        open_viewer: bool,
+        open_viewer: Option<serde_json::Value>,
         manual: bool,
     ) {
         let fp_lower = fingerprint.trim().to_ascii_lowercase();
         if fp_lower.is_empty() {
+            self.fail_pending_viewer(open_viewer.as_ref(), "invalid fingerprint");
             return;
         }
         if self.personal.is_blocked() || !self.personal.allows(&fp_lower) {
+            self.fail_pending_viewer(open_viewer.as_ref(), "user_denied: device not allowed");
             if manual {
                 self.push_toast(
                     "warn",
@@ -635,6 +686,7 @@ impl BackendState {
             .into_iter()
             .any(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&fp_lower));
         if !not_paused {
+            self.fail_pending_viewer(open_viewer.as_ref(), "user_denied: device paused");
             if manual {
                 self.push_toast("warn", "设备已暂停", "请先恢复该设备后再连接。", None);
             }
@@ -647,16 +699,15 @@ impl BackendState {
             .iter()
             .find(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(&fp_lower))
         {
-            if open_viewer {
-                self.push_event(
-                    "open_remote_viewer",
-                    &json!({ "device_id": peer.device.id.as_str() }),
-                );
+            if let Some(mut opts) = open_viewer {
+                opts["device_id"] = json!(peer.device.id.as_str());
+                self.push_event("open_remote_viewer", &opts);
             }
             return;
         }
 
         let Some(endpoint) = self.build_relay_endpoint() else {
+            self.fail_pending_viewer(open_viewer.as_ref(), "relay disabled");
             if manual {
                 self.push_toast(
                     "warn",
@@ -668,6 +719,7 @@ impl BackendState {
             return;
         };
         let Some(expected_fp) = PeerFingerprint::from_hex(&fp_lower) else {
+            self.fail_pending_viewer(open_viewer.as_ref(), "invalid fingerprint");
             if manual {
                 self.push_toast("error", "设备指纹无效", "无法识别目标设备指纹。", None);
             }
@@ -678,6 +730,7 @@ impl BackendState {
             self.try_init_platform().await;
         }
         if self.hub_client.is_none() {
+            self.fail_pending_viewer(open_viewer.as_ref(), "desktop engine unavailable");
             if manual {
                 self.push_toast(
                     "warn",
@@ -689,10 +742,10 @@ impl BackendState {
             return;
         }
 
-        if open_viewer {
+        if let Some(opts) = open_viewer {
             self.relay
                 .pending_open_viewer
-                .insert(fp_lower.clone(), time::Instant::now());
+                .insert(fp_lower.clone(), (time::Instant::now(), opts));
         }
         if self.relay.in_flight_dials.contains(&fp_lower) {
             return;
@@ -702,7 +755,9 @@ impl BackendState {
         let node = match self.ensure_relay_node() {
             Ok(node) => node,
             Err(err) => {
-                self.relay.pending_open_viewer.remove(&fp_lower);
+                if let Some((_, opts)) = self.relay.pending_open_viewer.remove(&fp_lower) {
+                    self.fail_pending_viewer(Some(&opts), &err);
+                }
                 if manual {
                     self.push_toast("error", "无法发起跨网连接", &err, None);
                 }
@@ -731,16 +786,23 @@ impl BackendState {
 
         tokio::spawn(async move {
             let result = async {
-                let (session, _info) = node
+                let ttl_secs = RELAY_LEASE_TTL_SECS;
+                #[cfg(feature = "verify-stream")]
+                let ttl_secs = unbezel_runtime::verify_stream::lease_secs().unwrap_or(ttl_secs);
+                let (session, info) = node
                     .resume_via_public_relay(
                         &endpoint,
                         expected_fp,
-                        Some(RELAY_LEASE_TTL_SECS),
+                        Some(ttl_secs),
                         replace,
                         RELAY_DIAL_TIMEOUT,
                     )
                     .await
                     .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                #[cfg(feature = "verify-stream")]
+                unbezel_runtime::verify_stream::record_control(info.circuit.id);
+                #[cfg(not(feature = "verify-stream"))]
+                let _ = info;
                 if session.remote_device().id == device.id {
                     session.close("duplicate device name");
                     return Err("两台设备同名，请先修改其中一台的设备名".into());
@@ -760,9 +822,15 @@ impl BackendState {
 
     pub(super) fn finish_relay_dial_error(&mut self, fp: &str, manual: bool, err: &str) {
         self.relay.in_flight_dials.remove(fp);
-        self.relay.pending_open_viewer.remove(fp);
+        let pending = self.relay.pending_open_viewer.remove(fp);
         let safe = redact_secret(err, &self.relay.secret.bearer_token);
         let friendly = format_relay_error(&safe);
+        if let Some((_, opts)) = pending
+            && let Some(target) = opts["device_id"].as_str()
+            && let Some(rec) = self.usp_stream_stats.get_mut(target)
+        {
+            rec.on_stopped(0, 0, Some(friendly.clone()), true, super::now_epoch_ms());
+        }
 
         let entry = self
             .relay
@@ -806,21 +874,20 @@ impl BackendState {
             return;
         }
         let now = time::Instant::now();
-        self.relay
-            .pending_open_viewer
-            .retain(|_, ts| now.saturating_duration_since(*ts) <= PENDING_VIEWER_TTL);
+        self.expire_pending_viewers(now);
         let mut to_open = Vec::new();
         for peer in &self.connected_peers {
             if !peer.connected {
                 continue;
             }
             let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
-            if self.relay.pending_open_viewer.remove(&fp_lower).is_some() {
-                to_open.push(peer.device.id.as_str().to_owned());
+            if let Some((_, mut opts)) = self.relay.pending_open_viewer.remove(&fp_lower) {
+                opts["device_id"] = json!(peer.device.id.as_str());
+                to_open.push(opts);
             }
         }
-        for device_id in to_open {
-            self.push_event("open_remote_viewer", &json!({ "device_id": device_id }));
+        for opts in to_open {
+            self.push_event("open_remote_viewer", &opts);
         }
     }
 
@@ -832,9 +899,7 @@ impl BackendState {
     #[allow(clippy::too_many_lines)]
     pub(super) async fn drive_relay(&mut self) {
         let now = time::Instant::now();
-        self.relay
-            .pending_open_viewer
-            .retain(|_, ts| now.saturating_duration_since(*ts) <= PENDING_VIEWER_TTL);
+        self.expire_pending_viewers(now);
 
         if self.reconnect_paused
             || self.hub_client.is_none()
@@ -869,7 +934,7 @@ impl BackendState {
                 })
                 .collect();
             for fp in candidates {
-                self.connect_peer_via_relay(fp, false, false).await;
+                self.connect_peer_via_relay(fp, None, false).await;
             }
         }
 

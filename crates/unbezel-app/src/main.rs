@@ -2357,6 +2357,20 @@ impl UnbezelApp {
                     .and_then(Value::as_u64)
                     .and_then(|v| u32::try_from(v).ok());
                 let audio = data.get("audio").and_then(Value::as_bool);
+                // A new CLI start has a fresh stats record even when its options match.
+                if data.get("restart_stream") == Some(&Value::Bool(true))
+                    && self
+                        .viewer
+                        .target
+                        .as_ref()
+                        .is_some_and(|current| match current {
+                            UiTarget::Peer(id) => !is_local && Some(id.as_str()) == device_id,
+                            UiTarget::Local => is_local,
+                        })
+                    && let Some(stop) = self.viewer.stop_stream()
+                {
+                    self.send(stop);
+                }
                 if is_local {
                     self.open_remote_viewer_with_options(
                         UiTarget::Local,
@@ -2716,12 +2730,11 @@ impl UnbezelApp {
                 changed = true;
             }
             if let Some(w) = max_width {
-                let preset = if w <= 1600 {
-                    StreamResolutionPreset::Standard1600
-                } else if w <= 2560 {
-                    StreamResolutionPreset::Qhd2560
-                } else {
-                    StreamResolutionPreset::Native4K
+                let preset = match w.clamp(64, 3840) {
+                    1600 => StreamResolutionPreset::Standard1600,
+                    2560 => StreamResolutionPreset::Qhd2560,
+                    3840 => StreamResolutionPreset::Native4K,
+                    width => StreamResolutionPreset::Custom(width),
                 };
                 if viewer.resolution_preset != preset {
                     viewer.resolution_preset = preset;

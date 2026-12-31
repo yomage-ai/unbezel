@@ -1028,12 +1028,13 @@ impl LivePeerRuntime {
                     policy.file_read = true;
                 }
                 let shell_support = self.injector.custom_command_support();
-                let report = build_local_capability_report_with_shell(
+                let mut report = build_local_capability_report_with_shell(
                     &self.local_device,
                     &self.config.local_fingerprint,
                     &policy,
                     &shell_support,
                 );
+                crate::shell::describe_file_scope(&mut report, &self.config.inbox_dir);
                 let _ = reply.send(report);
             }
             RuntimeCommand::GetRemoteCapabilities { reply } => {
@@ -1367,12 +1368,13 @@ impl LivePeerRuntime {
                     policy.file_read = true;
                 }
                 let shell_support = self.injector.custom_command_support();
-                let report = build_local_capability_report_with_shell(
+                let mut report = build_local_capability_report_with_shell(
                     &self.local_device,
                     &self.config.local_fingerprint,
                     &policy,
                     &shell_support,
                 );
+                crate::shell::describe_file_scope(&mut report, &self.config.inbox_dir);
                 let _ = self.enqueue_control(ControlMessage::CapabilitiesResponse {
                     request_id,
                     report: Box::new(report),

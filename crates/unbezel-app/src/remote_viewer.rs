@@ -181,6 +181,7 @@ pub(crate) enum StreamResolutionPreset {
     Qhd2560,
     #[default]
     Native4K,
+    Custom(u32),
 }
 
 impl StreamResolutionPreset {
@@ -189,6 +190,7 @@ impl StreamResolutionPreset {
             Self::Standard1600 => 1600,
             Self::Qhd2560 => 2560,
             Self::Native4K => 3840,
+            Self::Custom(width) => width,
         }
     }
 
@@ -197,6 +199,7 @@ impl StreamResolutionPreset {
             Self::Standard1600 => "轻量 1600",
             Self::Qhd2560 => "2K 2560",
             Self::Native4K => "原生 4K",
+            Self::Custom(_) => "自定义",
         }
     }
 }
@@ -2069,7 +2072,12 @@ impl RemoteViewerState {
         let orientation_changed = reason
             .as_deref()
             .is_some_and(|r| r.contains("orientation_changed"));
-        self.auto_stream_pending = orientation_changed;
+        // Re-offer only from a still-open, matching viewer. A fresh session rechecks
+        // permissions and cannot replay the previous generation's pressed keys.
+        let upgrading = is_error
+            && self.is_usp_active()
+            && reason.as_deref() == Some(unbezel_runtime::hub::USP_PATH_UPGRADED);
+        self.auto_stream_pending = orientation_changed || upgrading;
         self.clear_usp_viewer_presentation();
         self.stream_status = UspStreamStatus::Idle;
         self.active_stream_session_id = None;
@@ -2092,7 +2100,9 @@ impl RemoteViewerState {
             self.control_suspended_by_stop = true;
             let release = self.release_all_control_now();
             self.pending_control_release.extend(release);
-            if is_error && let Some(err) = reason {
+            if upgrading {
+                self.last_error = None;
+            } else if is_error && let Some(err) = reason {
                 self.last_error = Some(err);
             }
         }
@@ -5379,6 +5389,47 @@ mod tests {
         ));
         assert_eq!(viewer.stream_status, UspStreamStatus::Idle);
         assert!(viewer.target.is_none());
+    }
+
+    #[test]
+    fn path_upgrade_reoffers_current_viewer_only_and_revocation_stops_it() {
+        let mut v = RemoteViewerState::default();
+        let peer = UiTarget::Peer("test".into());
+        v.select_target(peer.clone());
+        v.display_index = 1;
+        v.stream_mode = UspStreamMode::UltraLowLatencyVideo;
+        v.audio_enabled = true;
+        v.resolution_preset = StreamResolutionPreset::Standard1600;
+        v.start_stream().unwrap();
+        let first = v.active_stream_request_id;
+        let upgrade = || Some(unbezel_runtime::hub::USP_PATH_UPGRADED.to_owned());
+        v.on_usp_stopped(first, Some(41), &peer, upgrade(), true);
+        assert!(v.auto_stream_pending && v.control_suspended_by_stop && v.last_error.is_none());
+        assert!(matches!(
+            v.start_stream(),
+            Some(UiCommand::StartUspStream {
+                display_index: 1,
+                mode: UspStreamMode::UltraLowLatencyVideo,
+                max_width: 1600,
+                enable_audio: true,
+                ..
+            })
+        ));
+        let second = v.active_stream_request_id;
+        assert_ne!(first, second);
+        v.on_usp_started(second, 42, &peer, v.stream_mode);
+        v.on_usp_stopped(first, Some(41), &peer, upgrade(), true);
+        assert!(!v.auto_stream_pending && v.is_usp_active());
+        v.on_usp_stopped(
+            second,
+            Some(42),
+            &peer,
+            Some("permission_revoked".into()),
+            true,
+        );
+        assert!(!v.auto_stream_pending && !v.is_usp_active());
+        v.on_usp_stopped(second, Some(42), &peer, upgrade(), true);
+        assert!(!v.auto_stream_pending);
     }
 
     #[test]

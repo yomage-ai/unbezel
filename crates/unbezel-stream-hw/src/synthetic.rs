@@ -102,6 +102,9 @@ pub struct SyntheticCaptureSource {
     frame_index: u64,
     framebuffer: Vec<u8>,
     prev_box: Option<DirtyRect>,
+    exercise_transitions: bool,
+    input_marker: Option<fn() -> u8>,
+    grid_phase: Option<u8>,
 }
 
 impl fmt::Debug for SyntheticCaptureSource {
@@ -136,6 +139,9 @@ impl SyntheticCaptureSource {
             frame_index: 0,
             framebuffer: vec![0u8; byte_len],
             prev_box: None,
+            exercise_transitions: false,
+            input_marker: None,
+            grid_phase: None,
         })
     }
 
@@ -285,7 +291,97 @@ impl SyntheticCaptureSource {
         }
     }
 
+    /// Opt-in mixed-motion fixture for cross-device verification. Existing
+    /// microbenchmarks retain the same deterministic scrolling workload.
+    pub fn exercise_transitions(&mut self) {
+        self.exercise_transitions = true;
+    }
+
+    /// Optional virtual input echo visible in the media itself. Each bit has a
+    /// complementary block, so a stale or partially drawn band is rejected.
+    pub fn set_input_marker(&mut self, read: fn() -> u8) {
+        self.input_marker = Some(read);
+    }
+
+    // End a mixed run with a known full redraw, one scroll and a sparse edit.
+    // Keep rendering the same surface while the codec settles. The viewer checks
+    // block centers independently, including regions outside the edited cell.
+    fn grid(&mut self, phase: u8) -> (Vec<DirtyRect>, Vec<MoveRect>) {
+        let prev = self.grid_phase.replace(phase);
+        if prev == Some(phase) {
+            return (Vec::new(), Vec::new());
+        }
+        if prev == Some(253) && phase == 254 {
+            let edit = DirtyRect::new(32, 32, 32, 32);
+            self.fill_rect(edit, [224, 224, 224, 255]);
+            return (vec![edit], Vec::new());
+        }
+        let scroll = prev == Some(252) && phase == 253 && self.height > 64;
+        let bottom = if scroll { 64 } else { self.height };
+        let mut moves = Vec::new();
+        if scroll {
+            let stride = self.width as usize * 4;
+            let end = self.framebuffer.len() - 32 * stride;
+            self.framebuffer.copy_within(32 * stride..end, 64 * stride);
+            moves.push(MoveRect::new(0, 32, 0, 64, self.width, self.height - 64));
+        }
+        for y in (0..bottom).step_by(32) {
+            for x in (0..self.width).step_by(32) {
+                let bright = (x / 32 + y / 32).is_multiple_of(2) == (phase == 252);
+                let v = if bright || (phase == 254 && x == 32 && y == 32) {
+                    224
+                } else {
+                    32
+                };
+                self.fill_rect(DirtyRect::new(x, y, 32, 32), [v, v, v, 255]);
+            }
+        }
+        (vec![DirtyRect::new(0, 0, self.width, bottom)], moves)
+    }
+
+    fn mixed_motion(&mut self) -> Option<(Vec<DirtyRect>, Vec<MoveRect>)> {
+        let tick = self.frame_index;
+        let phase = (tick / u64::from(self.fps.max(1))) % 10;
+        if phase < 2 || phase == 9 {
+            return None;
+        }
+        let full = DirtyRect::new(0, 0, self.width, self.height);
+        if phase >= 7 {
+            self.render_initial_scene();
+            self.prev_box = None;
+            // Small edits during the transition back to lossless desktop.
+            self.draw_text_line(16, 32, &format!("EDIT {tick}"), 2, [30, 200, 255, 255]);
+            return Some((vec![full], Vec::new()));
+        }
+        let rect = if phase < 4 {
+            DirtyRect::new(
+                self.width / 2,
+                self.height / 4,
+                self.width / 3,
+                self.height / 3,
+            )
+        } else {
+            full
+        };
+        for y in rect.y..rect.y + rect.height {
+            let offset = ((y * self.width + rect.x) as usize) * 4;
+            let row = &mut self.framebuffer[offset..offset + rect.width as usize * 4];
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let t = tick as u8;
+                let a = (x as u8).wrapping_add(t.wrapping_mul(5));
+                let b = (y as u8).wrapping_add(t.wrapping_mul(3));
+                *px = [a, b, (a ^ b).wrapping_add(t), 255];
+            }
+        }
+        Some((vec![rect], Vec::new()))
+    }
+
     fn advance_scene(&mut self) -> (Vec<DirtyRect>, Vec<MoveRect>) {
+        if self.exercise_transitions
+            && let Some(scene) = self.mixed_motion()
+        {
+            return scene;
+        }
         let mut dirty_rects = Vec::new();
         let mut move_rects = Vec::new();
 
@@ -381,6 +477,10 @@ impl SyntheticCaptureSource {
 }
 
 impl VideoCaptureSource for SyntheticCaptureSource {
+    fn is_demand_driven(&self) -> bool {
+        true
+    }
+
     fn start(&mut self) -> HwResult<()> {
         self.running = true;
         Ok(())
@@ -397,7 +497,29 @@ impl VideoCaptureSource for SyntheticCaptureSource {
                 "SyntheticCaptureSource is not started".to_owned(),
             ));
         }
-        let (dirty_rects, move_rects) = self.advance_scene();
+        let marker = self.input_marker.map(|read| read());
+        let (mut dirty_rects, move_rects) = match marker {
+            Some(phase @ 252..=254) => self.grid(phase),
+            _ if self.grid_phase.take().is_some() => {
+                self.render_initial_scene();
+                self.prev_box = None;
+                (
+                    vec![DirtyRect::new(0, 0, self.width, self.height)],
+                    Vec::new(),
+                )
+            }
+            _ => self.advance_scene(),
+        };
+        let is_idle = dirty_rects.is_empty() && move_rects.is_empty();
+        if let Some(marker) = marker.filter(|_| !is_idle) {
+            let block = (self.width / 16).min(16);
+            for i in 0..16 {
+                let light = (marker & (1 << (i % 8)) != 0) ^ (i >= 8);
+                let v = if light { 255 } else { 0 };
+                self.fill_rect(DirtyRect::new(i * block, 0, block, 16), [v, v, v, 255]);
+            }
+            dirty_rects.push(DirtyRect::new(0, 0, block * 16, 16));
+        }
         let frame_id = self.frame_index;
         self.frame_index += 1;
 
@@ -416,7 +538,7 @@ impl VideoCaptureSource for SyntheticCaptureSource {
             dirty_rects,
             move_rects,
             surface,
-            is_idle: false,
+            is_idle,
         })
     }
 

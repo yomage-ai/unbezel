@@ -55,6 +55,44 @@ fn build_win_mac_engine() -> DeskEngine {
     engine
 }
 
+/// Replay 100 Windows clamped-edge sequences on the mixed-DPI layout.
+/// No cursor injection. Test both silence and zero-delta packets after the hit.
+#[test]
+fn windows_edge_replay_enters_mac_once_per_push() {
+    for i in 0..100_u32 {
+        let mut engine = build_win_mac_engine();
+        let win = DeviceId::new("win");
+        let mac = DeviceId::new("mac");
+        let edge = |dx_px, now_ms| EngineInput::LocalPointerMove {
+            x_px: 3839.0,
+            y_px: 1200.0 + 9.0 * i as f32,
+            dx_px,
+            dy_px: 0.0,
+            now_ms,
+        };
+        let mut effects = engine.handle(edge((i % 7 + 1) as f32, 100));
+        if i.is_multiple_of(2) {
+            effects.extend(engine.handle(edge(0.0, 107 + u64::from(i))));
+        }
+        effects.extend(engine.handle(EngineInput::Tick { now_ms: 219 }));
+        assert_eq!(engine.focus().active_device, win, "premature crossing {i}");
+        effects.extend(engine.handle(EngineInput::Tick { now_ms: 220 }));
+        effects.extend(engine.handle(EngineInput::Tick { now_ms: 260 }));
+        assert_eq!(engine.focus().active_device, mac, "missed crossing {i}");
+        let entries = effects
+            .iter()
+            .filter(|effect| {
+                matches!(
+                    effect, EngineEffect::SendControl {
+                        target, message: ControlMessage::FocusEnter { .. }
+                    } if target == &mac
+                )
+            })
+            .count();
+        assert_eq!(entries, 1, "focus enter count {i}");
+    }
+}
+
 #[test]
 fn m0_edge_resistance_and_roundtrip_crossing_win_to_mac_and_back() {
     let mut engine = build_win_mac_engine();

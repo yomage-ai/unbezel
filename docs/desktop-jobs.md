@@ -8,6 +8,15 @@
 2. 优先沿用返回的 `target`。在多设备连接中，`fp:<指纹>` 指向对应的在线设备。重连时重新获取列表，用之前记录的指纹核对身份。不要凭相同的显示名猜测。
 3. 用 `unbezel_capabilities` 确认授权。调用 `unbezel_inspect` 可读取主机名、系统版本、架构、硬件型号、CPU、内存和系统盘可用空间、执行用户与 Unbezel 版本。缺失的系统信息可能留空。内存和磁盘容量以字节及 GiB 返回。
 
+4. 新版 `unbezel_capabilities` 分别给出 `file_access.read` 与 `file_access.write`。检查 `scope` 和 `roots`，区分 `denied`、`inbox_only`、`restricted` 与 `unknown`。原生桌面授权中的空列表表示只允许收件目录。老设备没返回目录时，请明确提供实际收件路径。旧服务端可能完全缺少 `file_access`。
+5. 检查 `mcp_version`、`daemon_version` 和 `version_match`。前两项分别指调用方的 MCP 可执行文件和本地桌面服务。远端版本和后台任务能力以 `unbezel_inspect` 为准。macOS 建议使用 `/Applications/Unbezel.app/Contents/MacOS/unbezel-cli mcp`，应用更新后重新连接 MCP 以刷新工具列表。
+
+## 串流启动与验收
+
+`ctl stream start` 默认异步提交。传 `--wait-secs 1..30` 时，只有当前请求的状态为 `active` 且收到首帧才返回 0。等待超时返回 3，权限拒绝返回 4，启动后中断返回 5。参数或控制接口错误返回 1。超时只结束等待，需要关闭画面时执行 `ctl stream stop --target <设备>`。选择显示器使用 `--display`，不支持 `--display-index`。
+
+`stream stats` 的 `frames_completed` 仍统计协议重组块，`visual_events` 和 `visual_keyframes` 统计送往显示端的画面及关键帧。一次采集可能同时产生桌面更新与视频更新。[跨机验收说明](cross-machine-test.md) 介绍如何在隔离实例上复测。
+
 ## 跨调用跟踪任务
 
 `unbezel_exec` 默认等待结果。传入 `background: true` 后，目标设备立即返回 `task_id`。接下来各工具均沿用同一个 `target` 和调用方。

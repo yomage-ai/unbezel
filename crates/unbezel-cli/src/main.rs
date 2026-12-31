@@ -19,6 +19,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("help" | "-h" | "--help") => print_root_help(),
+        Some("--version" | "-V") => println!("unbezel-cli {}", env!("CARGO_PKG_VERSION")),
         Some("demo") => run_demo(),
         Some("repl") => run_repl(),
         Some("net") => net::run_net_command(&args[1..]),
@@ -38,6 +39,7 @@ fn print_root_help() {
         "Unbezel CLI — 从一台设备，操作你的所有设备\n\n\
          Usage:\n\
          \x20 unbezel-cli <command> [options]\n\n\
+         \x20 unbezel-cli --version\n\n\
          Commands:\n\
          \x20 ctl        控制本机正在运行的桌面端（设备列表/状态/截屏/键鼠/命令/文件）\n\
          \x20 mcp        以 stdio 启动标准 MCP Server（供 T3 Code / Claude / Cursor 等 AI 客户端调用）\n\

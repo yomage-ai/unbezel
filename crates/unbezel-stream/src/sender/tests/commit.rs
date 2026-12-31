@@ -284,6 +284,56 @@ fn hybrid([path, source, base, screen, gpu, retry, emit, key, publish]: [u32; 9]
 }
 
 #[test]
+fn repeated_wan_repairs_wait_for_one_rtt_and_retry_on_idle() {
+    let wire = Wire::new();
+    let cfg = config(StreamMode::HybridAdaptive);
+    let mut tx = UspSender::with_transport(cfg, wire.clone(), None, None).unwrap();
+    let ack = FeedbackAck {
+        flags: FeedbackFlags::REQUEST_KEYFRAME,
+        ..FeedbackAck::default()
+    };
+    assert!(
+        tx.send_captured_frame(&capture(1, false, false, 1))
+            .unwrap()
+            .is_keyframe
+    );
+    tx.handle_feedback_ack(ack, 1);
+    assert!(
+        tx.send_captured_frame(&capture(2, false, true, 2))
+            .unwrap()
+            .is_keyframe
+    );
+    assert!(tx.repair_retry_us > 0);
+    wire.drain();
+    tx.repair_retry_us = u64::MAX;
+    for n in 3..6 {
+        tx.handle_feedback_ack(ack, n);
+        assert!(
+            tx.send_captured_frame(&capture(2, false, true, n))
+                .unwrap()
+                .is_idle
+        );
+        assert!(tx.has_pending_keyframe() && tx.has_deferred_capture());
+        assert_eq!(tx.repair_retry_us, u64::MAX);
+        assert!(wire.drain().is_empty());
+    }
+    tx.repair_retry_us = 0;
+    assert!(
+        tx.send_captured_frame(&capture(2, false, true, 6))
+            .unwrap()
+            .is_keyframe
+    );
+    assert!(!tx.has_pending_keyframe());
+    tx.repair_retry_us = u64::MAX;
+    tx.request_keyframe();
+    assert!(
+        tx.send_captured_frame(&capture(2, false, true, 7))
+            .unwrap()
+            .is_keyframe
+    );
+}
+
+#[test]
 fn deferred_cpu_capture_precedes_settle_with_default_routing() {
     let wire = Wire::new();
     let encoder =
@@ -628,6 +678,8 @@ fn tlc_encoder_recovery() {
         for op in path.to_string().bytes() {
             last = (false, false);
             let before = tx.video_frames_sent;
+            let keys_before = tx.stats().video_keyframes_sent;
+            let skips_before = tx.stats().clean_encoder_skips;
             match op {
                 b'4' => tx.request_keyframe(),
                 b'5' => (),
@@ -646,6 +698,17 @@ fn tlc_encoder_recovery() {
                 }
             }
             assert_eq!(tx.video_frames_sent, before + u64::from(last.0));
+            let stats = tx.stats();
+            assert_eq!(
+                stats.video_keyframes_sent,
+                keys_before + u64::from(last.0 && last.1),
+                "only a committed IDR counts at {path}"
+            );
+            assert_eq!(stats.desktop_keyframes_sent, 0);
+            assert_eq!(
+                stats.clean_encoder_skips,
+                skips_before + u64::from(op == b'2')
+            );
             assert_eq!(tx.video_frames_sent, tx.ltr.stats().frames_encoded);
         }
         assert_eq!(tx.has_pending_keyframe(), idr != 0, "recovery {path}");
@@ -725,6 +788,24 @@ fn tlc_congestion_loop() {
                 "calibration {path}"
             );
         }
+        // A sustained local backlog may constrain source production. The
+        // path rate, drain rate and TWCC state must remain network-derived.
+        let target = rate * 1000;
+        let budget = &mut sender.media_budget;
+        let now = 1_u64 << 34;
+        budget.begin_capture(30);
+        budget.observe(now, 2_100_000, target, 2_000_000, None);
+        assert_eq!(budget.apply(target), target);
+        budget.begin_capture(30);
+        budget.observe(now + 250_000, 2_100_000, target, 2_000_000, None);
+        let limited = budget.apply(target);
+        assert!((2_000_000..=target).contains(&limited));
+        if target > 2_800_000 {
+            assert!(limited < target, "sustained backlog {path}");
+        }
+        budget.begin_capture(0);
+        budget.observe(now + 1_500_000, target, target, 2_000_000, None);
+        assert_eq!(budget.apply(target), target);
         assert_eq!(sender.cc.target_bitrate_bps(), rate * 1000, "rate {path}");
         assert_eq!(pacer.target_bps(), pacing * 1000, "pacer {path}");
         if path % 10 != 5 {
