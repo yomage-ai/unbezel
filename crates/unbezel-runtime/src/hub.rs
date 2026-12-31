@@ -56,8 +56,9 @@ use unbezel_transport::{
 use crate::{
     agent_exec::execute_agent_action,
     control_writer::{
-        ENTRY_WARP_CAP_PROBE, EntryWarpTracker, PeerControlTx, WarpDecision, can_coalesce_rx_delta,
-        can_coalesce_rx_scroll, coalesce_platform_event_with_count, spawn_peer_control_writer,
+        ENTRY_WARP_CAP_PROBE, EntryWarpTracker, MOUSE_BUTTON_AT_CAP_PROBE, PeerControlTx,
+        WarpDecision, can_coalesce_rx_delta, can_coalesce_rx_scroll,
+        coalesce_platform_event_with_count, spawn_peer_control_writer,
     },
     drawer_gesture::DrawerGesture,
     log_store::UnbezelLogStore,
@@ -2179,6 +2180,7 @@ struct ConnectedPeer {
     supports_tasks: bool,
     supports_diagnostics: bool,
     supports_gen_entry_warp: bool,
+    supports_mouse_button_at: bool,
     supports_space_sync: bool,
     supports_layout_sync: bool,
     supports_clipboard_inline: bool,
@@ -3145,6 +3147,7 @@ impl DeskHubRuntime {
                 supports_tasks: false,
                 supports_diagnostics: false,
                 supports_gen_entry_warp: false,
+                supports_mouse_button_at: false,
                 supports_space_sync: false,
                 supports_layout_sync: false,
                 supports_clipboard_inline: false,
@@ -3247,6 +3250,12 @@ impl DeskHubRuntime {
             &peer_id,
             ControlMessage::TableSyncRequest {
                 circle_id: ENTRY_WARP_CAP_PROBE.to_owned(),
+            },
+        );
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: MOUSE_BUTTON_AT_CAP_PROBE.to_owned(),
             },
         );
         if self.peers[&peer_id].session.personal_link().is_none() {
@@ -3424,6 +3433,18 @@ impl DeskHubRuntime {
                 self.fail_pending_usp_cap_start_for_peer(peer_id, reason);
                 self.restore_display_profiles_for_peer(Some(peer_id));
                 self.teardown_privacy_curtain_for_peer(Some(peer_id), false);
+            } else if reason == PATH_UPGRADE_CLOSE
+                && let Some(pending) = self.pending_usp_cap_starts.remove(peer_id)
+            {
+                let err = USP_PATH_UPGRADED.to_owned();
+                let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id: pending.request.request_id,
+                    session_id: 0,
+                    target: Some(pending.peer_id),
+                    reason: err.clone(),
+                    is_error: true,
+                });
+                let _ = pending.reply.send(Err(err));
             }
             self.sync_host_control_status();
             if release_inputs && self.engine.focus().active_device == *peer_id {
@@ -5645,13 +5666,23 @@ impl DeskHubRuntime {
                 if self.peers.contains_key(&target)
                     && self.effective_peer_policy(&target).input_control
                 {
-                    self.dispatch_engine(EngineInput::RemoteWindowMouseButton {
-                        target,
-                        x_px,
-                        y_px,
-                        button,
-                        state,
-                    });
+                    if self
+                        .peers
+                        .get(&target)
+                        .is_some_and(|p| p.supports_mouse_button_at)
+                    {
+                        self.dispatch_remote_window_mouse_button_at(
+                            &target, x_px, y_px, button, state,
+                        );
+                    } else {
+                        self.dispatch_engine(EngineInput::RemoteWindowMouseButton {
+                            target,
+                            x_px,
+                            y_px,
+                            button,
+                            state,
+                        });
+                    }
                 }
             }
             HubCommand::RemoteWindowScroll {
@@ -6025,6 +6056,47 @@ impl DeskHubRuntime {
                     return;
                 }
                 let _ = self.injector.mouse_button(button, state);
+            }
+            ControlMessage::MouseButtonAt {
+                button,
+                state,
+                x_px,
+                y_px,
+                generation,
+            } => {
+                if !x_px.is_finite()
+                    || !y_px.is_finite()
+                    || !self.effective_peer_policy(peer_id).input_control
+                {
+                    return;
+                }
+                let seq = generation as u32;
+                let (was_behind_active, decision, live_after_completed) = {
+                    let Some(peer) = self.peers.get_mut(peer_id) else {
+                        return;
+                    };
+                    let behind = peer.entry_warp.active_gen_is_newer_than(seq);
+                    let decision = peer.entry_warp.observe_entry(seq);
+                    let live = peer.entry_warp.is_live_after_completed(seq);
+                    (behind, decision, live)
+                };
+                let authorized = match decision {
+                    WarpDecision::Accept => self.authorize_entry(peer_id),
+                    WarpDecision::Duplicate | WarpDecision::Stale => {
+                        live_after_completed && self.authorize_input_event(peer_id, false)
+                    }
+                };
+                if !authorized {
+                    return;
+                }
+                let restore_cursor = (was_behind_active && state == ButtonState::Up)
+                    .then(|| self.injector.cursor_position());
+                self.mouse_button_desktop_at(x_px, y_px, button, state);
+                if let Some((rx, ry)) = restore_cursor
+                    && self.injector.held_buttons().is_empty()
+                {
+                    let _ = self.injector.warp_absolute(rx, ry);
+                }
             }
             ControlMessage::ForegroundAppChanged { device, app_name } => {
                 self.dispatch_engine(EngineInput::SetForegroundApp { device, app_name });
@@ -6504,6 +6576,12 @@ impl DeskHubRuntime {
                 if circle_id == ENTRY_WARP_CAP_PROBE {
                     if let Some(peer) = self.peers.get_mut(peer_id) {
                         peer.supports_gen_entry_warp = true;
+                    }
+                    return;
+                }
+                if circle_id == MOUSE_BUTTON_AT_CAP_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_mouse_button_at = true;
                     }
                     return;
                 }
@@ -9924,6 +10002,75 @@ impl DeskHubRuntime {
         }
     }
 
+    /// Coalesces a remote-window click's `(FocusEnter?, PointerWarp?, MouseButton)` into one
+    /// atomic Lane-0 `ControlMessage::MouseButtonAt` when the peer supports it, preventing a
+    /// subsequent Lane-1 `PointerWarp` datagram from displacing the click target coordinates.
+    fn dispatch_remote_window_mouse_button_at(
+        &mut self,
+        target: &DeviceId,
+        x_px: f32,
+        y_px: f32,
+        button: MouseButton,
+        state: ButtonState,
+    ) {
+        let fallback_coords = self.engine.clamp_remote_coords(target, x_px, y_px);
+        self.engine.handle_into(
+            EngineInput::RemoteWindowMouseButton {
+                target: target.clone(),
+                x_px,
+                y_px,
+                button,
+                state,
+            },
+            &mut self.effects_buf,
+        );
+        let emitted: Vec<EngineEffect> = std::mem::take(&mut self.effects_buf);
+        let mut click_coords: Option<(f32, f32, u64)> = None;
+        for effect in emitted {
+            match effect {
+                EngineEffect::SendControl {
+                    target: ref eff_target,
+                    message:
+                        ControlMessage::FocusEnter {
+                            target: ref enter_target,
+                            entry_x_px,
+                            entry_y_px,
+                            generation,
+                        },
+                } if eff_target == target && enter_target == target => {
+                    click_coords = Some((entry_x_px, entry_y_px, generation));
+                }
+                EngineEffect::SendDatagram {
+                    target: ref eff_target,
+                    frame: DatagramFrame::PointerWarp { .. },
+                } if eff_target == target && click_coords.is_some() => {}
+                EngineEffect::SendControl {
+                    target: ref eff_target,
+                    message: ControlMessage::MouseButton { button, state },
+                } if eff_target == target => {
+                    let coords = click_coords.or_else(|| {
+                        fallback_coords.map(|(cx, cy)| (cx, cy, self.engine.focus().generation))
+                    });
+                    let message = match coords {
+                        Some((cx, cy, generation)) => ControlMessage::MouseButtonAt {
+                            button,
+                            state,
+                            x_px: cx,
+                            y_px: cy,
+                            generation,
+                        },
+                        None => ControlMessage::MouseButton { button, state },
+                    };
+                    self.execute_effect(EngineEffect::SendControl {
+                        target: target.clone(),
+                        message,
+                    });
+                }
+                other => self.execute_effect(other),
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn execute_effect(&mut self, effect: EngineEffect) {
         match effect {
@@ -11502,6 +11649,315 @@ mod tests {
             .insert(peer.clone(), first.nonce);
         hub.interrupt_relay_viewer_setup(&peer, "upgraded connection path");
         assert!(notify.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn path_upgrade_notifies_pending_usp_cap_start_with_usp_path_upgraded() {
+        let local = make_device("viewer", Platform::Windows, 640, 360, 14.0);
+        let peer = make_device("sender", Platform::MacOs, 640, 360, 14.0);
+        let a = bind_test_node(&local);
+        let b = bind_test_node(&peer);
+        let (incoming, _remote) = tokio::join!(a.accept(), b.connect(a.local_addr().unwrap()));
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = HubConfig::new(Edge::Right, dir.path().to_owned());
+        let (mut hub, _client, _cmd, _wire, mut notify) =
+            DeskHubRuntime::build(local, services, cfg).unwrap();
+        hub.add_peer(incoming.unwrap().unwrap(), Some(Edge::Right), None);
+        let peer_id = peer.id;
+        let conn_gen = hub.peers[&peer_id].conn_gen;
+        let (reply, mut rx) = oneshot::channel();
+        hub.pending_usp_cap_starts.insert(
+            peer_id.clone(),
+            PendingUspCapStart {
+                peer_id: peer_id.clone(),
+                conn_gen,
+                request: UspStreamRequest {
+                    request_id: 77,
+                    ..UspStreamRequest::default()
+                },
+                reply,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        );
+        hub.replace_existing_peer(&peer_id, 1000, PATH_UPGRADE_CLOSE, false);
+        assert!(hub.pending_usp_cap_starts.is_empty());
+        assert_eq!(rx.try_recv().unwrap(), Err(USP_PATH_UPGRADED.to_owned()));
+        let mut saw_upgrade = false;
+        while let Ok(note) = notify.try_recv() {
+            if let HubNotification::UspStreamStopped {
+                request_id: 77,
+                session_id: 0,
+                target: Some(ref id),
+                ref reason,
+                is_error: true,
+            } = note
+                && id == &peer_id
+                && reason == USP_PATH_UPGRADED
+            {
+                saw_upgrade = true;
+            }
+        }
+        assert!(
+            saw_upgrade,
+            "path upgrade during pending_usp_cap_starts must emit USP_PATH_UPGRADED"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn mouse_button_at_lands_at_click_coords_even_when_newer_pointer_warp_overtakes_lane0() {
+        let dev_a = make_device("win-viewer", Platform::Windows, 1920, 1080, 27.0);
+        let dev_b = make_device("mac-host", Platform::MacOs, 1440, 900, 14.0);
+        let node_a = bind_test_node(&dev_a);
+        let node_b = bind_test_node(&dev_b);
+        let (incoming, outgoing) = tokio::join!(
+            node_b.accept(),
+            node_a.connect(node_b.local_addr().unwrap())
+        );
+        let (mock_b, bundle_b) = MockPlatform::create();
+        let (services_b, _rx_b) = split_platform_bundle(bundle_b).unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let cfg_b = HubConfig::new(Edge::Left, dir_b.path().to_owned());
+        let (mut hub_b, _client_b, _cmd_b, _wire_b, _notify_b) =
+            DeskHubRuntime::build(dev_b.clone(), services_b, cfg_b).unwrap();
+        hub_b.add_peer(incoming.unwrap().unwrap(), Some(Edge::Left), None);
+        let peer_a = dev_a.id.clone();
+        let conn_gen = hub_b.peers[&peer_a].conn_gen;
+
+        // 1. User clicks Window B at (900, 500) (gen=100), then immediately moves toward Window A
+        //    at (200, 200) (seq=101). Lane-1 PointerWarp(seq=101) overtakes Lane-0 MouseButtonAt(gen=100)!
+        hub_b.handle_incoming_datagram(
+            &peer_a,
+            DatagramFrame::PointerWarp {
+                seq: 101,
+                x_px: 200.0,
+                y_px: 200.0,
+            },
+        );
+        assert_eq!(mock_b.cursor_position(), (200.0, 200.0));
+
+        // 2. Lane-0 delivers MouseButtonAt(Down, 900, 500, gen=100) and MouseButtonAt(Up, 900, 500, gen=100).
+        //    Both MUST land at (900, 500), and post-Up must restore cursor to the moved (220, 210).
+        hub_b
+            .handle_incoming_control(
+                &peer_a,
+                conn_gen,
+                ControlMessage::MouseButtonAt {
+                    button: MouseButton::Left,
+                    state: ButtonState::Down,
+                    x_px: 900.0,
+                    y_px: 500.0,
+                    generation: 100,
+                },
+            )
+            .await;
+        hub_b.handle_incoming_datagram(
+            &peer_a,
+            DatagramFrame::PointerWarp {
+                seq: 102,
+                x_px: 220.0,
+                y_px: 210.0,
+            },
+        );
+        hub_b
+            .handle_incoming_control(
+                &peer_a,
+                conn_gen,
+                ControlMessage::MouseButtonAt {
+                    button: MouseButton::Left,
+                    state: ButtonState::Up,
+                    x_px: 900.0,
+                    y_px: 500.0,
+                    generation: 100,
+                },
+            )
+            .await;
+
+        let actions = mock_b.injected_actions();
+        let down_idx = actions
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    unbezel_platform::mock::InjectedAction::MouseButton(
+                        MouseButton::Left,
+                        ButtonState::Down
+                    )
+                )
+            })
+            .expect("Down injected");
+        let up_idx = actions
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    unbezel_platform::mock::InjectedAction::MouseButton(
+                        MouseButton::Left,
+                        ButtonState::Up
+                    )
+                )
+            })
+            .expect("Up injected");
+        assert_eq!(
+            actions[down_idx - 1],
+            unbezel_platform::mock::InjectedAction::WarpAbsolute(900.0, 500.0),
+            "Down must warp atomically to click coords (900, 500), actions={actions:?}"
+        );
+        assert_eq!(
+            actions[up_idx - 1],
+            unbezel_platform::mock::InjectedAction::WarpAbsolute(900.0, 500.0),
+            "Up must warp atomically to click coords (900, 500), actions={actions:?}"
+        );
+        assert_eq!(
+            mock_b.cursor_position(),
+            (220.0, 210.0),
+            "after Up completes, cursor must restore to latest moved position"
+        );
+
+        // 3. After FocusLeave(gen=105), a delayed MouseButtonAt(gen=100) MUST be rejected.
+        let before_leave_len = mock_b.injected_actions().len();
+        hub_b
+            .handle_incoming_control(
+                &peer_a,
+                conn_gen,
+                ControlMessage::FocusLeave {
+                    target: dev_b.id.clone(),
+                    generation: 105,
+                },
+            )
+            .await;
+        hub_b
+            .handle_incoming_control(
+                &peer_a,
+                conn_gen,
+                ControlMessage::MouseButtonAt {
+                    button: MouseButton::Left,
+                    state: ButtonState::Down,
+                    x_px: 400.0,
+                    y_px: 400.0,
+                    generation: 100,
+                },
+            )
+            .await;
+        assert!(
+            mock_b.injected_actions()[before_leave_len..]
+                .iter()
+                .all(|a| !matches!(
+                    a,
+                    unbezel_platform::mock::InjectedAction::MouseButton(
+                        MouseButton::Left,
+                        ButtonState::Down
+                    )
+                )),
+            "delayed MouseButtonAt after FocusLeave must never inject or re-acquire control"
+        );
+        drop(outgoing);
+    }
+
+    #[tokio::test]
+    async fn remote_window_mouse_button_sends_atomic_mouse_button_at_only_when_negotiated() {
+        let dev_a = make_device("win-viewer", Platform::Windows, 1920, 1080, 27.0);
+        let dev_new = make_device("mac-new", Platform::MacOs, 1440, 900, 14.0);
+        let dev_old = make_device("mac-old", Platform::MacOs, 1440, 900, 14.0);
+        let node_a = bind_test_node(&dev_a);
+        let node_new = bind_test_node(&dev_new);
+        let node_old = bind_test_node(&dev_old);
+        let (in_new, out_new) = tokio::join!(
+            node_new.accept(),
+            node_a.connect(node_new.local_addr().unwrap())
+        );
+        let (in_old, out_old) = tokio::join!(
+            node_old.accept(),
+            node_a.connect(node_old.local_addr().unwrap())
+        );
+        let (_mock_a, bundle_a) = MockPlatform::create();
+        let (services_a, _rx_a) = split_platform_bundle(bundle_a).unwrap();
+        let dir_a = tempfile::tempdir().unwrap();
+        let cfg_a = HubConfig::new(Edge::Right, dir_a.path().to_owned());
+        let (mut hub_a, _client_a, _cmd_a, _wire_a, _notify_a) =
+            DeskHubRuntime::build(dev_a.clone(), services_a, cfg_a).unwrap();
+        hub_a.add_peer(out_new.unwrap(), Some(Edge::Right), None);
+        hub_a.add_peer(out_old.unwrap(), Some(Edge::Left), None);
+        let peer_new = dev_new.id.clone();
+        let peer_old = dev_old.id.clone();
+        let s_new = in_new.unwrap().unwrap();
+        let s_old = in_old.unwrap().unwrap();
+
+        hub_a
+            .peers
+            .get_mut(&peer_new)
+            .unwrap()
+            .supports_mouse_button_at = true;
+        hub_a
+            .peers
+            .get_mut(&peer_old)
+            .unwrap()
+            .supports_mouse_button_at = false;
+
+        // Click on `mac-new`: must emit atomic MouseButtonAt with clamped coords, no legacy MouseButton.
+        hub_a
+            .handle_command(HubCommand::RemoteWindowMouseButton {
+                target: peer_new.clone(),
+                x_px: 812.0,
+                y_px: 444.0,
+                button: MouseButton::Left,
+                state: ButtonState::Down,
+            })
+            .await;
+        let got_at = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match s_new.recv_control().await.unwrap() {
+                    Some(ControlMessage::MouseButtonAt {
+                        button: MouseButton::Left,
+                        state: ButtonState::Down,
+                        x_px,
+                        y_px,
+                        ..
+                    }) => break (x_px, y_px),
+                    Some(ControlMessage::MouseButton { .. }) => {
+                        panic!("negotiated peer must receive atomic MouseButtonAt");
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("received MouseButtonAt");
+        assert!((got_at.0 - 812.0).abs() < 0.5 && (got_at.1 - 444.0).abs() < 0.5);
+
+        // Click on `mac-old`: must fall back to classic FocusEnter + MouseButton (never MouseButtonAt).
+        hub_a
+            .handle_command(HubCommand::RemoteWindowMouseButton {
+                target: peer_old.clone(),
+                x_px: 310.0,
+                y_px: 220.0,
+                button: MouseButton::Left,
+                state: ButtonState::Down,
+            })
+            .await;
+        let mut saw_focus = false;
+        let mut saw_button = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !(saw_focus && saw_button) {
+                match s_old.recv_control().await.unwrap() {
+                    Some(ControlMessage::FocusEnter { .. }) => saw_focus = true,
+                    Some(ControlMessage::MouseButton {
+                        button: MouseButton::Left,
+                        state: ButtonState::Down,
+                    }) => saw_button = true,
+                    Some(ControlMessage::MouseButtonAt { .. }) => {
+                        panic!(
+                            "legacy peer without capability probe must never receive MouseButtonAt"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("received legacy FocusEnter + MouseButton");
     }
 
     #[tokio::test]

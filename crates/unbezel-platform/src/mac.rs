@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use unbezel_proto::{
@@ -109,8 +109,11 @@ const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
+const K_CG_MOUSE_EVENT_NUMBER: u32 = 0;
+const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
 const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
@@ -162,6 +165,8 @@ unsafe extern "C" {
         user_info: *mut c_void,
     ) -> CFMachPortRef;
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
     fn CGEventCreate(source: *mut c_void) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
@@ -1858,9 +1863,121 @@ impl InputCapture for MacInputCapture {
 const BUTTON_MASK_LEFT: u8 = 1 << 0;
 const BUTTON_MASK_RIGHT: u8 = 1 << 1;
 const BUTTON_MASK_MIDDLE: u8 = 1 << 2;
+/// Standard macOS multi-click grouping window (`500 ms`) and spatial tolerance (`5 pt`).
+const MAC_MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+const MAC_MULTI_CLICK_MAX_DELTA_PT: f64 = 5.0;
+
+/// Owned CoreGraphics `CGEventSource` configured once with `0.0` local-event suppression interval
+/// so synthetic pointer moves and clicks never stall behind deprecated `CGSetLocalEventsSuppressionInterval`.
+#[derive(Debug)]
+struct MacEventSource(usize);
+
+impl MacEventSource {
+    fn new_hid_zero_suppression() -> Self {
+        // SAFETY: Allocates an opaque CoreGraphics event source and configures its suppression
+        // interval to `0.0`. Released cleanly in `Drop` via `CFRelease`.
+        unsafe {
+            let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE);
+            if !src.is_null() {
+                CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+            }
+            Self(src as usize)
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
+impl Drop for MacEventSource {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: Owned non-null `CGEventSourceRef` created by `CGEventSourceCreate`.
+            unsafe {
+                CFRelease(self.0 as *const c_void);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MacButtonClickRecord {
+    button: MouseButton,
+    last_down_at: Instant,
+    last_pos: (f64, f64),
+    click_state: i64,
+    event_number: i64,
+}
+
+/// Tracks monotonic `kCGMouseEventNumber` and per-button `kCGMouseEventClickState` so macOS
+/// `WindowServer` and AppKit/Chromium cleanly pair `MouseDown`/`MouseUp` and recognize double-clicks.
+#[derive(Debug, Default)]
+struct MacClickTracker {
+    next_event_number: i64,
+    records: Vec<MacButtonClickRecord>,
+}
+
+impl MacClickTracker {
+    fn next_for(
+        &mut self,
+        button: MouseButton,
+        state: ButtonState,
+        x: f64,
+        y: f64,
+        now: Instant,
+    ) -> (i64, i64) {
+        match state {
+            ButtonState::Down => {
+                self.next_event_number = self.next_event_number.wrapping_add(1).max(1);
+                let event_number = self.next_event_number;
+                if let Some(rec) = self.records.iter_mut().find(|r| r.button == button) {
+                    let within_time = now
+                        .checked_duration_since(rec.last_down_at)
+                        .is_some_and(|dt| dt <= MAC_MULTI_CLICK_INTERVAL);
+                    let within_dist = (x - rec.last_pos.0).abs() <= MAC_MULTI_CLICK_MAX_DELTA_PT
+                        && (y - rec.last_pos.1).abs() <= MAC_MULTI_CLICK_MAX_DELTA_PT;
+                    rec.click_state = if within_time && within_dist {
+                        (rec.click_state + 1).min(3)
+                    } else {
+                        1
+                    };
+                    rec.last_down_at = now;
+                    rec.last_pos = (x, y);
+                    rec.event_number = event_number;
+                    (event_number, rec.click_state)
+                } else {
+                    self.records.push(MacButtonClickRecord {
+                        button,
+                        last_down_at: now,
+                        last_pos: (x, y),
+                        click_state: 1,
+                        event_number,
+                    });
+                    (event_number, 1)
+                }
+            }
+            ButtonState::Up => {
+                if let Some(rec) = self.records.iter().find(|r| r.button == button) {
+                    (rec.event_number, rec.click_state)
+                } else {
+                    self.next_event_number = self.next_event_number.wrapping_add(1).max(1);
+                    (self.next_event_number, 1)
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.records.clear();
+    }
+}
 
 #[derive(Debug)]
 struct MacInputInjector {
+    event_source: MacEventSource,
     cursor_x_bits: AtomicU64,
     cursor_y_bits: AtomicU64,
     min_x_bits: AtomicU64,
@@ -1871,6 +1988,7 @@ struct MacInputInjector {
     held_buttons_mask: AtomicU8,
     held_keys: Mutex<Vec<KeyCode>>,
     held_buttons: Mutex<Vec<MouseButton>>,
+    click_tracker: Mutex<MacClickTracker>,
     scroll_accum: Mutex<MacScrollAccumulator>,
     move_delta_calls: AtomicU64,
     warp_calls: AtomicU64,
@@ -1882,6 +2000,7 @@ impl MacInputInjector {
         let max_x = f64::from(display.pixel_width.saturating_sub(1).max(1));
         let max_y = f64::from(display.pixel_height.saturating_sub(1).max(1));
         Self {
+            event_source: MacEventSource::new_hid_zero_suppression(),
             cursor_x_bits: AtomicU64::new((max_x * 0.5).to_bits()),
             cursor_y_bits: AtomicU64::new((max_y * 0.5).to_bits()),
             min_x_bits: AtomicU64::new(0),
@@ -1892,6 +2011,7 @@ impl MacInputInjector {
             held_buttons_mask: AtomicU8::new(0),
             held_keys: Mutex::new(Vec::with_capacity(16)),
             held_buttons: Mutex::new(Vec::with_capacity(8)),
+            click_tracker: Mutex::new(MacClickTracker::default()),
             scroll_accum: Mutex::new(MacScrollAccumulator::default()),
             move_delta_calls: AtomicU64::new(0),
             warp_calls: AtomicU64::new(0),
@@ -2029,13 +2149,13 @@ impl MacInputInjector {
         (keys, buttons)
     }
 
-    fn post_key_raw(code: KeyCode, state: KeyState, flags: u64) {
+    fn post_key_raw(source: *mut c_void, code: KeyCode, state: KeyState, flags: u64) {
         let Some(kc) = keycode_to_mac_cgkeycode(code) else {
             return;
         };
         // SAFETY: Allocates, tags, posts, and releases a single CoreGraphics keyboard event.
         unsafe {
-            let ev = CGEventCreateKeyboardEvent(ptr::null_mut(), kc, state == KeyState::Down);
+            let ev = CGEventCreateKeyboardEvent(source, kc, state == KeyState::Down);
             if !ev.is_null() {
                 CGEventSetFlags(ev, flags);
                 CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
@@ -2045,7 +2165,17 @@ impl MacInputInjector {
         }
     }
 
-    fn post_mouse_button_raw(x: f64, y: f64, button: MouseButton, state: ButtonState, flags: u64) {
+    #[allow(clippy::too_many_arguments)]
+    fn post_mouse_button_raw(
+        source: *mut c_void,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        state: ButtonState,
+        flags: u64,
+        event_number: i64,
+        click_state: i64,
+    ) {
         let (ev_type, btn_num) = match (button, state) {
             (MouseButton::Left, ButtonState::Down) => (K_CG_EVENT_LEFT_MOUSE_DOWN, 0),
             (MouseButton::Left, ButtonState::Up) => (K_CG_EVENT_LEFT_MOUSE_UP, 0),
@@ -2057,7 +2187,29 @@ impl MacInputInjector {
         };
         // SAFETY: Posts synthetic mouse button event and releases CF object.
         unsafe {
-            let ev = CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x, y }, btn_num);
+            let ev = CGEventCreateMouseEvent(source, ev_type, CGPoint { x, y }, btn_num);
+            if !ev.is_null() {
+                CGEventSetFlags(ev, flags);
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, event_number);
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+        }
+    }
+
+    fn post_mouse_move_raw(
+        source: *mut c_void,
+        ev_type: u32,
+        x: f64,
+        y: f64,
+        btn_num: u32,
+        flags: u64,
+    ) {
+        // SAFETY: Posts synthetic mouse move/drag event and releases CF object.
+        unsafe {
+            let ev = CGEventCreateMouseEvent(source, ev_type, CGPoint { x, y }, btn_num);
             if !ev.is_null() {
                 CGEventSetFlags(ev, flags);
                 CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
@@ -2090,17 +2242,7 @@ impl InputInjector for MacInputInjector {
         let ny = Self::add_clamped_atomic(&self.cursor_y_bits, f64::from(dy), min_y, max_y);
         let (ev_type, btn_num) = self.move_event_type_and_button();
         let flags = self.modifier_flags_cache.load(Ordering::Acquire);
-        // SAFETY: Posts synthetic mouse move/drag event and releases CF object.
-        unsafe {
-            let ev =
-                CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x: nx, y: ny }, btn_num);
-            if !ev.is_null() {
-                CGEventSetFlags(ev, flags);
-                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                CFRelease(ev);
-            }
-        }
+        Self::post_mouse_move_raw(self.event_source.as_ptr(), ev_type, nx, ny, btn_num, flags);
         self.move_delta_calls.fetch_add(1, Ordering::Relaxed);
         self.inject_latency
             .record_ns(start.elapsed().as_nanos() as u64);
@@ -2116,21 +2258,11 @@ impl InputInjector for MacInputInjector {
         self.store_cursor(nx, ny);
         let (ev_type, btn_num) = self.move_event_type_and_button();
         let flags = self.modifier_flags_cache.load(Ordering::Acquire);
-        // SAFETY: Warps cursor and posts synthetic mouse move/drag event for UI hover/drag fidelity.
-        unsafe {
-            if ev_type == K_CG_EVENT_MOUSE_MOVED {
-                let _ = CGSetLocalEventsSuppressionInterval(0.0);
-                CGWarpMouseCursorPosition(CGPoint { x: nx, y: ny });
-            }
-            let ev =
-                CGEventCreateMouseEvent(ptr::null_mut(), ev_type, CGPoint { x: nx, y: ny }, btn_num);
-            if !ev.is_null() {
-                CGEventSetFlags(ev, flags);
-                CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
-                CGEventPost(K_CG_HID_EVENT_TAP, ev);
-                CFRelease(ev);
-            }
-        }
+        // Post directly through the zero-suppression HID `CGEventSource` rather than calling
+        // `CGWarpMouseCursorPosition` on every hover tick: `CGWarpMouseCursorPosition` incurs a
+        // 5-11 ms synchronous WindowServer stall and triggers local-event suppression windows that
+        // can drop immediately following clicks.
+        Self::post_mouse_move_raw(self.event_source.as_ptr(), ev_type, nx, ny, btn_num, flags);
         self.warp_calls.fetch_add(1, Ordering::Relaxed);
         self.inject_latency
             .record_ns(start.elapsed().as_nanos() as u64);
@@ -2150,7 +2282,7 @@ impl InputInjector for MacInputInjector {
         // SAFETY: Posts synthetic 2-axis CoreGraphics pixel-unit scroll event and releases CF object.
         unsafe {
             let ev = CGEventCreateScrollWheelEvent2(
-                ptr::null_mut(),
+                self.event_source.as_ptr(),
                 K_CG_SCROLL_EVENT_UNIT_PIXEL,
                 2,
                 px_y,
@@ -2169,7 +2301,7 @@ impl InputInjector for MacInputInjector {
 
     fn key(&self, code: KeyCode, state: KeyState) -> Result<(), PlatformError> {
         let flags = self.update_held_key_state(code, state);
-        Self::post_key_raw(code, state, flags);
+        Self::post_key_raw(self.event_source.as_ptr(), code, state, flags);
         Ok(())
     }
 
@@ -2177,23 +2309,76 @@ impl InputInjector for MacInputInjector {
         let (x, y) = self.load_cursor();
         self.update_held_button_state(button, state);
         let flags = self.modifier_flags_cache.load(Ordering::Acquire);
-        Self::post_mouse_button_raw(x, y, button, state, flags);
+        let (event_number, click_state) = self
+            .click_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_for(button, state, x, y, Instant::now());
+        Self::post_mouse_button_raw(
+            self.event_source.as_ptr(),
+            x,
+            y,
+            button,
+            state,
+            flags,
+            event_number,
+            click_state,
+        );
+        Ok(())
+    }
+
+    fn mouse_button_at(
+        &self,
+        x_px: f32,
+        y_px: f32,
+        button: MouseButton,
+        state: ButtonState,
+    ) -> Result<(), PlatformError> {
+        let (min_x, min_y) = self.min_bounds();
+        let (max_x, max_y) = self.max_bounds();
+        let nx = f64::from(x_px).clamp(min_x, max_x);
+        let ny = f64::from(y_px).clamp(min_y, max_y);
+        let (prev_x, prev_y) = self.load_cursor();
+        self.store_cursor(nx, ny);
+        let flags = self.modifier_flags_cache.load(Ordering::Acquire);
+        let source = self.event_source.as_ptr();
+        if (nx - prev_x).abs() >= 0.5 || (ny - prev_y).abs() >= 0.5 {
+            let (move_type, move_btn) = self.move_event_type_and_button();
+            Self::post_mouse_move_raw(source, move_type, nx, ny, move_btn, flags);
+        }
+        self.update_held_button_state(button, state);
+        let (event_number, click_state) = self
+            .click_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_for(button, state, nx, ny, Instant::now());
+        Self::post_mouse_button_raw(
+            source,
+            nx,
+            ny,
+            button,
+            state,
+            flags,
+            event_number,
+            click_state,
+        );
         Ok(())
     }
 
     fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        let source = self.event_source.as_ptr();
         let utf16: Vec<u16> = text.encode_utf16().collect();
         for chunk in utf16.chunks(16) {
             // SAFETY: Allocates, attaches UTF-16 slice, tags, posts, and releases synthetic key pair.
             unsafe {
-                let down = CGEventCreateKeyboardEvent(ptr::null_mut(), 0, true);
+                let down = CGEventCreateKeyboardEvent(source, 0, true);
                 if !down.is_null() {
                     CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
                     CGEventSetIntegerValueField(down, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
                     CGEventPost(K_CG_HID_EVENT_TAP, down);
                     CFRelease(down);
                 }
-                let up = CGEventCreateKeyboardEvent(ptr::null_mut(), 0, false);
+                let up = CGEventCreateKeyboardEvent(source, 0, false);
                 if !up.is_null() {
                     CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
                     CGEventSetIntegerValueField(up, K_CG_EVENT_SOURCE_USER_DATA, UNBEZEL_EVENT_TAG);
@@ -2206,18 +2391,35 @@ impl InputInjector for MacInputInjector {
     }
 
     fn release_all(&self) -> Result<(), PlatformError> {
+        let source = self.event_source.as_ptr();
         self.scroll_accum
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .reset();
         let (keys, buttons) = self.drain_held_state();
         for code in keys {
-            Self::post_key_raw(code, KeyState::Up, 0);
+            Self::post_key_raw(source, code, KeyState::Up, 0);
         }
         let (x, y) = self.load_cursor();
+        let mut tracker = self
+            .click_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for button in buttons {
-            Self::post_mouse_button_raw(x, y, button, ButtonState::Up, 0);
+            let (event_number, click_state) =
+                tracker.next_for(button, ButtonState::Up, x, y, Instant::now());
+            Self::post_mouse_button_raw(
+                source,
+                x,
+                y,
+                button,
+                ButtonState::Up,
+                0,
+                event_number,
+                click_state,
+            );
         }
+        tracker.reset();
         Ok(())
     }
 
@@ -3859,6 +4061,66 @@ mod tests {
         assert_eq!(inj.modifier_flags_cache.load(Ordering::Acquire), 0);
         assert_eq!(inj.held_buttons_mask.load(Ordering::Acquire), 0);
         assert_eq!(inj.move_event_type_and_button(), (K_CG_EVENT_MOUSE_MOVED, 0));
+    }
+
+    #[test]
+    fn mac_click_tracker_pairs_down_up_and_groups_multi_clicks() {
+        let mut tracker = MacClickTracker::default();
+        let t0 = Instant::now();
+
+        // Single click Down/Up share exact event_number and click_state=1.
+        let (n1, c1) = tracker.next_for(MouseButton::Left, ButtonState::Down, 400.0, 300.0, t0);
+        assert_eq!((n1, c1), (1, 1));
+        assert_eq!(
+            tracker.next_for(
+                MouseButton::Left,
+                ButtonState::Up,
+                400.0,
+                300.0,
+                t0 + Duration::from_millis(30),
+            ),
+            (1, 1)
+        );
+
+        // Second click within 500 ms and 5 pt increments click_state -> 2 (double click).
+        let (n2, c2) = tracker.next_for(
+            MouseButton::Left,
+            ButtonState::Down,
+            402.0,
+            299.0,
+            t0 + Duration::from_millis(180),
+        );
+        assert_eq!((n2, c2), (2, 2));
+        assert_eq!(
+            tracker.next_for(
+                MouseButton::Left,
+                ButtonState::Up,
+                402.0,
+                299.0,
+                t0 + Duration::from_millis(210),
+            ),
+            (2, 2)
+        );
+
+        // Clicking a different window (> 5 pt away) immediately resets click_state to 1.
+        let (n3, c3) = tracker.next_for(
+            MouseButton::Left,
+            ButtonState::Down,
+            820.0,
+            510.0,
+            t0 + Duration::from_millis(260),
+        );
+        assert_eq!((n3, c3), (3, 1));
+
+        // Clicking the same spot after > 500 ms resets click_state to 1.
+        let (n4, c4) = tracker.next_for(
+            MouseButton::Left,
+            ButtonState::Down,
+            820.0,
+            510.0,
+            t0 + Duration::from_millis(900),
+        );
+        assert_eq!((n4, c4), (4, 1));
     }
 
     #[test]

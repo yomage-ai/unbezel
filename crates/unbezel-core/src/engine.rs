@@ -4268,7 +4268,12 @@ impl DeskEngine {
             && self.layout.get(target).is_some()
     }
 
-    fn clamp_remote_coords(&self, target: &DeviceId, x_px: f32, y_px: f32) -> Option<(f32, f32)> {
+    pub fn clamp_remote_coords(
+        &self,
+        target: &DeviceId,
+        x_px: f32,
+        y_px: f32,
+    ) -> Option<(f32, f32)> {
         if !x_px.is_finite() || !y_px.is_finite() {
             return None;
         }

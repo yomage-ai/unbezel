@@ -1673,6 +1673,11 @@ impl UnbezelApp {
                         );
                         if needs_connect && vp.viewer.last_frame.is_none() {
                             vp.viewer.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
+                        } else if !needs_connect
+                            && vp.viewer.transition_phase
+                                == RemoteTransitionPhase::ConnectingWorkspace
+                        {
+                            vp.viewer.transition_phase = RemoteTransitionPhase::None;
                         }
                         let had_prewarm = vp.viewer.last_frame.is_some();
                         if had_prewarm {

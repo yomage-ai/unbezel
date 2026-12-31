@@ -1302,6 +1302,36 @@ impl LivePeerRuntime {
                     let _ = self.injector.mouse_button(button, state);
                 }
             }
+            ControlMessage::MouseButtonAt {
+                button,
+                state,
+                x_px,
+                y_px,
+                generation,
+            } => {
+                if !x_px.is_finite() || !y_px.is_finite() {
+                    return;
+                }
+                let seq = generation as u32;
+                let was_behind_active = self.entry_warp.active_gen_is_newer_than(seq);
+                let allowed = match self.entry_warp.observe_entry(seq) {
+                    WarpDecision::Accept => true,
+                    WarpDecision::Duplicate | WarpDecision::Stale => {
+                        self.entry_warp.is_live_after_completed(seq)
+                    }
+                };
+                if !allowed {
+                    return;
+                }
+                let restore_cursor = (was_behind_active && state == unbezel_proto::ButtonState::Up)
+                    .then(|| self.injector.cursor_position());
+                let _ = self.injector.mouse_button_at(x_px, y_px, button, state);
+                if let Some((rx, ry)) = restore_cursor
+                    && self.injector.held_buttons().is_empty()
+                {
+                    let _ = self.injector.warp_absolute(rx, ry);
+                }
+            }
             ControlMessage::ForegroundAppChanged { device, app_name } => {
                 self.dispatch_engine(EngineInput::SetForegroundApp { device, app_name });
             }

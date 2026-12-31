@@ -496,7 +496,7 @@ mod tests {
         assert!(!thirds[0].overlaps(&thirds[1]));
         assert!(!thirds[1].overlaps(&thirds[2]));
 
-        let new_msgs: [(u8, ControlMessage); 7] = [
+        let new_msgs: [(u8, ControlMessage); 8] = [
             (
                 62,
                 ControlMessage::WakeDisplay(Box::new(WakeDisplay {
@@ -558,6 +558,16 @@ mod tests {
                         (DeviceId::new("mac"), DeviceId::new("mini"), slot_bottom),
                     ],
                 })),
+            ),
+            (
+                69,
+                ControlMessage::MouseButtonAt {
+                    button: MouseButton::Left,
+                    state: ButtonState::Down,
+                    x_px: 912.5,
+                    y_px: 484.0,
+                    generation: 42,
+                },
             ),
         ];
 

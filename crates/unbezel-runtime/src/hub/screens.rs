@@ -433,6 +433,21 @@ impl DeskHubRuntime {
             .warp_absolute(x - self.primary_offset.0, y - self.primary_offset.1);
     }
 
+    pub(super) fn mouse_button_desktop_at(
+        &self,
+        x: f32,
+        y: f32,
+        button: unbezel_proto::MouseButton,
+        state: unbezel_proto::ButtonState,
+    ) {
+        let _ = self.injector.mouse_button_at(
+            x - self.primary_offset.0,
+            y - self.primary_offset.1,
+            button,
+            state,
+        );
+    }
+
     pub(super) fn update_desktop(
         &mut self,
         desktop: unbezel_platform::DesktopGeometry,

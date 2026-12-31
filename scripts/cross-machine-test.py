@@ -7,7 +7,6 @@ import argparse
 import contextlib
 import hashlib
 import importlib.util
-import itertools
 import json
 import math
 import os
@@ -228,7 +227,7 @@ def summarize(archive, sid, peer=None, since_ms=0):
         "visual_events": len(frames),
         "video": kinds.count("video_rx"),
         "desktop": kinds.count("desktop_rx"),
-        "transitions": sum(a != b for a, b in itertools.pairwise(kinds)),
+        "transitions": sum(a != b for a, b in zip(kinds, kinds[1:])),
         "video_keys": sum(f["is_keyframe"] for f in frames if f["kind"] == "video_rx"),
         "desktop_keys": sum(f["is_keyframe"] for f in frames if f["kind"] == "desktop_rx"),
         "p95_ms": intervals[math.ceil(0.95 * len(intervals)) - 1] / 1000,

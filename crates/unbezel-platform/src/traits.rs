@@ -138,6 +138,17 @@ pub trait InputInjector: Send + Sync + std::fmt::Debug {
     fn scroll(&self, dx: f32, dy: f32) -> Result<(), PlatformError>;
     fn key(&self, code: KeyCode, state: KeyState) -> Result<(), PlatformError>;
     fn mouse_button(&self, button: MouseButton, state: ButtonState) -> Result<(), PlatformError>;
+    /// Atomically positions the cursor at `(x_px, y_px)` and injects a mouse button transition.
+    fn mouse_button_at(
+        &self,
+        x_px: f32,
+        y_px: f32,
+        button: MouseButton,
+        state: ButtonState,
+    ) -> Result<(), PlatformError> {
+        self.warp_absolute(x_px, y_px)?;
+        self.mouse_button(button, state)
+    }
     /// Injects Unicode text directly into the focused control on the receiving OS.
     fn type_text(&self, text: &str) -> Result<(), PlatformError>;
     /// Releases all synthetic keys and buttons tracked as currently held on this receiver.

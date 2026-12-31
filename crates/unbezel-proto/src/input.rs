@@ -479,4 +479,14 @@ pub enum ControlMessage {
     /// P2: Synchronized proportional edge portal slots across Personal devices
     /// (append-only, gated by capability probe).
     PortalLayoutSync(Box<crate::PortalLayoutSync>),
+    /// Atomic absolute-position mouse button event for remote-window / slide-viewport clicks
+    /// (append-only, gated by capability probe). Keeps button presses anchored to their click
+    /// coordinates even if a subsequent Lane-1 `PointerWarp` datagram overtakes Lane-0.
+    MouseButtonAt {
+        button: MouseButton,
+        state: ButtonState,
+        x_px: f32,
+        y_px: f32,
+        generation: u64,
+    },
 }

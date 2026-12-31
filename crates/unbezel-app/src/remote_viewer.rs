@@ -1767,6 +1767,9 @@ impl RemoteViewerState {
         self.accepted_stream_dims = (width > 0 && height > 0).then_some((width, height));
         self.stream_mode = mode;
         self.stream_status = UspStreamStatus::Streaming;
+        if self.transition_phase == RemoteTransitionPhase::ConnectingWorkspace {
+            self.transition_phase = RemoteTransitionPhase::None;
+        }
         self.last_error = None;
         self.control_suspended_by_stop = false;
     }
@@ -2102,7 +2105,13 @@ impl RemoteViewerState {
             self.pending_control_release.extend(release);
             if upgrading {
                 self.last_error = None;
+                if self.transition_phase == RemoteTransitionPhase::ConnectingWorkspace {
+                    self.transition_phase = RemoteTransitionPhase::None;
+                }
             } else if is_error && let Some(err) = reason {
+                if self.transition_phase == RemoteTransitionPhase::ConnectingWorkspace {
+                    self.transition_phase = RemoteTransitionPhase::None;
+                }
                 self.last_error = Some(err);
             }
         }
@@ -5429,6 +5438,39 @@ mod tests {
         );
         assert!(!v.auto_stream_pending && !v.is_usp_active());
         v.on_usp_stopped(second, Some(42), &peer, upgrade(), true);
+        assert!(!v.auto_stream_pending);
+    }
+
+    #[test]
+    fn path_upgrade_and_errors_clear_connecting_workspace_without_deadlocking_reoffer() {
+        // Reproduces cold-start WAN edge-slide / on-demand connect where Relay -> P2P upgrades
+        // BEFORE the first frame arrives: `ConnectingWorkspace` must clear so `auto_stream_pending`
+        // immediately re-offers over the upgraded P2P path instead of hanging on "正在接通工作区…".
+        let mut v = RemoteViewerState::default();
+        let peer = UiTarget::Peer("mac-peer".into());
+        v.target = Some(peer.clone());
+        let min_req = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        v.begin_pending_hub_prewarm_attempt(min_req);
+        v.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
+        let prewarm_req = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        v.on_usp_stopped(
+            prewarm_req,
+            Some(9001),
+            &peer,
+            Some(unbezel_runtime::hub::USP_PATH_UPGRADED.to_owned()),
+            true,
+        );
+        assert_eq!(v.transition_phase, RemoteTransitionPhase::None);
+        assert!(v.auto_stream_pending);
+        assert!(v.last_error.is_none());
+        assert!(v.start_stream().is_some());
+
+        // Real stream errors before frame 0 must also clear ConnectingWorkspace to reveal last_error.
+        let req2 = v.active_stream_request_id;
+        v.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
+        v.on_usp_stopped(req2, None, &peer, Some("user_denied".into()), true);
+        assert_eq!(v.transition_phase, RemoteTransitionPhase::None);
+        assert_eq!(v.last_error.as_deref(), Some("user_denied"));
         assert!(!v.auto_stream_pending);
     }
 

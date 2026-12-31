@@ -85,6 +85,7 @@ pub(crate) const fn is_high_priority(msg: &ControlMessage) -> bool {
         msg,
         ControlMessage::Key { .. }
             | ControlMessage::MouseButton { .. }
+            | ControlMessage::MouseButtonAt { .. }
             | ControlMessage::FocusEnter { .. }
             | ControlMessage::FocusLeave { .. }
             | ControlMessage::ReleaseAllInputs
@@ -200,6 +201,10 @@ pub(crate) const fn accept_monotonic_seq(last: &mut Option<u32>, seq: u32) -> bo
 /// / `FocusLeave` frames. Legacy v3 peers ignore this probe and receive only `FocusEnter`.
 pub(crate) const ENTRY_WARP_CAP_PROBE: &str = "__unbezel_entry_warp_v1__";
 
+/// Capability probe advertised over existing v3 `TableSyncRequest` indicating that the peer
+/// handles atomic `ControlMessage::MouseButtonAt` frames for remote-window / slide-viewport clicks.
+pub(crate) const MOUSE_BUTTON_AT_CAP_PROBE: &str = "__unbezel_mouse_button_at_v1__";
+
 /// Decision returned by [`EntryWarpTracker::observe_entry`] unifying Lane-1 `PointerWarp` and
 /// Lane-2 `FocusEnter` / `FocusLeave` by focus generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +313,27 @@ impl EntryWarpTracker {
     /// the latest generation is active. A completed generation stays closed.
     pub(crate) const fn allows_input(&self) -> bool {
         self.active_gen.is_some() || self.completed_gen.is_none()
+    }
+
+    /// Returns `true` when `seq` belongs to the currently open control session (not closed by a
+    /// `FocusLeave` / `force_revoke` at or after `seq`).
+    pub(crate) const fn is_live_after_completed(&self, seq: u32) -> bool {
+        if !self.allows_input() {
+            return false;
+        }
+        match self.completed_gen {
+            None => true,
+            Some(c) => seq.wrapping_sub(c).cast_signed() > 0,
+        }
+    }
+
+    /// Returns `true` when an active generation strictly newer than `seq` has already been observed
+    /// (e.g. a subsequent Lane-1 `PointerWarp` overtook a Lane-0 `MouseButtonAt`).
+    pub(crate) const fn active_gen_is_newer_than(&self, seq: u32) -> bool {
+        match self.active_gen {
+            Some(active) => active.wrapping_sub(seq).cast_signed() > 0,
+            None => false,
+        }
     }
 
     /// Immediately revokes motion eligibility (e.g. on controlled-side `Esc×3` emergency escape)

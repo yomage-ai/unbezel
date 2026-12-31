@@ -473,6 +473,31 @@ pub(crate) fn pointer_in_hud_hotzone(
     py >= 0.0 && py <= max_y && (px - center_x).abs() <= half_w
 }
 
+/// Returns whether the pointer actually overlaps the visible top-center HUD capsule (plus a tiny
+/// `4 px` hit margin) rather than the much wider reveal/keep-alive hotzone, so clicks on remote
+/// browser tabs or window titlebars to the left/right of the pill pass through untouched.
+pub(crate) fn pointer_hits_hud_capsule(
+    pointer: Option<(f32, f32)>,
+    capsule_rect: Option<Rect>,
+    win_w: f32,
+) -> bool {
+    const MARGIN: f32 = 4.0;
+    let Some((px, py)) = pointer else {
+        return false;
+    };
+    if let Some(rect) = capsule_rect {
+        return px >= rect.x - MARGIN
+            && px <= rect.x + rect.w + MARGIN
+            && py >= rect.y - MARGIN
+            && py <= rect.y + rect.h + MARGIN;
+    }
+    let center_x = win_w * 0.5;
+    let half_w = (win_w * 0.25).clamp(160.0, 260.0);
+    py >= (HUD_CAPSULE_TOP - MARGIN).max(0.0)
+        && py <= HUD_CAPSULE_TOP + HUD_CAPSULE_H + MARGIN
+        && (px - center_x).abs() <= half_w
+}
+
 /// Actions emitted by `render_slide_viewport_window` for `main.rs` window lifecycle orchestration.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SlideViewportActions {
@@ -631,6 +656,7 @@ pub(crate) struct SlideViewportState {
     pub(crate) hud_revealed: bool,
     pub(crate) hud_reveal_t: f32,
     pub(crate) hud_hide_at: Option<Instant>,
+    pub(crate) last_hud_capsule_rect: Option<Rect>,
     pub(crate) popover_open: bool,
     pub(crate) ime_open: bool,
     pub(crate) hotkeys_open: bool,
@@ -685,6 +711,7 @@ impl Default for SlideViewportState {
             hud_revealed: false,
             hud_reveal_t: 0.0,
             hud_hide_at: None,
+            last_hud_capsule_rect: None,
             popover_open: false,
             ime_open: false,
             hotkeys_open: false,
@@ -948,6 +975,7 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.last_hud_capsule_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1018,6 +1046,7 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.last_hud_capsule_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1112,6 +1141,7 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.last_hud_capsule_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1162,6 +1192,7 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.last_hud_capsule_rect = None;
         self.popover_open = false;
         self.hotkeys_open = false;
         self.ime_open = false;
@@ -1331,6 +1362,7 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.last_hud_capsule_rect = None;
         self.popover_open = false;
         self.ime_open = false;
         self.hotkeys_open = false;
@@ -1373,6 +1405,7 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.last_hud_capsule_rect = None;
         self.popover_open = false;
         self.ime_open = false;
         self.hotkeys_open = false;
@@ -1414,6 +1447,7 @@ impl SlideViewportState {
         self.hud_revealed = false;
         self.hud_reveal_t = 0.0;
         self.hud_hide_at = None;
+        self.last_hud_capsule_rect = None;
         self.popover_open = false;
         self.ime_open = false;
         self.hotkeys_open = false;
@@ -1613,6 +1647,7 @@ impl SlideViewportState {
         if self.phase != SlidePhase::Active {
             self.hud_revealed = false;
             self.hud_hide_at = None;
+            self.last_hud_capsule_rect = None;
             return None;
         }
         let pinned_by_overlay = self.popover_open || self.hotkeys_open || self.ime_open;
@@ -1627,6 +1662,7 @@ impl SlideViewportState {
             if now >= hide_at {
                 self.hud_revealed = false;
                 self.hud_hide_at = None;
+                self.last_hud_capsule_rect = None;
             } else {
                 return Some(hide_at.saturating_duration_since(now));
             }
@@ -3094,7 +3130,8 @@ pub(crate) fn render_slide_viewport_window_with_focus(
     });
     let overlays_blocking = state.popover_open
         || state.hotkeys_open
-        || (state.hud_revealed && pointer_in_hud_hotzone(pointer, win_w, true))
+        || (state.hud_revealed
+            && pointer_hits_hud_capsule(pointer, state.last_hud_capsule_rect, win_w))
         || (uipi_banner_visible && pointer_in_hud_hotzone(pointer, win_w, true))
         || (state.viewer.ime_open && pointer.is_some_and(|(_, py)| py >= win_h - 86.0));
     let pointer_blocked = is_animating || overlays_blocking;
@@ -3157,14 +3194,10 @@ pub(crate) fn render_slide_viewport_window_with_focus(
                         commands,
                     );
 
-                    if let Some(hud_rect) = render_slide_hud_capsule(
-                        ui,
-                        snap,
-                        state,
-                        rr.w,
-                        commands,
-                        &mut actions,
-                    ) {
+                    let hud_rect =
+                        render_slide_hud_capsule(ui, snap, state, rr.w, commands, &mut actions);
+                    state.last_hud_capsule_rect = hud_rect;
+                    if let Some(hud_rect) = hud_rect {
                         overlay_rects.push(hud_rect);
                     }
 
@@ -6369,6 +6402,121 @@ mod tests {
         assert_eq!(
             st.compute_pre_first_frame_cpu_presentation(576, 1280, 1.25),
             None
+        );
+    }
+
+    #[test]
+    fn hud_capsule_blocks_only_capsule_bounds_not_adjacent_top_bar_clicks() {
+        let win_w = 2048.0;
+        // Centered 440px capsule at [804..1244, 12..58]
+        let capsule = Some(Rect::new(804.0, HUD_CAPSULE_TOP, 440.0, HUD_CAPSULE_H));
+        // Inside capsule: blocked so HUD buttons receive clicks cleanly.
+        assert!(pointer_hits_hud_capsule(
+            Some((1024.0, 32.0)),
+            capsule,
+            win_w
+        ));
+        assert!(pointer_hits_hud_capsule(
+            Some((802.0, 32.0)),
+            capsule,
+            win_w
+        ));
+        // Outside capsule but still inside the old 960x80 hotzone (e.g. browser tab / window
+        // titlebar to the left or right of the pill): must NOT be blocked!
+        assert!(pointer_in_hud_hotzone(Some((640.0, 32.0)), win_w, true));
+        assert!(!pointer_hits_hud_capsule(
+            Some((640.0, 32.0)),
+            capsule,
+            win_w
+        ));
+        assert!(!pointer_hits_hud_capsule(
+            Some((1400.0, 32.0)),
+            capsule,
+            win_w
+        ));
+        // Below capsule bottom + margin (still inside old max_y=80 hotzone): must NOT be blocked!
+        assert!(pointer_in_hud_hotzone(Some((1024.0, 72.0)), win_w, true));
+        assert!(!pointer_hits_hud_capsule(
+            Some((1024.0, 72.0)),
+            capsule,
+            win_w
+        ));
+    }
+
+    #[test]
+    fn slide_viewport_auto_restarts_stream_after_connecting_workspace_path_upgrade() {
+        let peer_id = "wan-mac-peer";
+        let peer_target = UiTarget::Peer(peer_id.into());
+        let mut snap = AppSnapshot::default();
+        let peer = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new(peer_id),
+                "Mac",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(2560, 1654, 14.0, 2.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "aa".repeat(32),
+            0.0,
+            0.0,
+            true,
+        );
+        snap.connected_peers.push(peer);
+        let mut st = SlideViewportState::default();
+        let now = Instant::now();
+        let _ = st.begin_slide_in_with_hub_stream_ex(
+            peer_target.clone(),
+            Edge::Top,
+            Edge::Top,
+            0,
+            false,
+            false,
+            true,
+            Rect::new(0.0, 0.0, 1280.0, 720.0),
+            0,
+            now,
+        );
+        st.viewer.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
+        st.phase = SlidePhase::Active;
+        st.anim_t = 1.0;
+
+        // Path upgrade arrives before frame 0 while ConnectingWorkspace is active.
+        let prewarm_req = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        st.on_usp_stopped(
+            prewarm_req,
+            Some(2817),
+            &peer_target,
+            Some(unbezel_runtime::hub::USP_PATH_UPGRADED.to_owned()),
+            true,
+        );
+        assert_eq!(st.viewer.transition_phase, RemoteTransitionPhase::None);
+        assert!(st.viewer.auto_stream_pending);
+
+        let mut app = SlideTestApp {
+            snap,
+            state: st,
+            commands: Vec::new(),
+            last_actions: SlideViewportActions::default(),
+            saw_handoff: false,
+            saw_demote: false,
+            saw_return: false,
+        };
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(1280.0, 720.0, 1.0).unwrap();
+        ctx.frame(&mut surface, &mut app);
+        assert!(
+            app.commands.iter().any(|c| matches!(
+                c,
+                UiCommand::StartUspStream {
+                    target: UiTarget::Peer(id),
+                    ..
+                } if id == peer_id
+            )),
+            "slide viewport must immediately re-offer StartUspStream after pre-first-frame path upgrade: {:?}",
+            app.commands
         );
     }
 }
