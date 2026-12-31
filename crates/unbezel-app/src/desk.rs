@@ -418,27 +418,32 @@ impl UnbezelApp {
             .border(1, theme.border)
             .shadow(14, 3, crate::a_card_shadow())
             .children(|ui| {
-                ui.row().w_fill().gap(8).items_center().py(3).children(|ui| {
-                    if self.snap.personal_joined {
-                        self.personal_header(ui);
-                        return;
-                    }
-                    ui.text("已连接").text_size(16).font_semibold();
-                    ui.spacer();
-                    if has_screens && !self.remote_focus_active() {
-                        ui.text("连按两次 Esc 收回键鼠").muted().text_sm();
-                    }
-                    self.local_screen.button(ui);
-                    if ui
-                        .button("添加设备")
-                        .icon(IconName::Plus)
-                        .primary()
-                        .small()
-                        .clicked()
-                    {
-                        self.open_add_device_dialog = true;
-                    }
-                });
+                ui.row()
+                    .w_fill()
+                    .gap(8)
+                    .items_center()
+                    .py(3)
+                    .children(|ui| {
+                        if self.snap.personal_joined {
+                            self.personal_header(ui);
+                            return;
+                        }
+                        ui.text("已连接").text_size(16).font_semibold();
+                        ui.spacer();
+                        if has_screens && !self.remote_focus_active() {
+                            ui.text("连按两次 Esc 收回键鼠").muted().text_sm();
+                        }
+                        self.local_screen.button(ui);
+                        if ui
+                            .button("添加设备")
+                            .icon(IconName::Plus)
+                            .primary()
+                            .small()
+                            .clicked()
+                        {
+                            self.open_add_device_dialog = true;
+                        }
+                    });
                 if (has_screens || self.snap.personal_joined)
                     && let Some(local) = self.snap.local_device.clone()
                 {

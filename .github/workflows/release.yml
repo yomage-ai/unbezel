@@ -304,12 +304,12 @@ jobs:
     needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.7
+        Unbezel v0.3.10
 
-        - 新增常驻低开销延迟黑匣子与偶发卡顿自动冻结（`trace_anomalies/`）：按媒体/输入分轨常驻记录逐帧与链路事件，检测到掉帧卡顿、连续慢解码/慢准备、严重拥塞/丢包、边缘连弹或主线程/输入钩子停滞时自动锁定 `[t-20s .. t+5s]` 现场；设置页与画质浮层保留手动「录制 15s 延迟追踪」并新增「标记卡顿」（CLI 支持 `unbezel-cli ctl trace --mark`）。
-        - 修复 Windows 外边缘（含多屏凹角边缘）推入跨屏时蓝条反复闪断、需要长按数秒才能进入远程画面的问题（消除 `WH_MOUSE_LL` 越界坐标差分符号反转导致的误打断）。
-        - 修复 macOS `ScreenCaptureKit` 采集时间戳与内部单调时钟域不一致引发的跨网 OWD 异常飙升，以及 Apple Silicon 低延迟码控在低码率下连续 VBV 丢帧触发全 IDR 4 FPS 死循环的问题，跨网 Mac 共享画面稳态恢复至 55–60 FPS。
-        - 优化跨网 QUIC 传输缓冲策略并修复混合自适应串流中部分动态区域（ROI）与全屏视频、静态文字频繁切换时的掩码卡死、乱序抢占与画面局部块状撕裂/花屏问题，同时消除 macOS 自托管发布机大文件性能门禁的磁盘写回抖动。
+        - 新增本机虚拟屏幕（实验功能）。在「工作空间 → 虚拟屏幕」选择最左侧或最右侧，把鼠标移过屏幕外沿即可使用扩展桌面。往回移或连按两次 Esc 返回，关闭后恢复原来的显示布局。
+        - 虚拟屏幕无需配对。Windows 10 2004 及以上需另装 Virtual Display Driver，macOS 14 及以上需允许屏幕录制。详见[设置与兼容性说明](https://github.com/yomage-ai/unbezel/blob/v0.3.10/docs/virtual-screen.md)。
+        - 改善远程画面重连。网络从中继切换到直连时保留画质和声音设置，已关闭的画面不会重新打开。
+        - 命令行等待远程画面时，收到首帧才报告成功，并区分等待超时、权限拒绝和连接中断。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
