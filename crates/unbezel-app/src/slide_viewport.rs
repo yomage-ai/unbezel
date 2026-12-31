@@ -1441,6 +1441,7 @@ impl SlideViewportState {
         self.viewer.matches_active_usp_frame(frame)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn on_usp_started(
         &mut self,
         request_id: u64,
@@ -1448,7 +1449,66 @@ impl SlideViewportState {
         target: &UiTarget,
         mode: unbezel_runtime::UspStreamMode,
     ) {
-        self.viewer.on_usp_started(request_id, session_id, target, mode);
+        self.on_usp_started_with_dims(request_id, session_id, target, 0, 0, mode);
+    }
+
+    pub(crate) fn on_usp_started_with_dims(
+        &mut self,
+        request_id: u64,
+        session_id: u64,
+        target: &UiTarget,
+        width: u32,
+        height: u32,
+        mode: unbezel_runtime::UspStreamMode,
+    ) {
+        self.viewer
+            .on_usp_started_with_dims(request_id, session_id, target, width, height, mode);
+    }
+
+    /// Computes the exact pre-first-frame `CpuScaled` receiver presentation for a full-display
+    /// slide viewport once `UspStreamStarted` announces the negotiated `(width, height)`, so
+    /// pre-warmed streams on non-native-GPU platforms (Windows/Linux) scale even frame 0 to the
+    /// exact steady-state physical target size without an unscaled 16.9 MB frame-0 stall or 1px
+    /// pool/scaler teardown bounce.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn compute_pre_first_frame_cpu_presentation(
+        &self,
+        stream_w: u32,
+        stream_h: u32,
+        scale_factor: f32,
+    ) -> Option<unbezel_runtime::UspViewerPresentation> {
+        if self.presentation != SlidePresentation::FullDisplay
+            || stream_w == 0
+            || stream_h == 0
+            || self.monitor_bounds.w < 120.0
+            || self.monitor_bounds.h < 80.0
+        {
+            return None;
+        }
+        let stage_w = self.monitor_bounds.w;
+        let stage_h = self.monitor_bounds.h;
+        let (dw, dh) = if crate::remote_viewer::is_portrait_frame_on_landscape_host(
+            stream_w, stream_h, stage_w, stage_h,
+        ) {
+            crate::remote_viewer::compute_portrait_card_size(
+                stream_w,
+                stream_h,
+                stage_w,
+                stage_h,
+                scale_factor,
+            )
+        } else {
+            crate::remote_viewer::compute_fitted_surface_size(
+                stream_w,
+                stream_h,
+                stage_w,
+                stage_h,
+                scale_factor,
+            )
+        };
+        crate::remote_viewer::compute_viewer_target_physical_size(dw, dh, None, scale_factor).map(
+            |(width, height)| unbezel_runtime::UspViewerPresentation::CpuScaled { width, height },
+        )
     }
 
     pub(crate) fn on_usp_frame(&mut self, frame: UspUiFrame) {
@@ -6272,6 +6332,43 @@ mod tests {
             app.state.phase,
             SlidePhase::Active,
             "entry outer edge with no chained neighbor must stay active (no P4 toggle-back)"
+        );
+    }
+
+    #[test]
+    fn pre_first_frame_cpu_presentation_matches_steady_state_without_1px_bounce() {
+        let mut st = SlideViewportState {
+            monitor_bounds: Rect::new(0.0, 0.0, 2048.0, 1152.0),
+            presentation: SlidePresentation::FullDisplay,
+            ..SlideViewportState::default()
+        };
+
+        // Negotiated 2560x1654 Mac Retina stream on a 2560x1440 (2048x1152 @ 1.25x) Windows host:
+        // using logical 1728x1117 previously yielded 2227x1440 before bouncing to 2228x1440 on
+        // frame 1, tearing down `RgbaFramePool` + `GpuRgbaScaler`. Using accepted stream dims
+        // hits 2228x1440 immediately from frame 0.
+        let pre = st.compute_pre_first_frame_cpu_presentation(2560, 1654, 1.25);
+        let (steady_w, steady_h) =
+            crate::remote_viewer::compute_fitted_surface_size(2560, 1654, 2048.0, 1152.0, 1.25);
+        let steady = crate::remote_viewer::compute_viewer_target_physical_size(
+            steady_w, steady_h, None, 1.25,
+        )
+        .map(|(width, height)| unbezel_runtime::UspViewerPresentation::CpuScaled { width, height });
+
+        assert_eq!(
+            pre,
+            Some(unbezel_runtime::UspViewerPresentation::CpuScaled {
+                width: 2228,
+                height: 1440,
+            })
+        );
+        assert_eq!(pre, steady);
+
+        // Phone drawer mode does not publish a full-display pre-first-frame presentation.
+        st.presentation = SlidePresentation::PhoneDrawer;
+        assert_eq!(
+            st.compute_pre_first_frame_cpu_presentation(576, 1280, 1.25),
+            None
         );
     }
 }

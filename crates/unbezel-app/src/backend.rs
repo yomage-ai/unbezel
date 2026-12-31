@@ -254,6 +254,8 @@ pub(crate) enum UiPushEvent {
         request_id: u64,
         session_id: u64,
         target: UiTarget,
+        width: u32,
+        height: u32,
         mode: UspStreamMode,
     },
     UspStreamFrame(Box<UspUiFrame>),
@@ -7055,6 +7057,8 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     request_id,
                     session_id,
                     target: ui_target,
+                    width,
+                    height,
                     mode,
                 });
             }

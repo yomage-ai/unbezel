@@ -618,6 +618,12 @@ pub trait FrameSurface: Send + Sync + fmt::Debug {
         Ok(false)
     }
 
+    /// Returns `true` when [`Self::read_rgba_scaled_into`] is guaranteed to populate every pixel
+    /// with opaque alpha (`0xFF`), allowing callers to skip a redundant full-frame alpha pass.
+    fn read_rgba_scaled_guarantees_opaque(&self) -> bool {
+        false
+    }
+
     /// Downcast hook enabling zero-copy backend interop (e.g. `MacSurface` -> `VTCompressionSession`).
     fn as_any(&self) -> &dyn Any;
 }

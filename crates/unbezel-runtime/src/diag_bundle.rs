@@ -10,6 +10,7 @@
 
 use std::{
     io::{Cursor, Write},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -97,6 +98,7 @@ pub fn collect_net_doctor_json() -> Value {
 }
 
 /// Produces concise automated latency & networking triage hints from collected bundle data.
+#[allow(clippy::too_many_lines)]
 pub fn analyze_bundle_hints(input: &DiagnosticBundleInput) -> Vec<String> {
     let mut hints = Vec::new();
     if let Some(ref nd) = input.net_doctor {
@@ -116,7 +118,12 @@ pub fn analyze_bundle_hints(input: &DiagnosticBundleInput) -> Vec<String> {
     }
 
     for stream in &input.local_diagnostics.usp_streams {
-        inspect_stream_hints("本机", stream, &mut hints);
+        inspect_stream_hints(
+            "本机",
+            stream,
+            &input.local_diagnostics.peer_rtt,
+            &mut hints,
+        );
     }
 
     for peer in &input.peers {
@@ -124,7 +131,12 @@ pub fn analyze_bundle_hints(input: &DiagnosticBundleInput) -> Vec<String> {
             && let Ok(snap) = serde_json::from_str::<DiagnosticsSnapshot>(raw)
         {
             for stream in &snap.usp_streams {
-                inspect_stream_hints(&format!("对端({})", peer.peer_id), stream, &mut hints);
+                inspect_stream_hints(
+                    &format!("对端({})", peer.peer_id),
+                    stream,
+                    &snap.peer_rtt,
+                    &mut hints,
+                );
             }
             if !snap.trace_anomalies.is_empty() {
                 let reasons: Vec<&str> = snap
@@ -203,9 +215,12 @@ pub fn analyze_bundle_hints(input: &DiagnosticBundleInput) -> Vec<String> {
 fn inspect_stream_hints(
     side: &str,
     stream: &crate::telemetry::UspStreamDiagnostics,
+    peer_rtts: &[crate::telemetry::PeerRttStats],
     hints: &mut Vec<String>,
 ) {
-    if stream.transport == "QUIC" || stream.transport == "Relay" {
+    let direct_wan_p2p_quic =
+        stream.transport == "QUIC" && is_direct_wan_p2p_peer(&stream.peer_id, peer_rtts);
+    if stream.transport == "Relay" || (stream.transport == "QUIC" && !direct_wan_p2p_quic) {
         hints.push(format!(
             "{side} USP 流(sid={}) 当前走 {} 回退通道而非直连 UDP，会增加尾延迟",
             stream.session_id, stream.transport
@@ -232,12 +247,19 @@ fn inspect_stream_hints(
         ));
     }
     if stream.startup.sender_encoder_setup_ms >= 150 {
-        hints.push(format!(
-            "{side} 发送端启动编码器/镜像耗时 {}ms（MediaCodec {}ms，镜像显示 {}ms）",
-            stream.startup.sender_encoder_setup_ms,
-            stream.startup.daemon_codec_setup_ms,
-            stream.startup.daemon_mirror_setup_ms
-        ));
+        if stream.startup.daemon_codec_setup_ms > 0 || stream.startup.daemon_mirror_setup_ms > 0 {
+            hints.push(format!(
+                "{side} 发送端启动编码器/镜像耗时 {}ms（MediaCodec {}ms，镜像显示 {}ms）",
+                stream.startup.sender_encoder_setup_ms,
+                stream.startup.daemon_codec_setup_ms,
+                stream.startup.daemon_mirror_setup_ms
+            ));
+        } else {
+            hints.push(format!(
+                "{side} 发送端启动编码器/采集耗时 {}ms",
+                stream.startup.sender_encoder_setup_ms
+            ));
+        }
     }
     if stream.latest_decode_us >= 12_000 {
         hints.push(format!(
@@ -252,17 +274,60 @@ fn inspect_stream_hints(
         ));
     }
     if stream.latest_rtt_us >= 20_000 {
-        hints.push(format!(
-            "{side} USP 传输 RTT 偏高：{:.1}ms（p99 {:.1}ms）",
-            (stream.latest_rtt_us as f64) / 1000.0,
-            (stream.latest_rtt_p99_us as f64) / 1000.0
-        ));
+        if stream.latest_rtt_p99_us > 0 {
+            hints.push(format!(
+                "{side} USP 传输 RTT 偏高：{:.1}ms（p99 {:.1}ms）",
+                (stream.latest_rtt_us as f64) / 1000.0,
+                (stream.latest_rtt_p99_us as f64) / 1000.0
+            ));
+        } else {
+            hints.push(format!(
+                "{side} USP 传输 RTT 偏高：{:.1}ms",
+                (stream.latest_rtt_us as f64) / 1000.0
+            ));
+        }
     }
     if stream.frames_dropped > 0 {
         hints.push(format!(
             "{side} USP 流累计丢弃不完整帧 {} 帧（FEC 恢复 {} 帧）",
             stream.frames_dropped, stream.fec_recovered
         ));
+    }
+}
+
+/// Returns `true` when `peer_id` is connected directly over a public WAN IPv4/IPv6 peer-to-peer
+/// path, where USP intentionally rides RFC 9221 unreliable QUIC datagrams over the punched P2P
+/// socket (zero relay hops) rather than being a degraded LAN fallback.
+fn is_direct_wan_p2p_peer(peer_id: &str, peer_rtts: &[crate::telemetry::PeerRttStats]) -> bool {
+    peer_rtts.iter().any(|entry| {
+        entry.peer_id == peer_id
+            && entry
+                .remote_addr
+                .parse::<SocketAddr>()
+                .is_ok_and(|addr| is_public_wan_ip(addr.ip()))
+    })
+}
+
+fn is_public_wan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !(a == 100 && (64..=127).contains(&b)) // RFC 6598 CGNAT
+                && !(a == 198 && (b == 18 || b == 19)) // RFC 2544 / proxy TUN
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unique_local()
+                && !v6.is_unicast_link_local()
+        }
     }
 }
 
@@ -489,6 +554,7 @@ fn write_zip_bytes<W: Write + std::io::Seek>(
 }
 
 fn sanitize_filename_component(raw: &str) -> String {
+    let has_non_ascii = !raw.is_ascii();
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -500,11 +566,35 @@ fn sanitize_filename_component(raw: &str) -> String {
         })
         .take(48)
         .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    if has_non_ascii {
+        // Append a deterministic 32-bit FNV-1a digest whenever non-ASCII characters are stripped so
+        // distinct CJK/Unicode peer names of identical length (e.g. `"小丁"` vs `"小米"`) never
+        // collide on `"__"` inside the exported ZIP archive.
+        let hash = fnv1a_32(raw.as_bytes());
+        let ascii_prefix: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .take(32)
+            .collect();
+        if ascii_prefix.is_empty() {
+            format!("peer_{hash:08x}")
+        } else {
+            format!("{ascii_prefix}_{hash:08x}")
+        }
+    } else if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "peer".to_owned()
     } else {
         cleaned
     }
+}
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
 }
 
 /// Howard Hinnant's civil-from-days algorithm converting Unix epoch seconds to UTC `(Y, M, D, h, m, s)`.
@@ -833,5 +923,157 @@ mod tests {
         let summary: Value = serde_json::from_str(&summary_raw).expect("parse summary");
         assert_eq!(summary["trace_anomaly_count"], 2);
         assert_eq!(summary["trace_anomalies"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn non_ascii_peer_names_do_not_collide_and_wan_p2p_quic_and_desktop_hints_are_accurate() {
+        use crate::telemetry::PeerRttStats;
+
+        let mut local_diag = DiagnosticsSnapshot::idle("qianding", 1);
+        local_diag.peer_rtt.push(PeerRttStats {
+            peer_id: "小丁".to_owned(),
+            remote_addr: "218.80.67.166:57036".to_owned(),
+            is_outbound: true,
+            rtt_ms: 11.1,
+            min_rtt_ms: 9.6,
+            max_rtt_ms: 20.0,
+            samples: 100,
+        });
+        local_diag.peer_rtt.push(PeerRttStats {
+            peer_id: "小米".to_owned(),
+            remote_addr: "192.168.1.42:54466".to_owned(),
+            is_outbound: true,
+            rtt_ms: 4.2,
+            min_rtt_ms: 3.1,
+            max_rtt_ms: 8.0,
+            samples: 50,
+        });
+        // DirectWan P2P QUIC stream -> should NOT trigger degraded fallback hint.
+        local_diag.usp_streams.push(UspStreamDiagnostics {
+            role: "receiver".to_owned(),
+            peer_id: "小丁".to_owned(),
+            session_id: 101,
+            active: true,
+            transport: "QUIC".to_owned(),
+            codec: "H264".to_owned(),
+            width: 2560,
+            height: 1654,
+            ..UspStreamDiagnostics::default()
+        });
+        // LAN private IP QUIC fallback -> SHOULD still warn.
+        local_diag.usp_streams.push(UspStreamDiagnostics {
+            role: "receiver".to_owned(),
+            peer_id: "小米".to_owned(),
+            session_id: 102,
+            active: true,
+            transport: "QUIC".to_owned(),
+            codec: "H264".to_owned(),
+            width: 1920,
+            height: 1080,
+            ..UspStreamDiagnostics::default()
+        });
+
+        // Desktop macOS sender with 380 ms cold start & rtt_p99_us == 0 (legacy/QUIC).
+        let mut peer_a_diag = DiagnosticsSnapshot::idle("小丁", 1);
+        peer_a_diag.peer_rtt.push(PeerRttStats {
+            peer_id: "qianding".to_owned(),
+            remote_addr: "114.94.161.9:56293".to_owned(),
+            is_outbound: false,
+            rtt_ms: 12.0,
+            min_rtt_ms: 10.0,
+            max_rtt_ms: 21.0,
+            samples: 80,
+        });
+        peer_a_diag.usp_streams.push(UspStreamDiagnostics {
+            role: "sender".to_owned(),
+            peer_id: "qianding".to_owned(),
+            session_id: 101,
+            transport: "QUIC".to_owned(),
+            codec: "H264".to_owned(),
+            latest_rtt_us: 21_200,
+            latest_rtt_p99_us: 0,
+            startup: UspStartupTiming {
+                sender_encoder_setup_ms: 380,
+                daemon_codec_setup_ms: 0,
+                daemon_mirror_setup_ms: 0,
+                ..UspStartupTiming::default()
+            },
+            ..UspStreamDiagnostics::default()
+        });
+        let peer_b_diag = DiagnosticsSnapshot::idle("小米", 1);
+
+        let input = DiagnosticBundleInput {
+            exported_at_ms: 1_700_000_300_000,
+            local_diagnostics: local_diag,
+            local_logs: Vec::new(),
+            net_doctor: None,
+            peers: vec![
+                PeerBundleSection {
+                    peer_id: "小丁".to_owned(),
+                    diagnostics_json: Some(serde_json::to_string(&peer_a_diag).unwrap()),
+                    logs: vec![UnbezelLogEntry {
+                        ts_ms: 1,
+                        level: "info".to_owned(),
+                        subsystem: "usp".to_owned(),
+                        message: "peer a".to_owned(),
+                    }],
+                    error: None,
+                },
+                PeerBundleSection {
+                    peer_id: "小米".to_owned(),
+                    diagnostics_json: Some(serde_json::to_string(&peer_b_diag).unwrap()),
+                    logs: vec![UnbezelLogEntry {
+                        ts_ms: 2,
+                        level: "info".to_owned(),
+                        subsystem: "usp".to_owned(),
+                        message: "peer b".to_owned(),
+                    }],
+                    error: None,
+                },
+            ],
+            trace_status: TraceStatus::default(),
+            trace_samples: Vec::new(),
+            trace_anomalies: Vec::new(),
+        };
+
+        let hints = analyze_bundle_hints(&input);
+        assert!(
+            !hints
+                .iter()
+                .any(|h| h.contains("sid=101") && h.contains("QUIC 回退")),
+            "direct WAN P2P QUIC stream must not emit degraded fallback hint: {hints:?}"
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.contains("sid=102") && h.contains("QUIC 回退")),
+            "LAN QUIC fallback stream must still warn: {hints:?}"
+        );
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.contains("启动编码器/采集耗时 380ms"))
+                && !hints.iter().any(|h| h.contains("MediaCodec 0ms")),
+            "desktop sender cold start must not use Android MediaCodec wording: {hints:?}"
+        );
+        assert!(
+            hints.iter().any(|h| h.contains("RTT 偏高：21.2ms"))
+                && !hints.iter().any(|h| h.contains("p99 0.0ms")),
+            "zero rtt_p99_us must not render misleading p99 0.0ms: {hints:?}"
+        );
+
+        let zip_bytes = build_diagnostic_zip_bytes_with_crashes(&input, &[]).expect("zip bytes");
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).expect("open zip");
+        let peer_diag_files: Vec<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned())
+            .filter(|n| n.starts_with("peers/") && n.ends_with("_diagnostics.json"))
+            .collect();
+        assert_eq!(
+            peer_diag_files.len(),
+            2,
+            "two distinct CJK peers of equal length must produce distinct ZIP entries: {peer_diag_files:?}"
+        );
+        assert_ne!(peer_diag_files[0], peer_diag_files[1]);
     }
 }

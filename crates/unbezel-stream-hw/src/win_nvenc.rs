@@ -1221,10 +1221,12 @@ mod ffi {
                     _bitfield: (1 << 2) | (1 << 4),
                 }
             };
-            // SAFETY: Valid processor and color space structs.
+            // SAFETY: Valid processor and color space structs; disable GPU driver auto-processing
+            // filters so NVENC video colorimetry matches lossless desktop tiles 1:1.
             unsafe {
                 video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0, &raw const in_cs);
                 video_ctx.VideoProcessorSetOutputColorSpace(&processor, &raw const out_cs);
+                video_ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             }
             if hdr && let Ok(video_ctx1) = video_ctx.cast::<ID3D11VideoContext1>() {
                 let hdr_out_cs = if output_is_rgb {

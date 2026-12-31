@@ -300,7 +300,7 @@ static void attach_color_tags(CVPixelBufferRef pb, bool hdr) {
         CVBufferSetAttachment(
             pb,
             kCVImageBufferTransferFunctionKey,
-            kCVImageBufferTransferFunction_ITU_R_709_2,
+            kCVImageBufferTransferFunction_sRGB,
             kCVAttachmentMode_ShouldPropagate
         );
     }
@@ -420,6 +420,19 @@ int32_t unbezel_vt_pixel_buffer_create_bgra(
         return UNBEZEL_VT_ERROR;
     }
 
+    // Tag CPU-uploaded SDR BGRA surfaces as sRGB to match ScreenCaptureKit (`kCGColorSpaceSRGB`)
+    // and `VTCompressionSession` (`kCVImageBufferTransferFunction_sRGB`) with zero gamma shift.
+    CGColorSpaceRef srgb_cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (srgb_cs != NULL) {
+        CVBufferSetAttachment(
+            pb,
+            kCVImageBufferCGColorSpaceKey,
+            srgb_cs,
+            kCVAttachmentMode_ShouldPropagate
+        );
+        CFRelease(srgb_cs);
+    }
+
     CVReturn lock_ret = CVPixelBufferLockBaseAddress(pb, 0);
     if (lock_ret != kCVReturnSuccess) {
         CVPixelBufferRelease(pb);
@@ -531,7 +544,7 @@ int32_t unbezel_vt_pixel_buffer_create_nv12_from_bgra(
     CVBufferSetAttachment(
         pb,
         kCVImageBufferTransferFunctionKey,
-        kCVImageBufferTransferFunction_ITU_R_709_2,
+        kCVImageBufferTransferFunction_sRGB,
         kCVAttachmentMode_ShouldPropagate
     );
 
@@ -2120,10 +2133,13 @@ static OSStatus configure_and_prepare_encoder_session(
             kVTCompressionPropertyKey_ColorPrimaries,
             kCVImageBufferColorPrimaries_ITU_R_709_2
         );
+        // Match ScreenCaptureKit's `kCGColorSpaceSRGB` transfer curve so VideoToolbox performs
+        // pure linear BT.709 RGB->YCbCr conversion without ColorSync's sRGB(2.2)->Rec.709(1.96)
+        // gamma shift (-12 RGB on mid-gray), keeping lossy video seamless with lossless SettleRefine.
         (void)VTSessionSetProperty(
             session,
             kVTCompressionPropertyKey_TransferFunction,
-            kCVImageBufferTransferFunction_ITU_R_709_2
+            kCVImageBufferTransferFunction_sRGB
         );
         (void)VTSessionSetProperty(
             session,
@@ -3946,10 +3962,13 @@ int32_t unbezel_sck_stream_start(
             cfg.height = out_h;
             cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
             cfg.pixelFormat = pixfmt_to_cv_type(pixfmt);
-            if (pixfmt == UNBEZEL_PIXFMT_BGRA8) {
-                // Normalize Display P3 Retina capture into sRGB so lossless SettleRefine tiles
-                // match BT.709/sRGB hardware video frames with zero gamut shift on Windows viewers.
+            // Normalize Display P3 Retina capture into sRGB for all SDR captures so lossless
+            // SettleRefine tiles and hardware video frames share identical sRGB/BT.709 colorimetry.
+            if (pixfmt == UNBEZEL_PIXFMT_BGRA8 || pixfmt == UNBEZEL_PIXFMT_NV12) {
                 cfg.colorSpaceName = kCGColorSpaceSRGB;
+            }
+            if (pixfmt == UNBEZEL_PIXFMT_NV12) {
+                cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
             }
             cfg.showsCursor = show_cursor != 0;
             cfg.scalesToFit = YES;

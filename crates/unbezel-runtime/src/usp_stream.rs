@@ -404,6 +404,52 @@ pub fn resolve_viewer_scale_target(
     }
 }
 
+/// Decides whether a receiver inter-frame interval represents a real stutter (`rx_frame_stall`)
+/// rather than an intentional `Video -> Desktop/SettleRefine` stationary debounce window
+/// (`WAN_RELAY_SETTLE_DELAY_FRAMES = 6` / `PRODUCTION_SETTLE_DELAY_FRAMES = 10`, ~100–220 ms).
+const fn should_trigger_rx_frame_stall(
+    frame_interval_us: u64,
+    recent_active_rx_frames: u32,
+    last_visual_from_desktop: bool,
+    visual_from_desktop: bool,
+) -> bool {
+    if recent_active_rx_frames < 5 || frame_interval_us >= 2_000_000 {
+        return false;
+    }
+    let is_video_to_settle_transition = !last_visual_from_desktop && visual_from_desktop;
+    if is_video_to_settle_transition {
+        frame_interval_us >= 300_000
+    } else {
+        frame_interval_us >= 120_000
+    }
+}
+
+/// Computes sender-side p99 RTT in microseconds, falling back to a bounded 60-sample rolling
+/// window of 1 Hz congestion/QUIC RTT observations when the raw UDP transport histogram is empty
+/// (e.g. `DirectWan` P2P QUIC datagram sessions).
+fn resolve_sender_rtt_p99_us(
+    transport_p99_us: u64,
+    observed_rtt_us: u64,
+    rolling_samples: &mut VecDeque<u64>,
+) -> u64 {
+    if transport_p99_us > 0 {
+        return transport_p99_us;
+    }
+    if observed_rtt_us > 0 {
+        if rolling_samples.len() >= 60 {
+            rolling_samples.pop_front();
+        }
+        rolling_samples.push_back(observed_rtt_us);
+    }
+    if rolling_samples.is_empty() {
+        return 0;
+    }
+    let mut sorted: Vec<u64> = rolling_samples.iter().copied().collect();
+    sorted.sort_unstable();
+    let idx = ((sorted.len() * 99) / 100).min(sorted.len() - 1);
+    sorted[idx]
+}
+
 /// Maximum serialized control-plane payload size accepted in `StreamOffer` / `StreamAccept`.
 const MAX_NEGOTIATION_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Default max stream width when auto-negotiating over a WAN relay circuit (preserves crisp
@@ -5467,6 +5513,7 @@ fn run_sender_loop(
     let mut diag_prev_idr_fallbacks = 0u64;
     let mut diag_peak_cc_bps = 0u64;
     let mut diag_seconds = 0u64;
+    let mut diag_rtt_samples_us: VecDeque<u64> = VecDeque::with_capacity(64);
     let mut last_tx_frame_at: Option<Instant> = None;
 
     while !stop.load(Ordering::Acquire) {
@@ -5939,6 +5986,11 @@ fn run_sender_loop(
                     diag_peak_cc_bps = cur_cc_bps;
                 }
             }
+            let rtt_p99_us = resolve_sender_rtt_p99_us(
+                u64::from(s_stats.transport.rtt.p99_us),
+                rtt_us,
+                &mut diag_rtt_samples_us,
+            );
             diag.update_stream_sample(
                 "sender",
                 sid,
@@ -5947,7 +5999,7 @@ fn run_sender_loop(
                     fps: fps_1s,
                     bitrate_kbps: kbps_1s,
                     rtt_us,
-                    rtt_p99_us: u64::from(s_stats.transport.rtt.p99_us),
+                    rtt_p99_us,
                     loss_pct,
                     fec_recovered: 0,
                     frames_dropped: s_stats.transport.tx_queue_drops,
@@ -7867,7 +7919,9 @@ fn read_surface_rgba_for_viewer(
                     if roi_mask_info.is_none()
                         && matches!(surface.read_rgba_scaled_into(dst_w, dst_h, dst), Ok(true))
                     {
-                        force_rgba_opaque_in_place(dst);
+                        if !surface.read_rgba_scaled_guarantees_opaque() {
+                            force_rgba_opaque_in_place(dst);
+                        }
                         return Ok(());
                     }
                     {
@@ -8103,6 +8157,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
             let mut consecutive_recv_errors = 0u32;
             let mut stop_reason: Option<String> = None;
             let mut recent_active_rx_frames = 0u32;
+            let mut last_visual_from_desktop = false;
             let mut consec_slow_prep = 0u32;
             let mut consec_slow_decode = 0u32;
 
@@ -8890,9 +8945,12 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     None,
                                 );
                                 if frame_interval_us > 0 {
-                                    if (120_000..2_000_000).contains(&frame_interval_us)
-                                        && recent_active_rx_frames >= 5
-                                    {
+                                    if should_trigger_rx_frame_stall(
+                                        frame_interval_us,
+                                        recent_active_rx_frames,
+                                        last_visual_from_desktop,
+                                        visual_from_desktop,
+                                    ) {
                                         let _ = args.diag.trace().trigger_anomaly(
                                             "rx_frame_stall",
                                             format!(
@@ -8906,6 +8964,10 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                             false,
                                         );
                                         recent_active_rx_frames = 0;
+                                    } else if !last_visual_from_desktop && visual_from_desktop {
+                                        // Intentional `Video -> Desktop/SettleRefine` debounce gap
+                                        // (`6..10` stationary frames ≈ `100..220 ms`).
+                                        recent_active_rx_frames = 0;
                                     } else if frame_interval_us <= 80_000 {
                                         recent_active_rx_frames =
                                             recent_active_rx_frames.saturating_add(1);
@@ -8913,6 +8975,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                         recent_active_rx_frames = 0;
                                     }
                                 }
+                                last_visual_from_desktop = visual_from_desktop;
                                 if frame_prep_us >= 20_000 {
                                     consec_slow_prep = consec_slow_prep.saturating_add(1);
                                     if consec_slow_prep == 3 {
@@ -12037,5 +12100,94 @@ mod tests {
         assert_eq!(&dst_win[..4], &[0, 0, 0x40, 0xFF]);
         let win_last = dst_win.len() - 4;
         assert_eq!(&dst_win[win_last..], &[255, 255, 0x40, 0xFF]);
+    }
+
+    #[test]
+    fn rx_frame_stall_ignores_normal_video_to_settle_debounce_but_catches_real_stalls() {
+        // Intentional `Video -> Desktop/SettleRefine` debounce gap (~120-220 ms) must not fire.
+        assert!(!should_trigger_rx_frame_stall(120_388, 12, false, true));
+        assert!(!should_trigger_rx_frame_stall(220_000, 12, false, true));
+        // Severe >= 300 ms delay even on a settle transition still fires.
+        assert!(should_trigger_rx_frame_stall(320_000, 12, false, true));
+        // Active video-to-video or desktop-to-desktop stalls >= 120 ms still fire.
+        assert!(should_trigger_rx_frame_stall(125_000, 5, false, false));
+        assert!(should_trigger_rx_frame_stall(140_000, 5, true, true));
+        // Idle wakes >= 2s or insufficient active warmup frames never fire.
+        assert!(!should_trigger_rx_frame_stall(2_100_000, 20, false, false));
+        assert!(!should_trigger_rx_frame_stall(150_000, 4, false, false));
+    }
+
+    #[test]
+    fn sender_rtt_p99_falls_back_to_rolling_window_when_transport_histogram_empty() {
+        let mut window = VecDeque::new();
+        assert_eq!(
+            resolve_sender_rtt_p99_us(15_400, 11_000, &mut window),
+            15_400
+        );
+        assert!(window.is_empty());
+
+        for rtt in [10_000, 11_000, 12_000, 21_500, 10_500] {
+            let _ = resolve_sender_rtt_p99_us(0, rtt, &mut window);
+        }
+        assert_eq!(resolve_sender_rtt_p99_us(0, 11_200, &mut window), 21_500);
+    }
+
+    #[test]
+    fn opaque_guaranteed_scaled_surface_skips_redundant_alpha_scan() {
+        #[derive(Debug)]
+        struct OpaqueMockSurface;
+        impl unbezel_stream_hw::FrameSurface for OpaqueMockSurface {
+            fn width(&self) -> u32 {
+                64
+            }
+            fn height(&self) -> u32 {
+                36
+            }
+            fn pixel_format(&self) -> PixelFormat {
+                PixelFormat::Bgra8
+            }
+            fn native_handle(&self) -> unbezel_stream_hw::NativeSurfaceHandle {
+                unbezel_stream_hw::NativeSurfaceHandle::CpuBuffer
+            }
+            fn read_bgra_into(&self, _dst: &mut [u8]) -> HwResult<()> {
+                panic!("full-res readback must not run when scaled readback succeeds");
+            }
+            fn read_rgba_scaled_into(
+                &self,
+                dst_w: u32,
+                dst_h: u32,
+                dst: &mut [u8],
+            ) -> HwResult<bool> {
+                let len = (dst_w as usize) * (dst_h as usize) * 4;
+                for px in dst[..len].as_chunks_mut::<4>().0 {
+                    // Use sentinel alpha 0xFE to verify `force_rgba_opaque_in_place` was skipped.
+                    *px = [0x11, 0x22, 0x33, 0xFE];
+                }
+                Ok(true)
+            }
+            fn read_rgba_scaled_guarantees_opaque(&self) -> bool {
+                true
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+
+        let mut pool = RgbaFramePool::new();
+        let mut src_scratch = Arc::new(Vec::new());
+        let mut scale_scratch = RgbaScaleScratch::default();
+        let (buf, rw, rh) = read_surface_rgba_for_viewer(
+            &OpaqueMockSurface,
+            64,
+            36,
+            Some((32, 18)),
+            None,
+            None,
+            &mut pool,
+            &mut src_scratch,
+            &mut scale_scratch,
+        );
+        assert_eq!((rw, rh), (32, 18));
+        assert_eq!(&buf.unwrap()[..4], &[0x11, 0x22, 0x33, 0xFE]);
     }
 }

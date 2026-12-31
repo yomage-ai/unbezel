@@ -2215,10 +2215,12 @@ mod ffi {
             let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
                 _bitfield: (1 << 2) | (1 << 4),
             };
-            // SAFETY: Valid color space structs for active `processor`.
+            // SAFETY: Valid color space structs for active `processor`; disable GPU driver video
+            // auto-processing filters so encoded video matches lossless SettleRefine colors 1:1.
             unsafe {
                 video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0, &raw const in_cs);
                 video_ctx.VideoProcessorSetOutputColorSpace(&processor, &raw const out_cs);
+                video_ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             }
 
             let (bgra_upload_tex, bgra_upload_view) =
@@ -3232,10 +3234,13 @@ mod ffi {
                 right: geometry.display_width.cast_signed(),
                 bottom: geometry.display_height.cast_signed(),
             };
-            // SAFETY: Valid color space and rectangle structs for `processor`.
+            // SAFETY: Valid color space and rectangle structs for `processor`; disable GPU driver
+            // auto-processing (dynamic contrast/vibrance/denoise) so decoded video matches lossless
+            // `SettleRefine` tiles with zero color shift.
             unsafe {
                 video_ctx.VideoProcessorSetStreamColorSpace(&processor, 0, &raw const in_cs);
                 video_ctx.VideoProcessorSetOutputColorSpace(&processor, &raw const out_cs);
+                video_ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
                 video_ctx.VideoProcessorSetStreamSourceRect(
                     &processor,
                     0,
@@ -4398,6 +4403,13 @@ impl FrameSurface for WinDxgiSurface {
 
     fn read_rgba_scaled_into(&self, dst_w: u32, dst_h: u32, dst: &mut [u8]) -> HwResult<bool> {
         self.inner.read_rgba_scaled_into(dst_w, dst_h, dst)
+    }
+
+    fn read_rgba_scaled_guarantees_opaque(&self) -> bool {
+        // All D3D11 readback paths (`copy_or_swap_bgra_stripe` with `swap_rb = true`,
+        // `nv12_to_rgb32_stripe`, and `p010_to_bgra_or_rgba_strided`) unconditionally write
+        // opaque alpha `0xFF` into every RGBA pixel.
+        true
     }
 
     fn as_any(&self) -> &dyn Any {

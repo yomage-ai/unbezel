@@ -229,6 +229,8 @@ struct UnbezelApp {
     slide_return_strip: SlideReturnStripState,
     slide_return_strip_open_key: Option<(usize, usize, Edge)>,
     local_os_monitors: Vec<Rect>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    local_os_monitor_scales: Vec<f32>,
     local_snapshot_req_id: u64,
     local_snapshot_reqs: HashMap<u64, usize>,
 
@@ -379,6 +381,7 @@ impl UnbezelApp {
             slide_return_strip: SlideReturnStripState::default(),
             slide_return_strip_open_key: None,
             local_os_monitors: Vec::new(),
+            local_os_monitor_scales: Vec::new(),
             local_snapshot_req_id: 0,
             local_snapshot_reqs: HashMap::new(),
             switcher: SpaceSwitcherState::default(),
@@ -1168,13 +1171,42 @@ impl UnbezelApp {
                     request_id,
                     session_id,
                     target,
+                    width,
+                    height,
                     mode,
                 } => {
-                    self.viewer
-                        .on_usp_started(request_id, session_id, &target, mode);
+                    self.viewer.on_usp_started_with_dims(
+                        request_id, session_id, &target, width, height, mode,
+                    );
                     let mut mute_sync_cmds = Vec::new();
                     for vp in self.slide_viewports.values_mut() {
-                        vp.on_usp_started(request_id, session_id, &target, mode);
+                        vp.on_usp_started_with_dims(
+                            request_id, session_id, &target, width, height, mode,
+                        );
+                        // Pre-publish exact steady-state `CpuScaled` dimensions on non-macOS hosts
+                        // (Windows/Linux) as soon as `UspStreamStarted` arrives — even while the
+                        // slide viewport is still hidden during edge pre-warm — so frame 0 scales
+                        // straight to the final physical target without an unscaled readback or
+                        // 1px scaler/pool teardown bounce.
+                        #[cfg(not(target_os = "macos"))]
+                        if vp.viewer.active_stream_session_id == Some(session_id)
+                            && vp.viewer.last_frame.is_none()
+                            && width > 0
+                            && height > 0
+                        {
+                            let scale = resolve_slide_monitor_scale(
+                                &self.local_os_monitor_scales,
+                                &self.snap.local_monitors,
+                                self.snap.local_device.as_ref().map(|d| d.display),
+                                vp.monitor_index,
+                                vp.monitor_bounds,
+                            );
+                            if let Some(pres) =
+                                vp.compute_pre_first_frame_cpu_presentation(width, height, scale)
+                            {
+                                vp.viewer.sync_usp_viewer_presentation(Some(pres));
+                            }
+                        }
                         // If this viewport adopted `session_id` and is locally muted (e.g. non-focused
                         // sibling monitor under `slide_audio_follow` or manual mute override), push the
                         // mute state to the runtime immediately so background monitors never play audio.
@@ -2875,8 +2907,10 @@ impl UnbezelApp {
     #[allow(clippy::too_many_lines)]
     fn render_main_window(&mut self, ui: &mut Ui<'_>) {
         let os_monitors: Vec<Rect> = ui.monitors().iter().map(|m| m.bounds).collect();
+        let os_scales: Vec<f32> = ui.monitors().iter().map(|m| m.scale).collect();
         if !os_monitors.is_empty() {
             self.local_os_monitors = os_monitors;
+            self.local_os_monitor_scales = os_scales;
         }
         self.handle_toast_navigation(ui);
         self.flush_toasts(ui);
@@ -8878,6 +8912,38 @@ fn resolve_fallback_monitor_bounds(
     Rect::new(0.0, 0.0, 1440.0, 900.0)
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn resolve_slide_monitor_scale(
+    os_scales: &[f32],
+    local_monitors: &[unbezel_proto::MonitorRect],
+    display: Option<unbezel_proto::DisplaySpec>,
+    monitor_index: usize,
+    logical_bounds: Rect,
+) -> f32 {
+    if let Some(&s) = os_scales
+        .get(monitor_index)
+        .or_else(|| os_scales.first())
+        .filter(|s| s.is_finite() && **s > 0.0)
+    {
+        return s.clamp(1.0, 4.0);
+    }
+    if logical_bounds.w >= 120.0
+        && let Some(m) = local_monitors
+            .get(monitor_index)
+            .or_else(|| local_monitors.first())
+        && m.width > 0
+    {
+        let ratio = (m.width as f32) / logical_bounds.w;
+        if ratio.is_finite() && (0.95..=4.05).contains(&ratio) {
+            return ratio.clamp(1.0, 4.0);
+        }
+    }
+    display
+        .map(|d| d.scale_factor)
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(1.0, |s| s.clamp(1.0, 4.0))
+}
+
 fn render_section_badge(ui: &mut Ui<'_>, icon: IconName, bg: Color, fg: Color) {
     ui.row()
         .w(34)
@@ -10769,6 +10835,8 @@ mod tests {
             request_id: USP_PREWARM_REQUEST_ID,
             session_id: 77,
             target: UiTarget::Peer("win-peer".into()),
+            width: 0,
+            height: 0,
             mode: UspStreamMode::HybridAdaptive,
         })
         .unwrap();
@@ -11066,6 +11134,8 @@ mod tests {
             request_id: USP_PREWARM_REQUEST_ID,
             session_id: 99,
             target: UiTarget::Peer("pixel-9".into()),
+            width: 0,
+            height: 0,
             mode: UspStreamMode::HybridAdaptive,
         })
         .unwrap();
@@ -11969,6 +12039,8 @@ mod tests {
             request_id: USP_PREWARM_REQUEST_ID,
             session_id: 101,
             target: UiTarget::Peer("mac-c".into()),
+            width: 0,
+            height: 0,
             mode: UspStreamMode::HybridAdaptive,
         })
         .unwrap();
@@ -12023,6 +12095,8 @@ mod tests {
             request_id: USP_PREWARM_REQUEST_ID,
             session_id: 202,
             target: UiTarget::Peer("linux-d".into()),
+            width: 0,
+            height: 0,
             mode: UspStreamMode::HybridAdaptive,
         })
         .unwrap();
@@ -12221,6 +12295,8 @@ mod tests {
             request_id: USP_PREWARM_REQUEST_ID,
             session_id: 42,
             target: UiTarget::Peer("mac-c".into()),
+            width: 0,
+            height: 0,
             mode: UspStreamMode::HybridAdaptive,
         })
         .unwrap();
@@ -12376,6 +12452,8 @@ mod tests {
             request_id: USP_PREWARM_REQUEST_ID,
             session_id: 99,
             target: target.clone(),
+            width: 0,
+            height: 0,
             mode: UspStreamMode::HybridAdaptive,
         })
         .unwrap();

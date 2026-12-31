@@ -1015,6 +1015,10 @@ pub(crate) struct RemoteViewerState {
     pub(crate) next_stream_request_id: u64,
     pub(crate) active_stream_request_id: u64,
     pub(crate) active_stream_session_id: Option<u64>,
+    /// Negotiated video pixel resolution announced by `UspStreamStarted` before frame 0 arrives,
+    /// keeping pre-first-frame `CpuScaled` sizing aligned with the actual encoded stream aspect
+    /// ratio instead of bouncing 1px between logical display dims and even-rounded codec dims.
+    pub(crate) accepted_stream_dims: Option<(u32, u32)>,
     pub(crate) stream_telemetry: Option<StreamTelemetrySnapshot>,
     pub(crate) latency_hud_enabled: bool,
     pub(crate) trace_status: TraceStatus,
@@ -1114,6 +1118,7 @@ impl Default for RemoteViewerState {
             next_stream_request_id: 1,
             active_stream_request_id: 0,
             active_stream_session_id: None,
+            accepted_stream_dims: None,
             stream_telemetry: None,
             latency_hud_enabled: false,
             trace_status: TraceStatus::default(),
@@ -1233,6 +1238,7 @@ impl RemoteViewerState {
         dst.next_stream_request_id = dst.next_stream_request_id.max(self.next_stream_request_id);
         dst.active_stream_request_id = self.active_stream_request_id;
         dst.active_stream_session_id = self.active_stream_session_id.take();
+        dst.accepted_stream_dims = self.accepted_stream_dims.take();
         dst.stream_telemetry = self.stream_telemetry.take();
         dst.latency_hud_enabled = self.latency_hud_enabled;
         dst.trace_status = self.trace_status.clone();
@@ -1515,6 +1521,7 @@ impl RemoteViewerState {
         // clearing `active_stream_session_id` and allocating a fresh token for this stream attempt.
         self.clear_usp_viewer_presentation();
         self.active_stream_session_id = None;
+        self.accepted_stream_dims = None;
         self.stream_telemetry = None;
         self.remote_cursor = None;
         self.viewer_presentation_owner =
@@ -1552,6 +1559,7 @@ impl RemoteViewerState {
         self.active_stream_request_id = request_id;
         self.awaiting_hub_prewarm_min_request_id = None;
         self.active_stream_session_id = None;
+        self.accepted_stream_dims = None;
         self.stream_status = UspStreamStatus::Starting;
         self.last_error = None;
         self.control_suspended_by_stop = false;
@@ -1570,6 +1578,7 @@ impl RemoteViewerState {
         self.active_stream_request_id = 0;
         self.awaiting_hub_prewarm_min_request_id = Some(min_request_id);
         self.active_stream_session_id = None;
+        self.accepted_stream_dims = None;
         self.stream_status = UspStreamStatus::Starting;
         self.last_error = None;
         self.control_suspended_by_stop = false;
@@ -1603,6 +1612,7 @@ impl RemoteViewerState {
         let was_active =
             self.stream_status != UspStreamStatus::Idle || self.active_stream_session_id.is_some();
         let sid = self.active_stream_session_id.take();
+        self.accepted_stream_dims = None;
         // Advance the active attempt token so in-flight notifications from the stopped attempt
         // can never mutate state or interfere with a subsequent Start attempt.
         self.active_stream_request_id = self.next_stream_request_id;
@@ -1720,11 +1730,24 @@ impl RemoteViewerState {
                 .is_none_or(|sid| sid == frame.session_id)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn on_usp_started(
         &mut self,
         request_id: u64,
         session_id: u64,
         target: &UiTarget,
+        mode: UspStreamMode,
+    ) {
+        self.on_usp_started_with_dims(request_id, session_id, target, 0, 0, mode);
+    }
+
+    pub(crate) fn on_usp_started_with_dims(
+        &mut self,
+        request_id: u64,
+        session_id: u64,
+        target: &UiTarget,
+        width: u32,
+        height: u32,
         mode: UspStreamMode,
     ) {
         if self.target.as_ref() != Some(target)
@@ -1738,6 +1761,7 @@ impl RemoteViewerState {
             self.awaiting_hub_prewarm_min_request_id = None;
         }
         self.active_stream_session_id = Some(session_id);
+        self.accepted_stream_dims = (width > 0 && height > 0).then_some((width, height));
         self.stream_mode = mode;
         self.stream_status = UspStreamStatus::Streaming;
         self.last_error = None;
@@ -2049,6 +2073,7 @@ impl RemoteViewerState {
         self.clear_usp_viewer_presentation();
         self.stream_status = UspStreamStatus::Idle;
         self.active_stream_session_id = None;
+        self.accepted_stream_dims = None;
         self.stream_telemetry = None;
         self.remote_cursor = None;
         if orientation_changed {
@@ -4579,9 +4604,9 @@ pub(crate) fn render_remote_frame_stage(
     let Some(frame) = viewer.last_frame.clone() else {
         viewer.hide_mac_video_layer();
         let pre_first_frame_pres = if viewer.is_usp_active()
-            && let Some((est_w, est_h)) =
+            && let Some((est_w, est_h)) = viewer.accepted_stream_dims.or_else(|| {
                 estimate_target_display_pixels(snap, viewer.target.as_ref(), viewer.display_index)
-        {
+            }) {
             let portrait = is_portrait_frame_on_landscape_host(est_w, est_h, stage_w, stage_h);
             if viewer.wants_mac_gpu_layer(
                 ui,

@@ -2355,3 +2355,106 @@ fn macos_encoder_max_ltr_slots_matches_ltr_capability() {
         assert_eq!(ltr.max_ltr_slots(), 0);
     }
 }
+
+/// Guards against Apple `ColorSync`'s sRGB(2.2) <-> Rec.709(1.96) transfer mismatch (-12 / +12 RGB
+/// mid-gray shift) that would otherwise appear as a faint color-difference scanline when lossless
+/// `SettleRefine` tiles progressively overwrite hardware-encoded video frames.
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_srgb_bgra_and_nv12_video_roundtrip_match_lossless_without_gamma_shift() {
+    use std::sync::Arc;
+    use unbezel_stream_hw::{
+        CapturedFrame,
+        mac::{MacSurface, MacVideoToolboxDecoder, MacVideoToolboxEncoder},
+    };
+
+    const W: u32 = 256;
+    const H: u32 = 128;
+    const SWATCHES: [[u8; 3]; 8] = [
+        [30, 30, 30],
+        [64, 64, 64],
+        [128, 128, 128],
+        [200, 200, 200],
+        [245, 246, 250],
+        [40, 78, 245],
+        [220, 80, 60],
+        [60, 180, 90],
+    ];
+
+    let mut bgra = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let s = ((x / 32) as usize) % SWATCHES.len();
+            let [r, g, b] = SWATCHES[s];
+            let off = ((y * W + x) * 4) as usize;
+            bgra[off] = b;
+            bgra[off + 1] = g;
+            bgra[off + 2] = r;
+            bgra[off + 3] = 255;
+        }
+    }
+
+    for (label, surface) in [
+        (
+            "sRGB BGRA8",
+            Arc::new(MacSurface::from_bgra(W, H, &bgra).expect("sRGB BGRA MacSurface"))
+                as Arc<dyn FrameSurface>,
+        ),
+        (
+            "sRGB NV12",
+            Arc::new(MacSurface::from_bgra_as_nv12(W, H, &bgra).expect("sRGB NV12 MacSurface"))
+                as Arc<dyn FrameSurface>,
+        ),
+    ] {
+        let mut enc_cfg = EncodeConfig::low_latency(W, H, 60, VideoCodec::H264);
+        enc_cfg.bitrate_bps = 12_000_000;
+        let mut encoder = MacVideoToolboxEncoder::new(enc_cfg).expect("create VT H.264 encoder");
+        let mut decoder =
+            MacVideoToolboxDecoder::new(DecodeConfig::low_latency(W, H, VideoCodec::H264))
+                .expect("create VT H.264 decoder");
+
+        let frame = CapturedFrame {
+            frame_id: 1,
+            capture_ts_us: 16_667,
+            width: W,
+            height: H,
+            pixel_format: surface.pixel_format(),
+            dirty_rects: Vec::new(),
+            move_rects: Vec::new(),
+            surface,
+            is_idle: false,
+        };
+        let slices = encoder
+            .encode_frame(&frame)
+            .expect("encode calibration frame");
+        assert!(!slices.is_empty());
+
+        let mut decoded = None;
+        for slice in &slices {
+            if let Some(d) = decoder.decode_slice(slice).expect("decode slice") {
+                decoded = Some(d);
+            }
+        }
+        let decoded = decoded.expect("expected decoded frame");
+        let dec_bgra = decoded
+            .surface
+            .read_bgra()
+            .expect("read decoded BT.709 NV12 -> BGRA");
+
+        for (s_idx, &[sr, sg, sb]) in SWATCHES.iter().enumerate() {
+            let x = (s_idx as u32) * 32 + 16;
+            let y = H / 2;
+            let off = ((y * W + x) * 4) as usize;
+            let db = dec_bgra[off];
+            let dg = dec_bgra[off + 1];
+            let dr = dec_bgra[off + 2];
+            let err_r = i32::from(dr) - i32::from(sr);
+            let err_g = i32::from(dg) - i32::from(sg);
+            let err_b = i32::from(db) - i32::from(sb);
+            assert!(
+                err_r.abs() <= 3 && err_g.abs() <= 3 && err_b.abs() <= 3,
+                "{label} swatch {s_idx} rgb=({sr},{sg},{sb}) drifted to ({dr},{dg},{db}) delta=({err_r:+},{err_g:+},{err_b:+}); sRGB/BT.709 transfer mismatch!"
+            );
+        }
+    }
+}
