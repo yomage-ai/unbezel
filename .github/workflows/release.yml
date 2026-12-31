@@ -304,12 +304,12 @@ jobs:
     needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.11
+        Unbezel v0.3.12
 
-        - 修复首次连接（尤其更新/重启后）在中继切直连早于首帧到达时卡在「正在接通工作区…」的问题：路径升级或错误停止时及时释放过渡状态并通知挂起的能力探测重新发起串流。
-        - 修复远程画面点击窗口偶发漏点或切窗失败的问题：两端协商后改为 Lane-0 坐标绑定原子投递（`MouseButtonAt`），消除与高频指针移动包的跨通道乱序；重构 macOS 鼠标注入，移除阻塞 5–11 ms 的 `CGWarpMouseCursorPosition` 与废弃全局抑制调用，改用独立 `CGEventSource` 并维护 `event_number` / `click_state`；收紧顶栏胶囊命中区，避免误吞顶部窗口标题栏与浏览器标签页点击。
-        - 跨网高频切窗与页面切换时结合跨网媒体预算、关键帧冷却与渐进修复上限，降低突发丢包引发的码率跌落与画面变糊（建议发流端与看流端均升级到本版本）。
-        - 修复跨机验收脚本在 macOS 系统 Python 3.9 下缺少 `itertools.pairwise` 的兼容问题。
+        - 新增个人设备间跨机文件复制与拖放：支持按需传输剪贴板文件、远程画面原生文件拖放与物理跨屏交接。
+        - 修复多屏远程滑屏的串流预热、落屏与返回边缘判定：严格校验预热目标显示器与进入落点，避免错进副屏并卡在连接中；未与本地或其它设备相连的远端外沿保持实体边界，不再误触发返回。
+        - 修复 macOS 全屏看视频时误触跨屏及远控窗口被全屏空间遮挡的问题：新增 macOS 前台全屏识别（支持原生全屏空间、HTML5 全屏视频、无边框播放器与全屏游戏），默认全屏锁边防误触；远控滑屏窗口在 macOS 13+ 启用 `CanJoinAllApplications` 并按 `isOnActiveSpace` 有界重试置顶。
+        - 修复 Windows 虚拟屏幕中新打开的应用窗口落回主屏的问题，保持窗口停留在当前虚拟屏幕内。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
