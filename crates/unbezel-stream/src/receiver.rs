@@ -58,6 +58,8 @@ pub enum ReceivedFrame {
     Desktop {
         /// 24-bit wire `frame_id` of the completing desktop packet.
         frame_id: u32,
+        /// The entire committed image starts a new reference chain.
+        is_keyframe: bool,
         /// Sender capture timestamp (microseconds) carried on the USP header.
         capture_ts_us: u32,
         /// Receiver monotonic completion timestamp (microseconds).
@@ -73,6 +75,8 @@ pub enum ReceivedFrame {
     Video {
         /// 24-bit wire `frame_id`.
         frame_id: u32,
+        /// The entire committed image starts a new reference chain.
+        is_keyframe: bool,
         /// Sender capture timestamp (microseconds) carried on the USP header.
         capture_ts_us: u32,
         /// Receiver monotonic completion timestamp (microseconds) after decode.
@@ -266,6 +270,7 @@ pub struct UspReceiver {
     open_progress: Option<Instant>,
     pending_hybrid: Vec<PendingHybridFrame>,
     pending_blits_for_frame: usize,
+    desktop_keyframe: bool,
     pending_tiles_for_frame: usize,
     /// Set when a hybrid `BlitOp`/`DamageTile` is genuinely lost or corrupted; suppresses
     /// subsequent non-keyframe deltas until a clean Hybrid Keyframe or Video IDR resynchronizes
@@ -487,6 +492,7 @@ impl UspReceiver {
             open_progress: None,
             pending_hybrid: Vec::with_capacity(8),
             pending_blits_for_frame: 0,
+            desktop_keyframe: false,
             pending_tiles_for_frame: 0,
             hybrid_desynced: false,
             last_desync_keyframe_req_us: 0,
@@ -1676,13 +1682,9 @@ impl UspReceiver {
         // Stage them by `effective_frame_id` instead of mutating live `hybrid_video_regions`
         // immediately, so an incoming ROI change never clobbers the active mask needed to flush
         // the previous deferred video frame into `compositor`.
+        // A delayed reset belongs to the old frame too. Applying it here
+        // would materialize and remove a newer frame's live ROI.
         if self.desktop.stale(effective_frame_id) {
-            if clear_all {
-                if self.deferred_video_surface.is_some() {
-                    self.flush_deferred_video_to_compositor();
-                }
-                self.clear_hybrid_roi();
-            }
             return;
         }
         let ts = u32::from(tile_size).clamp(16, 256);
@@ -2397,6 +2399,7 @@ impl UspReceiver {
             return;
         };
         if admission == Admission::Start {
+            self.desktop_keyframe = item.is_keyframe;
             if item.is_keyframe {
                 comp.reset_tile_history();
             }
@@ -2446,6 +2449,7 @@ impl UspReceiver {
         self.ready_frames
             .retain(|f| !matches!(f, ReceivedFrame::Desktop { .. }));
         self.ready_frames.push_back(ReceivedFrame::Desktop {
+            is_keyframe: self.desktop_keyframe,
             frame_id: item.frame_id,
             capture_ts_us: item.capture_ts_us,
             complete_ts_us: item.complete_ts_us,
@@ -3061,6 +3065,7 @@ impl UspReceiver {
         let decode_done_ts_us = monotonic_now_us();
         self.av_sync.record_video(capture_ts_us, decode_done_ts_us);
         self.ready_frames.push_back(ReceivedFrame::Video {
+            is_keyframe,
             frame_id,
             capture_ts_us,
             decode_done_ts_us,
@@ -3608,6 +3613,7 @@ fn has_complete_slice_bounds(sm: &SlotMeta, slice_count: u8, data_k: u8) -> bool
 #[cfg(test)]
 mod tests {
     mod display;
+    mod pipeline;
 
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};

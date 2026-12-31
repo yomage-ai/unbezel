@@ -34,6 +34,11 @@ class Gates(unittest.TestCase):
         self.assertEqual(ci["jobs"]["verify-usp"], {"uses": "./.github/workflows/usp.yml"})
         self.assertEqual({name.split(" / ")[0] for name in release_gate.REQUIRED}, set(ci["jobs"]))
         job = checks["jobs"]["formal"]
+        base = job["env"]["USP_COVERAGE_BASE"]
+        self.assertIn("github.event.pull_request.base.sha", base)
+        self.assertIn("github.event.before", base)
+        checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["fetch-depth"], "0")
         self.assertNotIn("if", job)
         self.assertNotIn("continue-on-error", job)
         calls = [step for step in job["steps"] if step.get("run") == "python3 scripts/verify-usp.py"]

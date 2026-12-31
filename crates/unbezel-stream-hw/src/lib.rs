@@ -12,6 +12,8 @@
 //! All `unsafe` FFI code is strictly confined to private `ffi` submodules inside `mac` and `win`;
 //! the entire public API is 100% safe Rust.
 
+#[cfg(any(test, target_os = "macos"))]
+mod clock_domain;
 pub mod error;
 pub(crate) mod mf_geometry;
 pub(crate) mod mf_ltr;

@@ -13,10 +13,12 @@ jobs:
     timeout-minutes: 30
     env:
       RUST_TEST_THREADS: "2"
+      USP_COVERAGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

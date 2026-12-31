@@ -14,7 +14,8 @@ Init == /\ required=TRUE /\ pending=TRUE /\ notified=FALSE
 \* complete access units at every step, including after counter wraparound.
 Advance(n, event) == IF event THEN (n+1)%3 ELSE n
 
-\* 1 IDR, 2 P, 3 zero slices, 4 codec error, 5/6 failed IDR/P after a
+\* 1 IDR, 2 P, 3 unexplained zero slices (clean skips are covered in
+\* EncoderRecovery), 4 codec error, 5/6 failed IDR/P after a
 \* prefix, 7 force keyframe, 8 take notification, 9 empty IDR payload.
 Step(op) ==
     LET blocked == op=2 /\ pending /\ Mode#"unmet"

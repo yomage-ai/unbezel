@@ -81,6 +81,8 @@ mod win_secure_capture;
 #[cfg(test)]
 mod contracts;
 #[cfg(test)]
+mod pipeline;
+#[cfg(test)]
 pub(crate) mod revocation;
 #[cfg(test)]
 mod sender_commit;
@@ -1737,7 +1739,7 @@ impl UspStreamManager {
 
         // Initialize and start capture BEFORE binding sockets so missing OS permissions fail fast.
         let stop = Arc::new(WorkerStop::default());
-        let mut capture = build_and_start_capture(
+        let (mut capture, _) = build_and_start_capture(
             &stop,
             capture_mode,
             screen_capture,
@@ -4486,7 +4488,7 @@ fn start_platform_capture_bridge(
     width: u32,
     height: u32,
     context: &str,
-) -> Result<Box<dyn VideoCaptureSource>, String> {
+) -> Result<(Box<dyn VideoCaptureSource>, UspCaptureMode), String> {
     let mut bridge = PlatformScreenCaptureBridge {
         capture: screen_capture,
         width,
@@ -4501,7 +4503,7 @@ fn start_platform_capture_bridge(
         }
         other => format!("{context}: {other}"),
     })?;
-    Ok(Box::new(bridge))
+    Ok((Box::new(bridge), UspCaptureMode::PlatformScreenCapture))
 }
 
 fn resolve_display_selection(
@@ -4539,7 +4541,7 @@ fn build_and_start_capture(
     fps: u32,
     show_cursor: bool,
     capture_audio: bool,
-) -> Result<Box<dyn VideoCaptureSource>, String> {
+) -> Result<(Box<dyn VideoCaptureSource>, UspCaptureMode), String> {
     stop.admit_capture()?;
     let cap_cfg = CaptureConfig {
         display_index,
@@ -4559,7 +4561,7 @@ fn build_and_start_capture(
             stop.admit_capture()?;
             src.start()
                 .map_err(|e| format!("synthetic capture start failed: {e}"))?;
-            Ok(Box::new(src))
+            Ok((Box::new(src), mode))
         }
         UspCaptureMode::PlatformScreenCapture => start_platform_capture_bridge(
             stop,
@@ -4577,7 +4579,7 @@ fn build_and_start_capture(
                 let mut hw = hw;
                 stop.admit_capture()?;
                 match hw.start() {
-                    Ok(()) => Ok(hw),
+                    Ok(()) => Ok((hw, mode)),
                     Err(HwError::PermissionDenied(msg)) => Err(format!(
                         "missing_os_permission: 缺少系统屏幕录制权限（{msg}）"
                     )),
@@ -4737,7 +4739,7 @@ fn run_remote_sender_lifecycle<F>(
         None
     };
 
-    let mut capture = match build_and_start_capture(
+    let (mut capture, actual_capture) = match build_and_start_capture(
         stop,
         params.capture_mode,
         params.screen_capture,
@@ -5122,7 +5124,7 @@ fn run_remote_sender_lifecycle<F>(
             "info",
             "usp",
             format!(
-                "tx accepted peer={} sid={} {}x{} {} {} setup={}ms offer_to_accept={}ms",
+                "tx accepted peer={} sid={} {}x{} {} {} setup={}ms offer_to_accept={}ms capture={actual_capture:?} hw={hardware_accelerated} mode={selected_mode_label}",
                 params.viewer_peer.as_str(),
                 session_id,
                 width,
@@ -8283,6 +8285,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                             break;
                         }
                         let prep_start = Instant::now();
+                        let is_keyframe = matches!(&received, ReceivedFrame::Desktop {is_keyframe: true,..} | ReceivedFrame::Video {is_keyframe: true,..});
                         let mut visual_from_desktop = false;
                         let visual_frame = match received {
                             ReceivedFrame::Desktop { frame_id, .. } => {
@@ -8937,7 +8940,7 @@ fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHandle<()>, Str
                                     Some(&peer_label),
                                     frame_id,
                                     u32::try_from(rgba.len()).unwrap_or(u32::MAX),
-                                    false,
+                                    is_keyframe,
                                     decode_us,
                                     frame_prep_us,
                                     frame_interval_us,

@@ -1606,6 +1606,19 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "scripts/verify-usp.py supplies the TLC table"]
+    fn tlc_congestion_loop() {
+        super::replay::check("CongestionLoop", |[path, rate, pacing, cap, _]| {
+            let pacer = Arc::new(MicrosecondPacer::new(4_000_000, 4_000));
+            pacer.set_target_bps(rate * 1250);
+            assert_eq!(pacer.target_bps(), pacing * 1000);
+            let bytes = effective_max_quinn_buffered_bytes(64 * 1024, Some(&pacer));
+            assert_eq!(bytes as u64, cap, "Quinn backlog {path}");
+            assert!(cap * 8 <= 14 * pacing);
+        });
+    }
+
+    #[test]
     fn dynamic_max_quinn_buffered_bytes_scales_with_live_pacer_bitrate() {
         let pacer = Arc::new(MicrosecondPacer::new(2_000_000, 4_000));
         // 2 Mbps => 2500 B / 10ms, clamped to 4 KiB floor so low WAN bitrate never queues 64 KiB.
@@ -1632,3 +1645,7 @@ mod tests {
         assert_eq!(effective_max_quinn_buffered_bytes(0, Some(&pacer)), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "../../../formal/usp/replay.rs"]
+mod replay;

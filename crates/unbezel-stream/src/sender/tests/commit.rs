@@ -3,7 +3,7 @@ use super::*;
 use crate::{ReceivedFrame, ReceiverConfig, UspReceiver};
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 use std::time::Duration;
 use unbezel_stream_hw::{
@@ -18,6 +18,7 @@ use unbezel_stream_transport::{
 struct Wire {
     pool: PacketPool,
     busy: AtomicBool,
+    wait: AtomicU32,
     fail_tail: AtomicBool,
     packets: Mutex<Vec<Vec<u8>>>,
 }
@@ -27,6 +28,7 @@ impl Wire {
         Arc::new(Self {
             pool: PacketPool::new(8, 1500),
             busy: AtomicBool::new(false),
+            wait: AtomicU32::new(0),
             fail_tail: AtomicBool::new(false),
             packets: Mutex::default(),
         })
@@ -38,6 +40,9 @@ impl Wire {
 }
 
 impl MediaDatagramTransport for Wire {
+    fn tx_queue_wait_us(&self, _: u16) -> Option<u32> {
+        Some(self.wait.load(Relaxed))
+    }
     fn kind(&self) -> TransportKind {
         TransportKind::EncryptedRelay
     }
@@ -331,11 +336,25 @@ fn gap_freezes_the_last_image_until_feedback_and_repair() {
 // The input frame_id selects an encoder outcome. In particular, force_keyframe
 // is a request, so the mock may still return a queued P-frame.
 #[derive(Debug)]
-struct Encoder(EncodeConfig);
+struct Encoder {
+    config: EncodeConfig,
+    clean: bool,
+    force: bool,
+}
+
+impl Encoder {
+    fn new() -> Self {
+        Self {
+            config: EncodeConfig::low_latency(64, 64, 60, VideoCodec::Hevc),
+            clean: false,
+            force: false,
+        }
+    }
+}
 
 impl HardwareVideoEncoder for Encoder {
     fn config(&self) -> &EncodeConfig {
-        &self.0
+        &self.config
     }
     fn is_hardware_accelerated(&self) -> bool {
         false
@@ -343,14 +362,23 @@ impl HardwareVideoEncoder for Encoder {
     fn set_bitrate(&mut self, _: u32) -> HwResult<()> {
         Ok(())
     }
-    fn force_keyframe(&mut self) {}
+    fn force_keyframe(&mut self) {
+        self.force = true;
+    }
+    fn last_encode_dropped_cleanly(&self) -> bool {
+        self.clean
+    }
     fn flush(&mut self) -> HwResult<Vec<EncodedSlice>> {
         Ok(vec![])
     }
     fn encode_frame(&mut self, frame: &CapturedFrame) -> HwResult<Vec<EncodedSlice>> {
         let op = frame.frame_id;
+        // Opcodes 1..9 inject the exact VideoCommit output. 10 obeys the
+        // real LTR/IDR directive, 11 skips only a clean non-recovery P.
+        let forced = std::mem::take(&mut self.force);
+        self.clean = op == 11 && !forced;
         match op {
-            3 => return Ok(vec![]),
+            3 | 11 => return Ok(vec![]),
             4 => return Err(HwError::Codec("injected encode error".into())),
             _ => {}
         }
@@ -360,7 +388,7 @@ impl HardwareVideoEncoder for Encoder {
             slice_count: 1,
             codec: VideoCodec::Hevc,
             format: BitstreamFormat::AnnexB,
-            is_keyframe: matches!(op, 1 | 5 | 9),
+            is_keyframe: matches!(op, 1 | 5 | 9) || (op == 10 && forced),
             is_ltr: false,
             capture_ts_us: op,
             encode_done_ts_us: op,
@@ -395,7 +423,7 @@ fn video(
     if split {
         cfg.max_fec_data_k = 1;
     }
-    let enc = Encoder(EncodeConfig::low_latency(64, 64, 60, VideoCodec::Hevc));
+    let enc = Encoder::new();
     let mut tx = UspSender::with_transport(
         cfg,
         wire.clone(),
@@ -489,7 +517,7 @@ fn video(
 #[test]
 fn desktop_repair_cannot_restore_a_broken_video_chain() {
     let wire = Wire::new();
-    let enc = Encoder(EncodeConfig::low_latency(64, 64, 60, VideoCodec::Hevc));
+    let enc = Encoder::new();
     let mut cfg = SenderConfig::new(64, 64, 60, StreamMode::HybridAdaptive);
     cfg.max_fec_parity_m = 0;
     let mut tx = UspSender::with_transport(cfg, wire.clone(), None, Some(Box::new(enc))).unwrap();
@@ -580,4 +608,194 @@ fn tlc_sender_commit() {
         }
         println!("Checked {} TLC cases for {model}", table.lines().count());
     }
+}
+
+use crate::replay;
+
+#[test]
+#[ignore = "scripts/verify-usp.py supplies the TLC table"]
+fn tlc_encoder_recovery() {
+    replay::check("EncoderRecovery", |[path, idr, sent, key, skipped]| {
+        let wire = Wire::new();
+        let mut tx = UspSender::with_transport(
+            config(StreamMode::UltraLowLatencyVideo),
+            wire.clone(),
+            None,
+            Some(Box::new(Encoder::new())),
+        )
+        .unwrap();
+        let mut last = (false, false);
+        for op in path.to_string().bytes() {
+            last = (false, false);
+            let before = tx.video_frames_sent;
+            match op {
+                b'4' => tx.request_keyframe(),
+                b'5' => (),
+                _ => {
+                    let outcome = match op {
+                        b'1' => 10,
+                        b'2' => 11,
+                        b'3' => 3,
+                        _ => unreachable!(),
+                    };
+                    let report = tx
+                        .send_captured_frame(&capture(1, true, false, outcome))
+                        .unwrap();
+                    last = (report.packets_sent > 0, report.is_keyframe);
+                    assert_eq!(last.0, !wire.drain().is_empty());
+                }
+            }
+            assert_eq!(tx.video_frames_sent, before + u64::from(last.0));
+            assert_eq!(tx.video_frames_sent, tx.ltr.stats().frames_encoded);
+        }
+        assert_eq!(tx.has_pending_keyframe(), idr != 0, "recovery {path}");
+        assert_eq!(last, (sent != 0, key != 0), "encoder {path}");
+        if skipped != 0 {
+            assert!(tx.has_deferred_capture());
+        }
+        // Remove faults and require a usable inter frame within at most two captures.
+        for _ in 0..2 {
+            let report = tx
+                .send_captured_frame(&capture(1, true, false, 10))
+                .unwrap();
+            assert!(report.packets_sent > 0 && !wire.drain().is_empty());
+            last.1 = report.is_keyframe;
+        }
+        assert!(!last.1 && !tx.has_pending_keyframe() && !tx.has_deferred_capture());
+    });
+}
+
+// One packet per feedback interval. Alternate urgent ACKs and media ACKs across
+// both sequence and timestamp wrap. The production sender drives its own pacer.
+#[test]
+#[ignore = "scripts/verify-usp.py supplies the TLC table"]
+fn tlc_congestion_loop() {
+    replay::check("CongestionLoop", |[path, rate, pacing, _, wan]| {
+        let wire = Wire::new();
+        let pacer = Arc::new(MicrosecondPacer::new(4_000_000, 4000));
+        let mut cfg = config(StreamMode::HybridAdaptive);
+        cfg.cc.min_bitrate_bps = 2_000_000;
+        cfg.cc.initial_bitrate_bps = 3_200_000;
+        cfg.cc.max_bitrate_bps = 3_200_000;
+        cfg.cc.probe_gain_per_sec = 0.0;
+        cfg.cc.overuse_beta = 0.5;
+        cfg.cc.control_interval_us = 250_000;
+        let mut sender =
+            UspSender::with_transport(cfg, wire.clone(), Some(pacer.clone()), None).unwrap();
+        let mut local_ewma = 0.0;
+        for (step, op) in path.to_string().bytes().enumerate() {
+            if op == b'5' {
+                continue;
+            }
+            let seq = u16::MAX.wrapping_add(2 * step as u16);
+            let tx = (1u64 << 32) - 50_000 + step as u64 * 500_000;
+            let capture = (tx - 2000) as u32;
+            let wait = if matches!(op, b'2' | b'4') {
+                120_000
+            } else {
+                0
+            };
+            let network = if matches!(op, b'3' | b'4') {
+                100_000u32
+            } else {
+                0
+            };
+            local_ewma += 0.30 * (f64::from(wait) - local_ewma);
+            wire.wait.store(wait, Relaxed);
+            sender.twcc.record_send(seq, capture, tx);
+            let raw = local_ewma.round() as i32 + i32::try_from(network).unwrap();
+            sender.handle_feedback_ack(
+                FeedbackAck {
+                    highest_packet_seq: seq.wrapping_add((step % 2) as u16),
+                    echo_capture_ts_us: capture,
+                    sack_bitmap: u64::MAX,
+                    owd_gradient_us: raw,
+                    flags: if raw > 30_000 {
+                        FeedbackFlags::CONGESTION_WARNING
+                    } else {
+                        FeedbackFlags::NONE
+                    },
+                    ..FeedbackAck::default()
+                },
+                tx + u64::from(wait) + 12_000 + u64::from(network),
+            );
+            assert_eq!(sender.last_twcc_rtt_us(), Some(12_000 + u64::from(network)));
+            assert!(
+                sender.last_cal_owd_us.abs_diff(network) <= 1,
+                "calibration {path}"
+            );
+        }
+        assert_eq!(sender.cc.target_bitrate_bps(), rate * 1000, "rate {path}");
+        assert_eq!(pacer.target_bps(), pacing * 1000, "pacer {path}");
+        if path % 10 != 5 {
+            assert_eq!(
+                sender.cc.snapshot().state == unbezel_stream_core::BandwidthState::Overusing,
+                wan != 0,
+                "overuse {path}"
+            );
+        }
+    });
+}
+
+#[test]
+fn bandwidth_step_and_vbv_skips_recover_without_keyframe_spiral() {
+    let wire = Wire::new();
+    let pacer = Arc::new(MicrosecondPacer::new(15_000_000, 4000));
+    let mut cfg = config(StreamMode::UltraLowLatencyVideo);
+    cfg.cc.min_bitrate_bps = 2_000_000;
+    cfg.cc.initial_bitrate_bps = 12_000_000;
+    cfg.cc.max_bitrate_bps = 32_000_000;
+    let mut tx = UspSender::with_transport(
+        cfg,
+        wire.clone(),
+        Some(pacer.clone()),
+        Some(Box::new(Encoder::new())),
+    )
+    .unwrap();
+    let mut keys = 0;
+    let mut floor = u64::MAX;
+    let mut recovery_ms = None;
+    for tick in 0..40u32 {
+        // Five seconds of persistent WAN backlog, then 15 seconds of headroom.
+        let blocked = tick < 10;
+        let ts = 1_000_000 + tick * 500_000;
+        tx.handle_feedback_ack(
+            FeedbackAck {
+                echo_capture_ts_us: ts,
+                highest_packet_seq: tick as u16,
+                recv_rate_kbps: if blocked { 2250 } else { 24_000 },
+                owd_gradient_us: if blocked { 120_000 } else { 0 },
+                flags: if blocked {
+                    FeedbackFlags::CONGESTION_WARNING
+                } else {
+                    FeedbackFlags::NONE
+                },
+                ..FeedbackAck::default()
+            },
+            u64::from(ts) + 12_000,
+        );
+        let rate = tx.cc.target_bitrate_bps();
+        floor = floor.min(rate);
+        assert_eq!(pacer.target_bps(), rate * 125 / 100);
+        if !blocked && rate >= 8_000_000 {
+            recovery_ms.get_or_insert((tick - 9) * 500);
+        }
+        let mut frames = 0;
+        for i in 0..30 {
+            let skip = blocked && i % 3 == 1;
+            let report = tx
+                .send_captured_frame(&capture(1, true, false, if skip { 11 } else { 10 }))
+                .unwrap();
+            frames += u32::from(report.packets_sent > 0);
+            keys += u32::from(report.is_keyframe);
+            wire.drain();
+        }
+        assert!(frames >= 20, "below 40 logical fps at {tick}");
+    }
+    assert_eq!(keys, 1);
+    assert!(
+        floor <= 2_100_000 && recovery_ms.is_some_and(|t| t <= 10_000),
+        "floor={floor} recovery={recovery_ms:?}"
+    );
+    println!("WAN floor={floor} bps, recovery to 8 Mbps={recovery_ms:?} ms, IDRs={keys}");
 }

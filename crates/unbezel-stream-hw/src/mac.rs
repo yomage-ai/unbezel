@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use raw_window_handle::{RawWindowHandle, WindowHandle};
 
+use crate::clock_domain::sck_uptime_ts_to_monotonic_us;
 use crate::error::{HwError, HwResult};
 use crate::nalu::{avcc_to_annex_b, parse_annex_b_to_avcc};
 use crate::traits::{
@@ -2647,18 +2648,6 @@ impl VtLtrTracker {
             (false, true)
         }
     }
-}
-
-/// Re-anchors a `ScreenCaptureKit` `CLOCK_UPTIME_RAW` microsecond timestamp into the process-local
-/// [`monotonic_now_us`] clock domain used by `UspSender` (`SettleRefine`, `HybridFrameView`, and
-/// `SendTimestampTracker`). Clamps queue age to `500 ms` so sleep/wake discontinuities cannot
-/// inject multi-second OWD spikes.
-fn sck_uptime_ts_to_monotonic_us(sck_capture_ts_us: u64, sck_now_us: u64, rust_now_us: u64) -> u64 {
-    const MAX_SCK_QUEUE_AGE_US: u64 = 500_000;
-    let queue_age_us = sck_now_us
-        .saturating_sub(sck_capture_ts_us)
-        .min(MAX_SCK_QUEUE_AGE_US);
-    rust_now_us.saturating_sub(queue_age_us)
 }
 
 /// Real Apple Silicon / macOS hardware low-latency video encoder (`VTCompressionSession`).

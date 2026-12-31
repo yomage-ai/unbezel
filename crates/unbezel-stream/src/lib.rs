@@ -18,6 +18,9 @@ mod desktop;
 pub mod error;
 pub mod packetizer;
 pub mod receiver;
+#[cfg(test)]
+#[path = "../../../formal/usp/replay.rs"]
+mod replay;
 pub mod sender;
 pub mod session;
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 
@@ -21,6 +22,7 @@ PHASE7 = OUT / "phase7"
 PHASE8 = OUT / "phase8"
 PHASE9 = OUT / "phase9"
 PHASE10 = OUT / "phase10"
+PHASE11 = OUT / "phase11"
 URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
 SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
@@ -71,6 +73,26 @@ MODELS = {
                              "frame": "NoMedia", "reopen": "NoCapture", "leak": "Recovery"}),
     "QuicPacing": (6, {"unpaced": "NoSelfEviction", "headroom": "NoSelfEviction",
                        "blind": "NoQueueOverflow", "oversize": "BoundedSettle"}),
+    "HybridRoi": (8, {"early": "FrameBound", "late": "FrameBound", "sticky": "FrameBound",
+                      "gap": "FrameBound", "switch": "Canvas"}),
+    "EncoderRecovery": (5, {"skip": "CleanSkip", "unsafe": "Reference", "spiral": "Recovery"}),
+    "PriorityReorder": (4, {"eager": "NoFalseLoss", "forever": "Expiry"}),
+    "ClockDomain": (4, {"raw": "SameEpoch", "unbounded": "BoundedAge"}),
+    "CongestionLoop": (5, {"fixedCap": "BoundedQueue", "poison": "LocalOnly",
+                            "blind": "Responds", "stuck": "Recovery"}),
+    "EdgeResistance": (3, {"raw": "Direction", "early": "Deliberate"}),
+    "Presentation": (5, {"blank": "Visible", "stale": "Current", "toggle": "Stable"}),
+}
+# A shared table can have independent consumers at both sides of a crate boundary.
+PIPELINE_REPLAYS = {
+    "HybridRoi": [("unbezel-stream", "receiver::tests::pipeline::tlc_hybrid_roi")],
+    "PriorityReorder": [("unbezel-stream", "receiver::tests::pipeline::tlc_priority_reorder")],
+    "EncoderRecovery": [("unbezel-stream", "sender::tests::commit::tlc_encoder_recovery")],
+    "ClockDomain": [("unbezel-stream-hw", "clock_domain::tlc_clock_domain")],
+    "CongestionLoop": [("unbezel-stream", "sender::tests::commit::tlc_congestion_loop"),
+                       ("unbezel-stream-transport", "fallback::tests::tlc_congestion_loop")],
+    "EdgeResistance": [("unbezel-runtime", "usp_stream::pipeline::tlc_edge_resistance")],
+    "Presentation": [("unbezel-runtime", "usp_stream::pipeline::tlc_presentation")],
 }
 PACING_MODELS = ("QuicPacing",)
 PERMISSION_MODELS = ("StreamPermission", "SenderRevocation")
@@ -81,6 +103,7 @@ FOCUS_MODELS = ("ControlLease", "InputFocus")
 RUNTIME_MODELS = ("MediaInbox", "Session", "RelayOffer")
 MODEL_DIRS = {
     "Ltr": PHASE3,
+    **dict.fromkeys(PIPELINE_REPLAYS, PHASE11),
     **dict.fromkeys(RUNTIME_MODELS, PHASE4),
     **dict.fromkeys(FOCUS_MODELS, PHASE5),
     **dict.fromkeys(DISPLAY_MODELS, PHASE6),
@@ -140,6 +163,8 @@ def check(jar, model, mode, prop=None):
                 RUNTIME_MODELS + DISPLAY_MODELS + TILE_MODELS + PERMISSION_MODELS + PACING_MODELS
             ):
                 expected_rows = generated - 1
+            if model in PIPELINE_REPLAYS:
+                expected_rows = distinct if model == "ClockDomain" else generated - 1
             if expected_rows is not None and len(rows) != expected_rows:
                 raise SystemExit(f"Incomplete {model} export: {len(rows)} of {expected_rows}")
             table = OUT / "transitions.txt" if model == "Desktop" else dest / f"{model}.txt"
@@ -161,6 +186,25 @@ def replay(target, test, env, messages, package="unbezel-stream"):
 
 
 def main():
+    import usp_coverage
+    if set(usp_coverage.RULES) != set(PIPELINE_REPLAYS):
+        raise SystemExit("Coverage rules and pipeline replay registry disagree")
+    for name, (prop, _, _) in usp_coverage.RULES.items():
+        if prop not in MODELS[name][1].values():
+            raise SystemExit(f"Missing negative control for {name}.{prop}")
+        if not PIPELINE_REPLAYS[name] or any(
+            test.split("::")[-1] != usp_coverage.replay_name(name)
+            for _, test in PIPELINE_REPLAYS[name]
+        ):
+            raise SystemExit(f"Missing registered Rust replay for {name}")
+    subprocess.run([sys.executable, str(MODEL / "test_pipeline.py")], cwd=ROOT, check=True)
+    usp_coverage.check()
+    pair = [os.environ.get(f"USP_DEVICE_{host}_ZIP") for host in ("MAC", "WIN")]
+    if any(pair) or os.environ.get("USP_REQUIRE_DEVICES") == "1":
+        if not all(pair):
+            raise SystemExit("Need both USP_DEVICE_MAC_ZIP and USP_DEVICE_WIN_ZIP")
+        subprocess.run([sys.executable, str(ROOT / "scripts/usp_devices.py"), "--check", *pair],
+                       check=True)
     PHASE2.mkdir(parents=True, exist_ok=True)
     PHASE3.mkdir(parents=True, exist_ok=True)
     PHASE4.mkdir(parents=True, exist_ok=True)
@@ -170,12 +214,20 @@ def main():
     PHASE8.mkdir(parents=True, exist_ok=True)
     PHASE9.mkdir(parents=True, exist_ok=True)
     PHASE10.mkdir(parents=True, exist_ok=True)
+    PHASE11.mkdir(parents=True, exist_ok=True)
     jar = tools()
     tables = {}
     for model, (_, controls) in MODELS.items():
         for mode, prop in controls.items():
             check(jar, model, mode, prop)
         tables[model] = check(jar, model, "fixed")
+    pipeline_count = 0
+    for model, consumers in PIPELINE_REPLAYS.items():
+        table, rows = tables.pop(model)
+        pipeline_count += rows
+        for package, test in consumers:
+            replay(["--lib"], test, {"USP_PIPELINE_TABLE": str(table)},
+                   [f"Checked {rows} TLC cases for {model}"], package=package)
     desktop, count = tables.pop("Desktop")
     ltr, ltr_count = tables.pop("Ltr")
     runtime = {name: tables.pop(name)[1] for name in RUNTIME_MODELS}
@@ -234,14 +286,15 @@ def main():
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-stream", "--lib",
                     "--test", "desktop_commit", "--test", "fec_contract",
                     "--test", "ltr_contract", "--test", "refinement",
-                    "--test", "quic_pacing"], cwd=ROOT, check=True)
+                    "--test", "quic_pacing", "--test", "visual_quality", "--test", "e2e_pipeline"], cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-stream-hybrid",
                     "--test", "zero_alloc"], cwd=ROOT, check=True)
-    total = (count + ltr_count + lease_count + focus_count
+    total = (pipeline_count + count + ltr_count + lease_count + focus_count
              + sum(n for _, n in tables.values()) + sum(runtime.values())
              + sum(display.values()) + sum(sender.values()) + sum(tiles.values())
              + sum(permissions.values()) + sum(pacing.values()))
     print(f"USP verification passed ({len(MODELS)} models, {total} Rust replay cases)")
+    print("Native Mac/Windows pair:", "passed" if all(pair) else "NOT RUN (no device archives)")
 
 
 if __name__ == "__main__":

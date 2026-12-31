@@ -1,0 +1,153 @@
+use super::*;
+use crate::replay;
+
+fn receiver() -> UspReceiver {
+    let (rx, _peer) = InMemoryQuicDatagramPair::connected(64, 1500);
+    UspReceiver::with_transport(
+        ReceiverConfig::new(128, 64, 60, StreamMode::HybridAdaptive),
+        Arc::new(QuicDatagramFallback::new(
+            rx,
+            QuicDatagramConfig::default(),
+            None,
+        )),
+        None,
+    )
+    .unwrap()
+}
+
+fn halves(rx: &UspReceiver) -> [u64; 2] {
+    let fb = rx.compositor().unwrap().framebuffer();
+    let sides = [u64::from(fb[0]), u64::from(fb[64 * 4])];
+    for row in fb.as_chunks::<{ 128 * 4 }>().0 {
+        for (half, value) in row.as_chunks::<{ 64 * 4 }>().0.iter().zip(sides) {
+            assert!(
+                half.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|px| px[..3] == [value as u8; 3])
+            );
+        }
+    }
+    sides
+}
+
+fn roi([path, mask, sharp, pending, left, right, shown_l, shown_r]: [u64; 8]) {
+    // Replay every trace both normally and across the 24-bit frame wrap.
+    for origin in [0, 0xFF_FFFE] {
+        let mut rx = receiver();
+        rx.desktop.decoded(origin, 0, true, true);
+        rx.compositor_has_base = true;
+        rx.compositor_sharp_valid = true;
+        let fid = |n: u32| (origin + n) & 0xFF_FFFF;
+        for op in path.to_string().bytes().map(|b| u32::from(b - b'0')) {
+            match op {
+                1..=3 | 7 => rx.stage_video_region_rect(
+                    fid(if op == 7 { 0 } else { op }),
+                    true,
+                    op >= 3,
+                    if op == 2 { 64 } else { 0 },
+                    0,
+                    64,
+                    64,
+                    64,
+                ),
+                4..=6 => {
+                    let id = fid(op - 3);
+                    let color = (op - 3) as u8;
+                    let pixels = [color, color, color, 255].repeat(128 * 64);
+                    rx.finish_decoded_video_frame(
+                        VideoMeta {
+                            frame_id: id,
+                            end_fid: id,
+                            capture_ts_us: op,
+                            recovered_symbols: 0,
+                            is_keyframe: true,
+                            is_ltr_anchor: false,
+                        },
+                        DecodedFrame {
+                            frame_id: u64::from(id),
+                            width: 128,
+                            height: 64,
+                            pixel_format: unbezel_stream_hw::PixelFormat::Bgra8,
+                            capture_ts_us: op.into(),
+                            decode_done_ts_us: 0,
+                            decode_latency_us: 0,
+                            surface: Arc::new(CpuFrameSurface::from_bgra(128, 64, pixels).unwrap()),
+                        },
+                    );
+                }
+                8 => rx.flush_deferred_video_to_compositor(),
+                _ => unreachable!(),
+            }
+        }
+        let active = rx
+            .hybrid_video_regions()
+            .first()
+            .map_or(0, |r| 1 + u64::from(r.x / 64));
+        assert_eq!(active, mask, "ROI for {path}");
+        assert_eq!(rx.hybrid_roi_mask().is_some(), mask != 0, "mask {path}");
+        assert_eq!(rx.compositor_sharp_valid, sharp != 0, "sharp {path}");
+        assert_eq!(
+            rx.deferred_video_surface.is_some(),
+            pending != 0,
+            "pending {path}"
+        );
+        assert_eq!(halves(&rx), [left, right], "base {path}");
+        rx.flush_deferred_video_to_compositor();
+        assert_eq!(halves(&rx), [shown_l, shown_r], "visible {path}");
+    }
+}
+
+#[test]
+fn delayed_clear_cannot_erase_newer_active_roi() {
+    roi([147, 1, 1, 1, 0, 0, 1, 0]);
+}
+
+#[test]
+#[ignore = "scripts/verify-usp.py supplies the TLC table"]
+fn tlc_hybrid_roi() {
+    replay::check("HybridRoi", roi);
+}
+
+#[test]
+#[ignore = "scripts/verify-usp.py supplies the TLC table"]
+fn tlc_priority_reorder() {
+    replay::check("PriorityReorder", |[path, high, parked, gap]| {
+        for origin in [0u16, 65500] {
+            let mut rx = receiver();
+            let seq = |n| origin.wrapping_add(n);
+            rx.cc.loss_tracker_mut().on_packet_seq(origin);
+            for op in path.to_string().bytes().map(|b| u16::from(b - b'0')) {
+                match op {
+                    1 | 2 => {
+                        for i in ((op - 1) * 96 + 1)..=op * 96 {
+                            rx.replay_deferred_seqs_before(seq(i), 30_000);
+                            rx.cc.loss_tracker_mut().on_packet_seq(seq(i));
+                            rx.flush_deferred_urgent_seqs(30_000);
+                        }
+                    }
+                    3 | 4 => {
+                        rx.record_urgent_packet_seq(seq(190 + op), 30_000);
+                    }
+                    5 => rx.flush_deferred_urgent_seqs(1_530_001),
+                    _ => unreachable!(),
+                }
+            }
+            let (highest, sack) = rx.cc.loss_tracker().sack_snapshot();
+            assert_eq!(
+                highest,
+                seq([0, 96, 192, 193, 194][high as usize]),
+                "high {path}"
+            );
+            assert_eq!(rx.deferred_urgent_len, parked as usize, "parked {path}");
+            assert_eq!(
+                rx.cc.loss_tracker().total_lost(),
+                0,
+                "in-flight burst {path}"
+            );
+            if high == 4 {
+                assert_eq!(sack & 1 == 0, gap != 0, "SACK {path}");
+            }
+        }
+    });
+}
