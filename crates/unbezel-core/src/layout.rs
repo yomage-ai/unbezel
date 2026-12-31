@@ -1253,6 +1253,245 @@ impl SpaceLayout {
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(edge, _)| edge)
     }
+
+    /// Selects which monitor (`display_index`) of `target_id` a `SlideScreen` transition from
+    /// `from_id` along `travel_edge` at `from_cursor_px` (in `from_id`'s virtual-desktop pixel
+    /// space) should open on.
+    ///
+    /// - Single-monitor targets always return `0`.
+    /// - Pairs bound by a proportional [`PortalSlot`] (or missing from layout) fall back to
+    ///   proportional [`select_entry_monitor_index`] using `fallback_frac`.
+    /// - Otherwise projects `from_cursor_px` through 2D Desk Space millimeters onto `target_id`'s
+    ///   perpendicular span so a narrower host docked above/beside one monitor of a wider
+    ///   multi-monitor peer enters the physically aligned monitor instead of mapping `0..1`
+    ///   across the peer's entire multi-monitor union.
+    #[must_use]
+    pub fn select_entry_monitor_index_from(
+        &self,
+        from_id: &DeviceId,
+        target_id: &DeviceId,
+        travel_edge: Edge,
+        from_cursor_px: (f32, f32),
+        fallback_frac: f32,
+    ) -> u32 {
+        let Some(target) = self.devices.get(target_id) else {
+            return 0;
+        };
+        if target.monitors().len() < 2 {
+            return 0;
+        }
+        if self.portal_slot(from_id, target_id).is_some()
+            || self.portal_slot(target_id, from_id).is_some()
+            || !from_cursor_px.0.is_finite()
+            || !from_cursor_px.1.is_finite()
+        {
+            return select_entry_monitor_index(target.monitors(), travel_edge, fallback_frac);
+        }
+        let Some(from) = self.devices.get(from_id) else {
+            return select_entry_monitor_index(target.monitors(), travel_edge, fallback_frac);
+        };
+        let (gx_mm, gy_mm) = from.pixel_to_global_mm(from_cursor_px.0, from_cursor_px.1);
+        let target_frac = if travel_edge.is_horizontal_crossing() {
+            let h_mm = target.info.display.physical_height_mm.max(f32::EPSILON);
+            ((gy_mm - target.top_mm()) / h_mm).clamp(0.0, 1.0)
+        } else {
+            let w_mm = target.info.display.physical_width_mm.max(f32::EPSILON);
+            ((gx_mm - target.left_mm()) / w_mm).clamp(0.0, 1.0)
+        };
+        select_entry_monitor_index(target.monitors(), travel_edge, target_frac)
+    }
+
+    /// Returns whether pushing `push_edge` from `from_id`'s monitor `display_index` physically
+    /// connects to `target_id` in the 2D millimeter Desk Space topology (used to decide whether
+    /// pushing a `SlideScreen` viewport's `return_edge` should step back to `target_id`).
+    ///
+    /// - Single-monitor peers (`monitors().len() < 2`), missing devices, or pairs bound by a
+    ///   proportional [`PortalSlot`] always return `true` (preserving full-edge return).
+    /// - For multi-monitor peers in 2D millimeter placement, compares each monitor sitting on
+    ///   `from_id`'s outer boundary along `push_edge` against the opposing-edge monitor intervals
+    ///   of `target_id` (`push_edge.opposite()`):
+    ///   1. If at least one outer-edge monitor has strict interior overlap (`> 1.0 mm`), returns
+    ///      `true` only when `display_index` is one of those monitors.
+    ///   2. Otherwise, if at least one outer-edge monitor shares a near-corner seam
+    ///      (`>= -SEAM_EPSILON_MM`), returns `true` only when `display_index` does.
+    ///   3. Otherwise (no monitor overlaps `target_id` along `push_edge`, e.g. manual entry),
+    ///      returns `true` as an anti-trap safety fallback.
+    #[must_use]
+    pub fn monitor_edge_connects_to_target(
+        &self,
+        from_id: &DeviceId,
+        display_index: usize,
+        push_edge: Edge,
+        target_id: &DeviceId,
+    ) -> bool {
+        match self.monitor_edge_overlap_status(from_id, display_index, push_edge, target_id) {
+            MonitorEdgeTargetOverlap::AlwaysConnected
+            | MonitorEdgeTargetOverlap::NoMonitorOverlaps => true,
+            MonitorEdgeTargetOverlap::Matched(connected) => connected,
+        }
+    }
+
+    /// Strict variant of [`Self::monitor_edge_connects_to_target`] used for chained `SlideScreen`
+    /// peer crossings (P3): preserves single-monitor and `PortalSlot` fallback behavior, while
+    /// preventing a disconnected monitor of a multi-monitor peer from borrowing a neighbor docked
+    /// against a different monitor (returns `false` when no monitor or only another monitor
+    /// overlaps `target_id` along `push_edge`).
+    #[must_use]
+    pub fn monitor_edge_connects_for_chain(
+        &self,
+        from_id: &DeviceId,
+        display_index: usize,
+        push_edge: Edge,
+        target_id: &DeviceId,
+    ) -> bool {
+        match self.monitor_edge_overlap_status(from_id, display_index, push_edge, target_id) {
+            MonitorEdgeTargetOverlap::AlwaysConnected => true,
+            MonitorEdgeTargetOverlap::Matched(connected) => connected,
+            MonitorEdgeTargetOverlap::NoMonitorOverlaps => false,
+        }
+    }
+
+    fn monitor_edge_overlap_status(
+        &self,
+        from_id: &DeviceId,
+        display_index: usize,
+        push_edge: Edge,
+        target_id: &DeviceId,
+    ) -> MonitorEdgeTargetOverlap {
+        const STRICT_OVERLAP_EPSILON_MM: f32 = 1.0;
+
+        let (Some(from), Some(target)) = (self.devices.get(from_id), self.devices.get(target_id))
+        else {
+            return MonitorEdgeTargetOverlap::AlwaysConnected;
+        };
+        let monitors = from.monitors();
+        if monitors.len() < 2 {
+            return MonitorEdgeTargetOverlap::AlwaysConnected;
+        }
+        if self.portal_slot(from_id, target_id).is_some()
+            || self.portal_slot(target_id, from_id).is_some()
+        {
+            return MonitorEdgeTargetOverlap::AlwaysConnected;
+        }
+        let Some(cur_mon) = monitors.get(display_index) else {
+            return MonitorEdgeTargetOverlap::AlwaysConnected;
+        };
+
+        let opposing_edge = push_edge.opposite();
+
+        let monitor_overlap = |m: &unbezel_proto::MonitorRect| -> Option<f32> {
+            if !monitor_on_outer_edge(from, m, push_edge) {
+                return None;
+            }
+            let (ml, mt, mr, mb) = monitor_bounds_mm(from, m);
+            let (m_start, m_end) = if push_edge.is_horizontal_crossing() {
+                (mt, mb)
+            } else {
+                (ml, mr)
+            };
+            Some(target_opposing_edge_max_overlap_mm(
+                target,
+                opposing_edge,
+                m_start,
+                m_end,
+            ))
+        };
+
+        let cur_overlap = monitor_overlap(cur_mon);
+        if monitors
+            .iter()
+            .any(|m| monitor_overlap(m).is_some_and(|ov| ov > STRICT_OVERLAP_EPSILON_MM))
+        {
+            return MonitorEdgeTargetOverlap::Matched(
+                cur_overlap.is_some_and(|ov| ov > STRICT_OVERLAP_EPSILON_MM),
+            );
+        }
+        if monitors
+            .iter()
+            .any(|m| monitor_overlap(m).is_some_and(|ov| ov >= -SEAM_EPSILON_MM))
+        {
+            return MonitorEdgeTargetOverlap::Matched(
+                cur_overlap.is_some_and(|ov| ov >= -SEAM_EPSILON_MM),
+            );
+        }
+        MonitorEdgeTargetOverlap::NoMonitorOverlaps
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonitorEdgeTargetOverlap {
+    AlwaysConnected,
+    Matched(bool),
+    NoMonitorOverlaps,
+}
+
+fn target_opposing_edge_max_overlap_mm(
+    target: &PlacedDevice,
+    opposing_edge: Edge,
+    m_start: f32,
+    m_end: f32,
+) -> f32 {
+    let target_monitors = target.monitors();
+    if target_monitors.len() >= 2 {
+        let mut best: Option<f32> = None;
+        for tm in target_monitors {
+            if !monitor_on_outer_edge(target, tm, opposing_edge) {
+                continue;
+            }
+            let (tl, tt, tr, tb) = monitor_bounds_mm(target, tm);
+            let (t_start, t_end) = if opposing_edge.is_horizontal_crossing() {
+                (tt, tb)
+            } else {
+                (tl, tr)
+            };
+            let ov = m_end.min(t_end) - m_start.max(t_start);
+            best = Some(best.map_or(ov, |b| b.max(ov)));
+        }
+        if let Some(best_ov) = best {
+            return best_ov;
+        }
+    }
+    let (t_start, t_end) = if opposing_edge.is_horizontal_crossing() {
+        (target.top_mm(), target.bottom_mm())
+    } else {
+        (target.left_mm(), target.right_mm())
+    };
+    m_end.min(t_end) - m_start.max(t_start)
+}
+
+fn monitor_bounds_mm(
+    dev: &PlacedDevice,
+    m: &unbezel_proto::MonitorRect,
+) -> (f32, f32, f32, f32) {
+    let px_per_mm_x = dev.info.display.px_per_mm_x();
+    let px_per_mm_y = dev.info.display.px_per_mm_y();
+    let left = dev.origin_x_mm + m.x as f32 / px_per_mm_x;
+    let top = dev.origin_y_mm + m.y as f32 / px_per_mm_y;
+    let right = dev.origin_x_mm + m.x.saturating_add(m.width) as f32 / px_per_mm_x;
+    let bottom = dev.origin_y_mm + m.y.saturating_add(m.height) as f32 / px_per_mm_y;
+    (left, top, right, bottom)
+}
+
+fn monitor_on_outer_edge(
+    dev: &PlacedDevice,
+    m: &unbezel_proto::MonitorRect,
+    push_edge: Edge,
+) -> bool {
+    if m.width == 0 || m.height == 0 {
+        return false;
+    }
+    match push_edge {
+        Edge::Left => (m.x as f32) <= MONITOR_SEAM_EPSILON_PX,
+        Edge::Right => {
+            (dev.info.display.pixel_width as f32 - m.x.saturating_add(m.width) as f32).abs()
+                <= MONITOR_SEAM_EPSILON_PX
+        }
+        Edge::Top => (m.y as f32) <= MONITOR_SEAM_EPSILON_PX,
+        Edge::Bottom => {
+            (dev.info.display.pixel_height as f32 - m.y.saturating_add(m.height) as f32).abs()
+                <= MONITOR_SEAM_EPSILON_PX
+        }
+    }
 }
 
 fn seam_gap_mm(a: &PlacedDevice, b: &PlacedDevice, exit_edge: Edge) -> f32 {
@@ -1804,5 +2043,192 @@ mod tests {
             .find_crossing(&b.id, Edge::Left, 0.0, 540.0)
             .expect("b bridges back across absent a to local");
         assert_eq!(back_from_b_absent.target_device, local.id);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multi_monitor_entry_and_return_edge_respect_2d_physical_mm_alignment() {
+        use unbezel_proto::MonitorRect;
+
+        // Narrow MacBook [0..344.24mm] docked above the LEFT monitor of a wide dual-monitor Windows
+        // desktop [0..1194mm] (Monitor 0: [0..597mm], Monitor 1: [597..1194mm]).
+        let mac_display = DisplaySpec {
+            pixel_width: 1512,
+            pixel_height: 982,
+            physical_width_mm: 344.24,
+            physical_height_mm: 222.52,
+            scale_factor: 2.0,
+        };
+        let win_display = DisplaySpec {
+            pixel_width: 5120,
+            pixel_height: 1440,
+            physical_width_mm: 1194.0,
+            physical_height_mm: 336.0,
+            scale_factor: 1.0,
+        };
+        let mac = DeviceInfo::new(
+            DeviceId::new("mac"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            mac_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let win = DeviceInfo::new(
+            DeviceId::new("win"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            win_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let win_monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            MonitorRect {
+                x: 2560,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+        ];
+
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(mac.clone(), 0.0, 0.0)).unwrap();
+        layout
+            .add_device(PlacedDevice::new(win.clone(), 0.0, mac_display.physical_height_mm))
+            .unwrap();
+        layout
+            .update_desktop(&win.id, win_display, win_monitors.clone())
+            .unwrap();
+
+        // 1. Sliding Bottom from BOTH left (x=150) and right (x=1400, frac=0.93) halves of Mac
+        //    projects inside [0..344.24mm] < 597mm -> MUST enter Win Monitor 0 (never Monitor 1).
+        assert_eq!(
+            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (150.0, 981.0), 0.1),
+            0
+        );
+        assert_eq!(
+            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (1400.0, 981.0), 0.93),
+            0
+        );
+
+        // 2. Return edge Top: Monitor 0 ([0..597mm]) connects to Mac ([0..344.24mm]),
+        //    while Monitor 1 ([597..1194mm]) does NOT connect to Mac!
+        assert!(layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
+        assert!(!layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));
+
+        // 3. Exact flush boundary: Mac [0..597mm] flush with Monitor 0's right edge must NOT connect
+        //    Monitor 1 (0 mm overlap).
+        let mut flush_mac = mac.clone();
+        flush_mac.display.physical_width_mm = 597.0;
+        layout.update_device_display(&mac.id, flush_mac.display).unwrap();
+        assert!(layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
+        assert!(!layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));
+
+        // 4. Mac centered straddling the seam [425..769.24mm]: left half enters Monitor 0,
+        //    right half enters Monitor 1, and BOTH monitors connect back to Mac on Top.
+        layout.update_device_display(&mac.id, mac_display).unwrap();
+        layout.set_device_position(&mac.id, 425.0, 0.0).unwrap();
+        assert_eq!(
+            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (150.0, 981.0), 0.1),
+            0
+        );
+        assert_eq!(
+            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (1350.0, 981.0), 0.89),
+            1
+        );
+        assert!(layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
+        assert!(layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));
+
+        // 5. Mac docked above Monitor 1 only [850..1194.24mm]: enters Monitor 1 from anywhere on Mac,
+        //    and ONLY Monitor 1 connects back on Top.
+        layout.set_device_position(&mac.id, 850.0, 0.0).unwrap();
+        assert_eq!(
+            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (100.0, 981.0), 0.07),
+            1
+        );
+        assert!(!layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
+        assert!(layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));
+
+        // 6. PortalSlot binding falls back to proportional entry and preserves full-edge return.
+        layout.set_device_position(&mac.id, 0.0, 0.0).unwrap();
+        layout
+            .set_portal_slot(&mac.id, &win.id, PortalSlot::full(Edge::Bottom))
+            .unwrap();
+        assert_eq!(
+            layout.select_entry_monitor_index_from(&mac.id, &win.id, Edge::Bottom, (1400.0, 981.0), 0.93),
+            1
+        );
+        assert!(layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));
+
+        // 7. Anti-trap safety fallback: when NO monitor overlaps Mac (e.g. manual entry while Mac
+        //    is completely off to the left at [-600..-255.76mm]), return stays allowed on both,
+        //    whereas strict chaining rejects both monitors so a disconnected monitor stays solid.
+        layout.remove_portal_slot(&mac.id, &win.id);
+        layout.set_device_position(&mac.id, -600.0, 0.0).unwrap();
+        assert!(layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
+        assert!(layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));
+        assert!(!layout.monitor_edge_connects_for_chain(&win.id, 0, Edge::Top, &mac.id));
+        assert!(!layout.monitor_edge_connects_for_chain(&win.id, 1, Edge::Top, &mac.id));
+
+        // 8. L-shaped multi-monitor target: parent has a tall left monitor touching Bottom and a
+        //    shorter top-aligned right monitor with an empty cutout at Bottom. Child below parent
+        //    must only connect on Top from its left monitor (NOT into parent's empty cutout).
+        let l_parent_display = DisplaySpec {
+            pixel_width: 5120,
+            pixel_height: 1440,
+            physical_width_mm: 1194.0,
+            physical_height_mm: 336.0,
+            scale_factor: 1.0,
+        };
+        let l_parent = DeviceInfo::new(
+            DeviceId::new("l-parent"),
+            "LParent",
+            Platform::Windows,
+            DeviceRole::Control,
+            l_parent_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut l_layout = SpaceLayout::new();
+        l_layout
+            .add_device(PlacedDevice::new(l_parent.clone(), 0.0, 0.0))
+            .unwrap();
+        l_layout
+            .update_desktop(
+                &l_parent.id,
+                l_parent_display,
+                vec![
+                    MonitorRect {
+                        x: 0,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                    },
+                    MonitorRect {
+                        x: 2560,
+                        y: 0,
+                        width: 2560,
+                        height: 720,
+                    },
+                ],
+            )
+            .unwrap();
+        l_layout
+            .add_device(PlacedDevice::new(
+                win.clone(),
+                0.0,
+                l_parent_display.physical_height_mm,
+            ))
+            .unwrap();
+        l_layout
+            .update_desktop(&win.id, win_display, win_monitors)
+            .unwrap();
+        assert!(l_layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &l_parent.id));
+        assert!(!l_layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &l_parent.id));
     }
 }

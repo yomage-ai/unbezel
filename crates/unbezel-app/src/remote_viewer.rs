@@ -1510,8 +1510,8 @@ impl RemoteViewerState {
         let target = self.target.clone()?;
         let req_id = self.next_stream_request_id;
         self.next_stream_request_id = self.next_stream_request_id.saturating_add(1);
-        self.active_stream_request_id = req_id;
         self.record_finished_hub_prewarm_request_id();
+        self.active_stream_request_id = req_id;
         self.awaiting_hub_prewarm_min_request_id = None;
         self.auto_stream_pending = false;
         self.refresh_rate = LiveRefreshRate::Manual;

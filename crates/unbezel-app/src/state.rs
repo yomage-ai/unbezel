@@ -2,7 +2,7 @@
 //! pure-Rust CPUI desktop frontend.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::atomic::{AtomicI64, Ordering},
 };
@@ -392,6 +392,7 @@ pub(crate) struct AppSnapshot {
     pub(crate) connected_peers: Vec<HubPeerSnapshot>,
     pub(crate) peer_fingerprints: HashMap<String, String>,
     pub(crate) slide_screen_peers: Vec<String>,
+    pub(crate) slide_stacks: BTreeMap<usize, Vec<String>>,
     pub(crate) workspace_mode: crate::config::WorkspaceModePref,
     pub(crate) slide_audio_follow: bool,
     pub(crate) allow_privacy_curtain: bool,
@@ -522,6 +523,7 @@ impl Default for AppSnapshot {
             connected_peers: Vec::new(),
             peer_fingerprints: HashMap::new(),
             slide_screen_peers: Vec::new(),
+            slide_stacks: BTreeMap::new(),
             workspace_mode: crate::config::WorkspaceModePref::Desk,
             slide_audio_follow: true,
             allow_privacy_curtain: false,

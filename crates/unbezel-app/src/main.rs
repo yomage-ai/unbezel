@@ -1671,6 +1671,7 @@ impl UnbezelApp {
                             monitor_index,
                             now,
                         );
+                        vp.sync_authoritative_slide_stack(snap_ref);
                         if needs_connect && vp.viewer.last_frame.is_none() {
                             vp.viewer.transition_phase = RemoteTransitionPhase::ConnectingWorkspace;
                         } else if !needs_connect
@@ -1782,6 +1783,13 @@ impl UnbezelApp {
                         {
                             self.slide_return_strip.clear();
                         }
+                    }
+                }
+                UiPushEvent::SlideStacksUpdated(stacks) => {
+                    self.snap.slide_stacks = stacks;
+                    let snap_ref = &self.snap;
+                    for vp in self.slide_viewports.values_mut() {
+                        vp.sync_authoritative_slide_stack(snap_ref);
                     }
                 }
                 UiPushEvent::SlideReturnStripOffered {

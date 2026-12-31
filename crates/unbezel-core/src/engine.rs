@@ -1039,6 +1039,46 @@ impl DeskEngine {
         self.monitor_slides.get(&monitor_index).map_or(0, Vec::len)
     }
 
+    /// Returns a snapshot of every active monitor's full slide stack (`[parent0, ..., active_top]`)
+    /// so UI viewports always stay aligned with authoritative engine state across viewer handoffs
+    /// and non-top parent evictions/disconnections.
+    pub fn slide_stacks(&self) -> BTreeMap<usize, Vec<DeviceId>> {
+        self.monitor_slides
+            .iter()
+            .filter(|(_, stack)| !stack.is_empty())
+            .map(|(&mon_idx, stack)| {
+                (
+                    mon_idx,
+                    stack.iter().map(|entry| entry.target.clone()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Compares every active monitor's current slide stack against `published` without allocating,
+    /// allowing `DeskHubRuntime` to skip stack snapshot allocations on hot pointer/tick paths.
+    pub fn slide_stacks_equal(&self, published: &BTreeMap<usize, Vec<DeviceId>>) -> bool {
+        let mut active_count = 0usize;
+        for (&mon_idx, stack) in &self.monitor_slides {
+            if stack.is_empty() {
+                continue;
+            }
+            active_count += 1;
+            let Some(pub_stack) = published.get(&mon_idx) else {
+                return false;
+            };
+            if pub_stack.len() != stack.len()
+                || pub_stack
+                    .iter()
+                    .zip(stack.iter())
+                    .any(|(a, b)| *a != b.target)
+            {
+                return false;
+            }
+        }
+        active_count == published.len()
+    }
+
     /// Iterates over all local monitors currently displaying an active `SlideScreen` peer as
     /// `(monitor_index, target, dock_edge)` in ascending `monitor_index` order.
     pub fn active_slides(&self) -> impl Iterator<Item = (usize, &DeviceId, Edge)> {
@@ -3048,10 +3088,13 @@ impl DeskEngine {
         }
 
         let cursor_frac = self.local_cursor_edge_fraction_on(monitor_index, edge);
-        let entry_display_index = self
-            .layout
-            .get(&target)
-            .map_or(0, |placed| select_entry_monitor_index(placed.monitors(), edge, cursor_frac));
+        let entry_display_index = self.layout.select_entry_monitor_index_from(
+            &self.local_device,
+            &target,
+            edge,
+            (self.cursor_x_px, self.cursor_y_px),
+            cursor_frac,
+        );
 
         if let Some((wx, wy)) = self.compute_slide_entry_cursor(&target, monitor_index, edge, None)
         {
@@ -3121,6 +3164,12 @@ impl DeskEngine {
                 && self.is_peer_slide_eligible(id)
                 && self.effective_crossing_mode(id, false) == CrossingMode::SlideScreen
                 && !stack_slice.iter().any(|entry| entry.target == *id)
+                && self.layout.monitor_edge_connects_for_chain(
+                    from_peer,
+                    display_index as usize,
+                    push_edge,
+                    id,
+                )
         };
         self.layout
             .find_crossing_with_bridge(from_peer, push_edge, px, py, eligible)
@@ -3162,9 +3211,34 @@ impl DeskEngine {
         }
 
         // P2: Normal return when `push_edge == cur_dock_edge.opposite()` AND `push_edge` is
-        // `OsOuter` (already verified by P0 above): step back along `monitor_index`'s slide stack
-        // (Win2 -> Win1 -> Local).
-        if push_edge == cur_dock_edge.opposite() {
+        // `OsOuter` (already verified by P0 above) AND the active remote monitor (`display_index`)
+        // physically connects to the return target (chained parent or local host) in 2D mm space:
+        // step back along `monitor_index`'s slide stack (Win2 -> Win1 -> Local).
+        // When viewing a disconnected monitor on a wide multi-monitor peer (e.g. Mac above Win
+        // Monitor 0 only, user pushing Top on Win Monitor 1), fall through to P3 chained crossing
+        // (or no-op if nothing sits beyond Monitor 1).
+        let can_return = if push_edge == cur_dock_edge.opposite() {
+            let return_target = self
+                .monitor_slides
+                .get(&monitor_index)
+                .and_then(|stack| {
+                    stack
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|idx| stack.get(idx))
+                        .map(|e| &e.target)
+                })
+                .unwrap_or(&self.local_device);
+            self.layout.monitor_edge_connects_to_target(
+                &cur_target,
+                display_index as usize,
+                push_edge,
+                return_target,
+            )
+        } else {
+            false
+        };
+        if can_return {
             let root_edge = self
                 .monitor_slides
                 .get(&monitor_index)
@@ -3186,7 +3260,7 @@ impl DeskEngine {
             {
                 let has_chained_parent = self.slide_stack_depth_on(monitor_index) > 1;
                 effects.push(EngineEffect::SlideFocusExited {
-                    target: cur_target,
+                    target: cur_target.clone(),
                     edge: cur_dock_edge,
                     monitor_index,
                     warp_px: None,
@@ -3196,9 +3270,29 @@ impl DeskEngine {
                 {
                     peer.last_heartbeat_ms = now_ms;
                 }
-                let entry_display_index = self.layout.get(&parent.target).map_or(0, |placed| {
-                    select_entry_monitor_index(placed.monitors(), push_edge, frac)
-                });
+                let entry_display_index = self.layout.get(&cur_target).map_or_else(
+                    || {
+                        self.layout.get(&parent.target).map_or(0, |placed| {
+                            select_entry_monitor_index(placed.monitors(), push_edge, frac)
+                        })
+                    },
+                    |cur_placed| {
+                        let from_px = monitor_edge_to_desktop_px(
+                            cur_placed.monitors(),
+                            cur_placed.info.display,
+                            display_index as usize,
+                            push_edge,
+                            frac,
+                        );
+                        self.layout.select_entry_monitor_index_from(
+                            &cur_target,
+                            &parent.target,
+                            push_edge,
+                            from_px,
+                            frac,
+                        )
+                    },
+                );
                 if let Some((wx, wy)) = self.compute_slide_entry_cursor(
                     &parent.target,
                     monitor_index,
@@ -3270,7 +3364,7 @@ impl DeskEngine {
                 self.release_remote_window_control(effects);
             }
             effects.push(EngineEffect::SlideFocusExited {
-                target: cur_target,
+                target: cur_target.clone(),
                 edge: cur_dock_edge,
                 monitor_index,
                 warp_px: None,
@@ -3280,9 +3374,29 @@ impl DeskEngine {
             {
                 peer.last_heartbeat_ms = now_ms;
             }
-            let entry_display_index = self.layout.get(&next_target).map_or(0, |placed| {
-                select_entry_monitor_index(placed.monitors(), push_edge, frac)
-            });
+            let entry_display_index = self.layout.get(&cur_target).map_or_else(
+                || {
+                    self.layout.get(&next_target).map_or(0, |placed| {
+                        select_entry_monitor_index(placed.monitors(), push_edge, frac)
+                    })
+                },
+                |cur_placed| {
+                    let from_px = monitor_edge_to_desktop_px(
+                        cur_placed.monitors(),
+                        cur_placed.info.display,
+                        display_index as usize,
+                        push_edge,
+                        frac,
+                    );
+                    self.layout.select_entry_monitor_index_from(
+                        &cur_target,
+                        &next_target,
+                        push_edge,
+                        from_px,
+                        frac,
+                    )
+                },
+            );
             if let Some((wx, wy)) = self.compute_slide_entry_cursor(
                 &next_target,
                 monitor_index,
@@ -7772,5 +7886,233 @@ mod clamped_edge_tests {
             .expect("slide enter must record EnteredSlide clear diag");
         assert_eq!(diag.reason, EdgeApproachClearReason::EnteredSlide);
         assert!(!diag.reason.is_interruption());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multi_monitor_bottom_slide_enters_aligned_monitor_and_blocks_disconnected_monitor_return() {
+        use unbezel_proto::MonitorRect;
+
+        let mac_display = DisplaySpec {
+            pixel_width: 1512,
+            pixel_height: 982,
+            physical_width_mm: 344.24,
+            physical_height_mm: 222.52,
+            scale_factor: 2.0,
+        };
+        let win_display = DisplaySpec {
+            pixel_width: 5120,
+            pixel_height: 1440,
+            physical_width_mm: 1194.0,
+            physical_height_mm: 336.0,
+            scale_factor: 1.0,
+        };
+        let mini_display = DisplaySpec {
+            pixel_width: 1920,
+            pixel_height: 1080,
+            physical_width_mm: 400.0,
+            physical_height_mm: 225.0,
+            scale_factor: 1.0,
+        };
+        let mac = DeviceInfo::new(
+            DeviceId::new("mac"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            mac_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let win = DeviceInfo::new(
+            DeviceId::new("win"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            win_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let mini = DeviceInfo::new(
+            DeviceId::new("mini"),
+            "MacMini",
+            Platform::MacOs,
+            DeviceRole::Control,
+            mini_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let peer_above_m0 = DeviceInfo::new(
+            DeviceId::new("peer-m0"),
+            "PeerAboveM0",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec {
+                pixel_width: 1280,
+                pixel_height: 800,
+                physical_width_mm: 200.0,
+                physical_height_mm: 140.0,
+                scale_factor: 1.0,
+            },
+            DeviceCapabilities::desktop_full(),
+        );
+
+        let mut layout = SpaceLayout::new();
+        layout.add_device(PlacedDevice::new(mac.clone(), 0.0, 0.0)).unwrap();
+        layout
+            .add_device(PlacedDevice::new(
+                peer_above_m0.clone(),
+                360.0,
+                mac_display.physical_height_mm - peer_above_m0.display.physical_height_mm,
+            ))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(win.clone(), 0.0, mac_display.physical_height_mm))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(
+                mini.clone(),
+                700.0,
+                mac_display.physical_height_mm - mini_display.physical_height_mm,
+            ))
+            .unwrap();
+        layout
+            .update_desktop(
+                &win.id,
+                win_display,
+                vec![
+                    MonitorRect {
+                        x: 0,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                    },
+                    MonitorRect {
+                        x: 2560,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let mut engine = DeskEngine::new(
+            mac.id.clone(),
+            layout,
+            EngineConfig {
+                heartbeat_timeout_ms: 10_000,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        engine.handle(EngineInput::PeerConnected {
+            device: win.id.clone(),
+            now_ms: 100,
+        });
+        engine.handle(EngineInput::SetPeerCrossingMode {
+            device: win.id.clone(),
+            mode: CrossingMode::SlideScreen,
+        });
+        // Connect an additional SlideScreen peer (`peer_above_m0` at [360..560mm]) above Monitor 0
+        // ONLY — pushing Top on Monitor 1 ([597..1194mm]) must NOT borrow `peer_above_m0` via
+        // whole-desktop slide-edge fallback!
+        engine.handle(EngineInput::PeerConnected {
+            device: peer_above_m0.id.clone(),
+            now_ms: 100,
+        });
+        engine.handle(EngineInput::SetPeerCrossingMode {
+            device: peer_above_m0.id.clone(),
+            mode: CrossingMode::SlideScreen,
+        });
+
+        // 1. Push Bottom from the RIGHT half of Mac (x=1300/1512 => 296mm, still directly above
+        //    Win Monitor 0 [0..597mm]): must enter display_index = 0 (NOT Monitor 1)!
+        let _ = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 1300.0,
+            y_px: 981.0,
+            dx_px: 0.0,
+            dy_px: 6.0,
+            now_ms: 1_000,
+        });
+        let entered = engine.handle(EngineInput::Tick { now_ms: 1_220 });
+        assert!(
+            entered.contains(&EngineEffect::SlideFocusEntered {
+                target: win.id.clone(),
+                edge: Edge::Bottom,
+                travel_edge: Edge::Bottom,
+                entry_display_index: 0,
+                has_chained_parent: false,
+                monitor_index: 0,
+                return_edge_occupied: false,
+                needs_connect: false,
+            }),
+            "sliding Bottom from right half of Mac above Win Monitor 0 must enter display 0: {entered:?}"
+        );
+
+        // 2. After switching to Win Monitor 1 ([597..1194mm], NOT touching Mac [0..344.24mm]),
+        //    pushing Top MUST NOT return to Mac!
+        let blocked_return = engine.handle(EngineInput::SlideCrossOuterEdge {
+            monitor_index: 0,
+            edge: Edge::Top,
+            display_index: 1,
+            cursor_frac: 0.5,
+            now_ms: 2_000,
+        });
+        assert!(
+            blocked_return.is_empty(),
+            "pushing Top from disconnected Win Monitor 1 must not exit to Mac: {blocked_return:?}"
+        );
+        assert_eq!(engine.active_slide_on(0), Some((&win.id, Edge::Bottom)));
+
+        // 3. Pushing Top from Win Monitor 0 ([0..597mm], touching Mac) DOES return to Mac!
+        let returned = engine.handle(EngineInput::SlideCrossOuterEdge {
+            monitor_index: 0,
+            edge: Edge::Top,
+            display_index: 0,
+            cursor_frac: 0.5,
+            now_ms: 2_500,
+        });
+        assert!(
+            returned.iter().any(|e| matches!(
+                e,
+                EngineEffect::SlideFocusExited {
+                    target,
+                    edge: Edge::Bottom,
+                    monitor_index: 0,
+                    warp_px: Some(_),
+                } if *target == win.id
+            )),
+            "pushing Top from connected Win Monitor 0 must return to Mac: {returned:?}"
+        );
+        assert_eq!(engine.active_slide_on(0), None);
+
+        // 4. If another SlideScreen peer (`mini`) sits above Win Monitor 1 [700..1100mm], pushing
+        //    Top on Win Monitor 1 chains into `mini` instead of exiting to Mac!
+        engine.handle(EngineInput::PeerConnected {
+            device: mini.id.clone(),
+            now_ms: 3_000,
+        });
+        engine.handle(EngineInput::SetPeerCrossingMode {
+            device: mini.id.clone(),
+            mode: CrossingMode::SlideScreen,
+        });
+        engine.enter_slide_screen(win.id.clone(), Edge::Bottom, 0, 3_100, &mut Vec::new());
+        let chained = engine.handle(EngineInput::SlideCrossOuterEdge {
+            monitor_index: 0,
+            edge: Edge::Top,
+            display_index: 1,
+            cursor_frac: 0.5,
+            now_ms: 3_500,
+        });
+        assert!(
+            chained.contains(&EngineEffect::SlideFocusEntered {
+                target: mini.id.clone(),
+                edge: Edge::Top,
+                travel_edge: Edge::Top,
+                entry_display_index: 0,
+                has_chained_parent: true,
+                monitor_index: 0,
+                return_edge_occupied: false,
+                needs_connect: false,
+            }),
+            "pushing Top on disconnected Win Monitor 1 should chain into peer above Monitor 1: {chained:?}"
+        );
     }
 }

@@ -333,6 +333,7 @@ pub(crate) enum UiPushEvent {
         edge: Edge,
         monitor_index: usize,
     },
+    SlideStacksUpdated(BTreeMap<usize, Vec<String>>),
     SlideReturnStripOffered {
         device_id: String,
         device_name: String,
@@ -1310,6 +1311,7 @@ struct BackendState {
     next_pending_id: u64,
     session_gen: u64,
     active_focus: String,
+    slide_stacks: BTreeMap<usize, Vec<String>>,
     focus_reason: String,
     controlled_by: Option<unbezel_runtime::HostControlStatus>,
     discovered: HashMap<String, PeerCardDto>,
@@ -1521,6 +1523,7 @@ async fn run_backend(
         next_pending_id: 1,
         session_gen: 1,
         active_focus: default_id.clone(),
+        slide_stacks: BTreeMap::new(),
         focus_reason: "初始状态".to_owned(),
         controlled_by: None,
         discovered: HashMap::new(),
@@ -2518,6 +2521,7 @@ impl BackendState {
             "pending_removals": self.personal.pending_receipts().len(),
             "peer_fingerprints": self.peer_fingerprints,
             "slide_screen_peers": self.config.slide_screen_peers,
+            "slide_stacks": self.slide_stacks,
             "workspace_mode": self.config.workspace_mode,
             "slide_audio_follow": self.config.slide_audio_follow,
             "allow_privacy_curtain": self.config.allow_privacy_curtain,
@@ -6632,6 +6636,24 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     edge,
                     monitor_index,
                 });
+            }
+            HubNotification::SlideStacksUpdated { stacks } => {
+                let mapped: BTreeMap<usize, Vec<String>> = stacks
+                    .into_iter()
+                    .map(|(mon_idx, peers)| {
+                        (
+                            mon_idx,
+                            peers
+                                .into_iter()
+                                .map(|id| id.as_str().to_owned())
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                st.slide_stacks = mapped.clone();
+                let _ = st
+                    .proxy
+                    .send_event(UiPushEvent::SlideStacksUpdated(mapped));
             }
             HubNotification::SlideReturnStripOffered {
                 device_id,

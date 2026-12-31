@@ -619,6 +619,9 @@ pub(crate) enum SlideEdgeAction {
     CrossOuterEdge {
         push_edge: Edge,
         cursor_frac: f32,
+        /// `true` when this crossing steps back along the slide stack (`NormalReturn`), `false`
+        /// when it chains forward into another peer (`ChainPeer`).
+        is_return: bool,
     },
 }
 
@@ -639,6 +642,9 @@ pub(crate) struct SlideViewportState {
     pub(crate) entry_edge: Edge,
     /// `true` when stepping back via `return_edge` returns to a chained parent peer instead of local.
     pub(crate) has_chained_parent: bool,
+    /// Chained parent peer IDs below the currently active peer on this monitor's slide stack
+    /// (empty when returning goes straight back to the local host).
+    pub(crate) chained_parents: Vec<String>,
     pub(crate) monitor_bounds: Rect,
     pub(crate) monitor_index: usize,
     pub(crate) phone_pinned: bool,
@@ -689,6 +695,7 @@ impl Default for SlideViewportState {
             return_edge_occupied: false,
             entry_edge: Edge::Left,
             has_chained_parent: false,
+            chained_parents: Vec::new(),
             monitor_bounds,
             monitor_index: 0,
             phone_pinned: false,
@@ -806,16 +813,20 @@ impl SlideViewportState {
         }
     }
 
-    fn attach_hub_prewarm_request(&mut self, needs_connect: bool) {
+    fn attach_hub_prewarm_request(&mut self, needs_connect: bool, sync_display_from_hub: bool) {
         let peer_id = match self.target.as_ref() {
             Some(UiTarget::Peer(id)) => Some(id.as_str()),
             _ => None,
         };
         if !needs_connect
             && let Some(pid) = peer_id
-            && let Some(req_id) = unbezel_runtime::hub::latest_usp_prewarm_request_id_for_peer(pid)
+            && let Some((req_id, prewarm_display)) =
+                unbezel_runtime::hub::latest_usp_prewarm_request_for_peer(pid)
             && req_id > self.viewer.last_finished_hub_prewarm_request_id
         {
+            if sync_display_from_hub {
+                self.viewer.display_index = prewarm_display;
+            }
             self.viewer.begin_hub_prewarm_attempt(req_id);
         } else {
             let min_req_id = unbezel_runtime::hub::peek_next_usp_prewarm_request_id().max(
@@ -843,6 +854,10 @@ impl SlideViewportState {
         self.edge = edge;
         self.monitor_bounds = monitor_bounds;
         self.monitor_index = monitor_index;
+        let hub_prewarm = match &target {
+            UiTarget::Peer(pid) => unbezel_runtime::hub::latest_usp_prewarm_request_for_peer(pid),
+            UiTarget::Local => None,
+        };
         let mut cmds = Vec::new();
         if self.target.as_ref() != Some(&target) {
             cmds.extend(self.viewer.release_all_control_now());
@@ -852,16 +867,35 @@ impl SlideViewportState {
                 cmds.push(stop_cmd);
             }
             self.viewer.target = Some(target.clone());
-            self.viewer.display_index = 0;
+            self.viewer.display_index = hub_prewarm.map_or(0, |(_, disp)| disp);
             self.viewer.control_enabled = matches!(target, UiTarget::Peer(_));
             self.viewer.auto_stream_pending = false;
             self.viewer.clear_frame_state();
             self.viewer.stream_status = UspStreamStatus::Idle;
             self.viewer.active_stream_session_id = None;
             self.target = Some(target);
+        } else if self.viewer.is_usp_active()
+            && unbezel_runtime::hub::is_usp_prewarm_request_id(
+                self.viewer.active_stream_request_id,
+            )
+            && let Some((latest_req_id, latest_display)) = hub_prewarm
+            && latest_req_id > self.viewer.active_stream_request_id
+        {
+            // Hub superseded our previous pre-warm attempt (e.g. cursor moved along the edge onto
+            // a different target monitor): cleanly drop the superseded pre-warm and adopt the new one.
+            if let Some(prev_sid) = self.viewer.active_stream_session_id {
+                self.viewer.clear_usp_viewer_presentation();
+                self.viewer.active_stream_session_id = None;
+                cmds.push(UiCommand::StopUspStream {
+                    session_id: Some(prev_sid),
+                });
+            }
+            self.viewer.display_index = latest_display;
+            self.viewer.stream_status = UspStreamStatus::Idle;
+            self.viewer.clear_frame_state();
         }
         if !self.viewer.is_usp_active() {
-            self.attach_hub_prewarm_request(false);
+            self.attach_hub_prewarm_request(false, true);
         }
         cmds
     }
@@ -892,26 +926,65 @@ impl SlideViewportState {
         )
     }
 
-    /// Extended hub-driven slide-in supporting multi-monitor entry display selection, occupied
-    /// return edges, and chained peer-to-peer slide transitions where `travel_edge` may differ
-    /// from the dock `edge`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn begin_slide_in_with_hub_stream_ex(
+    /// Synchronizes `self.chained_parents` and `self.has_chained_parent` from the engine's
+    /// authoritative `snap.slide_stacks[self.monitor_index]` whenever the top of that stack
+    /// matches this viewport's current peer target.
+    pub(crate) fn sync_authoritative_slide_stack(&mut self, snap: &AppSnapshot) {
+        let Some(UiTarget::Peer(active_id)) = self.target.as_ref() else {
+            return;
+        };
+        if let Some(stack) = snap.slide_stacks.get(&self.monitor_index)
+            && stack.last().map(String::as_str) == Some(active_id.as_str())
+        {
+            self.chained_parents = stack[..stack.len().saturating_sub(1)].to_vec();
+            self.has_chained_parent = !self.chained_parents.is_empty();
+        }
+    }
+
+    fn effective_chained_parents<'a>(&'a self, snap: &'a AppSnapshot) -> (&'a [String], bool) {
+        if let Some(active_id) = self.active_peer_id()
+            && let Some(stack) = snap.slide_stacks.get(&self.monitor_index)
+            && stack.last().map(String::as_str) == Some(active_id)
+        {
+            let parents = &stack[..stack.len().saturating_sub(1)];
+            return (parents, !parents.is_empty());
+        }
+        (&self.chained_parents, self.has_chained_parent)
+    }
+
+    fn sync_hub_stream_for_slide_entry(
         &mut self,
         target: UiTarget,
-        dock_edge: Edge,
-        travel_edge: Edge,
         entry_display_index: u32,
-        has_chained_parent: bool,
-        return_edge_occupied: bool,
         needs_connect: bool,
-        monitor_bounds: Rect,
-        monitor_index: usize,
-        now: Instant,
-    ) -> Vec<UiCommand> {
+    ) -> (Vec<UiCommand>, bool) {
         let mut cmds = Vec::new();
         let same_target = self.target.as_ref() == Some(&target);
         let display_changed = self.viewer.display_index != entry_display_index;
+        let hub_prewarm = match &target {
+            UiTarget::Peer(pid) => unbezel_runtime::hub::latest_usp_prewarm_request_for_peer(pid),
+            UiTarget::Local => None,
+        };
+        let active_req = self.viewer.active_stream_request_id;
+        let active_is_hub_prewarm = self.viewer.is_usp_active()
+            && unbezel_runtime::hub::is_usp_prewarm_request_id(active_req);
+        let reusing_current_hub_prewarm = !needs_connect
+            && active_is_hub_prewarm
+            && hub_prewarm.is_some_and(|(id, disp)| id == active_req && disp == entry_display_index);
+        let hub_prewarm_superseded = !needs_connect
+            && active_is_hub_prewarm
+            && hub_prewarm.is_some_and(|(id, _)| id > active_req);
+        // Defense-in-depth: if a synchronous terminal failure (`UspStreamStopped(is_error: true)`)
+        // for this exact `(request_id, display_index)` was already delivered before slide entry,
+        // preserve `last_error` instead of overwriting it with an infinite pending `Starting`.
+        let latest_hub_prewarm_already_failed = same_target
+            && !needs_connect
+            && !self.viewer.is_usp_active()
+            && self.viewer.last_error.is_some()
+            && hub_prewarm.is_some_and(|(id, disp)| {
+                id == self.viewer.last_finished_hub_prewarm_request_id
+                    && disp == entry_display_index
+            });
         if !same_target {
             if self.is_visible()
                 && let Some(ref outgoing) = self.viewer.last_frame
@@ -937,7 +1010,9 @@ impl SlideViewportState {
             self.viewer.stream_status = UspStreamStatus::Idle;
             self.viewer.active_stream_session_id = None;
             self.target = Some(target);
-        } else if display_changed {
+        } else if reusing_current_hub_prewarm || latest_hub_prewarm_already_failed {
+            self.viewer.display_index = entry_display_index;
+        } else if display_changed || hub_prewarm_superseded {
             // Stop only an established prior display session (never a peer-wide cancel that could
             // race with the hub's newly started stream for the same peer).
             if let Some(prev_sid) = self.viewer.active_stream_session_id {
@@ -951,8 +1026,47 @@ impl SlideViewportState {
             self.viewer.stream_status = UspStreamStatus::Idle;
             self.viewer.clear_frame_state();
         }
-        if !self.viewer.is_usp_active() {
-            self.attach_hub_prewarm_request(needs_connect);
+        if !self.viewer.is_usp_active() && !latest_hub_prewarm_already_failed {
+            self.attach_hub_prewarm_request(needs_connect, false);
+        }
+        (cmds, same_target)
+    }
+
+    /// Extended hub-driven slide-in supporting multi-monitor entry display selection, occupied
+    /// return edges, and chained peer-to-peer slide transitions where `travel_edge` may differ
+    /// from the dock `edge`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_slide_in_with_hub_stream_ex(
+        &mut self,
+        target: UiTarget,
+        dock_edge: Edge,
+        travel_edge: Edge,
+        entry_display_index: u32,
+        has_chained_parent: bool,
+        return_edge_occupied: bool,
+        needs_connect: bool,
+        monitor_bounds: Rect,
+        monitor_index: usize,
+        now: Instant,
+    ) -> Vec<UiCommand> {
+        let prev_peer_id = match self.target.as_ref() {
+            Some(UiTarget::Peer(id)) => Some(id.clone()),
+            _ => None,
+        };
+        let (cmds, same_target) =
+            self.sync_hub_stream_for_slide_entry(target, entry_display_index, needs_connect);
+        if !has_chained_parent {
+            self.chained_parents.clear();
+        } else if !same_target {
+            let new_peer_id = match self.target.as_ref() {
+                Some(UiTarget::Peer(id)) => Some(id.as_str()),
+                _ => None,
+            };
+            if self.chained_parents.last().map(String::as_str) == new_peer_id {
+                let _ = self.chained_parents.pop();
+            } else if let Some(prev_id) = prev_peer_id {
+                self.chained_parents.push(prev_id);
+            }
         }
         self.edge = travel_edge;
         self.return_edge = dock_edge.opposite();
@@ -1031,6 +1145,7 @@ impl SlideViewportState {
         self.return_edge_occupied = false;
         self.entry_edge = edge.opposite();
         self.has_chained_parent = false;
+        self.chained_parents.clear();
         self.monitor_bounds = monitor_bounds;
         self.monitor_index = monitor_index;
         self.last_frame_at = now;
@@ -1126,6 +1241,7 @@ impl SlideViewportState {
         self.return_edge_occupied = false;
         self.entry_edge = dock_edge.opposite();
         self.has_chained_parent = false;
+        self.chained_parents.clear();
         self.monitor_bounds = monitor_bounds;
         self.monitor_index = monitor_index;
         self.last_frame_at = now;
@@ -1181,6 +1297,7 @@ impl SlideViewportState {
         self.return_edge_occupied = false;
         self.entry_edge = dock_edge.opposite();
         self.has_chained_parent = false;
+        self.chained_parents.clear();
         self.monitor_bounds = monitor_bounds;
         self.monitor_index = monitor_index;
         self.last_frame_at = now;
@@ -1376,6 +1493,7 @@ impl SlideViewportState {
         self.entered_at = None;
         self.monitor_switched_at = None;
         self.has_chained_parent = false;
+        self.chained_parents.clear();
         self.return_edge_occupied = false;
         self.placed = false;
         self.mac_elevated = false;
@@ -1419,6 +1537,7 @@ impl SlideViewportState {
         self.entered_at = None;
         self.monitor_switched_at = None;
         self.has_chained_parent = false;
+        self.chained_parents.clear();
         self.return_edge_occupied = false;
         self.placed = false;
         self.mac_elevated = false;
@@ -1461,6 +1580,7 @@ impl SlideViewportState {
         self.entered_at = None;
         self.monitor_switched_at = None;
         self.has_chained_parent = false;
+        self.chained_parents.clear();
         self.return_edge_occupied = false;
         self.placed = false;
         self.mac_elevated = false;
@@ -1804,7 +1924,25 @@ impl SlideViewportState {
         // Priority 2 / 3: Outer boundary of the remote peer on an OS outer edge.
         let effective_return_occupied = self.return_edge_occupied
             || is_local_return_edge_occupied(snap, self.monitor_index, self.return_edge);
-        let is_normal_return = push_edge == self.return_edge && !effective_return_occupied;
+        let (chained_parents, effective_has_parent) = self.effective_chained_parents(snap);
+        let return_connected = self.active_peer_id().is_none_or(|peer_id| {
+            let return_target_id = if effective_has_parent {
+                chained_parents
+                    .last()
+                    .map_or_else(|| snap.local_id(), String::as_str)
+            } else {
+                snap.local_id()
+            };
+            can_monitor_return_to_target(
+                snap,
+                peer_id,
+                self.viewer.display_index as usize,
+                push_edge,
+                return_target_id,
+            )
+        });
+        let is_normal_return =
+            push_edge == self.return_edge && !effective_return_occupied && return_connected;
         let can_chain = !is_normal_return
             && self.active_peer_id().is_some_and(|peer_id| {
                 has_chained_slide_neighbor(
@@ -1813,6 +1951,7 @@ impl SlideViewportState {
                     self.viewer.display_index as usize,
                     push_edge,
                     cursor_frac,
+                    chained_parents,
                 )
             });
         let edge_kind = if is_normal_return {
@@ -1883,6 +2022,7 @@ impl SlideViewportState {
                 Some(SlideEdgeAction::CrossOuterEdge {
                     push_edge,
                     cursor_frac,
+                    is_return: matches!(edge_kind, PendingSlideEdgeKind::NormalReturn),
                 }),
                 None,
             )
@@ -1904,7 +2044,10 @@ impl SlideViewportState {
         let (action, delay) = self.update_slide_edge_crossing(now, pointer, win_w, win_h, &empty);
         let triggered = matches!(
             action,
-            Some(SlideEdgeAction::CrossOuterEdge { push_edge, .. }) if push_edge == self.return_edge
+            Some(SlideEdgeAction::CrossOuterEdge {
+                is_return: true,
+                ..
+            })
         );
         (triggered, delay)
     }
@@ -2010,24 +2153,7 @@ fn is_in_outer_edge_corner_guard(edge: Edge, px: f32, py: f32, win_w: f32, win_h
     pos < guard || pos > span - guard
 }
 
-/// Checks whether the active `SlideScreen` peer (`active_peer_id`) has another eligible
-/// `SlideScreen` peer touching `push_edge` in the 2D millimeter Desk Space topology (including
-/// bridge-collapse across offline/asleep intermediates and slide-edge fallback), matching
-/// `DeskEngine::resolve_chained_slide_neighbor` in `unbezel-core`.
-fn has_chained_slide_neighbor(
-    snap: &AppSnapshot,
-    active_peer_id: &str,
-    display_index: usize,
-    push_edge: Edge,
-    cursor_frac: f32,
-) -> bool {
-    let Some(cur) = snap
-        .connected_peers
-        .iter()
-        .find(|p| (p.connected || p.reachable) && p.device.id.as_str() == active_peer_id)
-    else {
-        return false;
-    };
+fn build_slide_space_layout(snap: &AppSnapshot) -> unbezel_runtime::SpaceLayout {
     let mut layout = unbezel_runtime::SpaceLayout::new();
     if let Some(ref local) = snap.local_device {
         let placed = unbezel_runtime::PlacedDevice::new(local.clone(), 0.0, 0.0);
@@ -2051,7 +2177,55 @@ fn has_chained_slide_neighbor(
             );
         }
         layout.set_screen_asleep(&peer.device.id, peer.screen_off);
+        if let (Some(local), Some(slot)) = (snap.local_device.as_ref(), peer.portal_slot) {
+            let _ = layout.set_portal_slot(&local.id, &peer.device.id, slot);
+        }
     }
+    layout
+}
+
+/// Checks whether pushing `push_edge` from `active_peer_id`'s monitor `display_index` physically
+/// connects to `return_target_id` in the 2D Desk Space topology, matching
+/// `DeskEngine::handle_slide_cross_outer_edge` in `unbezel-core`.
+fn can_monitor_return_to_target(
+    snap: &AppSnapshot,
+    active_peer_id: &str,
+    display_index: usize,
+    push_edge: Edge,
+    return_target_id: &str,
+) -> bool {
+    if snap.local_device.is_none() || return_target_id.is_empty() {
+        return true;
+    }
+    let layout = build_slide_space_layout(snap);
+    layout.monitor_edge_connects_to_target(
+        &unbezel_proto::DeviceId::new(active_peer_id),
+        display_index,
+        push_edge,
+        &unbezel_proto::DeviceId::new(return_target_id),
+    )
+}
+
+/// Checks whether the active `SlideScreen` peer (`active_peer_id`) has another eligible
+/// `SlideScreen` peer touching `push_edge` in the 2D millimeter Desk Space topology (including
+/// bridge-collapse across offline/asleep intermediates and slide-edge fallback), matching
+/// `DeskEngine::resolve_chained_slide_neighbor` in `unbezel-core`.
+fn has_chained_slide_neighbor(
+    snap: &AppSnapshot,
+    active_peer_id: &str,
+    display_index: usize,
+    push_edge: Edge,
+    cursor_frac: f32,
+    chained_parents: &[String],
+) -> bool {
+    let Some(cur) = snap
+        .connected_peers
+        .iter()
+        .find(|p| (p.connected || p.reachable) && p.device.id.as_str() == active_peer_id)
+    else {
+        return false;
+    };
+    let layout = build_slide_space_layout(snap);
     let frac = if cursor_frac.is_finite() {
         cursor_frac.clamp(0.0, 1.0)
     } else {
@@ -2068,7 +2242,11 @@ fn has_chained_slide_neighbor(
     let local_id = snap.local_id();
     let eligible = |cand_id: &unbezel_proto::DeviceId| {
         let cid = cand_id.as_str();
-        if cid == active_peer_id || cid == local_id {
+        if cid == active_peer_id
+            || cid == local_id
+            || chained_parents.iter().any(|p| p == cid)
+            || !layout.monitor_edge_connects_for_chain(&from_id, display_index, push_edge, cand_id)
+        {
             return false;
         }
         snap.connected_peers.iter().any(|cand| {
@@ -3071,8 +3249,10 @@ pub(crate) fn render_slide_viewport_window_with_focus(
         Some(SlideEdgeAction::CrossOuterEdge {
             push_edge,
             cursor_frac,
+            is_return,
         }) => {
-            if push_edge == state.return_edge && !state.has_chained_parent {
+            let (_, effective_has_parent) = state.effective_chained_parents(snap);
+            if is_return && !effective_has_parent {
                 state.edge = state.return_edge.opposite();
                 commands.extend(state.begin_slide_out(now));
             } else if let Some(ref outgoing) = state.viewer.last_frame {
@@ -6288,7 +6468,7 @@ mod tests {
             .extend(["mac-c".to_owned(), "mid-asleep".to_owned(), "wan-far".to_owned()]);
 
         assert!(
-            has_chained_slide_neighbor(&snap, "mac-c", 0, Edge::Right, 0.5),
+            has_chained_slide_neighbor(&snap, "mac-c", 0, Edge::Right, 0.5, &[]),
             "must bridge across asleep intermediate to WAN-reachable slide peer"
         );
 
@@ -6314,7 +6494,7 @@ mod tests {
         snap.slide_screen_peers.push("offset-peer".to_owned());
         let _ = h_mm;
         assert!(
-            has_chained_slide_neighbor(&snap, "mac-c", 0, Edge::Right, 0.95),
+            has_chained_slide_neighbor(&snap, "mac-c", 0, Edge::Right, 0.95, &[]),
             "vertically offset chained peer on same outer edge must match via find_slide_edge_fallback"
         );
 
@@ -6518,5 +6698,522 @@ mod tests {
             "slide viewport must immediately re-offer StartUspStream after pre-first-frame path upgrade: {:?}",
             app.commands
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn multi_monitor_prewarm_reuses_nonzero_display_stream_without_killing_or_poisoning() {
+        let bounds = Rect::new(0.0, 0.0, 1512.0, 982.0);
+        let now = Instant::now();
+
+        // Case A: Prewarm for display 1 already accepted (Streaming) before SlideFocusEntered.
+        let peer_a_id = "multi-mon-prewarm-established";
+        let peer_a = UiTarget::Peer(peer_a_id.into());
+        let mut st_a = SlideViewportState::default();
+        let req_a = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        unbezel_runtime::hub::record_usp_prewarm_request(peer_a_id, req_a, 1);
+
+        let prewarm_cmds = st_a.attach_hub_prewarm(peer_a.clone(), Edge::Left, bounds, 0);
+        assert!(prewarm_cmds.is_empty());
+        assert_eq!(st_a.viewer.display_index, 1);
+        st_a.on_usp_started(req_a, 2547, &peer_a, UspStreamMode::HybridAdaptive);
+        assert_eq!(st_a.viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(st_a.viewer.active_stream_session_id, Some(2547));
+
+        let enter_cmds = st_a.begin_slide_in_with_hub_stream_ex(
+            peer_a.clone(),
+            Edge::Left,
+            Edge::Left,
+            1,
+            false,
+            false,
+            false,
+            bounds,
+            0,
+            now,
+        );
+        assert!(
+            !enter_cmds
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { .. })),
+            "reusing hub pre-warm for display 1 must NOT send StopUspStream: {enter_cmds:?}"
+        );
+        assert_eq!(st_a.viewer.display_index, 1);
+        assert_eq!(st_a.viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(st_a.viewer.active_stream_session_id, Some(2547));
+        assert_eq!(st_a.viewer.active_stream_request_id, req_a);
+
+        // Case B: Prewarm for display 1 still in-flight (Starting) when SlideFocusEntered arrives.
+        let peer_b_id = "multi-mon-prewarm-inflight";
+        let peer_b = UiTarget::Peer(peer_b_id.into());
+        let mut st_b = SlideViewportState::default();
+        let req_b = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        unbezel_runtime::hub::record_usp_prewarm_request(peer_b_id, req_b, 1);
+
+        let _ = st_b.attach_hub_prewarm(peer_b.clone(), Edge::Left, bounds, 0);
+        assert_eq!(st_b.viewer.display_index, 1);
+        assert_eq!(st_b.viewer.stream_status, UspStreamStatus::Starting);
+        assert_eq!(st_b.viewer.active_stream_request_id, req_b);
+
+        let enter_cmds_b = st_b.begin_slide_in_with_hub_stream_ex(
+            peer_b.clone(),
+            Edge::Left,
+            Edge::Left,
+            1,
+            false,
+            false,
+            false,
+            bounds,
+            0,
+            now,
+        );
+        assert!(enter_cmds_b.is_empty());
+        assert_eq!(st_b.viewer.display_index, 1);
+        assert_eq!(st_b.viewer.active_stream_request_id, req_b);
+        assert_eq!(st_b.viewer.last_finished_hub_prewarm_request_id, 0);
+
+        // Subsequent UspStreamStarted for `req_b` MUST be accepted (never stuck on Starting!).
+        st_b.on_usp_started(req_b, 2548, &peer_b, UspStreamMode::HybridAdaptive);
+        assert_eq!(st_b.viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(st_b.viewer.active_stream_session_id, Some(2548));
+
+        // Case C: Hub genuinely superseded pre-warm (R0 on display 0 -> R1 on display 1) before
+        // SlideFocusEntered: UI tears down R0 and binds cleanly to R1.
+        let peer_c_id = "multi-mon-prewarm-superseded";
+        let peer_c = UiTarget::Peer(peer_c_id.into());
+        let mut st_c = SlideViewportState::default();
+        let req_c0 = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        unbezel_runtime::hub::record_usp_prewarm_request(peer_c_id, req_c0, 0);
+        let _ = st_c.attach_hub_prewarm(peer_c.clone(), Edge::Bottom, bounds, 0);
+        st_c.on_usp_started(req_c0, 2600, &peer_c, UspStreamMode::HybridAdaptive);
+
+        let req_c1 = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        unbezel_runtime::hub::record_usp_prewarm_request(peer_c_id, req_c1, 1);
+        let enter_cmds_c = st_c.begin_slide_in_with_hub_stream_ex(
+            peer_c.clone(),
+            Edge::Bottom,
+            Edge::Bottom,
+            1,
+            false,
+            false,
+            false,
+            bounds,
+            0,
+            now,
+        );
+        assert!(
+            enter_cmds_c
+                .iter()
+                .any(|c| matches!(c, UiCommand::StopUspStream { session_id: Some(2600) })),
+            "superseded pre-warm session 2600 must be stopped: {enter_cmds_c:?}"
+        );
+        assert_eq!(st_c.viewer.display_index, 1);
+        assert_eq!(st_c.viewer.active_stream_request_id, req_c1);
+        assert_eq!(st_c.viewer.last_finished_hub_prewarm_request_id, req_c0);
+        st_c.on_usp_started(req_c1, 2601, &peer_c, UspStreamMode::HybridAdaptive);
+        assert_eq!(st_c.viewer.stream_status, UspStreamStatus::Streaming);
+        assert_eq!(st_c.viewer.active_stream_session_id, Some(2601));
+
+        let _ = st_a.viewer.stop_stream();
+        let _ = st_b.viewer.stop_stream();
+        let _ = st_c.viewer.stop_stream();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn disconnected_remote_monitor_top_edge_does_not_return_to_mac_but_connected_monitor_does() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect,
+            Platform,
+        };
+        use unbezel_transport::ConnectionPath;
+
+        let mac_display = DisplaySpec {
+            pixel_width: 1512,
+            pixel_height: 982,
+            physical_width_mm: 344.24,
+            physical_height_mm: 222.52,
+            scale_factor: 2.0,
+        };
+        let win_display = DisplaySpec {
+            pixel_width: 5120,
+            pixel_height: 1440,
+            physical_width_mm: 1194.0,
+            physical_height_mm: 336.0,
+            scale_factor: 1.0,
+        };
+        let win_monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            MonitorRect {
+                x: 2560,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+        ];
+
+        let mut win_peer = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("qianding"),
+                "Qianding",
+                Platform::Windows,
+                DeviceRole::Control,
+                win_display,
+                DeviceCapabilities::desktop_full(),
+            ),
+            "fp-qianding",
+            0.0,
+            mac_display.physical_height_mm,
+            true,
+        );
+        win_peer.monitors = win_monitors;
+        win_peer.connection_path = ConnectionPath::default();
+
+        let snap = AppSnapshot {
+            local_device: Some(DeviceInfo::new(
+                DeviceId::new("mac-local"),
+                "Mac",
+                Platform::MacOs,
+                DeviceRole::Control,
+                mac_display,
+                DeviceCapabilities::desktop_full(),
+            )),
+            connected_peers: vec![win_peer],
+            slide_screen_peers: vec!["fp-qianding".to_owned()],
+            ..AppSnapshot::default()
+        };
+
+        let t0 = Instant::now();
+        let mut st = SlideViewportState::default();
+        let _ = st.begin_slide_in_with_hub_stream_ex(
+            UiTarget::Peer("qianding".into()),
+            Edge::Bottom,
+            Edge::Bottom,
+            0,
+            false,
+            false,
+            false,
+            Rect::new(0.0, 0.0, 1512.0, 982.0),
+            0,
+            t0,
+        );
+        st.phase = SlidePhase::Active;
+        st.anim_t = 1.0;
+
+        // Arm outer edges past settle grace, then switch to right screen (display_index = 1).
+        let t_armed = t0 + POST_ENTRY_OUTER_EDGE_GRACE + Duration::from_millis(50);
+        let _ = st.update_slide_edge_crossing(t_armed, Some((756.0, 491.0)), 1512.0, 982.0, &snap);
+        assert!(st.return_edge_armed);
+
+        st.viewer.display_index = 1;
+        let (a_m1_0, w_m1_0) = st.update_slide_edge_crossing(
+            t_armed + Duration::from_millis(20),
+            Some((756.0, 1.0)),
+            1512.0,
+            982.0,
+            &snap,
+        );
+        assert_eq!((a_m1_0, w_m1_0), (None, None));
+        assert_eq!(st.pending_edge_kind, None);
+        let (a_m1_1, w_m1_1) = st.update_slide_edge_crossing(
+            t_armed + Duration::from_millis(400),
+            Some((756.0, 1.0)),
+            1512.0,
+            982.0,
+            &snap,
+        );
+        assert_eq!((a_m1_1, w_m1_1), (None, None));
+        assert_eq!(st.pending_edge_kind, None);
+
+        // Switching back to left screen (display_index = 0, directly below Mac) allows Top return!
+        st.viewer.display_index = 0;
+        let t_m0 = t_armed + Duration::from_millis(500);
+        let (a_m0_0, w_m0_0) =
+            st.update_slide_edge_crossing(t_m0, Some((756.0, 1.0)), 1512.0, 982.0, &snap);
+        assert_eq!(a_m0_0, None);
+        assert!(w_m0_0.is_some());
+        assert_eq!(st.pending_edge_kind, Some(PendingSlideEdgeKind::NormalReturn));
+        let (a_m0_1, _) = st.update_slide_edge_crossing(
+            t_m0 + RETURN_EDGE_DWELL + Duration::from_millis(10),
+            Some((756.0, 1.0)),
+            1512.0,
+            982.0,
+            &snap,
+        );
+        assert!(matches!(
+            a_m0_1,
+            Some(SlideEdgeAction::CrossOuterEdge {
+                push_edge: Edge::Top,
+                is_return: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unsupported_peer_terminal_stop_never_leaves_slide_viewport_stuck_connecting() {
+        let bounds = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let now = Instant::now();
+
+        // Order 1 (normal Hub FIFO order): EdgeApproach (no pre-warm) -> SlideFocusEntered -> UspStreamStopped.
+        let p1_id = "unsupported-peer-fifo";
+        let p1 = UiTarget::Peer(p1_id.into());
+        let mut st1 = SlideViewportState::default();
+        let _ = st1.attach_hub_prewarm(p1.clone(), Edge::Right, bounds, 0);
+        assert_eq!(st1.viewer.stream_status, UspStreamStatus::Starting);
+        let _ = st1.begin_slide_in_with_hub_stream_ex(
+            p1.clone(),
+            Edge::Right,
+            Edge::Right,
+            0,
+            false,
+            false,
+            false,
+            bounds,
+            0,
+            now,
+        );
+        let req1 = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        unbezel_runtime::hub::record_usp_prewarm_request(p1_id, req1, 0);
+        st1.on_usp_stopped(
+            req1,
+            None,
+            &p1,
+            Some("platform_unsupported: peer does not support USP".into()),
+            true,
+        );
+        assert_eq!(st1.viewer.stream_status, UspStreamStatus::Idle);
+        assert!(st1.viewer.last_error.as_deref().is_some_and(|e| e.contains("platform_unsupported")));
+
+        // Order 2 (defense-in-depth): UspStreamStopped arrives BEFORE SlideFocusEntered.
+        let p2_id = "unsupported-peer-early-stop";
+        let p2 = UiTarget::Peer(p2_id.into());
+        let mut st2 = SlideViewportState::default();
+        let _ = st2.attach_hub_prewarm(p2.clone(), Edge::Right, bounds, 0);
+        let req2 = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+        unbezel_runtime::hub::record_usp_prewarm_request(p2_id, req2, 1);
+        st2.on_usp_stopped(
+            req2,
+            None,
+            &p2,
+            Some("platform_unsupported: peer does not support USP".into()),
+            true,
+        );
+        assert_eq!(st2.viewer.stream_status, UspStreamStatus::Idle);
+        let _ = st2.begin_slide_in_with_hub_stream_ex(
+            p2.clone(),
+            Edge::Right,
+            Edge::Right,
+            1,
+            false,
+            false,
+            false,
+            bounds,
+            0,
+            now,
+        );
+        assert_eq!(
+            st2.viewer.stream_status,
+            UspStreamStatus::Idle,
+            "terminal error for current entry attempt must NOT be overwritten with Starting"
+        );
+        assert!(st2.viewer.last_error.as_deref().is_some_and(|e| e.contains("platform_unsupported")));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authoritative_slide_stack_handles_chained_handoff_parent_eviction_and_solid_wall_chain() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, MonitorRect,
+            Platform,
+        };
+        use unbezel_transport::ConnectionPath;
+
+        // Local Mac at [0..344.24mm], PeerA at [700..1100mm] above Win Monitor 1, and dual-monitor
+        // Win below at [0..1194mm] (Monitor 0: [0..597mm], Monitor 1: [597..1194mm]).
+        let mac_display = DisplaySpec {
+            pixel_width: 1512,
+            pixel_height: 982,
+            physical_width_mm: 344.24,
+            physical_height_mm: 222.52,
+            scale_factor: 2.0,
+        };
+        let peer_a_display = DisplaySpec {
+            pixel_width: 1920,
+            pixel_height: 1080,
+            physical_width_mm: 400.0,
+            physical_height_mm: 222.52,
+            scale_factor: 1.0,
+        };
+        let win_display = DisplaySpec {
+            pixel_width: 5120,
+            pixel_height: 1440,
+            physical_width_mm: 1194.0,
+            physical_height_mm: 336.0,
+            scale_factor: 1.0,
+        };
+        let mut peer_a = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("peer-a"),
+                "PeerA",
+                Platform::MacOs,
+                DeviceRole::Control,
+                peer_a_display,
+                DeviceCapabilities::desktop_full(),
+            ),
+            "fp-peer-a",
+            700.0,
+            0.0,
+            true,
+        );
+        peer_a.connection_path = ConnectionPath::default();
+        let mut win_peer = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("win-b"),
+                "WinB",
+                Platform::Windows,
+                DeviceRole::Control,
+                win_display,
+                DeviceCapabilities::desktop_full(),
+            ),
+            "fp-win-b",
+            0.0,
+            mac_display.physical_height_mm,
+            true,
+        );
+        win_peer.monitors = vec![
+            MonitorRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+            MonitorRect {
+                x: 2560,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+        ];
+        win_peer.connection_path = ConnectionPath::default();
+
+        // Extra peer sitting above Win Monitor 0 [360..560mm]: must NOT chain when pushing Top on
+        // Win Monitor 1!
+        let mut peer_above_m0 = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("peer-m0"),
+                "PeerM0",
+                Platform::MacOs,
+                DeviceRole::Control,
+                DisplaySpec {
+                    pixel_width: 1280,
+                    pixel_height: 800,
+                    physical_width_mm: 200.0,
+                    physical_height_mm: 140.0,
+                    scale_factor: 1.0,
+                },
+                DeviceCapabilities::desktop_full(),
+            ),
+            "fp-peer-m0",
+            360.0,
+            mac_display.physical_height_mm - 140.0,
+            true,
+        );
+        peer_above_m0.connection_path = ConnectionPath::default();
+
+        let mut snap = AppSnapshot {
+            local_device: Some(DeviceInfo::new(
+                DeviceId::new("mac-local"),
+                "Mac",
+                Platform::MacOs,
+                DeviceRole::Control,
+                mac_display,
+                DeviceCapabilities::desktop_full(),
+            )),
+            connected_peers: vec![peer_a, win_peer, peer_above_m0],
+            slide_screen_peers: vec![
+                "fp-peer-a".to_owned(),
+                "fp-win-b".to_owned(),
+                "fp-peer-m0".to_owned(),
+            ],
+            ..AppSnapshot::default()
+        };
+
+        // 1. Chained viewer handoff (`PeerA -> WinB`): `dst_vp.target` was ALREADY overwritten to
+        //    `WinB` before `begin_slide_in_with_hub_stream_ex` ran, while engine's authoritative
+        //    `snap.slide_stacks[0]` is `["peer-a", "win-b"]`.
+        snap.slide_stacks
+            .insert(0, vec!["peer-a".to_owned(), "win-b".to_owned()]);
+        let t0 = Instant::now();
+        let mut st = SlideViewportState {
+            target: Some(UiTarget::Peer("win-b".into())),
+            ..SlideViewportState::default()
+        };
+        let _ = st.begin_slide_in_with_hub_stream_ex(
+            UiTarget::Peer("win-b".into()),
+            Edge::Bottom,
+            Edge::Bottom,
+            1,
+            true,
+            false,
+            false,
+            Rect::new(0.0, 0.0, 1512.0, 982.0),
+            0,
+            t0,
+        );
+        st.sync_authoritative_slide_stack(&snap);
+        assert_eq!(st.chained_parents, vec!["peer-a".to_owned()]);
+        assert!(st.has_chained_parent);
+        st.phase = SlidePhase::Active;
+        st.anim_t = 1.0;
+
+        let t_armed = t0 + POST_ENTRY_OUTER_EDGE_GRACE + Duration::from_millis(50);
+        let _ = st.update_slide_edge_crossing(t_armed, Some((756.0, 491.0)), 1512.0, 982.0, &snap);
+
+        // On WinB Monitor 1 (directly below PeerA!), Top MUST return to PeerA (NormalReturn).
+        let _ = st.update_slide_edge_crossing(
+            t_armed + Duration::from_millis(10),
+            Some((756.0, 1.0)),
+            1512.0,
+            982.0,
+            &snap,
+        );
+        assert_eq!(st.pending_edge_kind, Some(PendingSlideEdgeKind::NormalReturn));
+
+        // 2. Non-top parent PeerA is evicted from the stack while still connected (e.g. mounted on
+        //    a sibling monitor): authoritative stack shrinks to `["win-b"]`, so Top on Monitor 1
+        //    switches from NormalReturn (to parent PeerA) to ChainPeer (`is_return: false`).
+        snap.slide_stacks.insert(0, vec!["win-b".to_owned()]);
+        st.sync_authoritative_slide_stack(&snap);
+        assert!(st.chained_parents.is_empty());
+        assert!(!st.has_chained_parent);
+        st.pending_edge_push = None;
+        let _ = st.update_slide_edge_crossing(
+            t_armed + Duration::from_millis(200),
+            Some((756.0, 1.0)),
+            1512.0,
+            982.0,
+            &snap,
+        );
+        assert_eq!(st.pending_edge_kind, Some(PendingSlideEdgeKind::ChainPeer));
+
+        // 3. Once PeerA disconnects, WinB Monitor 1 neither connects to Local Mac NOR borrows
+        //    `peer-m0` (sitting above Monitor 0 only) via fallback -> Top becomes a solid wall!
+        snap.connected_peers[0].connected = false;
+        snap.connected_peers[0].reachable = false;
+        let (a_wall, w_wall) = st.update_slide_edge_crossing(
+            t_armed + Duration::from_millis(500),
+            Some((756.0, 1.0)),
+            1512.0,
+            982.0,
+            &snap,
+        );
+        assert_eq!((a_wall, w_wall), (None, None));
+        assert_eq!(st.pending_edge_kind, None);
     }
 }
