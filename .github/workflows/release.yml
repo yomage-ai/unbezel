@@ -304,12 +304,12 @@ jobs:
     needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.10
+        Unbezel v0.3.11
 
-        - 新增本机虚拟屏幕（实验功能）。在「工作空间 → 虚拟屏幕」选择最左侧或最右侧，把鼠标移过屏幕外沿即可使用扩展桌面。往回移或连按两次 Esc 返回，关闭后恢复原来的显示布局。
-        - 虚拟屏幕无需配对。Windows 10 2004 及以上需另装 Virtual Display Driver，macOS 14 及以上需允许屏幕录制。详见[设置与兼容性说明](https://github.com/yomage-ai/unbezel/blob/v0.3.10/docs/virtual-screen.md)。
-        - 改善远程画面重连。网络从中继切换到直连时保留画质和声音设置，已关闭的画面不会重新打开。
-        - 命令行等待远程画面时，收到首帧才报告成功，并区分等待超时、权限拒绝和连接中断。
+        - 修复首次连接（尤其更新/重启后）在中继切直连早于首帧到达时卡在「正在接通工作区…」的问题：路径升级或错误停止时及时释放过渡状态并通知挂起的能力探测重新发起串流。
+        - 修复远程画面点击窗口偶发漏点或切窗失败的问题：两端协商后改为 Lane-0 坐标绑定原子投递（`MouseButtonAt`），消除与高频指针移动包的跨通道乱序；重构 macOS 鼠标注入，移除阻塞 5–11 ms 的 `CGWarpMouseCursorPosition` 与废弃全局抑制调用，改用独立 `CGEventSource` 并维护 `event_number` / `click_state`；收紧顶栏胶囊命中区，避免误吞顶部窗口标题栏与浏览器标签页点击。
+        - 跨网高频切窗与页面切换时结合跨网媒体预算、关键帧冷却与渐进修复上限，降低突发丢包引发的码率跌落与画面变糊（建议发流端与看流端均升级到本版本）。
+        - 修复跨机验收脚本在 macOS 系统 Python 3.9 下缺少 `itertools.pairwise` 的兼容问题。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
