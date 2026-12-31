@@ -299,12 +299,12 @@ jobs:
     needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.5
+        Unbezel v0.3.6
 
-        - 优化跨网 QUIC 混合自适应串流的码率与清晰度：限制 Quinn 内部非紧急数据报积压并统一校准编码与限速排队抖动，消除静置与 5 ms 音频 ACK 触发的误降码率，大幅提升跨网动态码率与 4:4:4 无损细化收敛速度。
-        - 强化 macOS/Windows 硬件编解码与低延迟表现：改进 Metal 零拷贝合成、CAS 锐化与表面占用租约守卫，修复静态桌面缩放与 GPU/CPU 切换闪烁，补齐 4:4:4 真实码流探测、加密防重放抢占约束及中继紧急包保序。
-        - 修复跨网按需拨号与自动连接的状态判断问题，新增 `unbezel-cli ctl stream` 本地串流控制与发送端实时链路遥测。
-        - 修复 Android 无障碍服务导出，改用 `PackageInstaller` 会话执行应用内更新。
+        - 修复 Windows 外边缘（含多屏凹角边缘）推入跨屏时蓝条反复闪断、需要长按数秒才能进入远程画面的问题（消除 `WH_MOUSE_LL` 越界坐标差分符号反转导致的误打断）。
+        - 修复 macOS `ScreenCaptureKit` 采集时间戳与内部单调时钟域不一致引发的跨网 OWD 异常飙升，以及 Apple Silicon 低延迟码控在低码率下连续 VBV 丢帧触发全 IDR 4 FPS 死循环的问题，跨网 Mac 共享画面稳态恢复至 55–60 FPS。
+        - 优化跨网 QUIC 传输缓冲策略：按实时限速码率动态缩放 Quinn 非紧急数据报缓冲上限，避免低码率下形成隐性排队积压并锁死拥塞控制。
+        - 修复混合自适应串流中部分动态区域（ROI）与全屏视频、静态文字频繁切换时的掩码卡死、乱序抢占与画面局部块状撕裂/花屏问题，并显著降低全屏视频阶段的帧准备耗时。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
