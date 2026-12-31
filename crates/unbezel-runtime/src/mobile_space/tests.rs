@@ -1242,3 +1242,135 @@ fn mobile_punctuation_key_parsing_and_stream_mode_coercion() {
     );
     assert!(!mobile_audio_playback_supported());
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn mobile_space_bidirectional_device_notifications_and_pause_isolation() {
+    let mut phone = Phone::new("android-phone", Platform::Android);
+    let mut desktop = Phone::new("mac-desktop", Platform::MacOs);
+
+    phone.pair(&mut desktop).await;
+    let _desktop_route = phone.route(&desktop).await;
+    let phone_route = desktop.route(&phone).await;
+
+    // Wait briefly for DEVICE_NOTIFY_CAP_PROBE exchange on the newly established QUIC link, then
+    // verify Phone -> Desktop delivery via typed Rust API `MobileSpace::publish_device_notification`.
+    let from_phone = unbezel_proto::DeviceNotification {
+        notification_id: "android-wechat-1".to_owned(),
+        app_id: "com.tencent.mm".to_owned(),
+        app_name: "微信".to_owned(),
+        unread_count: Some(4),
+        summary: Some("4 条新消息".to_owned()),
+        kind: unbezel_proto::NotificationKind::AppAlert,
+        timestamp_ms: 1_765_000_000_100,
+    };
+    let received_on_desktop = timeout(PATIENCE, async {
+        let mut tick = time::interval(Duration::from_millis(120));
+        let mut seq = 0u32;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    seq += 1;
+                    let mut n = from_phone.clone();
+                    n.notification_id = format!("android-wechat-{seq}");
+                    phone.client.publish_device_notification(n).unwrap();
+                }
+                v = desktop.rx.recv() => {
+                    let v = v.unwrap();
+                    if v["event"] == "device_notification"
+                        && v["notification"]["app_id"] == "com.tencent.mm"
+                    {
+                        return v;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("desktop must receive notification from mobile PersonalSpace peer");
+    assert_eq!(received_on_desktop["source"], "android-phone");
+    assert_eq!(received_on_desktop["notification"]["app_name"], "微信");
+    assert_eq!(received_on_desktop["notification"]["unread_count"], 4);
+
+    // Verify Phone -> Desktop dismissal via typed Rust API.
+    let dismiss =
+        unbezel_proto::DeviceNotificationDismiss::by_app("com.tencent.mm", 1_765_000_000_200);
+    phone.client.dismiss_device_notification(dismiss).unwrap();
+    let dismissed_on_desktop = desktop
+        .wait("device_notification_dismiss", |v| {
+            v["dismiss"]["app_id"] == "com.tencent.mm"
+        })
+        .await;
+    assert_eq!(dismissed_on_desktop["source"], "android-phone");
+
+    // Verify Desktop -> Phone delivery via JSON Request (`publish_device_notification`).
+    let from_desktop = unbezel_proto::DeviceNotification {
+        notification_id: "mac-build-1".to_owned(),
+        app_id: "cli.cargo-build".to_owned(),
+        app_name: "Cargo Build".to_owned(),
+        unread_count: Some(1),
+        summary: Some("构建完成".to_owned()),
+        kind: unbezel_proto::NotificationKind::TaskEvent,
+        timestamp_ms: 1_765_000_000_300,
+    };
+    desktop.send(&json!({
+        "action": "publish_device_notification",
+        "target": phone_route,
+        "notification": from_desktop,
+    }));
+    let received_on_phone = phone
+        .wait("device_notification", |v| {
+            v["notification"]["notification_id"] == "mac-build-1"
+        })
+        .await;
+    assert_eq!(received_on_phone["source"], "mac-desktop");
+    assert_eq!(received_on_phone["notification"]["app_name"], "Cargo Build");
+    assert_eq!(received_on_phone["notification"]["summary"], "构建完成");
+
+    // Verify Desktop -> Phone dismissal via JSON Request.
+    desktop.send(&json!({
+        "action": "dismiss_device_notification",
+        "target": phone_route,
+        "dismiss": {
+            "notification_id": "mac-build-1",
+            "app_id": "cli.cargo-build",
+            "timestamp_ms": 1_765_000_000_400u64,
+        },
+    }));
+    let dismissed_on_phone = phone
+        .wait("device_notification_dismiss", |v| {
+            v["dismiss"]["notification_id"] == "mac-build-1"
+        })
+        .await;
+    assert_eq!(dismissed_on_phone["source"], "mac-desktop");
+
+    // Verify pausing the peer in PersonalSpace stops further notification delivery.
+    phone.send(&json!({"action": "pause", "fingerprint": desktop.fp, "paused": true}));
+    phone
+        .wait("roster", |v| {
+            v["members"].as_array().unwrap().iter().any(|m| {
+                m["fingerprint"] == desktop.fp && m["paused"] == true && m["route"].is_null()
+            })
+        })
+        .await;
+    while desktop.rx.try_recv().is_ok() {}
+    phone
+        .client
+        .publish_device_notification(unbezel_proto::DeviceNotification {
+            notification_id: "after-pause-1".to_owned(),
+            app_id: "com.tencent.mm".to_owned(),
+            app_name: "微信".to_owned(),
+            unread_count: Some(9),
+            summary: Some("paused".to_owned()),
+            kind: unbezel_proto::NotificationKind::AppAlert,
+            timestamp_ms: 1_765_000_000_500,
+        })
+        .unwrap();
+    time::sleep(Duration::from_millis(200)).await;
+    while let Ok(v) = desktop.rx.try_recv() {
+        assert_ne!(
+            v["event"], "device_notification",
+            "paused PersonalSpace peer must never receive notifications: {v}"
+        );
+    }
+}

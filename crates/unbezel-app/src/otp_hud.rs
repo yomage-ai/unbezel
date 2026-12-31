@@ -21,6 +21,9 @@ const CARD_H: f32 = 60.0;
 const SHADOW_PAD: f32 = 12.0;
 const HUD_WIN_W: f32 = CARD_W + SHADOW_PAD * 2.0;
 const HUD_WIN_H: f32 = CARD_H + SHADOW_PAD * 2.0;
+/// Vertical clearance reserved below an active top-right OTP HUD (`CARD_H + 12px gap`)
+/// so the cross-device notification HUD stacks cleanly beneath it with zero overlap.
+pub(crate) const TOP_RIGHT_CLEARANCE_Y: f32 = CARD_H + 12.0;
 
 const CURSOR_OFFSET_X: f32 = 18.0;
 const CURSOR_OFFSET_Y: f32 = 18.0;
@@ -59,6 +62,7 @@ pub(crate) struct ActiveOtpHud {
     pub(crate) exit_started_at: Option<Instant>,
     pub(crate) needs_placement: bool,
     pub(crate) pointer_hint: Option<(f32, f32)>,
+    pub(crate) anchored_top_right: bool,
 }
 
 impl std::fmt::Debug for ActiveOtpHud {
@@ -100,7 +104,17 @@ impl OtpHudState {
             exit_started_at: None,
             needs_placement: true,
             pointer_hint,
+            anchored_top_right: pointer_hint.is_none(),
         });
+    }
+
+    /// Returns `true` when an active OTP HUD occupies the primary monitor's top-right zone
+    /// so the cross-device notification HUD offsets cleanly underneath it.
+    pub(crate) fn occupies_primary_top_right(&self, snap: &AppSnapshot) -> bool {
+        let Some(active) = self.active.as_ref() else {
+            return false;
+        };
+        active.anchored_top_right || (active.needs_placement && !local_device_holds_focus(snap))
     }
 
     /// Clears all HUD state and wipes the in-memory OTP string immediately.
@@ -326,8 +340,16 @@ fn apply_pending_placement(ui: &mut Ui<'_>, snap: &AppSnapshot, active: &mut Act
         .collect();
     let display = snap.local_device.as_ref().map(|d| d.display);
     let pointer = query_ui_pointer(ui).or(active.pointer_hint);
-    let (x, y) =
-        resolve_hud_window_origin(pointer, local_device_holds_focus(snap), &monitors, display);
+    let local_focus = local_device_holds_focus(snap);
+    let (x, y) = resolve_hud_window_origin(pointer, local_focus, &monitors, display);
+    let primary_area = monitors
+        .first()
+        .map_or_else(|| logical_fallback_area(display), |m| m.work_area);
+    let card_x = x + SHADOW_PAD;
+    let card_y = y + SHADOW_PAD;
+    let overlaps_top_right_lane = card_x + CARD_W > primary_area.x + primary_area.w - 400.0
+        && card_y < primary_area.y + FALLBACK_TOP_RIGHT_MARGIN + TOP_RIGHT_CLEARANCE_Y + 40.0;
+    active.anchored_top_right = !local_focus || pointer.is_none() || overlaps_top_right_lane;
     ui.set_window_position(x, y);
     ui.set_window_size(HUD_WIN_W, HUD_WIN_H);
     active.needs_placement = false;
@@ -757,5 +779,32 @@ mod tests {
         let (_, _, rem3) = advance_hud_timer(active, t0 + Duration::from_secs(15), false);
         assert_eq!(rem3, 0.0);
         assert!(active.exit_started_at.is_some());
+    }
+
+    #[test]
+    fn occupies_primary_top_right_clears_after_windows_cursor_placement_elsewhere() {
+        let snap = AppSnapshot::default();
+        let mut state = OtpHudState::default();
+        assert!(!state.occupies_primary_top_right(&snap));
+
+        // On Windows `pointer_hint` starts as `None`, conservatively assuming top-right before placement.
+        state.show(
+            OtpHudEvent {
+                offer_id: 9,
+                source_name: "iPhone".to_owned(),
+                code: SecretOtp("123456".to_owned()),
+                materialized: true,
+            },
+            None,
+        );
+        assert!(state.occupies_primary_top_right(&snap));
+
+        // Once `apply_pending_placement` queries the OS pointer and places the card away from
+        // primary top-right (`needs_placement = false`, `anchored_top_right = false`), notify HUD
+        // must no longer stay falsely offset downward.
+        let active = state.active.as_mut().unwrap();
+        active.needs_placement = false;
+        active.anchored_top_right = false;
+        assert!(!state.occupies_primary_top_right(&snap));
     }
 }

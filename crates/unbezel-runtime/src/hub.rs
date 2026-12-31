@@ -5,9 +5,10 @@ mod file_clipboard;
 mod file_drag;
 mod heartbeat;
 pub(crate) use heartbeat::IDLE_TIMEOUT_MS;
+mod mobile;
+mod notify;
 mod screens;
 mod table_metadata;
-mod mobile;
 mod workspace;
 
 use std::{
@@ -39,16 +40,16 @@ use unbezel_proto::{
     AgentAction, AgentActionResponse, AgentStateSnapshot, ButtonState, CapturedScreen,
     CircleInviteOffer, CircleInviteReply, CommandOutcome, ControlLeaseInfo, ControlMessage,
     DatagramFrame, DenialReason, DeskLayoutSync, DeviceCapabilityReport, DeviceId, DeviceInfo,
-    DeviceMode, DeviceRole, DeviceUpdateStatus, DisplayProfileAck, DisplaySpec, Edge,
-    EdgePortalSlot, FileEntry, FileOpResponse, FileReadRequest, FileWritePrepareRequest,
-    FocusState, InlineClipboard, KeyCode, KeyState, MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT,
-    MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT, MODIFIER_META_LEFT, MODIFIER_META_RIGHT,
-    MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT, MouseButton, OverwritePolicy, PayloadId,
-    PayloadKind, PayloadOffer, PeerAccessPolicy, PermissionPolicy, Platform, PortalLayoutSync,
-    PrivacyCurtainConfig, PrivacyCurtainState, RemoteCommandRequest, RemoteCommandResult,
-    RemoteDiagnosticsResponse, ScreenCaptureRequest, SharedTableItem, SharedTableKind, ShelfItem,
-    SpaceSyncMessage, UiTreeRequest, UiTreeResponse, UnbezelLogEntry, UpdateTriggerRequest,
-    WakeDisplayResult, WanP2pSignal, is_modifier_in_mask,
+    DeviceMode, DeviceNotification, DeviceNotificationDismiss, DeviceRole, DeviceUpdateStatus,
+    DisplayProfileAck, DisplaySpec, Edge, EdgePortalSlot, FileEntry, FileOpResponse,
+    FileReadRequest, FileWritePrepareRequest, FocusState, InlineClipboard, KeyCode, KeyState,
+    MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT, MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT,
+    MODIFIER_META_LEFT, MODIFIER_META_RIGHT, MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT,
+    MouseButton, OverwritePolicy, PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy,
+    PermissionPolicy, Platform, PortalLayoutSync, PrivacyCurtainConfig, PrivacyCurtainState,
+    RemoteCommandRequest, RemoteCommandResult, RemoteDiagnosticsResponse, ScreenCaptureRequest,
+    SharedTableItem, SharedTableKind, ShelfItem, SpaceSyncMessage, UiTreeRequest, UiTreeResponse,
+    UnbezelLogEntry, UpdateTriggerRequest, WakeDisplayResult, WanP2pSignal, is_modifier_in_mask,
 };
 use unbezel_stream_transport::{USP_HEADER_LEN, USP_VERSION};
 use unbezel_transport::{
@@ -966,6 +967,18 @@ pub enum HubCommand {
     GetSnapshot {
         reply: oneshot::Sender<HubSnapshot>,
     },
+    /// Broadcasts (or targets) a lightweight, metadata-only notification to eligible `Personal` peers.
+    PublishDeviceNotification {
+        notification: DeviceNotification,
+        target: Option<DeviceId>,
+        reply: Option<oneshot::Sender<Result<Vec<DeviceId>, String>>>,
+    },
+    /// Broadcasts (or targets) a notification dismissal to eligible `Personal` peers.
+    DismissDeviceNotification {
+        dismiss: DeviceNotificationDismiss,
+        target: Option<DeviceId>,
+        reply: Option<oneshot::Sender<Result<Vec<DeviceId>, String>>>,
+    },
     Shutdown,
 }
 
@@ -1262,6 +1275,16 @@ pub enum HubNotification {
     /// Emitted on the controlled host whenever a remote peer starts, updates, or stops live
     /// remote viewing / remote control of this device.
     HostControlStateChanged(Option<HostControlStatus>),
+    /// Emitted when an authenticated `Personal` peer sends a lightweight metadata-only notification.
+    PeerNotificationReceived {
+        from: DeviceId,
+        notification: DeviceNotification,
+    },
+    /// Emitted when an authenticated `Personal` peer dismisses a prior notification.
+    PeerNotificationDismissed {
+        from: DeviceId,
+        dismiss: DeviceNotificationDismiss,
+    },
     Warning(String),
 }
 
@@ -2125,6 +2148,83 @@ impl DeskHubClient {
             lock_on_remote_disconnect,
         })
     }
+
+    /// Broadcasts (or targets) a lightweight, metadata-only notification to eligible `Personal`
+    /// peers that advertised [`unbezel_proto::DEVICE_NOTIFY_CAP_PROBE`].
+    ///
+    /// Strictly validates fields before enqueueing; non-blocking and never persists or logs text.
+    pub fn publish_device_notification(
+        &self,
+        notification: DeviceNotification,
+        target: Option<DeviceId>,
+    ) -> Result<(), String> {
+        notification
+            .validate()
+            .map_err(|e| format!("invalid_notification: {e}"))?;
+        self.send(HubCommand::PublishDeviceNotification {
+            notification,
+            target,
+            reply: None,
+        })
+    }
+
+    /// Sends a lightweight notification and awaits the list of `Personal` peers it was queued to.
+    pub async fn publish_device_notification_checked(
+        &self,
+        notification: DeviceNotification,
+        target: Option<DeviceId>,
+    ) -> Result<Vec<DeviceId>, String> {
+        notification
+            .validate()
+            .map_err(|e| format!("invalid_notification: {e}"))?;
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::PublishDeviceNotification {
+            notification,
+            target,
+            reply: Some(tx),
+        })?;
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| "publishing device notification timed out after 5s".to_owned())?
+            .map_err(|_| "hub closed before device notification reply".to_owned())?
+    }
+
+    /// Broadcasts (or targets) a notification dismissal to eligible `Personal` peers.
+    pub fn dismiss_device_notification(
+        &self,
+        dismiss: DeviceNotificationDismiss,
+        target: Option<DeviceId>,
+    ) -> Result<(), String> {
+        dismiss
+            .validate()
+            .map_err(|e| format!("invalid_notification_dismiss: {e}"))?;
+        self.send(HubCommand::DismissDeviceNotification {
+            dismiss,
+            target,
+            reply: None,
+        })
+    }
+
+    /// Sends a notification dismissal and awaits the list of `Personal` peers it was queued to.
+    pub async fn dismiss_device_notification_checked(
+        &self,
+        dismiss: DeviceNotificationDismiss,
+        target: Option<DeviceId>,
+    ) -> Result<Vec<DeviceId>, String> {
+        dismiss
+            .validate()
+            .map_err(|e| format!("invalid_notification_dismiss: {e}"))?;
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::DismissDeviceNotification {
+            dismiss,
+            target,
+            reply: Some(tx),
+        })?;
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| "dismissing device notification timed out after 5s".to_owned())?
+            .map_err(|_| "hub closed before device notification dismiss reply".to_owned())?
+    }
 }
 
 /// Running handle for [`DeskHubRuntime`].
@@ -2274,6 +2374,8 @@ struct ConnectedPeer {
     supports_usp_stream: bool,
     supports_wan_p2p: bool,
     supports_workspace_v1: bool,
+    supports_device_notify: bool,
+    notify_gate: notify::PeerNotifyGate,
     table_drops: TableDrops,
     conn_gen: u64,
     connected_at: Instant,
@@ -3251,6 +3353,8 @@ impl DeskHubRuntime {
                 supports_usp_stream: false,
                 supports_wan_p2p: false,
                 supports_workspace_v1: false,
+                supports_device_notify: false,
+                notify_gate: notify::PeerNotifyGate::new(now),
                 table_drops,
                 conn_gen,
                 connected_at: now,
@@ -3316,6 +3420,12 @@ impl DeskHubRuntime {
             &peer_id,
             ControlMessage::TableSyncRequest {
                 circle_id: workspace::WORKSPACE_CAP_PROBE.to_owned(),
+            },
+        );
+        let _ = self.enqueue_control(
+            &peer_id,
+            ControlMessage::TableSyncRequest {
+                circle_id: notify::NOTIFY_CAP_PROBE.to_owned(),
             },
         );
         let _ = self.enqueue_control(
@@ -6081,6 +6191,26 @@ impl DeskHubRuntime {
             HubCommand::GetSnapshot { reply } => {
                 let _ = reply.send(self.build_hub_snapshot());
             }
+            HubCommand::PublishDeviceNotification {
+                notification,
+                target,
+                reply,
+            } => {
+                let res = self.publish_device_notification(notification, target);
+                if let Some(reply) = reply {
+                    let _ = reply.send(res);
+                }
+            }
+            HubCommand::DismissDeviceNotification {
+                dismiss,
+                target,
+                reply,
+            } => {
+                let res = self.dismiss_device_notification(dismiss, target);
+                if let Some(reply) = reply {
+                    let _ = reply.send(res);
+                }
+            }
             HubCommand::Shutdown => return true,
         }
         false
@@ -6796,6 +6926,12 @@ impl DeskHubRuntime {
                     }
                     return;
                 }
+                if circle_id == notify::NOTIFY_CAP_PROBE {
+                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                        peer.supports_device_notify = true;
+                    }
+                    return;
+                }
                 if circle_id == WAN_P2P_CAP_PROBE {
                     let newly_ready = self.peers.get_mut(peer_id).and_then(|peer| {
                         if peer.session.personal_link().is_none() || peer.supports_wan_p2p {
@@ -7107,6 +7243,12 @@ impl DeskHubRuntime {
             }
             ControlMessage::PortalLayoutSync(payload) => {
                 self.handle_incoming_portal_layout_sync(peer_id, *payload);
+            }
+            ControlMessage::DeviceNotification(notification) => {
+                self.handle_incoming_device_notification(peer_id, *notification);
+            }
+            ControlMessage::DeviceNotificationDismiss(dismiss) => {
+                self.handle_incoming_device_notification_dismiss(peer_id, *dismiss);
             }
             ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear

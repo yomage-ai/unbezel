@@ -378,6 +378,10 @@ pub(crate) struct AppSnapshot {
     pub(crate) file_clipboard: bool,
     pub(crate) otp_hud_hide_digits: bool,
     pub(crate) otp_hud_sound: bool,
+    pub(crate) cross_device_notify_receive: bool,
+    pub(crate) cross_device_notify_send: bool,
+    pub(crate) cross_device_notify_sound: bool,
+    pub(crate) cross_device_notify_muted_apps: Vec<String>,
     pub(crate) ctl_port: u16,
     pub(crate) control_file: String,
     pub(crate) cli_path: String,
@@ -510,6 +514,10 @@ impl Default for AppSnapshot {
             file_clipboard: true,
             otp_hud_hide_digits: false,
             otp_hud_sound: true,
+            cross_device_notify_receive: true,
+            cross_device_notify_send: false,
+            cross_device_notify_sound: true,
+            cross_device_notify_muted_apps: Vec::new(),
             ctl_port: 0,
             control_file: String::new(),
             cli_path: "unbezel-cli".to_owned(),
@@ -643,6 +651,15 @@ impl AppSnapshot {
         self.connected_peers
             .iter()
             .find(|peer| peer.device.id.as_str() == id)
+    }
+
+    pub(crate) fn is_notify_app_muted(&self, app_id: &str) -> bool {
+        let target = app_id.trim();
+        !target.is_empty()
+            && self
+                .cross_device_notify_muted_apps
+                .iter()
+                .any(|entry| entry.trim().eq_ignore_ascii_case(target))
     }
 
     pub(crate) fn is_portable_mode(&self) -> bool {

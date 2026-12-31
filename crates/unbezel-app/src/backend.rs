@@ -34,20 +34,23 @@ use tokio::{
     time::{self, MissedTickBehavior, timeout},
 };
 use unbezel_platform::{
-    GlobalShortcutEvent, GlobalShortcutId, GlobalShortcutManager, PermissionKind,
+    AppAlertWatcher, AppAlertWatcherConfig, GlobalShortcutEvent, GlobalShortcutId,
+    GlobalShortcutManager, LocalAppAlertEvent, LocalAppAlertKind, PermissionKind,
     ShortcutRegisterOutcome, WindowsElevatedInputStatus, check_os_permissions,
     connect_windows_elevated_input, disconnect_windows_elevated_input, open_permission_settings,
     query_desktop, refresh_windows_elevated_input_status, remove_windows_elevated_input,
     request_os_permission, setup_windows_elevated_input, start_native_platform,
-    start_passive_viewer_platform, windows_elevated_input_status,
+    start_passive_viewer_platform, supports_local_app_alerts, windows_elevated_input_status,
 };
 use unbezel_proto::{
     APP_VERSION, AgentAction, AgentKeyboardAction, AgentPointerAction, ButtonState, CallerIdentity,
-    CallerKind, CirclePreset, CommandOutcome, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole,
-    DeviceUpdateStatus, DisplayProfileAck, DisplaySpec, Edge, EdgePortalSlot, FocusReason,
-    ImageFormat, KeyCode, MouseButton, PROTOCOL_VERSION, PayloadId, PayloadKind, PermissionPolicy,
-    Platform, PrivacyCurtainConfig, PrivacyCurtainState, RemoteCommandRequest, ScreenCaptureRequest,
-    ScreenRegion, UpdateStage, UpdateTriggerRequest, WakeDisplayResult,
+    CallerKind, CirclePreset, CommandOutcome, DeviceCapabilities, DeviceId, DeviceInfo,
+    DeviceNotification, DeviceNotificationDismiss, DeviceRole, DeviceUpdateStatus,
+    DisplayProfileAck, DisplaySpec, Edge, EdgePortalSlot, FocusReason, ImageFormat, KeyCode,
+    MAX_NOTIFICATION_ID_BYTES, MouseButton, NotificationKind, PROTOCOL_VERSION, PayloadId,
+    PayloadKind, PermissionPolicy, Platform, PrivacyCurtainConfig, PrivacyCurtainState,
+    RemoteCommandRequest, ScreenCaptureRequest, ScreenRegion, UpdateStage, UpdateTriggerRequest,
+    WakeDisplayResult, truncate_utf8_bytes,
 };
 use unbezel_runtime::{
     AppIpcRequest, CrossingMode, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState,
@@ -245,6 +248,54 @@ pub(crate) struct OtpHudEvent {
     pub(crate) materialized: bool,
 }
 
+/// Event payload pushed to the floating cross-device notification HUD window.
+///
+/// Privacy-first ("不用抓全文"): carries metadata-only alert fields in volatile memory,
+/// never persisted to disk and redacting optional summary text in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct NotifyHudEvent {
+    pub(crate) notification_id: String,
+    pub(crate) peer_id: String,
+    pub(crate) peer_name: String,
+    pub(crate) peer_is_mobile: bool,
+    pub(crate) app_id: String,
+    pub(crate) app_name: String,
+    pub(crate) summary: Option<String>,
+    pub(crate) unread_count: Option<u32>,
+}
+
+impl std::fmt::Debug for NotifyHudEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NotifyHudEvent")
+            .field("notification_id", &self.notification_id)
+            .field("peer_id", &self.peer_id)
+            .field("peer_name", &self.peer_name)
+            .field("peer_is_mobile", &self.peer_is_mobile)
+            .field("app_id", &self.app_id)
+            .field("app_name", &self.app_name)
+            .field("summary", &self.summary.as_ref().map(|_| "[REDACTED]"))
+            .field("unread_count", &self.unread_count)
+            .finish()
+    }
+}
+
+/// Dismissal payload pushed to the floating cross-device notification HUD window.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotifyHudDismissEvent {
+    ById {
+        peer_id: String,
+        notification_id: String,
+    },
+    ByApp {
+        peer_id: String,
+        app_id: String,
+    },
+    AllFromPeer {
+        peer_id: String,
+    },
+}
+
 /// Custom event pushed from the Tokio backend into the CPUI app.
 #[derive(Debug, Clone)]
 pub(crate) enum UiPushEvent {
@@ -304,6 +355,8 @@ pub(crate) enum UiPushEvent {
     OpenUpdateDialog,
     QuitForUpdate,
     OtpHud(OtpHudEvent),
+    NotifyHud(Box<NotifyHudEvent>),
+    NotifyHudDismiss(NotifyHudDismissEvent),
     CopyRelayUri(SecretRelayUri),
     EdgeApproach {
         device_id: String,
@@ -414,6 +467,18 @@ pub(crate) enum UiCommand {
         offer_id: u64,
         code: SecretOtp,
     },
+    SetCrossDeviceNotifyPrefs {
+        receive: Option<bool>,
+        send: Option<bool>,
+        sound: Option<bool>,
+    },
+    MuteCrossDeviceNotifyApp {
+        app_id: String,
+    },
+    UnmuteCrossDeviceNotifyApp {
+        app_id: String,
+    },
+    ClearMutedCrossDeviceNotifyApps,
     ReconnectWinElevatedInput,
     RunNetDoctor,
     ExportDiagnosticBundle {
@@ -1065,6 +1130,7 @@ enum InternalEvent {
         result: Result<PeerSession, String>,
     },
     GlobalShortcut(GlobalShortcutEvent),
+    LocalAppAlert(LocalAppAlertEvent),
     Hub(HubNotification),
 }
 
@@ -1364,6 +1430,7 @@ struct BackendState {
     last_pushed_trace_status: Option<TraceStatus>,
     relay: relay::RelayState,
     _shortcut_manager: Option<GlobalShortcutManager>,
+    app_alert_watcher: Option<AppAlertWatcher>,
     shortcut_warnings: Vec<String>,
     synced_reachable_peers: HashMap<String, String>,
     local_privacy_curtain: PrivacyCurtainState,
@@ -1593,6 +1660,7 @@ async fn run_backend(
         last_pushed_trace_status: None,
         relay: relay::RelayState::load(),
         _shortcut_manager: Some(shortcut_mgr),
+        app_alert_watcher: None,
         shortcut_warnings,
         synced_reachable_peers: HashMap::new(),
         local_privacy_curtain: PrivacyCurtainState::default(),
@@ -1649,7 +1717,11 @@ async fn run_backend(
     loop {
         tokio::select! {
             _ = expiry.tick() => st.push_state(),
-            Some(cmd) = ui_rx.recv() => {
+            cmd = ui_rx.recv() => {
+                let Some(cmd) = cmd else {
+                    st.stop_local_app_alert_watcher();
+                    break;
+                };
                 handle_ui_command(&mut st, cmd).await;
             }
             Some(req) = app_ipc_rx.recv() => {
@@ -2599,6 +2671,24 @@ impl BackendState {
                 "windows_elevated": windows_elevated_input_status(),
             }
         });
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert(
+                "cross_device_notify_receive".to_owned(),
+                json!(self.config.cross_device_notify_receive),
+            );
+            obj.insert(
+                "cross_device_notify_send".to_owned(),
+                json!(self.config.cross_device_notify_send),
+            );
+            obj.insert(
+                "cross_device_notify_sound".to_owned(),
+                json!(self.config.cross_device_notify_sound),
+            );
+            obj.insert(
+                "cross_device_notify_muted_apps".to_owned(),
+                json!(self.config.cross_device_notify_muted_apps),
+            );
+        }
         self.tea.add_to(&mut snapshot);
         snapshot
     }
@@ -2606,6 +2696,107 @@ impl BackendState {
     fn push_state(&self) {
         self.push_event("state", &self.state_snapshot_json());
         self.push_tray_sync();
+    }
+
+    /// Resolves `(peer_name, peer_is_mobile)` for an incoming
+    /// `HubNotification::PeerNotificationReceived` before forwarding to `push_peer_notification_hud`.
+    pub(crate) fn resolve_peer_notify_meta(&self, peer_id: &str) -> (String, bool) {
+        resolve_peer_notify_meta_from(&self.connected_peers, &self.personal.devices(), peer_id)
+    }
+
+    /// Fast-path suppression + memory-only UI push for `HubNotification::PeerNotificationReceived`.
+    ///
+    /// Performs backend-side suppression (`cross_device_notify_receive`, muted apps, active
+    /// focus, local self) before waking the UI thread; the UI frontend additionally suppresses
+    /// when the user is actively viewing the peer in a standalone remote viewer, slide viewport,
+    /// or phone drawer and plays the optional notification chime only when actually displayed.
+    pub(crate) fn push_peer_notification_hud(&self, event: NotifyHudEvent) -> bool {
+        push_peer_notification_hud_to(
+            &self.config,
+            self.local_device.id.as_str(),
+            &self.active_focus,
+            &self.proxy,
+            event,
+        )
+    }
+
+    /// Forwards `HubNotification::PeerNotificationDismissed` to the HUD.
+    pub(crate) fn push_peer_notification_dismiss(&self, event: NotifyHudDismissEvent) {
+        let _ = self.proxy.send_event(UiPushEvent::NotifyHudDismiss(event));
+    }
+
+    fn handle_peer_notification_received(
+        &self,
+        from: &DeviceId,
+        notification: DeviceNotification,
+    ) -> bool {
+        let (peer_name, peer_is_mobile) = self.resolve_peer_notify_meta(from.as_str());
+        let event = NotifyHudEvent {
+            notification_id: notification.notification_id,
+            peer_id: from.as_str().to_owned(),
+            peer_name,
+            peer_is_mobile,
+            app_id: notification.app_id,
+            app_name: notification.app_name,
+            summary: notification.summary,
+            unread_count: notification.unread_count,
+        };
+        self.push_peer_notification_hud(event)
+    }
+
+    fn handle_peer_notification_dismissed(
+        &self,
+        from: &DeviceId,
+        dismiss: &DeviceNotificationDismiss,
+    ) -> bool {
+        let Some(ev) = notification_dismiss_to_hud_event(from.as_str(), dismiss) else {
+            return false;
+        };
+        self.push_peer_notification_dismiss(ev);
+        true
+    }
+
+    /// Starts or stops `unbezel_platform::AppAlertWatcher` whenever
+    /// `self.config.cross_device_notify_send` changes or the backend initializes.
+    fn sync_local_app_alert_watcher(&mut self) {
+        if !self.config.cross_device_notify_send || !supports_local_app_alerts() {
+            self.stop_local_app_alert_watcher();
+            return;
+        }
+        if self.app_alert_watcher.is_some() {
+            return;
+        }
+        let tx = self.internal_tx.clone();
+        let callback = Arc::new(move |ev: LocalAppAlertEvent| {
+            let _ = tx.send(InternalEvent::LocalAppAlert(ev));
+        });
+        match AppAlertWatcher::start_with_callback(AppAlertWatcherConfig::default(), callback) {
+            Ok(watcher) => {
+                let backend = watcher.backend_name();
+                self.app_alert_watcher = Some(watcher);
+                self.push_diag_log(
+                    "info",
+                    "notify",
+                    &format!("已启动本机跨设备应用提醒监听（{backend}，仅同步应用元数据）"),
+                );
+            }
+            Err(e) => {
+                self.push_diag_log("warn", "notify", &format!("启动本机应用提醒监听失败：{e}"));
+            }
+        }
+    }
+
+    fn stop_local_app_alert_watcher(&mut self) {
+        if let Some(mut watcher) = self.app_alert_watcher.take() {
+            watcher.stop();
+        }
+    }
+
+    fn handle_local_app_alert_event(&self, event: LocalAppAlertEvent) -> bool {
+        let Some(ref hub) = self.hub_client else {
+            return false;
+        };
+        dispatch_local_app_alert_to_hub(&self.config, hub, event, now_epoch_ms())
     }
 
     fn persist_config(&mut self) -> bool {
@@ -2843,6 +3034,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
     match cmd {
         UiCommand::Init => {
             st.sync_all_peer_slide_modes();
+            st.sync_local_app_alert_watcher();
             st.push_state();
         }
         UiCommand::RefreshPermissions => {
@@ -3069,6 +3261,50 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     offer.expires_at_ms = None;
                     st.push_state();
                 }
+            }
+        }
+        UiCommand::SetCrossDeviceNotifyPrefs {
+            receive,
+            send,
+            sound,
+        } => {
+            let mut send_changed = false;
+            if let Some(v) = receive {
+                st.config.cross_device_notify_receive = v;
+            }
+            if let Some(v) = send {
+                send_changed = st.config.cross_device_notify_send != v;
+                st.config.cross_device_notify_send = v;
+            }
+            if let Some(v) = sound {
+                st.config.cross_device_notify_sound = v;
+            }
+            st.persist_config();
+            if send_changed {
+                st.sync_local_app_alert_watcher();
+            }
+            st.push_state();
+        }
+        UiCommand::MuteCrossDeviceNotifyApp { app_id } => {
+            if st.config.mute_notify_app(&app_id) {
+                st.persist_config();
+                st.push_peer_notification_dismiss(NotifyHudDismissEvent::ByApp {
+                    peer_id: String::new(),
+                    app_id,
+                });
+                st.push_state();
+            }
+        }
+        UiCommand::UnmuteCrossDeviceNotifyApp { app_id } => {
+            if st.config.unmute_notify_app(&app_id) {
+                st.persist_config();
+                st.push_state();
+            }
+        }
+        UiCommand::ClearMutedCrossDeviceNotifyApps => {
+            if st.config.clear_muted_notify_apps() {
+                st.persist_config();
+                st.push_state();
             }
         }
         UiCommand::ReconnectWinElevatedInput => {
@@ -3684,6 +3920,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         }
         UiCommand::StartListen { port } => {
             st.reconnect_paused = false;
+            st.sync_local_app_alert_watcher();
             if !st.platform_ready {
                 st.try_init_platform().await;
             }
@@ -4220,6 +4457,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             });
         }
         UiCommand::StopSession => {
+            st.stop_local_app_alert_watcher();
             st.keep_warm_deadlines.clear();
             if let Some(ref hub) = st.hub_client {
                 let _ = hub.stop_usp_stream(None, Some("session stopped".to_owned()));
@@ -6544,6 +6782,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 }
             }
         }
+        InternalEvent::LocalAppAlert(alert) => {
+            let _ = st.handle_local_app_alert_event(alert);
+        }
         InternalEvent::Hub(note) => match note {
             HubNotification::PeerConnected(snap) => {
                 if !snap.fingerprint.trim().is_empty() {
@@ -7211,6 +7452,12 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     item.started_at_ms = Some(now_epoch_ms());
                 }
             }
+            HubNotification::PeerNotificationReceived { from, notification } => {
+                let _ = st.handle_peer_notification_received(&from, notification);
+            }
+            HubNotification::PeerNotificationDismissed { from, dismiss } => {
+                let _ = st.handle_peer_notification_dismissed(&from, &dismiss);
+            }
             HubNotification::WanP2pReady {
                 full_fingerprint_hex,
                 ..
@@ -7473,6 +7720,163 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
 #[allow(clippy::too_many_lines)]
 fn format_remote_type_action_label(text: &str) -> String {
     format!("输入文本（{} 字符）", text.chars().count())
+}
+
+fn resolve_peer_notify_meta_from(
+    connected_peers: &[HubPeerSnapshot],
+    personal_devices: &[unbezel_runtime::personal::PersonalDevice],
+    peer_id: &str,
+) -> (String, bool) {
+    if let Some(peer) = connected_peers
+        .iter()
+        .find(|p| p.device.id.as_str() == peer_id)
+    {
+        let name = if peer.device.name.trim().is_empty() {
+            peer.device.id.as_str().to_owned()
+        } else {
+            peer.device.name.clone()
+        };
+        let is_mobile = crate::remote_viewer::is_phone_platform(peer.device.platform);
+        return (name, is_mobile);
+    }
+    if let Some(member) = personal_devices.iter().find(|d| d.name == peer_id) {
+        let is_mobile = crate::remote_viewer::is_phone_platform(member.platform);
+        return (member.name.clone(), is_mobile);
+    }
+    (peer_id.to_owned(), false)
+}
+
+fn push_peer_notification_hud_to(
+    config: &AppConfig,
+    local_device_id: &str,
+    active_focus: &str,
+    proxy: &UiEventSink,
+    event: NotifyHudEvent,
+) -> bool {
+    if !config.cross_device_notify_receive {
+        return false;
+    }
+    if event.peer_id.trim().is_empty() {
+        return false;
+    }
+    if local_device_id == event.peer_id {
+        return false;
+    }
+    if active_focus == event.peer_id {
+        return false;
+    }
+    if config.is_notify_app_muted(&event.app_id) {
+        return false;
+    }
+    let _ = proxy.send_event(UiPushEvent::NotifyHud(Box::new(event)));
+    true
+}
+
+fn notification_dismiss_to_hud_event(
+    peer_id: &str,
+    dismiss: &DeviceNotificationDismiss,
+) -> Option<NotifyHudDismissEvent> {
+    let peer = peer_id.trim();
+    if peer.is_empty() {
+        return None;
+    }
+    if let Some(nid) = dismiss
+        .notification_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(NotifyHudDismissEvent::ById {
+            peer_id: peer.to_owned(),
+            notification_id: nid.to_owned(),
+        });
+    }
+    if let Some(aid) = dismiss
+        .app_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(NotifyHudDismissEvent::ByApp {
+            peer_id: peer.to_owned(),
+            app_id: aid.to_owned(),
+        });
+    }
+    None
+}
+
+fn build_local_app_alert_notification(
+    app_id: &str,
+    app_name: &str,
+    unread_count: Option<u32>,
+    kind: LocalAppAlertKind,
+    timestamp_ms: u64,
+) -> Option<DeviceNotification> {
+    let trimmed_app_id = app_id.trim();
+    if trimmed_app_id.is_empty() {
+        return None;
+    }
+    let raw_id = format!("desk-{trimmed_app_id}");
+    let notification_id = truncate_utf8_bytes(&raw_id, MAX_NOTIFICATION_ID_BYTES).to_owned();
+    let proto_kind = match kind {
+        LocalAppAlertKind::AppBadge => NotificationKind::AppBadge,
+        LocalAppAlertKind::AppAlert => NotificationKind::AppAlert,
+    };
+    DeviceNotification {
+        notification_id,
+        app_id: trimmed_app_id.to_owned(),
+        app_name: app_name.to_owned(),
+        unread_count,
+        summary: None,
+        kind: proto_kind,
+        timestamp_ms,
+    }
+    .sanitized()
+    .ok()
+}
+
+fn build_local_app_alert_dismiss(
+    app_id: &str,
+    timestamp_ms: u64,
+) -> Option<DeviceNotificationDismiss> {
+    DeviceNotificationDismiss::by_app(app_id, timestamp_ms)
+        .sanitized()
+        .ok()
+}
+
+fn dispatch_local_app_alert_to_hub(
+    config: &AppConfig,
+    hub: &DeskHubClient,
+    event: LocalAppAlertEvent,
+    now_ms: u64,
+) -> bool {
+    if !config.cross_device_notify_send {
+        return false;
+    }
+    match event {
+        LocalAppAlertEvent::Posted {
+            app_id,
+            app_name,
+            unread_count,
+            kind,
+        } => {
+            if config.is_notify_app_muted(&app_id) {
+                return false;
+            }
+            let Some(notification) =
+                build_local_app_alert_notification(&app_id, &app_name, unread_count, kind, now_ms)
+            else {
+                return false;
+            };
+            hub.publish_device_notification(notification, None).is_ok()
+        }
+        LocalAppAlertEvent::Dismissed { app_id } => {
+            let Some(dismiss) = build_local_app_alert_dismiss(&app_id, now_ms) else {
+                return false;
+            };
+            hub.dismiss_device_notification(dismiss, None).is_ok()
+        }
+    }
 }
 
 fn record_version_mismatch(
@@ -8624,5 +9028,340 @@ mod tests {
         let two = vec![mock_peer("qianding"), mock_peer("macMini")];
         let ambig = resolve_ipc_stream_target(&two, "小丁", "peer").unwrap_err();
         assert!(ambig.contains("target_ambiguous"), "got: {ambig}");
+    }
+
+    #[test]
+    fn peer_notification_hub_routing_resolves_meta_suppresses_and_maps_dismissals() {
+        let (proxy, rx) = UiEventSink::new();
+        let mut cfg = AppConfig::default();
+        cfg.mute_notify_app("com.noisy.app");
+
+        let mut phone = mock_peer("pixel-9");
+        phone.device.name = "Pixel 9".to_owned();
+        phone.device.platform = Platform::Android;
+        let desktop = mock_peer("studio-win");
+        let peers = vec![phone, desktop];
+
+        let (phone_name, phone_mobile) = resolve_peer_notify_meta_from(&peers, &[], "pixel-9");
+        assert_eq!(phone_name, "Pixel 9");
+        assert!(phone_mobile);
+
+        let (desk_name, desk_mobile) = resolve_peer_notify_meta_from(&peers, &[], "studio-win");
+        assert_eq!(desk_name, "studio-win");
+        assert!(!desk_mobile);
+
+        let mk = |peer_id: &str, app_id: &str| NotifyHudEvent {
+            notification_id: "n-1".to_owned(),
+            peer_id: peer_id.to_owned(),
+            peer_name: peer_id.to_owned(),
+            peer_is_mobile: peer_id == "pixel-9",
+            app_id: app_id.to_owned(),
+            app_name: "WeChat".to_owned(),
+            summary: None,
+            unread_count: Some(2),
+        };
+
+        // Allowed notification reaches UI sink.
+        assert!(push_peer_notification_hud_to(
+            &cfg,
+            "local-mac",
+            "local-mac",
+            &proxy,
+            mk("pixel-9", "com.tencent.mm")
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiPushEvent::NotifyHud(ev)) if ev.peer_id == "pixel-9" && ev.unread_count == Some(2)
+        ));
+
+        // Suppressed when muted, focused on sender, local self, or receive disabled.
+        assert!(!push_peer_notification_hud_to(
+            &cfg,
+            "local-mac",
+            "local-mac",
+            &proxy,
+            mk("pixel-9", "COM.NOISY.APP")
+        ));
+        assert!(!push_peer_notification_hud_to(
+            &cfg,
+            "local-mac",
+            "pixel-9",
+            &proxy,
+            mk("pixel-9", "com.tencent.mm")
+        ));
+        assert!(!push_peer_notification_hud_to(
+            &cfg,
+            "local-mac",
+            "local-mac",
+            &proxy,
+            mk("local-mac", "com.tencent.mm")
+        ));
+        cfg.cross_device_notify_receive = false;
+        assert!(!push_peer_notification_hud_to(
+            &cfg,
+            "local-mac",
+            "local-mac",
+            &proxy,
+            mk("pixel-9", "com.tencent.mm")
+        ));
+        assert!(rx.try_recv().is_err());
+
+        // Dismiss mapping prefers ById when notification_id is set and falls back to ByApp.
+        let by_id =
+            DeviceNotificationDismiss::by_id("and-123", Some("com.tencent.mm".to_owned()), 42);
+        assert_eq!(
+            notification_dismiss_to_hud_event("pixel-9", &by_id),
+            Some(NotifyHudDismissEvent::ById {
+                peer_id: "pixel-9".to_owned(),
+                notification_id: "and-123".to_owned(),
+            })
+        );
+        let by_app = DeviceNotificationDismiss::by_app("wechat.exe", 43);
+        assert_eq!(
+            notification_dismiss_to_hud_event("studio-win", &by_app),
+            Some(NotifyHudDismissEvent::ByApp {
+                peer_id: "studio-win".to_owned(),
+                app_id: "wechat.exe".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn local_app_alert_payload_builder_bounds_ids_strips_summary_and_maps_kind() {
+        let long_app_id = format!("com.example.{}", "a".repeat(200));
+        let built = build_local_app_alert_notification(
+            &long_app_id,
+            "微信",
+            Some(4),
+            LocalAppAlertKind::AppBadge,
+            1_700_000_000_000,
+        )
+        .expect("valid sanitized notification");
+        assert!(built.notification_id.starts_with("desk-"));
+        assert!(built.notification_id.len() <= MAX_NOTIFICATION_ID_BYTES);
+        assert_eq!(built.summary, None);
+        assert_eq!(built.unread_count, Some(4));
+        assert_eq!(built.kind, NotificationKind::AppBadge);
+
+        let win_alert = build_local_app_alert_notification(
+            "slack.exe",
+            "Slack",
+            None,
+            LocalAppAlertKind::AppAlert,
+            1_700_000_000_001,
+        )
+        .expect("valid windows alert");
+        assert_eq!(win_alert.notification_id, "desk-slack.exe");
+        assert_eq!(win_alert.kind, NotificationKind::AppAlert);
+        assert_eq!(win_alert.summary, None);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn local_app_alert_dispatch_and_hub_e2e_delivery_respect_opt_in_and_mute() {
+        use unbezel_platform::MockPlatform;
+        use unbezel_proto::DeviceMode;
+
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+
+        let make_dev = |id: &str, name: &str, platform: Platform| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                name,
+                platform,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 15.6, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let dev_a = make_dev("sender-mac", "Sender Mac", Platform::MacOs);
+        let dev_b = make_dev("receiver-win", "Receiver Win", Platform::Windows);
+
+        let bind = |dev: &DeviceInfo| {
+            let id = NodeIdentity::generate(dev.id.as_str()).expect("id");
+            QuicNode::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                dev.clone(),
+                id,
+                TrustStore::allow_pairing_tofu(),
+                QuicConfig::default(),
+            )
+            .expect("bind")
+        };
+        let node_a = bind(&dev_a);
+        let node_b = bind(&dev_b);
+
+        let spawn = |dev: DeviceInfo, dir: &Path| {
+            let (_mock, bundle) = MockPlatform::create();
+            let (services, rx) = split_platform_bundle(bundle).expect("split");
+            let mut cfg = HubConfig::new(Edge::Right, dir.to_path_buf());
+            cfg.poll_local_clipboard = false;
+            cfg.device_mode = DeviceMode::Personal;
+            DeskHubRuntime::spawn(dev, services, rx, cfg).expect("spawn hub")
+        };
+        let hub_a = spawn(dev_a.clone(), dir_a.path());
+        let mut hub_b = spawn(dev_b.clone(), dir_b.path());
+        let client_a = hub_a.client();
+        let client_b = hub_b.client();
+
+        let (sa, sb) = tokio::join!(
+            node_a.connect(node_b.local_addr().unwrap()),
+            node_b.accept()
+        );
+        let (sa, sb) = (sa.expect("connect"), sb.expect("accept").expect("session"));
+        client_a
+            .send(HubCommand::AddPeer {
+                session: sa,
+                preferred_edge: Some(Edge::Right),
+                origin_mm: None,
+            })
+            .expect("add peer b");
+        client_b
+            .send(HubCommand::AddPeer {
+                session: sb,
+                preferred_edge: Some(Edge::Left),
+                origin_mm: None,
+            })
+            .expect("add peer a");
+
+        // Wait for capability probe negotiation between the two hubs.
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let probe = DeviceNotificationDismiss::by_id("probe-notify-cap", None, 1);
+                if let Ok(sent) = client_a
+                    .dismiss_device_notification_checked(probe, Some(dev_b.id.clone()))
+                    .await
+                    && !sent.is_empty()
+                {
+                    break;
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("notify capability probe ready");
+
+        // 1. Strict opt-in off (`send == false`): neither Posted nor Dismissed publishes.
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.cross_device_notify_send);
+        assert!(!dispatch_local_app_alert_to_hub(
+            &cfg,
+            &client_a,
+            LocalAppAlertEvent::Posted {
+                app_id: "com.tencent.xinWeChat".to_owned(),
+                app_name: "微信".to_owned(),
+                unread_count: Some(3),
+                kind: LocalAppAlertKind::AppBadge,
+            },
+            100,
+        ));
+
+        // 2. Opt-in enabled + muted app: muted Posted is skipped; unmuted Posted & Dismissed flow
+        //    through Hub -> PeerNotificationReceived / PeerNotificationDismissed -> UI sink!
+        cfg.cross_device_notify_send = true;
+        cfg.mute_notify_app("com.muted.app");
+        assert!(!dispatch_local_app_alert_to_hub(
+            &cfg,
+            &client_a,
+            LocalAppAlertEvent::Posted {
+                app_id: "COM.MUTED.APP".to_owned(),
+                app_name: "Muted".to_owned(),
+                unread_count: Some(1),
+                kind: LocalAppAlertKind::AppBadge,
+            },
+            101,
+        ));
+
+        assert!(dispatch_local_app_alert_to_hub(
+            &cfg,
+            &client_a,
+            LocalAppAlertEvent::Posted {
+                app_id: "com.tencent.xinWeChat".to_owned(),
+                app_name: "微信".to_owned(),
+                unread_count: Some(5),
+                kind: LocalAppAlertKind::AppBadge,
+            },
+            102,
+        ));
+        let received = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(HubNotification::PeerNotificationReceived { from, notification }) =
+                    hub_b.notifications.recv().await
+                {
+                    return (from, notification);
+                }
+            }
+        })
+        .await
+        .expect("peer B receives posted notification");
+        assert_eq!(received.0, dev_a.id);
+        assert_eq!(received.1.notification_id, "desk-com.tencent.xinWeChat");
+        assert_eq!(received.1.app_id, "com.tencent.xinWeChat");
+        assert_eq!(received.1.app_name, "微信");
+        assert_eq!(received.1.unread_count, Some(5));
+        assert_eq!(received.1.summary, None);
+        assert_eq!(received.1.kind, NotificationKind::AppBadge);
+
+        // Route received HubNotification into receiver's UI sink via the exact backend helper.
+        let (proxy_b, ui_rx_b) = UiEventSink::new();
+        let recv_cfg = AppConfig::default();
+        assert!(push_peer_notification_hud_to(
+            &recv_cfg,
+            dev_b.id.as_str(),
+            dev_b.id.as_str(),
+            &proxy_b,
+            NotifyHudEvent {
+                notification_id: received.1.notification_id,
+                peer_id: received.0.as_str().to_owned(),
+                peer_name: "Sender Mac".to_owned(),
+                peer_is_mobile: false,
+                app_id: received.1.app_id,
+                app_name: received.1.app_name,
+                summary: received.1.summary,
+                unread_count: received.1.unread_count,
+            },
+        ));
+        assert!(matches!(
+            ui_rx_b.try_recv(),
+            Ok(UiPushEvent::NotifyHud(ev))
+                if ev.peer_id == "sender-mac"
+                    && ev.app_id == "com.tencent.xinWeChat"
+                    && ev.unread_count == Some(5)
+                    && ev.summary.is_none()
+        ));
+
+        // 3. Local Dismissed flows over Hub -> PeerNotificationDismissed -> NotifyHudDismiss::ByApp.
+        assert!(dispatch_local_app_alert_to_hub(
+            &cfg,
+            &client_a,
+            LocalAppAlertEvent::Dismissed {
+                app_id: "com.tencent.xinWeChat".to_owned(),
+            },
+            103,
+        ));
+        let dismissed = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(HubNotification::PeerNotificationDismissed { from, dismiss }) =
+                    hub_b.notifications.recv().await
+                    && dismiss.app_id.as_deref() == Some("com.tencent.xinWeChat")
+                {
+                    return (from, dismiss);
+                }
+            }
+        })
+        .await
+        .expect("peer B receives app dismissal");
+        assert_eq!(dismissed.0, dev_a.id);
+        assert_eq!(
+            notification_dismiss_to_hud_event(dismissed.0.as_str(), &dismissed.1),
+            Some(NotifyHudDismissEvent::ByApp {
+                peer_id: "sender-mac".to_owned(),
+                app_id: "com.tencent.xinWeChat".to_owned(),
+            })
+        );
+
+        let _ = client_a.send(HubCommand::Shutdown);
+        let _ = client_b.send(HubCommand::Shutdown);
     }
 }

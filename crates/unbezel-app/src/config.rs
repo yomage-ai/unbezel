@@ -227,6 +227,15 @@ pub(crate) struct AppConfig {
     pub(crate) otp_hud_hide_digits: bool,
     /// Play a subtle OS chime when an SMS OTP arrives on desktop.
     pub(crate) otp_hud_sound: bool,
+    /// Show non-focusing floating alerts when other Personal devices emit metadata-only app alerts.
+    pub(crate) cross_device_notify_receive: bool,
+    /// Opt-in: publish metadata-only local app alerts (macOS Dock badge / Windows taskbar flash)
+    /// to other Personal devices. Defaults to `false` for strict privacy-first opt-in.
+    pub(crate) cross_device_notify_send: bool,
+    /// Play a subtle OS chime when a cross-device notification HUD pops up on desktop.
+    pub(crate) cross_device_notify_sound: bool,
+    /// App IDs (`bundle_id`, Android package name, or Windows exe name) muted from popping HUD alerts.
+    pub(crate) cross_device_notify_muted_apps: Vec<String>,
     /// Optional custom directory for received files (defaults to `~/Downloads/Unbezel`).
     pub(crate) inbox_dir: Option<String>,
     /// When true, only explicitly trusted fingerprints can complete the QUIC TLS handshake.
@@ -286,6 +295,10 @@ impl Default for AppConfig {
             file_clipboard: true,
             otp_hud_hide_digits: false,
             otp_hud_sound: true,
+            cross_device_notify_receive: true,
+            cross_device_notify_send: false,
+            cross_device_notify_sound: true,
+            cross_device_notify_muted_apps: Vec::new(),
             inbox_dir: None,
             require_trusted_pairing: false,
             table_drawer_edge: "top".to_owned(),
@@ -379,6 +392,7 @@ impl AppConfig {
         let mut cfg: Self = serde_json::from_value(data)?;
         cfg.normalize_drawer();
         cfg.relay.normalize();
+        cfg.normalize_notify_muted_apps();
         if cfg.device_id.trim().is_empty() {
             cfg.device_id = default_device_id();
         }
@@ -502,6 +516,72 @@ impl AppConfig {
             }
         }
         self.adaptive_resolution_peers != before
+    }
+
+    fn normalize_notify_muted_apps(&mut self) {
+        let mut out: Vec<String> = Vec::with_capacity(self.cross_device_notify_muted_apps.len());
+        for raw in &self.cross_device_notify_muted_apps {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 {
+                continue;
+            }
+            if !out
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_owned());
+            }
+            if out.len() >= 128 {
+                break;
+            }
+        }
+        out.sort_by_key(|s| s.to_ascii_lowercase());
+        self.cross_device_notify_muted_apps = out;
+    }
+
+    /// Returns `true` when `app_id` is in `cross_device_notify_muted_apps` (case-insensitive).
+    pub(crate) fn is_notify_app_muted(&self, app_id: &str) -> bool {
+        let target = app_id.trim();
+        !target.is_empty()
+            && self
+                .cross_device_notify_muted_apps
+                .iter()
+                .any(|entry| entry.trim().eq_ignore_ascii_case(target))
+    }
+
+    /// Adds `app_id` to `cross_device_notify_muted_apps`. Returns `true` if the list changed.
+    pub(crate) fn mute_notify_app(&mut self, app_id: &str) -> bool {
+        let target = app_id.trim();
+        if target.is_empty() || target.len() > 128 || self.is_notify_app_muted(target) {
+            return false;
+        }
+        if self.cross_device_notify_muted_apps.len() >= 128 {
+            return false;
+        }
+        self.cross_device_notify_muted_apps.push(target.to_owned());
+        self.normalize_notify_muted_apps();
+        true
+    }
+
+    /// Removes `app_id` from `cross_device_notify_muted_apps`. Returns `true` if removed.
+    pub(crate) fn unmute_notify_app(&mut self, app_id: &str) -> bool {
+        let target = app_id.trim();
+        if target.is_empty() {
+            return false;
+        }
+        let before = self.cross_device_notify_muted_apps.len();
+        self.cross_device_notify_muted_apps
+            .retain(|entry| !entry.trim().eq_ignore_ascii_case(target));
+        self.cross_device_notify_muted_apps.len() != before
+    }
+
+    /// Clears all muted app IDs. Returns `true` if any entries were cleared.
+    pub(crate) fn clear_muted_notify_apps(&mut self) -> bool {
+        if self.cross_device_notify_muted_apps.is_empty() {
+            return false;
+        }
+        self.cross_device_notify_muted_apps.clear();
+        true
     }
 
     pub(crate) fn save(&self) -> Result<(), String> {
@@ -874,5 +954,52 @@ mod tests {
         assert!(reloaded.allow_privacy_curtain);
         assert!(reloaded.lock_on_remote_disconnect);
         assert_eq!(reloaded.adaptive_resolution_peers, vec!["Studio-Win"]);
+    }
+
+    #[test]
+    fn cross_device_notify_prefs_default_backward_compat_and_muted_apps_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("app-config.json");
+        let old_space = dir.path().join("space.json");
+
+        // Legacy JSON missing all cross-device notification fields deserializes safely with
+        // receive=true, send=false (strict opt-in), sound=true, muted_apps=[].
+        fs::write(&cfg_path, r#"{"device_id": "Mac-Legacy"}"#).unwrap();
+        let mut cfg = AppConfig::load_from(&cfg_path, &old_space).unwrap();
+        assert!(cfg.cross_device_notify_receive);
+        assert!(!cfg.cross_device_notify_send);
+        assert!(cfg.cross_device_notify_sound);
+        assert!(cfg.cross_device_notify_muted_apps.is_empty());
+
+        // Muting deduplicates case-insensitively and ignores blanks.
+        assert!(!cfg.mute_notify_app("   "));
+        assert!(cfg.mute_notify_app("com.tencent.mm"));
+        assert!(!cfg.mute_notify_app("COM.TENCENT.MM"));
+        assert!(cfg.mute_notify_app("slack.exe"));
+        assert!(cfg.is_notify_app_muted("com.tencent.mm"));
+        assert!(cfg.is_notify_app_muted("SLACK.EXE"));
+        assert!(!cfg.is_notify_app_muted("com.apple.mail"));
+
+        cfg.cross_device_notify_receive = false;
+        cfg.cross_device_notify_send = true;
+        cfg.cross_device_notify_sound = false;
+        cfg.save_to(&cfg_path).unwrap();
+
+        let mut reloaded = AppConfig::load_from(&cfg_path, &old_space).unwrap();
+        assert!(!reloaded.cross_device_notify_receive);
+        assert!(reloaded.cross_device_notify_send);
+        assert!(!reloaded.cross_device_notify_sound);
+        assert_eq!(
+            reloaded.cross_device_notify_muted_apps,
+            vec!["com.tencent.mm".to_owned(), "slack.exe".to_owned()]
+        );
+
+        assert!(reloaded.unmute_notify_app("COM.TENCENT.MM"));
+        assert!(!reloaded.is_notify_app_muted("com.tencent.mm"));
+        assert!(reloaded.is_notify_app_muted("slack.exe"));
+
+        assert!(reloaded.clear_muted_notify_apps());
+        assert!(!reloaded.clear_muted_notify_apps());
+        assert!(reloaded.cross_device_notify_muted_apps.is_empty());
     }
 }

@@ -10,6 +10,7 @@
 
 #![allow(unsafe_code, clippy::cast_possible_wrap)]
 
+pub(crate) mod app_alert;
 pub(crate) mod drag;
 pub(crate) mod workspace;
 

@@ -17,7 +17,10 @@ use std::{
 
 use serde_json::json;
 use unbezel_mobile::{MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileUiConfig};
-use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
+use unbezel_proto::{
+    DeviceCapabilities, DeviceId, DeviceInfo, DeviceNotification, DeviceNotificationDismiss,
+    DeviceRole, DisplaySpec, NotificationKind, Platform,
+};
 use unbezel_runtime::{
     extract_sms_otp, mobile_link,
     mobile_space::{MobileSpace, push_otp_oneshot_detailed, push_otp_oneshot_with_space},
@@ -316,6 +319,52 @@ pub extern "C" fn unbezel_ios_push_otp(
         let clean_sender = (!sender_raw.trim().is_empty()).then(|| sender_raw.trim().to_owned());
         let res = push_otp_live(&code_str, clean_sender.as_deref())
             .map(|sent| json!({ "ok": true, "sent": sent }));
+        json_result(res)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_publish_device_notification(
+    notification_id: *const c_char,
+    app_id: *const c_char,
+    app_name: *const c_char,
+    unread_count: u32,
+    timestamp_ms: u64,
+) -> *mut c_char {
+    catch_ffi_json(|| {
+        let notification = DeviceNotification {
+            notification_id: read_c_str(notification_id),
+            app_id: read_c_str(app_id),
+            app_name: read_c_str(app_name),
+            unread_count: (unread_count > 0).then_some(unread_count),
+            summary: None,
+            kind: NotificationKind::AppAlert,
+            timestamp_ms,
+        };
+        let res = current_engine()
+            .and_then(|eng| eng.publish_device_notification(notification))
+            .map(|()| json!({ "ok": true }));
+        json_result(res)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_dismiss_device_notification(
+    notification_id: *const c_char,
+    app_id: *const c_char,
+    timestamp_ms: u64,
+) -> *mut c_char {
+    catch_ffi_json(|| {
+        let nid = read_c_str(notification_id);
+        let aid = read_c_str(app_id);
+        let dismiss = DeviceNotificationDismiss {
+            notification_id: (!nid.trim().is_empty()).then_some(nid),
+            app_id: (!aid.trim().is_empty()).then_some(aid),
+            timestamp_ms,
+        };
+        let res = current_engine()
+            .and_then(|eng| eng.dismiss_device_notification(dismiss))
+            .map(|()| json!({ "ok": true }));
         json_result(res)
     })
 }
@@ -890,12 +939,58 @@ mod tests {
         unsafe { unbezel_ios_free_string(ip_ptr) };
         assert!(ip_json.get("ip").is_some());
 
+        assert_c_abi_device_notification_roundtrip();
+
         let prev = engine_cell().lock().expect("engine lock").take();
         if let Some(eng) = prev {
             eng.shutdown();
             drop(eng);
         }
         assert!(!collected.lock().expect("events lock").is_empty());
+    }
+
+    fn assert_c_abi_device_notification_roundtrip() {
+        let nid = CString::new("ios-notify-1").unwrap();
+        let aid = CString::new("com.apple.MobileSMS").unwrap();
+        let aname = CString::new("信息").unwrap();
+
+        let pub_ptr = unbezel_ios_publish_device_notification(
+            nid.as_ptr(),
+            aid.as_ptr(),
+            aname.as_ptr(),
+            2,
+            1_765_000_000_000,
+        );
+        let pub_json: serde_json::Value =
+            serde_json::from_str(&read_c_str(pub_ptr)).expect("valid publish json");
+        unsafe { unbezel_ios_free_string(pub_ptr) };
+        assert_eq!(pub_json["ok"], true);
+
+        let bad_pub_ptr = unbezel_ios_publish_device_notification(
+            std::ptr::null(),
+            aid.as_ptr(),
+            aname.as_ptr(),
+            0,
+            0,
+        );
+        let bad_pub_json: serde_json::Value =
+            serde_json::from_str(&read_c_str(bad_pub_ptr)).expect("valid bad publish json");
+        unsafe { unbezel_ios_free_string(bad_pub_ptr) };
+        assert_eq!(bad_pub_json["ok"], false);
+
+        let dis_ptr =
+            unbezel_ios_dismiss_device_notification(nid.as_ptr(), aid.as_ptr(), 1_765_000_001_000);
+        let dis_json: serde_json::Value =
+            serde_json::from_str(&read_c_str(dis_ptr)).expect("valid dismiss json");
+        unsafe { unbezel_ios_free_string(dis_ptr) };
+        assert_eq!(dis_json["ok"], true);
+
+        let bad_dis_ptr =
+            unbezel_ios_dismiss_device_notification(std::ptr::null(), std::ptr::null(), 0);
+        let bad_dis_json: serde_json::Value =
+            serde_json::from_str(&read_c_str(bad_dis_ptr)).expect("valid bad dismiss json");
+        unsafe { unbezel_ios_free_string(bad_dis_ptr) };
+        assert_eq!(bad_dis_json["ok"], false);
     }
 
     #[test]

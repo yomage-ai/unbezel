@@ -15,7 +15,10 @@ use std::{
 use serde_json::{Value, json};
 use tokio::runtime::{Handle, Runtime};
 use unbezel_core::{LockRank, OrderedMutex};
-use unbezel_proto::{DeviceInfo, DisplaySpec, RemoteCommandResult, UiTreeResponse};
+use unbezel_proto::{
+    DeviceInfo, DeviceNotification, DeviceNotificationDismiss, DisplaySpec, RemoteCommandResult,
+    UiTreeResponse,
+};
 use unbezel_runtime::{
     mobile_space::{
         LatestUspCursor, LatestUspFrame, MobileSpace, OtpDeliveryReport, mouse_button_from_code,
@@ -573,6 +576,24 @@ impl MobileEngine {
             .block_on(self.personal.push_otp_confirmed(code, sender))
     }
 
+    /// Publishes a privacy-first, metadata-only cross-device notification to currently connected
+    /// `PersonalSpace` peers. Sanitizes fields and never persists or logs verbatim metadata.
+    pub fn publish_device_notification(
+        &self,
+        notification: DeviceNotification,
+    ) -> Result<(), String> {
+        self.personal.publish_device_notification(notification)
+    }
+
+    /// Dismisses a previously published cross-device notification on currently connected
+    /// `PersonalSpace` peers.
+    pub fn dismiss_device_notification(
+        &self,
+        dismiss: DeviceNotificationDismiss,
+    ) -> Result<(), String> {
+        self.personal.dismiss_device_notification(dismiss)
+    }
+
     pub fn personal_handle(&self) -> MobileSpace {
         self.personal.clone()
     }
@@ -871,5 +892,108 @@ mod tests {
             assert_eq!(snap.files.parked_items[0].action_label, "重试");
         });
         events.close_and_join();
+    }
+
+    #[test]
+    fn device_notification_publish_and_dismiss_validate_and_inbound_events_are_safely_ignored() {
+        let sink = Arc::new(TestSink::default());
+        let (root, inbox) = temp_inbox("device-notify");
+        let device = DeviceInfo::new(
+            DeviceId::new("test-notify-phone"),
+            "Test Phone".to_owned(),
+            Platform::Android,
+            DeviceRole::Pocket,
+            DisplaySpec::from_diagonal_inches(1080, 2400, 6.5, 3.0),
+            DeviceCapabilities::mobile_pocket(),
+        );
+
+        let (engine, _) = MobileEngine::start(
+            MobileEngineConfig {
+                local_device: device,
+                inbox_dir: inbox,
+                bridge: MobileBridgeConfig {
+                    platform_label: "Test",
+                    log_lazy_clipboard_offer: false,
+                    screenshot_timeout_message: "timeout",
+                },
+                ui: MobileUiConfig::android(),
+                startup_log: "ready {fp}".to_owned(),
+            },
+            sink,
+        )
+        .expect("start engine");
+
+        let valid = DeviceNotification {
+            notification_id: "and-0123456789abcdef0123456789abcdef".to_owned(),
+            app_id: "com.tencent.mm".to_owned(),
+            app_name: "微信".to_owned(),
+            unread_count: Some(2),
+            summary: None,
+            kind: unbezel_proto::NotificationKind::AppAlert,
+            timestamp_ms: 1_765_000_000_000,
+        };
+        assert!(engine.publish_device_notification(valid).is_ok());
+
+        let invalid = DeviceNotification {
+            notification_id: "   ".to_owned(),
+            app_id: "com.tencent.mm".to_owned(),
+            app_name: "微信".to_owned(),
+            unread_count: None,
+            summary: None,
+            kind: unbezel_proto::NotificationKind::AppAlert,
+            timestamp_ms: 1_765_000_000_000,
+        };
+        assert!(engine.publish_device_notification(invalid).is_err());
+
+        let valid_dismiss = DeviceNotificationDismiss::by_id(
+            "and-0123456789abcdef0123456789abcdef",
+            Some("com.tencent.mm".to_owned()),
+            1_765_000_001_000,
+        );
+        assert!(engine.dismiss_device_notification(valid_dismiss).is_ok());
+        assert!(
+            engine
+                .dismiss_device_notification(DeviceNotificationDismiss::default())
+                .is_err()
+        );
+
+        // Inbound desktop notifications must be safely ignored by mobile UI projection without
+        // panicking, mutating snapshot state, or logging raw app metadata.
+        let mut store = MobileUiStore::with_engine_id(MobileUiConfig::android(), "SELF".into(), 1);
+        let (changed_post, sidebands_post) = store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "device_notification",
+            "route": "route-mac",
+            "source": "mac-studio",
+            "source_name": "Mac Studio",
+            "notification": {
+                "notification_id": "desk-com.tinyspeck.slackmacgap",
+                "app_id": "com.tinyspeck.slackmacgap",
+                "app_name": "Slack",
+                "unread_count": 3,
+                "summary": null,
+                "kind": "app_badge",
+                "timestamp_ms": 1_765_000_002_000u64
+            }
+        }));
+        assert!(!changed_post);
+        assert!(sidebands_post.is_empty());
+
+        let (changed_dismiss, sidebands_dismiss) = store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "device_notification_dismiss",
+            "route": "route-mac",
+            "source": "mac-studio",
+            "dismiss": {
+                "notification_id": null,
+                "app_id": "com.tinyspeck.slackmacgap",
+                "timestamp_ms": 1_765_000_003_000u64
+            }
+        }));
+        assert!(!changed_dismiss);
+        assert!(sidebands_dismiss.is_empty());
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -87,8 +87,9 @@ pub use unbezel_core::{
     screens_can_cross, select_entry_monitor_index,
 };
 pub use unbezel_proto::{
-    DisplayProfileAck, DisplayProfileRequest, EdgePortalSlot, PortalLayoutSync,
-    PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
+    DEVICE_NOTIFY_CAP_PROBE, DeviceNotification, DeviceNotificationDismiss, DisplayProfileAck,
+    DisplayProfileRequest, EdgePortalSlot, NotificationKind, NotificationValidationError,
+    PortalLayoutSync, PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
 };
 #[cfg(target_os = "macos")]
 pub use unbezel_stream_hw::MacVideoLayerHost;

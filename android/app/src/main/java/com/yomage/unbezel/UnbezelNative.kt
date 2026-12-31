@@ -69,6 +69,18 @@ object UnbezelNative {
     external fun nativePushClipboard(text: String, manual: Boolean): Boolean
     external fun nativeExtractOtp(rawText: String): String
     external fun nativePushOtp(code: String, sender: String): String
+    external fun nativePublishDeviceNotification(
+        notificationId: String,
+        appId: String,
+        appName: String,
+        unreadCount: Int,
+        timestampMs: Long,
+    ): String
+    external fun nativeDismissDeviceNotification(
+        notificationId: String?,
+        appId: String?,
+        timestampMs: Long,
+    ): String
     external fun nativeCompleteScreenshot(
         requestId: Long,
         pngBytes: ByteArray?,

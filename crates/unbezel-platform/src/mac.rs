@@ -9,6 +9,8 @@
 
 #![allow(unsafe_code)]
 
+#[path = "mac_app_alert.rs"]
+pub(crate) mod app_alert;
 #[path = "mac_foreground.rs"]
 mod foreground;
 #[path = "mac_workspace.rs"]

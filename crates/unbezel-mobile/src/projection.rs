@@ -2603,6 +2603,9 @@ impl MobileUiStore {
                 });
                 (true, sidebands)
             }
+            // Includes inbound `device_notification` / `device_notification_dismiss`: mobile
+            // intentionally ignores desktop app alerts by default so they do not double-buzz
+            // the phone, without logging or persisting payloads.
             _ => (false, sidebands),
         }
     }

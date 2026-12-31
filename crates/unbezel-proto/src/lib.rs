@@ -16,6 +16,7 @@ pub mod focus;
 pub mod input;
 mod monitor;
 pub use monitor::MonitorRect;
+pub mod notify;
 pub mod ops;
 pub mod payload;
 pub mod stream;
@@ -44,6 +45,13 @@ pub use input::{
     MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT, MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT,
     MODIFIER_META_LEFT, MODIFIER_META_RIGHT, MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT,
     MouseButton, WanP2pSignal, is_modifier_in_mask, modifier_mask_from_keys,
+};
+pub use notify::{
+    DEVICE_NOTIFY_CAP_PROBE, DeviceNotification, DeviceNotificationDismiss,
+    MAX_NOTIFICATION_APP_ID_BYTES, MAX_NOTIFICATION_APP_NAME_BYTES, MAX_NOTIFICATION_ID_BYTES,
+    MAX_NOTIFICATION_SUMMARY_BYTES, NotificationKind, NotificationValidationError,
+    is_forbidden_notify_char, sanitize_notify_identifier, sanitize_notify_label,
+    truncate_utf8_bytes,
 };
 pub use ops::{
     ActivityRecord, CallerIdentity, CallerKind, CapabilityKind, CapabilityStatus, CommandOutcome,
@@ -694,5 +702,73 @@ mod tests {
         assert!(req.is_valid());
         assert!(DisplayProfileRequest::restore(2, 0).is_valid());
         assert!(!DisplayProfileRequest::adapt(3, 0, 0, 1080, 1.0).is_valid());
+    }
+
+    #[test]
+    fn device_notification_variants_append_only_and_roundtrip() {
+        // Base discriminant for the append-only notification pair on HEAD (directly after
+        // `FileDrag` = 70).
+        const NOTIFY_BASE_TAG: u8 = 71;
+
+        let notif = DeviceNotification {
+            notification_id: "wechat-42".to_owned(),
+            app_id: "com.tencent.xin".to_owned(),
+            app_name: "微信".to_owned(),
+            unread_count: Some(3),
+            summary: Some("3 条新消息".to_owned()),
+            kind: NotificationKind::AppBadge,
+            timestamp_ms: 1_765_000_000_123,
+        };
+        assert!(notif.is_valid());
+
+        let dismiss = DeviceNotificationDismiss {
+            notification_id: Some("wechat-42".to_owned()),
+            app_id: Some("com.tencent.xin".to_owned()),
+            timestamp_ms: 1_765_000_000_999,
+        };
+        assert!(dismiss.is_valid());
+
+        let msgs: [(u8, ControlMessage); 2] = [
+            (
+                NOTIFY_BASE_TAG,
+                ControlMessage::DeviceNotification(Box::new(notif)),
+            ),
+            (
+                NOTIFY_BASE_TAG + 1,
+                ControlMessage::DeviceNotificationDismiss(Box::new(dismiss)),
+            ),
+        ];
+
+        for (expected_tag, msg) in msgs {
+            let bytes = encode_frame(&msg).expect("encode notification msg");
+            assert_eq!(
+                bytes[0], expected_tag,
+                "append-only discriminant shifted for {msg:?}"
+            );
+            let decoded: ControlMessage = decode_frame(&bytes).expect("decode notification msg");
+            assert_eq!(decoded, msg);
+        }
+
+        // Verify #[serde(default)] backward compatibility for JSON decoders omitting fields.
+        assert_eq!(
+            decode_empty_map::<DeviceNotification>(),
+            DeviceNotification::default()
+        );
+        assert_eq!(
+            decode_empty_map::<DeviceNotificationDismiss>(),
+            DeviceNotificationDismiss::default()
+        );
+
+        // Verify NotificationKind snake_case JSON roundtrip.
+        for kind in [
+            NotificationKind::AppAlert,
+            NotificationKind::AppBadge,
+            NotificationKind::TaskEvent,
+        ] {
+            let json = serde_json::to_string(&kind).expect("serialize kind");
+            let parsed: NotificationKind = serde_json::from_str(&json).expect("deserialize kind");
+            assert_eq!(parsed, kind);
+            assert_eq!(NotificationKind::parse(kind.as_str()), Some(kind));
+        }
     }
 }

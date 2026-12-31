@@ -22,8 +22,8 @@ use unbezel_mobile::{
     MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileRemotePermissions, MobileUiConfig,
 };
 use unbezel_proto::{
-    DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
-    RemoteCommandResult, UiTreeResponse,
+    DeviceCapabilities, DeviceId, DeviceInfo, DeviceNotification, DeviceNotificationDismiss,
+    DeviceRole, DisplaySpec, NotificationKind, Platform, RemoteCommandResult, UiTreeResponse,
 };
 use unbezel_runtime::{extract_sms_otp, mobile_link};
 
@@ -328,6 +328,89 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePushOtp(
         let eng = current_engine()?;
         let sent = eng.push_otp(code_str, clean_sender)?;
         Ok(json!({ "ok": true, "sent": sent }))
+    })
+}
+
+fn read_optional_jstring(env: &mut JNIEnv<'_>, value: &JString<'_>) -> String {
+    if value.is_null() {
+        String::new()
+    } else {
+        env.get_string(value).map_or_default(Into::into)
+    }
+}
+
+fn build_android_device_notification(
+    notification_id: String,
+    app_id: String,
+    app_name: String,
+    unread_count: jint,
+    timestamp_ms: jlong,
+) -> DeviceNotification {
+    DeviceNotification {
+        notification_id,
+        app_id,
+        app_name,
+        unread_count: u32::try_from(unread_count).ok().filter(|&n| n > 0),
+        // Privacy invariant ("不用抓全文"): Android general app alerts never send message summaries.
+        summary: None,
+        kind: NotificationKind::AppAlert,
+        timestamp_ms: u64::try_from(timestamp_ms).unwrap_or(0),
+    }
+}
+
+fn build_android_device_notification_dismiss(
+    notification_id: String,
+    app_id: String,
+    timestamp_ms: jlong,
+) -> DeviceNotificationDismiss {
+    DeviceNotificationDismiss {
+        notification_id: (!notification_id.trim().is_empty()).then_some(notification_id),
+        app_id: (!app_id.trim().is_empty()).then_some(app_id),
+        timestamp_ms: u64::try_from(timestamp_ms).unwrap_or(0),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativePublishDeviceNotification(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    notification_id: JString<'_>,
+    app_id: JString<'_>,
+    app_name: JString<'_>,
+    unread_count: jint,
+    timestamp_ms: jlong,
+) -> jstring {
+    catch_jni_json(&mut env, |env| {
+        let notification = build_android_device_notification(
+            read_optional_jstring(env, &notification_id),
+            read_optional_jstring(env, &app_id),
+            read_optional_jstring(env, &app_name),
+            unread_count,
+            timestamp_ms,
+        );
+        let eng = current_engine()?;
+        eng.publish_device_notification(notification)?;
+        Ok(json!({ "ok": true }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeDismissDeviceNotification(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    notification_id: JString<'_>,
+    app_id: JString<'_>,
+    timestamp_ms: jlong,
+) -> jstring {
+    catch_jni_json(&mut env, |env| {
+        let dismiss = build_android_device_notification_dismiss(
+            read_optional_jstring(env, &notification_id),
+            read_optional_jstring(env, &app_id),
+            timestamp_ms,
+        );
+        let eng = current_engine()?;
+        eng.dismiss_device_notification(dismiss)?;
+        Ok(json!({ "ok": true }))
     })
 }
 
@@ -952,5 +1035,40 @@ mod tests {
     fn jni_panic_boundary_returns_safe_fallbacks_instead_of_aborting() {
         assert_eq!(catch_jni(-1_i64, || panic!("synthetic jni panic")), -1);
         catch_jni_void(|| panic!("synthetic jni void panic"));
+    }
+
+    #[test]
+    fn device_notification_builders_enforce_metadata_only_and_bounds() {
+        let notif = build_android_device_notification(
+            "and-0123456789abcdef".to_owned(),
+            "com.tencent.mm".to_owned(),
+            "微信".to_owned(),
+            3,
+            1_765_000_000_000,
+        );
+        assert_eq!(notif.unread_count, Some(3));
+        assert_eq!(notif.summary, None);
+        assert_eq!(notif.kind, NotificationKind::AppAlert);
+        assert_eq!(notif.timestamp_ms, 1_765_000_000_000);
+        assert!(notif.is_valid());
+
+        let zero_unread = build_android_device_notification(
+            "and-1".to_owned(),
+            "com.tencent.mm".to_owned(),
+            "微信".to_owned(),
+            0,
+            -5,
+        );
+        assert_eq!(zero_unread.unread_count, None);
+        assert_eq!(zero_unread.timestamp_ms, 0);
+
+        let dismiss = build_android_device_notification_dismiss(
+            "and-1".to_owned(),
+            "   ".to_owned(),
+            1_765_000_000_500,
+        );
+        assert_eq!(dismiss.notification_id.as_deref(), Some("and-1"));
+        assert_eq!(dismiss.app_id, None);
+        assert!(dismiss.is_valid());
     }
 }

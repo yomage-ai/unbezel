@@ -16,6 +16,7 @@ import android.content.pm.PackageManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -27,18 +28,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Sms
 import androidx.compose.material.icons.rounded.SystemUpdate
@@ -46,9 +51,11 @@ import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -72,20 +79,25 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.yomage.unbezel.AppNotificationSyncManager
 import com.yomage.unbezel.AppUpdateState
 import com.yomage.unbezel.AppUpdater
 import com.yomage.unbezel.EnhancedShellManager
 import com.yomage.unbezel.EnhancedShellStage
 import com.yomage.unbezel.EnhancedShellStatus
+import com.yomage.unbezel.InstalledAppEntry
 import com.yomage.unbezel.LocalDeviceInfo
 import com.yomage.unbezel.LogEntryItem
 import com.yomage.unbezel.MobileActions
 import com.yomage.unbezel.MobileUiSnapshot
 import com.yomage.unbezel.OtpSyncManager
 import com.yomage.unbezel.RelayUiSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -466,6 +478,15 @@ fun SettingsScreen(
             }
         }
 
+        item(key = "app_notify") {
+            AppNotificationSettingsCard(
+                notifAccessEnabled = notifOk,
+                notificationListenerConnected = notificationListenerConnected,
+                refreshTick = permTick,
+                onShowMessage = onShowMessage,
+            )
+        }
+
         item(key = "app_update") {
             val (statusText, statusColor, btnLabel, btnEnabled, isPrimary) = when (updateState) {
                 is AppUpdateState.Idle -> UpdateRowState("检查并下载应用内更新", UnbezelColors.muted, "检查更新", true, false)
@@ -699,6 +720,431 @@ fun SettingsScreen(
             },
         )
     }
+}
+
+@Composable
+private fun AppNotificationSettingsCard(
+    notifAccessEnabled: Boolean,
+    notificationListenerConnected: Boolean,
+    refreshTick: Int,
+    onShowMessage: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var appNotifyEnabled by remember(refreshTick) {
+        mutableStateOf(AppNotificationSyncManager.isEnabled(context))
+    }
+    var allowedPackages by remember(refreshTick) {
+        mutableStateOf(AppNotificationSyncManager.getAllowedPackages(context))
+    }
+    var installedApps by remember { mutableStateOf<List<InstalledAppEntry>?>(null) }
+    var showAllowlistDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(showAllowlistDialog) {
+        if (showAllowlistDialog) {
+            installedApps = withContext(Dispatchers.IO) {
+                AppNotificationSyncManager.queryInstalledUserApps(context)
+            }
+        }
+    }
+    LaunchedEffect(allowedPackages.isNotEmpty()) {
+        if (installedApps == null && allowedPackages.isNotEmpty()) {
+            installedApps = withContext(Dispatchers.IO) {
+                AppNotificationSyncManager.queryInstalledUserApps(context)
+            }
+        }
+    }
+
+    val openNotificationListenerSettings: () -> Unit = {
+        runCatching { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+            .onFailure { openAppDetails(context) }
+    }
+
+    val selectedPreviewNames = remember(installedApps, allowedPackages) {
+        val apps = installedApps ?: return@remember emptyList()
+        val labelByPkg = apps.associate { it.packageName to it.label }
+        allowedPackages.mapNotNull { labelByPkg[it] }.sorted().take(3)
+    }
+
+    UnbezelCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                Icons.Rounded.NotificationsActive,
+                contentDescription = null,
+                tint = UnbezelColors.cobalt,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "跨设备通知提醒",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = UnbezelColors.ink,
+            )
+        }
+
+        SettingsSwitchRow(
+            title = "开启跨设备通知提醒",
+            subtitle = "仅同步应用名称与未读提醒，不读取或发送消息正文，仅发往我的设备",
+            checked = appNotifyEnabled,
+            enabled = true,
+            onCheckedChange = { checked ->
+                appNotifyEnabled = checked
+                AppNotificationSyncManager.setEnabled(context, checked)
+                when {
+                    checked && !notifAccessEnabled ->
+                        onShowMessage("已开启跨设备通知提醒，请前往开启系统通知访问")
+                    checked && allowedPackages.isEmpty() ->
+                        onShowMessage("已开启跨设备通知提醒，请选择允许同步提醒的应用")
+                    checked ->
+                        onShowMessage("已开启跨设备通知提醒（已选 ${allowedPackages.size} 个应用）")
+                    else ->
+                        onShowMessage("已关闭跨设备通知提醒")
+                }
+            },
+        )
+
+        HorizontalDivider(color = UnbezelColors.border)
+
+        val (badgeLabel, badgeBg, badgeFg, statusDesc) = when {
+            notifAccessEnabled && notificationListenerConnected -> QuadStatus(
+                label = "已开启 · 已连接",
+                bg = UnbezelColors.okSoft,
+                fg = UnbezelColors.okText,
+                desc = "系统通知访问已连接，仅提取已选应用的名称与未读计数。",
+            )
+            notifAccessEnabled -> QuadStatus(
+                label = "已开启 · 等待连接",
+                bg = UnbezelColors.warnSoft,
+                fg = UnbezelColors.warnText,
+                desc = "已在系统设置授权，如长时间未生效请关闭后重新开启。",
+            )
+            else -> QuadStatus(
+                label = "未开启",
+                bg = if (appNotifyEnabled) UnbezelColors.warnSoft else UnbezelColors.cardAlt,
+                fg = if (appNotifyEnabled) UnbezelColors.warnText else UnbezelColors.muted,
+                desc = "需开启系统通知访问权限才能感知新提醒，仍不会读取消息正文。",
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "系统通知访问权限",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = UnbezelColors.ink,
+                    modifier = Modifier.weight(1f),
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = badgeBg,
+                ) {
+                    Text(
+                        text = badgeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = badgeFg,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                if (notifAccessEnabled) {
+                    OutlinedButton(
+                        onClick = openNotificationListenerSettings,
+                        shape = RoundedCornerShape(10.dp),
+                    ) { Text("系统设置") }
+                }
+            }
+
+            Text(
+                text = statusDesc,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (!notifAccessEnabled && appNotifyEnabled) UnbezelColors.warnText else UnbezelColors.muted,
+            )
+
+            if (!notifAccessEnabled) {
+                if (appNotifyEnabled) {
+                    Button(
+                        onClick = openNotificationListenerSettings,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                    ) {
+                        Text("前往开启通知访问", fontWeight = FontWeight.SemiBold)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = openNotificationListenerSettings,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp),
+                    ) {
+                        Text("前往开启通知访问")
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = UnbezelColors.border)
+
+        val allowlistSummary = when {
+            allowedPackages.isEmpty() -> "已选 0 个应用 · 仅转发已勾选的应用提醒"
+            selectedPreviewNames.isNotEmpty() -> {
+                val suffix = if (allowedPackages.size > selectedPreviewNames.size) " 等" else ""
+                "已选 ${allowedPackages.size} 个应用 · ${selectedPreviewNames.joinToString("、")}$suffix"
+            }
+            else -> "已选 ${allowedPackages.size} 个应用"
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .clickable { showAllowlistDialog = true },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "允许提醒的应用",
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = UnbezelColors.ink,
+                )
+                Text(
+                    text = allowlistSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (appNotifyEnabled && allowedPackages.isEmpty()) UnbezelColors.warnText else UnbezelColors.muted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            OutlinedButton(
+                onClick = { showAllowlistDialog = true },
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("选择应用")
+            }
+        }
+    }
+
+    if (showAllowlistDialog) {
+        AppAllowlistPickerDialog(
+            installedApps = installedApps,
+            allowedPackages = allowedPackages,
+            onTogglePackage = { pkg, checked ->
+                allowedPackages = AppNotificationSyncManager.setPackageAllowed(context, pkg, checked)
+            },
+            onClearAll = {
+                AppNotificationSyncManager.setAllowedPackages(context, emptySet())
+                allowedPackages = emptySet()
+            },
+            onDismiss = { showAllowlistDialog = false },
+        )
+    }
+}
+
+private data class QuadStatus(
+    val label: String,
+    val bg: Color,
+    val fg: Color,
+    val desc: String,
+)
+
+@Composable
+private fun AppAllowlistPickerDialog(
+    installedApps: List<InstalledAppEntry>?,
+    allowedPackages: Set<String>,
+    onTogglePackage: (packageName: String, allowed: Boolean) -> Unit,
+    onClearAll: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredApps = remember(installedApps, searchQuery) {
+        val list = installedApps ?: return@remember emptyList()
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            list
+        } else {
+            list.filter { app ->
+                app.label.contains(q, ignoreCase = true) ||
+                    app.packageName.contains(q, ignoreCase = true)
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = UnbezelColors.cardSurface,
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "选择允许提醒的应用",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = UnbezelColors.ink,
+                )
+                Text(
+                    text = "仅同步应用名称与未读提醒，不读取消息正文",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = UnbezelColors.muted,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("搜索应用名称或包名") },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = UnbezelColors.muted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "清除搜索",
+                                    tint = UnbezelColors.muted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (allowedPackages.isNotEmpty()) UnbezelColors.cobaltSoft else UnbezelColors.cardAlt,
+                    ) {
+                        Text(
+                            text = "已选 ${allowedPackages.size} 个应用",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (allowedPackages.isNotEmpty()) UnbezelColors.cobalt else UnbezelColors.muted,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    if (allowedPackages.isNotEmpty()) {
+                        TextButton(onClick = onClearAll) {
+                            Text("清空已选")
+                        }
+                    }
+                }
+
+                when {
+                    installedApps == null -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 160.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                        }
+                    }
+                    filteredApps.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 120.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = if (searchQuery.isBlank()) "未找到可选择的应用" else "未找到匹配的应用",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = UnbezelColors.muted,
+                            )
+                        }
+                    }
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 160.dp, max = 340.dp),
+                        ) {
+                            items(filteredApps, key = { it.packageName }) { app ->
+                                val checked = app.packageName in allowedPackages
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .clickable { onTogglePackage(app.packageName, !checked) }
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = { onTogglePackage(app.packageName, it) },
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = app.label,
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                color = UnbezelColors.ink,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
+                                            )
+                                            if (app.isRecommended) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = UnbezelColors.cobaltSoft,
+                                                ) {
+                                                    Text(
+                                                        text = "常用",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = UnbezelColors.cobalt,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = app.packageName,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                            color = UnbezelColors.muted,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                HorizontalDivider(color = UnbezelColors.border)
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("完成", fontWeight = FontWeight.SemiBold)
+            }
+        },
+    )
 }
 
 @Composable

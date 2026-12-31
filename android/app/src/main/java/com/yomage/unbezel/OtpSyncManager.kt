@@ -30,6 +30,7 @@ object OtpSyncManager {
     private const val PREFS_NAME = "unbezel_prefs"
     private const val KEY_OTP_AUTO_SYNC = "otp_auto_sync"
     private const val DEDUP_WINDOW_MS = 10_000L
+    private const val OTP_RECENT_HANDLED_WINDOW_MS = 5_000L
     private const val MAX_DEDUP_ENTRIES = 32
     private const val SMS_DB_FRESHNESS_MS = 60_000L
 
@@ -53,6 +54,10 @@ object OtpSyncManager {
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val dedupLock = Any()
     private val recentCodes = LinkedHashMap<String, Long>()
+    @Volatile
+    private var lastOtpHandledAtMs: Long = Long.MIN_VALUE
+    @Volatile
+    internal var otpExtractorOverride: ((String) -> ExtractedOtpInfo?)? = null
 
     fun isEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -140,10 +145,27 @@ object OtpSyncManager {
         synchronized(dedupLock) {
             recentCodes.clear()
         }
+        lastOtpHandledAtMs = Long.MIN_VALUE
+        otpExtractorOverride = null
+    }
+
+    internal fun wasOtpRecentlyHandled(
+        nowMs: Long = SystemClock.elapsedRealtime(),
+        windowMs: Long = OTP_RECENT_HANDLED_WINDOW_MS,
+    ): Boolean {
+        val last = lastOtpHandledAtMs
+        if (last == Long.MIN_VALUE) return false
+        val age = nowMs - last
+        return age in 0 until windowMs
+    }
+
+    internal fun recordOtpHandledAt(nowMs: Long = SystemClock.elapsedRealtime()) {
+        lastOtpHandledAtMs = nowMs
     }
 
     fun extractOtp(rawText: String): ExtractedOtpInfo? {
         if (rawText.isBlank()) return null
+        otpExtractorOverride?.let { return it(rawText) }
         val json = runCatching { JSONObject(UnbezelNative.nativeExtractOtp(rawText)) }.getOrNull()
             ?: return null
         if (!json.optBoolean("found", false)) return null
@@ -153,16 +175,23 @@ object OtpSyncManager {
         return ExtractedOtpInfo(code = code, sender = sender)
     }
 
+    /**
+     * Handles an incoming SMS/notification text for OTP extraction and sync.
+     *
+     * Returns true when [rawText] matched an OTP verification message (whether freshly
+     * dispatched or deduplicated within the short OTP window), allowing callers such as
+     * [UnbezelNotificationListenerService] to avoid emitting a duplicate generic app alert.
+     */
     fun handleIncomingMessage(
         context: Context,
         rawText: String,
         sourceTag: String,
         onComplete: (() -> Unit)? = null
-    ) {
-        val appCtx = context.applicationContext
+    ): Boolean {
+        val appCtx = context.applicationContext ?: context
         if (!isEnabled(appCtx)) {
             onComplete?.invoke()
-            return
+            return false
         }
         val extracted = extractOtp(rawText)
         if (extracted == null) {
@@ -175,8 +204,9 @@ object OtpSyncManager {
                 UnbezelState.notifyChanged()
             }
             onComplete?.invoke()
-            return
+            return false
         }
+        recordOtpHandledAt()
         if (!shouldProcessCode(extracted.code)) {
             mainHandler.post {
                 UnbezelState.appendLog(
@@ -186,7 +216,7 @@ object OtpSyncManager {
                 UnbezelState.notifyChanged()
             }
             onComplete?.invoke()
-            return
+            return true
         }
 
         val senderLabel = extracted.sender.orEmpty()
@@ -204,7 +234,7 @@ object OtpSyncManager {
                 UnbezelState.notifyChanged()
             }
             onComplete?.invoke()
-            return
+            return true
         }
 
         thread(name = "unbezel-otp-push", isDaemon = true) {
@@ -243,6 +273,7 @@ object OtpSyncManager {
                 onComplete?.invoke()
             }
         }
+        return true
     }
 
     fun writeSensitiveClipboard(context: Context, text: String) {

@@ -6,7 +6,7 @@
 
 ## 品牌与颜色
 
-桌面主窗口、独立远程画面窗口、虚拟滑屏悬浮胶囊、全局工作区切换器、被控端悬浮状态胶囊、茶几小窗和移动端固定使用浅色主题，系统外观和旧版本的深色偏好不影响界面（仅远程画面承载体采用深炭灰舞台，以及被控端显式开启「远控时开启隐私黑屏」时在物理显示器呈现暗化隐私遮罩）。产品名写作 **Unbezel**。使用 [Leap 横排标志](assets/brand/png/horizontal.png)，深色或钴蓝背景使用[反白版](assets/brand/png/horizontal-white.png)。保留 U 与指针之间的空隙，四周至少留出一个 U 左竖笔画的宽度。等比缩放，避免重绘、描边或用系统字体拼字标。托盘和启动图标见[品牌资源说明](assets/brand/README.md)。
+桌面主窗口、独立远程画面窗口、虚拟滑屏悬浮胶囊、全局工作区切换器、被控端悬浮状态胶囊、跨设备通知浮窗、茶几小窗和移动端固定使用浅色主题，系统外观和旧版本的深色偏好不影响界面（仅远程画面承载体采用深炭灰舞台，以及被控端显式开启「远控时开启隐私黑屏」时在物理显示器呈现暗化隐私遮罩）。产品名写作 **Unbezel**。使用 [Leap 横排标志](assets/brand/png/horizontal.png)，深色或钴蓝背景使用[反白版](assets/brand/png/horizontal-white.png)。保留 U 与指针之间的空隙，四周至少留出一个 U 左竖笔画的宽度。等比缩放，避免重绘、描边或用系统字体拼字标。托盘和启动图标见[品牌资源说明](assets/brand/README.md)。
 
 | 用途 | 浅色 | 代码入口 |
 | --- | --- | --- |
@@ -52,7 +52,7 @@
 | 工作空间 | 未连接时在附近设备卡片内展示与跨屏画布同源的浅点阵钴蓝光晕引导舞台（双迷你屏幕与等宽配对码胶囊）。有可达个人设备时，上方全宽展示 2D 工作空间画布（统一呈现局域网在线与跨网可达的全部个人设备，不再将跨网待机设备埋入离线区），下方轻投影白底卡片展示全部个人设备。 | **统一可达与零手动连接**：无论设备在局域网还是跨网中继/P2P 可达，均直接进入画布、列表与全局工作区切换器；底层保留跨网按需建链以节省中继流量，但移除列表中的手动「连接」按钮——点击「进入画面」（手机为「手机小窗」）或推边滑入即刻浮出轻量过渡态「正在接通工作区…」（可随时 `Esc × 2` 取消）并直达 0-RTT USP 串流。**列表去噪**：设备行仅保留状态点/活跃胶囊（翠绿「键鼠在此」、钴蓝「画面中 / 小窗中」、钴蓝「接收文件」、柔和「已息屏」）及主操作「发文件」「进入画面 / 回到画面」（手机为「手机小窗 / 回到小窗」）；不再在行内堆叠「中继」「P2P」「RTT」「可跨网连接」徽标，将连接路径与 RTT 收纳到状态点悬停提示、画面遥测浮层与「设置 → 网络与日志」。「添加设备」位于页头；「打开终端」「调整方位」「暂停连接」「移除设备」收进设备行「更多」，「退出个人空间」收进「设置 → 常规」。点选画布屏幕可在底部快捷泊位栏调整方位、对齐、门户边段比例、单设备滑屏覆盖或直达「进入画面 / 回到画面」。 |
 | 共享茶几 | 全幅日光暖纸桌面（无外框裁切），顶部悬浮茶几名称下拉、彩色成员头像叠层与「邀请成员」胶囊，底部居中悬浮毛玻璃操作胶囊（「整理 / 写便签 / 放文件」）。 | 新建只需名称，可选「24 小时后关闭」。主操作是底部胶囊的「放文件」，点击「写便签」就地浮出便签栏；茶几小窗、放文件夹与备注收在「更多操作」。成员浮层、便签栏与底部胶囊阻断对下方桌面卡片的误点穿。 |
 | 传输记录 | 顶栏入口显示待接收数。按紧急度依次以轻投影卡片展示待接收文件（钴蓝高亮描边）、跨设备剪贴板（同步状态徽标与直达拉取/推送）、最近发送、已接收文件与页头收件箱入口。收到同名文件时保留原文件，新文件依次存为 `名称 (2).jpg`、`名称 (3).jpg`，列表和提示显示实际保存的名称。 | 发送时使用设备行或屏幕作为目标。历史记录不能改变接收方。默认自动同步「我的设备」剪贴板（≤ 8 MB），超大图片保留手动拉取。 |
-| 设置 | 顶部胶囊切换「常规」「跨网连接」「跨屏与茶几」「系统权限」「远程访问」「更新」「网络与日志」，各页采用统一 `rounded(16)` 轻投影卡片。 | 常规页合并为「本机身份与存储」「同步、验证码与后台运行」与「个人空间管理（含退出个人空间）」卡片；「跨网连接」按 3 张卡片依次展示节点状态与配置（主开关启用前明确说明剪贴板、验证码与远程授权范围、支持 `unbezel-relay://` 一键导入与复制、掩码凭据输入与就地连通性探测）、跨网行为与隐私开关（按需接通、跨网剪贴板、回局域网自动切回直连）及可折叠安全说明；「跨屏与茶几」集中提供本机工作模式默认设置（同桌态 / 随身态）、全局快捷键自定义（全局工作区切换器 `Option/Alt + Space`、工作模式切换 `Cmd/Ctrl + Shift + M`）、「滑入时自动跟随声音」开关（默认开启）及可视化迷你屏幕停靠位置选择器（左侧 / 顶部 / 右侧）；「远程访问」除输入、画面与文件授权（须点「保存授权」生效）外，提供被控端可选安全策略「远控时开启隐私黑屏」与「断开远控后自动锁屏」。「AI 接入 · MCP」默认折叠，保留配置复制和调用端撤销入口。「网络与日志」作为技术诊断主入口，逐台展示连接路径（局域网直连 / P2P 直连 / 中继转发 / 跨网待机）与往返延迟。终端子页采用深炭黑 `#11141C` 输出控制台配高对比状态胶囊与一键复制输出。 |
+| 设置 | 顶部胶囊切换「常规」「跨网连接」「跨屏与茶几」「系统权限」「远程访问」「更新」「网络与日志」，各页采用统一 `rounded(16)` 轻投影卡片。 | 常规页合并为「本机身份与存储」「同步、验证码与后台运行」「跨设备通知提醒」（默认开启接收与轻微提示音、严格默认关闭本机发送，明确隐私边界并支持管理已静音应用）与「个人空间管理（含退出个人空间）」卡片；「跨网连接」按 3 张卡片依次展示节点状态与配置（主开关启用前明确说明剪贴板、验证码与远程授权范围、支持 `unbezel-relay://` 一键导入与复制、掩码凭据输入与就地连通性探测）、跨网行为与隐私开关（按需接通、跨网剪贴板、回局域网自动切回直连）及可折叠安全说明；「跨屏与茶几」集中提供本机工作模式默认设置（同桌态 / 随身态）、全局快捷键自定义（全局工作区切换器 `Option/Alt + Space`、工作模式切换 `Cmd/Ctrl + Shift + M`）、「滑入时自动跟随声音」开关（默认开启）及可视化迷你屏幕停靠位置选择器（左侧 / 顶部 / 右侧）；「远程访问」除输入、画面与文件授权（须点「保存授权」生效）外，提供被控端可选安全策略「远控时开启隐私黑屏」与「断开远控后自动锁屏」。「AI 接入 · MCP」默认折叠，保留配置复制和调用端撤销入口。「网络与日志」作为技术诊断主入口，逐台展示连接路径（局域网直连 / P2P 直连 / 中继转发 / 跨网待机）与往返延迟。终端子页采用深炭黑 `#11141C` 输出控制台配高对比状态胶囊与一键复制输出。 |
 
 ### 设备更新
 
@@ -170,6 +170,8 @@
 
 桌面端收到个人设备的短信验证码时，弹出不抢焦点的浅色悬浮胶囊（默认展示等宽分组数字与轻微提示音，可在设置中切换默认隐藏明文或静音）。本机握有键鼠焦点时在当前指针右上方偏移 18 像素定位一次并保持静止（靠边自动翻转、避让菜单栏、程序坞与任务栏），不跟随鼠标移动；焦点在远端设备时回退至主屏右上角。自动复制后约 4.5 秒收起，鼠标悬停暂停倒计时，支持重复制或立即关闭；验证码仅驻留内存，关闭即清除，不写入日志或系统通知历史。
 
+**跨设备通知浮窗（隐私优先 · 不抓正文）**：桌面端收到其他个人设备发来的应用元数据提醒时，在主屏右上角工作区弹出单个透明、不抢焦点的浅色悬浮窗（当短信验证码浮窗同样占用主屏右上角时自动下移避让），纵向最多叠放 3 张 `rounded(14)` 白底轻投影卡片（`1px #E5E9F0` 描边、钴蓝 `#284EF5` 图标徽标与提醒点）。同设备同应用的新提醒原位合并更新未读数/提示并重置倒计时，不重复弹卡；首行展示来源设备胶囊与粗体应用名（`#14161C`），次行仅展示单行元数据提示（`#667085`，如 `3 条新消息` / `有新消息` 或简短单行任务标题，绝不展示多行消息正文），右侧提供钴蓝主按钮「进入画面」（来源为手机时为「手机小窗」）、应用静音图标按钮与关闭按钮。点击主按钮复用工作空间与全局切换器的统一入口流程进入目标设备画面或手机小窗（支持跨网按需接通与息屏唤醒）并立即收起该卡；默认 6 秒自动收起，鼠标悬停任意卡片时暂停整叠倒计时防止按钮移位。**自动静默规则**：当「设置 → 常规 → 跨设备通知提醒」关闭接收、该应用位于已静音列表、本机键鼠焦点已在该设备、或用户正在独立远程画面 / 虚拟滑屏 / 手机小窗中查看该设备时，自动静默且不播放提示音；切入目标设备焦点或画面时同步收起该设备待处理提醒。通知仅驻留内存，绝不持久化落盘，也不记录原文至日志或诊断包。本机对外发送提醒默认严格关闭，需在「设置 → 常规 → 跨设备通知提醒」中手动开启（macOS 经辅助功能监听程序坞未读角标，Windows 监听任务栏提醒闪烁）。
+
 ### 手机和平板
 
 移动端与桌面共用[个人空间的设备关系和操作范围](docs/personal-space.md)及统一工作空间模型。入口名称和顺序与桌面端一致：**「工作空间」「共享茶几」「传输记录」**。手机使用底部标签，选中项为钴蓝实底胶囊。Android 平板使用侧边导航栏，iPad 宽屏使用侧栏。「共享茶几」标签显示未读数，「传输记录」标签显示待接收数，打开该页后不再显示。
@@ -196,7 +198,7 @@
 
 ## 实现与验收
 
-共用主题、导航和页面入口见 [main.rs](crates/unbezel-app/src/main.rs) 中的 `unbezel_theme`、`render_ac_header`、`render_status_footer` 和 `render_main_window`。设备列表、附近发现与配对审核见 [desk.rs](crates/unbezel-app/src/desk.rs)。画布与交互分别见 [stage.rs](crates/unbezel-app/src/stage.rs)、[table_drawer.rs](crates/unbezel-app/src/table_drawer.rs)、[slide_viewport.rs](crates/unbezel-app/src/slide_viewport.rs)、[remote_viewer.rs](crates/unbezel-app/src/remote_viewer.rs) 和 [control_banner.rs](crates/unbezel-app/src/control_banner.rs)。文件投放的目标检查见 [delivery.rs](crates/unbezel-app/src/delivery.rs)。文件状态以 [backend.rs](crates/unbezel-app/src/backend.rs) 发出的事件和 [state.rs](crates/unbezel-app/src/state.rs) 的快照为准。移动端共用的状态投影、文案规则与动作校验见 [projection.rs](crates/unbezel-mobile/src/projection.rs)，Android 端基于 Jetpack Compose（[UnbezelApp.kt](android/app/src/main/java/com/yomage/unbezel/ui/UnbezelApp.kt)）、iOS/iPadOS 端基于 SwiftUI（[ContentView.swift](ios/UnbezelIOS/ContentView.swift)）直接渲染同一份快照。两端的颜色和共用控件见 [UnbezelTheme.kt](android/app/src/main/java/com/yomage/unbezel/ui/UnbezelTheme.kt)、[TablePaper.kt](android/app/src/main/java/com/yomage/unbezel/ui/TablePaper.kt) 和 [UnbezelStyle.swift](ios/UnbezelIOS/UnbezelStyle.swift)。茶几界面分别见 [CoffeeTableScreen.kt](android/app/src/main/java/com/yomage/unbezel/ui/CoffeeTableScreen.kt) 和 [CoffeeTableView.swift](ios/UnbezelIOS/CoffeeTableView.swift)。
+共用主题、导航和页面入口见 [main.rs](crates/unbezel-app/src/main.rs) 中的 `unbezel_theme`、`render_ac_header`、`render_status_footer` 和 `render_main_window`。设备列表、附近发现与配对审核见 [desk.rs](crates/unbezel-app/src/desk.rs)。画布与交互分别见 [stage.rs](crates/unbezel-app/src/stage.rs)、[table_drawer.rs](crates/unbezel-app/src/table_drawer.rs)、[slide_viewport.rs](crates/unbezel-app/src/slide_viewport.rs)、[remote_viewer.rs](crates/unbezel-app/src/remote_viewer.rs)、[control_banner.rs](crates/unbezel-app/src/control_banner.rs)、[otp_hud.rs](crates/unbezel-app/src/otp_hud.rs) 和 [notify_hud.rs](crates/unbezel-app/src/notify_hud.rs)。文件投放的目标检查见 [delivery.rs](crates/unbezel-app/src/delivery.rs)。文件状态以 [backend.rs](crates/unbezel-app/src/backend.rs) 发出的事件和 [state.rs](crates/unbezel-app/src/state.rs) 的快照为准。移动端共用的状态投影、文案规则与动作校验见 [projection.rs](crates/unbezel-mobile/src/projection.rs)，Android 端基于 Jetpack Compose（[UnbezelApp.kt](android/app/src/main/java/com/yomage/unbezel/ui/UnbezelApp.kt)）、iOS/iPadOS 端基于 SwiftUI（[ContentView.swift](ios/UnbezelIOS/ContentView.swift)）直接渲染同一份快照。两端的颜色和共用控件见 [UnbezelTheme.kt](android/app/src/main/java/com/yomage/unbezel/ui/UnbezelTheme.kt)、[TablePaper.kt](android/app/src/main/java/com/yomage/unbezel/ui/TablePaper.kt) 和 [UnbezelStyle.swift](ios/UnbezelIOS/UnbezelStyle.swift)。茶几界面分别见 [CoffeeTableScreen.kt](android/app/src/main/java/com/yomage/unbezel/ui/CoffeeTableScreen.kt) 和 [CoffeeTableView.swift](ios/UnbezelIOS/CoffeeTableView.swift)。
 
 改动后按影响范围检查以下场景。
 
@@ -228,6 +230,7 @@
 - [ ] 移动端茶几另检查：各类物品外观、长文件名、离线、下载中和多选状态都清楚可读。多选照片和文件合成一张卡片，选择期间切换茶几仍放到原来的茶几。空间视图中快速滑动可滚动，按住可拖动，原地松手出菜单。按住卡片底部按钮不会同时触发主操作。全屏图片缩放后不误翻页。便签草稿在关闭面板后保留。重启后未读和已下载状态不变。
 - [ ] 系统分享分别检查单张和多张照片、文件、文字、网页链接，应用未启动、没有茶几、读取失败，以及 iOS 主应用打开后的发布。
 - [ ] 跨网连接与中继检查：在 1180 × 780 与 920 × 620 下检查「设置 → 跨网连接」3 张卡片（状态胶囊、启用前隐私提示、模式切换、`unbezel-relay://` 导入/复制、掩码凭据与连通性探测胶囊、按需接通与隐私开关、折叠说明）；检查底栏轻状态（仅启用时展示，点击跳至「跨网连接」，中继失败不干扰局域网）；验证中继候选绝不进入「附近设备」，跨网连接成功后在状态悬停提示、遥测浮层与「设置 → 网络与日志」中正确区分「局域网直连 · RTT」「P2P 直连 · RTT」「中继转发 · RTT」。
+- [ ] **跨设备通知浮窗与设置（隐私优先）**：在「设置 → 常规 → 跨设备通知提醒」核对浅色卡片、隐私说明文案、接收/发送（默认关闭）/提示音开关及已静音应用逐项取消与清空；验证主屏右上角浮窗不抢焦点、最多叠放 3 张卡片、同设备同应用原位合并更新计数并重置 6 秒倒计时、悬停暂停整叠倒计时且不移位、验证码浮窗位于右上角时自动下移避让、次行仅展示单行元数据提示；点击「进入画面 / 手机小窗」复用工作空间统一入口并收起卡片，验证关闭接收、静音应用、焦点已在对方或正在查看该设备远程画面/滑屏/手机小窗时自动静默且不发声。
 - [ ] 桌面代码变更后运行以下检查。离屏渲染使用样例数据时，单独说明真实设备联调的覆盖范围。
 
 ```sh

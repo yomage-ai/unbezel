@@ -170,6 +170,54 @@ final class UnbezelCoreBridge {
         return (obj["sent"] as? NSNumber)?.intValue ?? 0
     }
 
+    @discardableResult
+    func publishDeviceNotification(
+        notificationId: String,
+        appId: String,
+        appName: String,
+        unreadCount: UInt32 = 0,
+        timestampMs: UInt64 = 0
+    ) -> Bool {
+        let raw = notificationId.withCString { cId in
+            appId.withCString { cAppId in
+                appName.withCString { cAppName in
+                    consumeCString(
+                        unbezel_ios_publish_device_notification(
+                            cId,
+                            cAppId,
+                            cAppName,
+                            unreadCount,
+                            timestampMs
+                        )
+                    )
+                }
+            }
+        }
+        return (Self.parseJson(raw)["ok"] as? Bool) == true
+    }
+
+    @discardableResult
+    func dismissDeviceNotification(
+        notificationId: String?,
+        appId: String?,
+        timestampMs: UInt64 = 0
+    ) -> Bool {
+        let nid = notificationId ?? ""
+        let aid = appId ?? ""
+        let raw = nid.withCString { cId in
+            aid.withCString { cAppId in
+                consumeCString(
+                    unbezel_ios_dismiss_device_notification(
+                        nid.isEmpty ? nil : cId,
+                        aid.isEmpty ? nil : cAppId,
+                        timestampMs
+                    )
+                )
+            }
+        }
+        return (Self.parseJson(raw)["ok"] as? Bool) == true
+    }
+
     struct OtpPushOutcome: Sendable {
         let sent: Int
         let confirmedFps: [String]

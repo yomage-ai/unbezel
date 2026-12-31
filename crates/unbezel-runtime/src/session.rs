@@ -1625,7 +1625,9 @@ impl LivePeerRuntime {
             | ControlMessage::DisplayProfileAck(_)
             | ControlMessage::PrivacyCurtainState(_)
             | ControlMessage::PortalLayoutSync(_)
-            | ControlMessage::FileDrag(_) => {}
+            | ControlMessage::DeviceNotification(_)
+            | ControlMessage::FileDrag(_)
+            | ControlMessage::DeviceNotificationDismiss(_) => {}
         }
     }
 

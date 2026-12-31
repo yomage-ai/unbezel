@@ -6,45 +6,83 @@ import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 
 /**
- * Optional fallback OTP detector using Notification Listener access for OEM ROMs
- * (MIUI/HyperOS, ColorOS, OriginOS, HarmonyOS) that restrict standard SMS broadcasts
- * for notification-class verification messages.
+ * System Notification Listener serving two opt-in capabilities:
+ * 1. Fallback SMS OTP detection on OEM ROMs that suppress standard SMS broadcasts.
+ * 2. Privacy-first, metadata-only cross-device app notification alerts (NO message body capture).
  */
 class UnbezelNotificationListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         UnbezelState.notificationListenerConnected = true
-        UnbezelState.appendLog("ok", "短信通知监听服务已连接")
+        UnbezelState.appendLog("ok", "系统通知监听服务已连接")
         UnbezelState.notifyChanged()
     }
 
     override fun onListenerDisconnected() {
         UnbezelState.notificationListenerConnected = false
-        UnbezelState.appendLog("warn", "短信通知监听服务已断开")
+        UnbezelState.appendLog("warn", "系统通知监听服务已断开")
         UnbezelState.notifyChanged()
         super.onListenerDisconnected()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val status = sbn ?: return
-        if (status.isOngoing) return
-        if (!OtpSyncManager.isEnabled(this)) return
-        if (!OtpSyncManager.isSmsNotificationPackage(this, status.packageName)) return
-
         val notification = status.notification ?: return
-        val text = extractNotificationText(notification)
+        if (AppNotificationSyncManager.isOngoingOrForeground(status.isOngoing, notification.flags)) {
+            return
+        }
+
+        val handledAsOtp = maybeHandleOtpNotification(status, notification)
+        if (handledAsOtp) {
+            AppNotificationSyncManager.markHandledAsOtp(status.key)
+            return
+        }
+
+        if (!AppNotificationSyncManager.isEnabled(this)) return
+        if (!AppNotificationSyncManager.isPackageAllowed(this, status.packageName)) return
+
+        val active = runCatching { activeNotifications }.getOrNull()
+        AppNotificationSyncManager.onNotificationPosted(
+            context = this,
+            sbn = status,
+            activeNotifications = active,
+            handledAsOtp = false,
+        )
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        val status = sbn ?: return
+        AppNotificationSyncManager.onNotificationRemoved(
+            context = this,
+            sbn = status,
+        )
+    }
+
+    /**
+     * Existing OTP fallback path: only inspects notification text for recognized SMS packages
+     * when the user explicitly opted into SMS OTP auto-sync. Never invoked for general apps.
+     */
+    private fun maybeHandleOtpNotification(
+        status: StatusBarNotification,
+        notification: Notification,
+    ): Boolean {
+        if (!OtpSyncManager.isEnabled(this)) return false
+        if (!OtpSyncManager.isSmsNotificationPackage(this, status.packageName)) return false
+
+        val text = extractOtpNotificationText(notification)
         if (text.isEmpty() || OtpSyncManager.isLikelyRedactedNotification(text)) {
             UnbezelState.appendLog(
                 "warn",
                 "收到短信通知（${status.packageName}），但系统隐藏了敏感通知内容，请在系统权限管理中为 Unbezel 开启「通知类短信」"
             )
             UnbezelState.notifyChanged()
-            return
+            // Avoid emitting a duplicate generic SMS alert if SMS broadcast/DB just handled an OTP.
+            return OtpSyncManager.wasOtpRecentlyHandled()
         }
-        OtpSyncManager.handleIncomingMessage(this, text, "notification")
+        return OtpSyncManager.handleIncomingMessage(this, text, "notification")
     }
 
-    private fun extractNotificationText(notification: Notification): String {
+    private fun extractOtpNotificationText(notification: Notification): String {
         val extras = notification.extras ?: return ""
         val parts = ArrayList<String>(4)
 

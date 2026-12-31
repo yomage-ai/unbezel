@@ -22,6 +22,9 @@ pub(crate) const HIGH_PRIORITY_CONTROL_CAP: usize = 256;
 /// Normal-priority control queue capacity (heartbeats, foreground app updates, offers, requests).
 /// Sized to absorb healthy-peer bursts (e.g. 256-frame broadcasts) while strictly bounding memory.
 pub(crate) const NORMAL_PRIORITY_CONTROL_CAP: usize = 512;
+/// Minimum spare capacity reserved in the normal-priority control queue so best-effort
+/// notifications can never fill the lane or trigger backpressure disconnects on critical frames.
+pub(crate) const LOW_PRIORITY_CONTROL_HEADROOM: usize = 64;
 /// Maximum time a single control frame write may block before isolating the peer.
 pub(crate) const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Upper bound on consecutive `PointerDelta` or `Scroll` events coalesced per loop wakeup.
@@ -69,6 +72,23 @@ impl PeerControlTx {
             Err(TrySendError::Full(_)) => Err("slow peer control backpressure".to_owned()),
             Err(TrySendError::Closed(_)) => Err("peer control writer closed".to_owned()),
         }
+    }
+
+    /// Enqueues a best-effort normal-priority control frame without blocking, without touching
+    /// the high-priority input lane, and without disconnecting on queue backpressure.
+    ///
+    /// Returns `false` and drops the frame if fewer than [`LOW_PRIORITY_CONTROL_HEADROOM`] slots
+    /// remain in the normal queue or the writer task has terminated.
+    pub(crate) fn try_send_low_priority(&self, msg: ControlMessage) -> bool {
+        if self.normal_tx.capacity() < LOW_PRIORITY_CONTROL_HEADROOM {
+            return false;
+        }
+        self.normal_tx
+            .try_send(QueuedControl {
+                msg,
+                expires_at: None,
+            })
+            .is_ok()
     }
 
     /// Returns `true` once per peer connection so duplicate disconnect events are suppressed.
@@ -617,5 +637,51 @@ mod tests {
         // Non-finite inputs must never coalesce:
         assert!(!can_coalesce_rx_scroll(0.0, f32::NAN, 0.0, -1.0));
         assert!(!can_coalesce_rx_scroll(0.0, -1.0, 0.0, f32::INFINITY));
+    }
+
+    #[test]
+    fn device_notifications_are_normal_priority_and_preserve_control_headroom() {
+        let notif =
+            ControlMessage::DeviceNotification(Box::new(unbezel_proto::DeviceNotification {
+                notification_id: "n-1".to_owned(),
+                app_id: "com.example.chat".to_owned(),
+                app_name: "Chat".to_owned(),
+                unread_count: Some(1),
+                summary: Some("1 条新消息".to_owned()),
+                kind: unbezel_proto::NotificationKind::AppAlert,
+                timestamp_ms: 1,
+            }));
+        let dismiss = ControlMessage::DeviceNotificationDismiss(Box::new(
+            unbezel_proto::DeviceNotificationDismiss::by_app("com.example.chat", 2),
+        ));
+        assert!(!is_high_priority(&notif));
+        assert!(!is_high_priority(&dismiss));
+
+        let (high_tx, _high_rx) = mpsc::channel::<QueuedControl>(HIGH_PRIORITY_CONTROL_CAP);
+        let (normal_tx, _normal_rx) = mpsc::channel::<QueuedControl>(NORMAL_PRIORITY_CONTROL_CAP);
+        let control = PeerControlTx {
+            high_tx,
+            normal_tx,
+            disconnect_signaled: Arc::new(AtomicBool::new(false)),
+        };
+
+        let expected_allowed = NORMAL_PRIORITY_CONTROL_CAP - LOW_PRIORITY_CONTROL_HEADROOM + 1;
+        let mut sent = 0usize;
+        for _ in 0..NORMAL_PRIORITY_CONTROL_CAP {
+            if control.try_send_low_priority(notif.clone()) {
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, expected_allowed);
+        // Critical normal-lane control messages still have headroom and never backpressure-disconnect.
+        for _ in 0..(LOW_PRIORITY_CONTROL_HEADROOM - 1) {
+            assert!(
+                control
+                    .try_send(ControlMessage::Heartbeat { sent_at_ms: 1 })
+                    .is_ok()
+            );
+        }
+        // High-priority input lane remains completely empty and unblocked.
+        assert!(control.try_send(ControlMessage::ReleaseAllInputs).is_ok());
     }
 }

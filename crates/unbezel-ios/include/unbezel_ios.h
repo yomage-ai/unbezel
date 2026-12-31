@@ -57,6 +57,25 @@ char * _Nonnull unbezel_ios_push_otp(
     const char * _Nullable sender
 );
 
+/// Publishes a privacy-first, metadata-only cross-device app notification (`summary` is omitted).
+/// `unread_count == 0` omits the unread count; `timestamp_ms == 0` uses current wall-clock time.
+/// Returns JSON `{"ok":true}` or `{"ok":false,"error":"..."}` (free with `unbezel_ios_free_string`).
+char * _Nonnull unbezel_ios_publish_device_notification(
+    const char * _Nonnull notification_id,
+    const char * _Nonnull app_id,
+    const char * _Nonnull app_name,
+    uint32_t unread_count,
+    uint64_t timestamp_ms
+);
+
+/// Dismisses a previously published cross-device app notification by ID and/or app ID.
+/// Returns JSON `{"ok":true}` or `{"ok":false,"error":"..."}` (free with `unbezel_ios_free_string`).
+char * _Nonnull unbezel_ios_dismiss_device_notification(
+    const char * _Nullable notification_id,
+    const char * _Nullable app_id,
+    uint64_t timestamp_ms
+);
+
 /// Sends a verification code via the live engine if connected, or falls back to an
 /// ephemeral one-shot QUIC resume dial using cached + discovered LAN addresses (for iOS Shortcuts).
 /// `exclude_fps_json` is an optional JSON array of lowercase hex fingerprints already confirmed.

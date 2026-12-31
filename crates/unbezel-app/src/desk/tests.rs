@@ -1220,7 +1220,7 @@ fn open_popups_and_removal_dialogs_block_file_drops_to_underlying_devices() {
     // 4. "退出个人空间" confirmation dialog (in Settings -> General) blocks file drops.
     {
         let mut desk = Desk::new();
-        desk.surface = cpui::Offscreen::new(1180., 860., 1.).unwrap();
+        desk.surface = cpui::Offscreen::new(1180., 1160., 1.).unwrap();
         desk.app.active_tab = NavTab::Settings;
         desk.app.settings_tab = crate::SettingsTab::General;
         desk.render();

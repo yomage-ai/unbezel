@@ -8,6 +8,7 @@ mod control_banner;
 mod delivery;
 mod desk;
 mod local_screen;
+mod notify_hud;
 mod otp_hud;
 mod remote_viewer;
 mod slide_viewport;
@@ -34,13 +35,17 @@ use unbezel_proto::{
 use unbezel_runtime::{CrossingMode, DiagnosticBundleReport, TraceStatus};
 
 use crate::backend::{
-    LaunchOptions, SecretRelayToken, SecretRelayUri, TraySnapshot, UiCommand, UiEventSink,
-    UiPushEvent, UiTarget, spawn_backend,
+    LaunchOptions, NotifyHudDismissEvent, SecretRelayToken, SecretRelayUri, TraySnapshot,
+    UiCommand, UiEventSink, UiPushEvent, UiTarget, spawn_backend,
 };
 use crate::config::{DrawerMode, WorkspaceModePref, default_inbox_dir};
 use crate::control_banner::{
     ControlBannerState, control_banner_window, control_banner_window_options,
     render_control_banner_window, render_inline_host_control_banner,
+};
+use crate::notify_hud::{
+    NotifyHudState, notify_hud_window, notify_hud_window_options, render_notify_hud,
+    should_suppress_peer_notification,
 };
 use crate::otp_hud::{
     OtpHudState, current_local_pointer_hint, otp_hud_window, otp_hud_window_options,
@@ -326,6 +331,11 @@ struct UnbezelApp {
     otp_hud: OtpHudState,
     open_otp_hud_requested: bool,
 
+    // Floating primary top-right stacked cross-device notification HUD window state
+    notify_hud: NotifyHudState,
+    open_notify_hud_requested: bool,
+    close_notify_hud_requested: bool,
+
     // Controlled-side floating top-center remote control banner window state
     control_banner: ControlBannerState,
 
@@ -461,6 +471,9 @@ impl UnbezelApp {
             table_thumbs: HashMap::new(),
             otp_hud: OtpHudState::default(),
             open_otp_hud_requested: false,
+            notify_hud: NotifyHudState::default(),
+            open_notify_hud_requested: false,
+            close_notify_hud_requested: false,
             control_banner: ControlBannerState::default(),
             watchdog: None,
         }
@@ -474,6 +487,13 @@ impl UnbezelApp {
 
     fn send(&self, cmd: UiCommand) {
         let _ = self.backend_tx.send(cmd);
+    }
+
+    fn dismiss_notifications_for_peer(&mut self, peer_id: &str) {
+        if self.notify_hud.dismiss_all_from_peer(peer_id) > 0 && self.notify_hud.is_empty() {
+            self.close_notify_hud_requested = true;
+            self.open_notify_hud_requested = false;
+        }
     }
 
     #[cfg(test)]
@@ -940,6 +960,7 @@ impl UnbezelApp {
         fingerprint: Option<String>,
         as_window: bool,
     ) {
+        self.dismiss_notifications_for_peer(id);
         let peer_info = self
             .snap
             .peer_by_id(id)
@@ -1506,6 +1527,7 @@ impl UnbezelApp {
                     cursor_anchor_frac,
                     needs_connect,
                 } => {
+                    self.dismiss_notifications_for_peer(&device_id);
                     if self.edge_glow.monitor_index == monitor_index {
                         self.edge_glow.progress = 0.0;
                     }
@@ -2140,6 +2162,47 @@ impl UnbezelApp {
                     self.otp_hud.show(ev, pointer_hint);
                     self.open_otp_hud_requested = true;
                 }
+                UiPushEvent::NotifyHud(ev) => {
+                    let active_viewers = self.active_remote_screen_ids();
+                    if !should_suppress_peer_notification(
+                        &self.snap,
+                        &ev.peer_id,
+                        &ev.app_id,
+                        &active_viewers,
+                        &self.snap,
+                    ) {
+                        self.notify_hud.push(*ev);
+                        if self.snap.cross_device_notify_sound {
+                            unbezel_platform::play_otp_chime();
+                        }
+                        self.open_notify_hud_requested = true;
+                        self.close_notify_hud_requested = false;
+                    }
+                }
+                UiPushEvent::NotifyHudDismiss(dismiss) => {
+                    match dismiss {
+                        NotifyHudDismissEvent::ById {
+                            peer_id,
+                            notification_id,
+                        } => {
+                            self.notify_hud.dismiss_by_id(&peer_id, &notification_id);
+                        }
+                        NotifyHudDismissEvent::ByApp { peer_id, app_id } => {
+                            if peer_id.is_empty() {
+                                self.notify_hud.dismiss_by_app_all_peers(&app_id);
+                            } else {
+                                self.notify_hud.dismiss_by_app(&peer_id, &app_id);
+                            }
+                        }
+                        NotifyHudDismissEvent::AllFromPeer { peer_id } => {
+                            self.notify_hud.dismiss_all_from_peer(&peer_id);
+                        }
+                    }
+                    if self.notify_hud.is_empty() {
+                        self.close_notify_hud_requested = true;
+                        self.open_notify_hud_requested = false;
+                    }
+                }
                 UiPushEvent::CopyRelayUri(uri) => {
                     self.pending_copy_relay_uri = Some(uri);
                 }
@@ -2556,6 +2619,22 @@ impl UnbezelApp {
             if let Some(edge) = next_edge {
                 self.drawer.edge = edge;
             }
+        }
+        if next.cross_device_notify_receive {
+            if !next.active_focus.is_empty() && next.active_focus != next.local_id() {
+                self.dismiss_notifications_for_peer(&next.active_focus);
+            }
+            for muted in &next.cross_device_notify_muted_apps {
+                if self.notify_hud.dismiss_by_app_all_peers(muted) > 0 && self.notify_hud.is_empty()
+                {
+                    self.close_notify_hud_requested = true;
+                    self.open_notify_hud_requested = false;
+                }
+            }
+        } else if !self.notify_hud.is_empty() {
+            self.notify_hud.clear();
+            self.close_notify_hud_requested = true;
+            self.open_notify_hud_requested = false;
         }
         self.snap = next;
     }
@@ -6730,7 +6809,172 @@ impl UnbezelApp {
                 }
             });
 
-        // Card 3: Personal Space Management (`退出个人空间` tucked cleanly into Settings -> General)
+        // Card 3: Cross-device privacy-first notifications ("不用抓全文")
+        ui.column()
+            .w_fill()
+            .p(18)
+            .gap(12)
+            .bg(theme.surface)
+            .border(1, theme.border)
+            .rounded(16)
+            .shadow(14, 3, a_card_shadow())
+            .children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    render_section_badge(
+                        ui,
+                        IconName::Bell,
+                        brand_wash(&theme),
+                        brand_ink(&theme),
+                    );
+                    ui.text("跨设备通知提醒").text_size(16).font_semibold();
+                });
+
+                ui.row()
+                    .w_fill()
+                    .px(10)
+                    .py(8)
+                    .gap(8)
+                    .rounded(9)
+                    .bg(theme.muted)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::ShieldCheck)
+                            .size(15)
+                            .text_color(brand_ink(&theme));
+                        ui.text("仅同步应用名称与未读提醒，不读取消息正文；仅在我的设备之间生效")
+                            .text_sm()
+                            .muted();
+                    });
+
+                let mut notify_receive = self.snap.cross_device_notify_receive;
+                if render_pref_switch(
+                    ui,
+                    "接收其他个人设备的通知提醒",
+                    "当其他个人设备有应用提醒时在主屏右上角弹出浮窗，点击「进入画面」或「手机小窗」直达；正在查看或操控该设备时自动静默。",
+                    &mut notify_receive,
+                ) {
+                    self.snap.cross_device_notify_receive = notify_receive;
+                    if !notify_receive && !self.notify_hud.is_empty() {
+                        self.notify_hud.clear();
+                        self.close_notify_hud_requested = true;
+                        self.open_notify_hud_requested = false;
+                    }
+                    self.send(UiCommand::SetCrossDeviceNotifyPrefs {
+                        receive: Some(notify_receive),
+                        send: None,
+                        sound: None,
+                    });
+                }
+
+                ui.separator();
+
+                let mut notify_send = self.snap.cross_device_notify_send;
+                if render_pref_switch(
+                    ui,
+                    "向其他个人设备发送本机应用提醒",
+                    "默认关闭。开启后仅同步应用名称与未读状态（macOS 通过辅助功能监听程序坞未读角标，Windows 监听任务栏提醒），不抓取聊天标题与正文。",
+                    &mut notify_send,
+                ) {
+                    self.snap.cross_device_notify_send = notify_send;
+                    self.send(UiCommand::SetCrossDeviceNotifyPrefs {
+                        receive: None,
+                        send: Some(notify_send),
+                        sound: None,
+                    });
+                }
+
+                if cfg!(target_os = "macos")
+                    && self.snap.cross_device_notify_send
+                    && !self.snap.permissions.accessibility
+                {
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(8)
+                        .gap(10)
+                        .rounded(9)
+                        .bg(Color::hex(0xFFFBEB))
+                        .border(1, Color::hex(0xFDE68A))
+                        .items_center()
+                        .justify_between()
+                        .children(|ui| {
+                            ui.text("macOS 监听程序坞未读角标需要「辅助功能」权限。")
+                                .text_sm()
+                                .text_color(Color::hex(0x92400E));
+                            if ui.button("前往系统权限").outline().small().clicked() {
+                                self.settings_tab = SettingsTab::Permissions;
+                            }
+                        });
+                }
+
+                ui.separator();
+
+                let mut notify_sound = self.snap.cross_device_notify_sound;
+                if render_pref_switch(
+                    ui,
+                    "收到跨设备通知时播放轻微提示音",
+                    "右上角弹出跨设备通知浮窗时播放一声轻微系统提示音；自动静默的提醒不会发声。",
+                    &mut notify_sound,
+                ) {
+                    self.snap.cross_device_notify_sound = notify_sound;
+                    self.send(UiCommand::SetCrossDeviceNotifyPrefs {
+                        receive: None,
+                        send: None,
+                        sound: Some(notify_sound),
+                    });
+                }
+
+                if !self.snap.cross_device_notify_muted_apps.is_empty() {
+                    ui.separator();
+                    let muted_apps = self.snap.cross_device_notify_muted_apps.clone();
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(10)
+                        .children(|ui| {
+                            ui.column().gap(2).w(Sizing::FILL).children(|ui| {
+                                ui.text(format!("已静音的应用（{} 个）", muted_apps.len()))
+                                    .font_semibold();
+                                ui.text("这些应用的跨设备通知浮窗已被静音，可单独恢复或全部清空。")
+                                    .text_sm()
+                                    .muted();
+                            });
+                            if ui.button("清空静音列表").ghost().small().clicked() {
+                                self.snap.cross_device_notify_muted_apps.clear();
+                                self.send(UiCommand::ClearMutedCrossDeviceNotifyApps);
+                            }
+                        });
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        for app_id in muted_apps {
+                            ui.key(&app_id, |ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .px(10)
+                                    .py(6)
+                                    .gap(8)
+                                    .rounded(9)
+                                    .bg(theme.muted)
+                                    .items_center()
+                                    .justify_between()
+                                    .children(|ui| {
+                                        ui.text(&app_id).text_sm().mono().truncate();
+                                        if ui.button("取消静音").ghost().small().clicked() {
+                                            self.snap
+                                                .cross_device_notify_muted_apps
+                                                .retain(|entry| !entry.eq_ignore_ascii_case(&app_id));
+                                            self.send(UiCommand::UnmuteCrossDeviceNotifyApp {
+                                                app_id: app_id.clone(),
+                                            });
+                                        }
+                                    });
+                            });
+                        }
+                    });
+                }
+            });
+
+        // Card 4: Personal Space Management (`退出个人空间` tucked cleanly into Settings -> General)
         if self.snap.personal_joined {
             ui.column()
                 .w_fill()
@@ -8193,6 +8437,30 @@ impl UnbezelApp {
         });
     }
 
+    fn sync_notify_hud_window(&mut self, app: &mut AppControl<'_>) {
+        if std::mem::take(&mut self.close_notify_hud_requested) {
+            let win = notify_hud_window();
+            if app.windows().contains(&win) {
+                app.close_window(win);
+            }
+            self.open_notify_hud_requested = false;
+        }
+        if std::mem::take(&mut self.open_notify_hud_requested) {
+            let win = notify_hud_window();
+            if !self.notify_hud.is_empty() && !app.windows().contains(&win) {
+                let otp_in_top_right = self.otp_hud.occupies_primary_top_right(&self.snap);
+                app.open_window(
+                    win,
+                    notify_hud_window_options(
+                        &self.snap,
+                        self.notify_hud.visible_count(),
+                        otp_in_top_right,
+                    ),
+                );
+            }
+        }
+    }
+
     fn sync_control_banner_window(&mut self, app: &mut AppControl<'_>) {
         let banner_win = control_banner_window();
         let banner_open = app.windows().contains(&banner_win);
@@ -8650,6 +8918,38 @@ impl App for UnbezelApp {
             }
             return;
         }
+        if ui.window() == notify_hud_window() {
+            let mut cmds = Vec::new();
+            let mut close_hud = false;
+            let otp_in_top_right = self.otp_hud.occupies_primary_top_right(&self.snap);
+            render_notify_hud(
+                ui,
+                &self.snap,
+                &mut self.notify_hud,
+                otp_in_top_right,
+                &mut cmds,
+                &mut close_hud,
+            );
+            for cmd in cmds {
+                if let UiCommand::EnterRemoteWorkspace {
+                    device_id,
+                    fingerprint,
+                    as_window,
+                } = cmd
+                {
+                    self.enter_remote_workspace(&device_id, fingerprint, as_window);
+                } else {
+                    self.send(cmd);
+                }
+            }
+            if close_hud {
+                self.notify_hud.clear();
+                self.open_notify_hud_requested = false;
+                self.close_notify_hud_requested = false;
+                ui.close_window();
+            }
+            return;
+        }
         if ui.window() == control_banner_window() {
             let mut cmds = Vec::new();
             let mut close_banner = false;
@@ -8799,6 +9099,12 @@ impl App for UnbezelApp {
             self.otp_hud.clear();
             return true;
         }
+        if window == notify_hud_window() {
+            self.notify_hud.clear();
+            self.open_notify_hud_requested = false;
+            self.close_notify_hud_requested = false;
+            return true;
+        }
         if window == control_banner_window() {
             self.control_banner.reset();
             return true;
@@ -8911,6 +9217,7 @@ impl App for UnbezelApp {
             }
         }
 
+        self.sync_notify_hud_window(app);
         self.sync_control_banner_window(app);
         self.sync_edge_glow_window(app);
         self.sync_slide_return_strip_window(app);
@@ -12755,5 +13062,146 @@ mod tests {
             c,
             UiCommand::StopUspStream { .. } | UiCommand::StopUspStreamForPeer { .. }
         )));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cross_device_notify_settings_ui_and_hud_event_suppression_work() {
+        use crate::backend::{NotifyHudDismissEvent, NotifyHudEvent};
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+
+        let (sink, rx) = UiEventSink::new();
+        let (tx, _cmds) = tokio_mpsc::unbounded_channel();
+        let mut app = UnbezelApp::new(tx, rx, sink.clone());
+        let local = DeviceInfo::new(
+            DeviceId::new("MacBook"),
+            "MacBook",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 15.6, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let phone = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("Pixel-9"),
+                "Pixel-9",
+                Platform::Android,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1080, 2400, 6.3, 2.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "FP-PIXEL",
+            -100.0,
+            0.0,
+            true,
+        );
+        app.apply_snapshot(AppSnapshot {
+            local_device: Some(local),
+            active_focus: "MacBook".to_owned(),
+            connected_peers: vec![phone],
+            personal_joined: true,
+            cross_device_notify_receive: true,
+            cross_device_notify_send: false,
+            cross_device_notify_sound: true,
+            cross_device_notify_muted_apps: vec!["com.noisy.app".to_owned()],
+            ..AppSnapshot::default()
+        });
+
+        // 1. Verify Settings -> General renders the 「跨设备通知提醒」 card, privacy copy,
+        //    toggles, and muted-app controls cleanly at 1180x1100.
+        app.active_tab = NavTab::Settings;
+        app.settings_tab = SettingsTab::General;
+        let mut theme = unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surf = cpui::Offscreen::new(1180.0, 1280.0, 1.0).unwrap();
+        ctx.frame(&mut surf, &mut app);
+        ctx.frame(&mut surf, &mut app);
+        let texts: Vec<String> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .flat_map(|(_, n)| [n.label(), n.value()])
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        for expected in [
+            "跨设备通知提醒",
+            "仅同步应用名称与未读提醒，不读取消息正文；仅在我的设备之间生效",
+            "接收其他个人设备的通知提醒",
+            "向其他个人设备发送本机应用提醒",
+            "收到跨设备通知时播放轻微提示音",
+            "已静音的应用（1 个）",
+            "com.noisy.app",
+            "清空静音列表",
+            "取消静音",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "Settings -> General missing {expected:?}; got {texts:?}"
+            );
+        }
+
+        // 2. Muted app notification is suppressed cleanly without requesting HUD open.
+        sink.send_event(UiPushEvent::NotifyHud(Box::new(NotifyHudEvent {
+            notification_id: "m1".to_owned(),
+            peer_id: "Pixel-9".to_owned(),
+            peer_name: "Pixel-9".to_owned(),
+            peer_is_mobile: true,
+            app_id: "com.noisy.app".to_owned(),
+            app_name: "Noisy".to_owned(),
+            summary: None,
+            unread_count: Some(5),
+        })))
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(app.notify_hud.is_empty());
+        assert!(!app.open_notify_hud_requested);
+
+        // 3. Allowed notification opens HUD and populates card.
+        sink.send_event(UiPushEvent::NotifyHud(Box::new(NotifyHudEvent {
+            notification_id: "n1".to_owned(),
+            peer_id: "Pixel-9".to_owned(),
+            peer_name: "Pixel-9".to_owned(),
+            peer_is_mobile: true,
+            app_id: "com.tencent.mm".to_owned(),
+            app_name: "微信".to_owned(),
+            summary: None,
+            unread_count: Some(2),
+        })))
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert_eq!(app.notify_hud.items.len(), 1);
+        assert!(app.open_notify_hud_requested);
+
+        // 4. Remote dismissal clears card and requests window close.
+        app.open_notify_hud_requested = false;
+        sink.send_event(UiPushEvent::NotifyHudDismiss(NotifyHudDismissEvent::ById {
+            peer_id: "Pixel-9".to_owned(),
+            notification_id: "n1".to_owned(),
+        }))
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(app.notify_hud.is_empty());
+        assert!(app.close_notify_hud_requested);
+
+        // 5. While actively viewing Pixel-9 in remote viewer window, notifications are suppressed.
+        app.viewer_window_open = true;
+        app.viewer.target = Some(UiTarget::Peer("Pixel-9".to_owned()));
+        app.close_notify_hud_requested = false;
+        sink.send_event(UiPushEvent::NotifyHud(Box::new(NotifyHudEvent {
+            notification_id: "n2".to_owned(),
+            peer_id: "Pixel-9".to_owned(),
+            peer_name: "Pixel-9".to_owned(),
+            peer_is_mobile: true,
+            app_id: "com.tencent.mm".to_owned(),
+            app_name: "微信".to_owned(),
+            summary: None,
+            unread_count: Some(3),
+        })))
+        .unwrap();
+        let _ = app.drain_backend_events_inner();
+        assert!(app.notify_hud.is_empty());
+        assert!(!app.open_notify_hud_requested);
     }
 }

@@ -2,6 +2,7 @@
 //!
 //! All OS-specific `unsafe` FFI calls are strictly confined to `win.rs` and `mac.rs`.
 
+pub mod app_alert;
 pub mod capture;
 mod desktop;
 pub use desktop::{DesktopGeometry, query_desktop};
@@ -25,6 +26,14 @@ pub mod win;
 #[cfg(target_os = "macos")]
 pub mod mac;
 
+pub use app_alert::{
+    AppAlertCallback, AppAlertWatcher, AppAlertWatcherConfig, AppBadgeSample, BadgeDiffTracker,
+    DEFAULT_DEBOUNCE_WINDOW, DEFAULT_POLL_INTERVAL, LocalAppAlertEvent, LocalAppAlertKind,
+    MAX_APP_ID_BYTES, MAX_APP_NAME_BYTES, MIN_POLL_INTERVAL, ParsedBadge,
+    SUPPORTS_LOCAL_APP_ALERTS, derive_windows_app_identity, fallback_mac_app_id,
+    friendly_windows_app_name, is_self_app, parse_badge_label, sanitize_app_id, sanitize_app_name,
+    supports_local_app_alerts,
+};
 pub use display_profile::{
     DEFAULT_MAX_ASPECT_ERROR, DEFAULT_MAX_SIZE_ERROR, DisplayModeInfo, DisplayProfileChange,
     DisplayProfileGuard, DisplayProfileTarget, MIN_SAFE_DISPLAY_HEIGHT, MIN_SAFE_DISPLAY_WIDTH,

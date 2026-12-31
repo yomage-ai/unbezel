@@ -29,9 +29,10 @@ use tokio::{
 };
 use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::{
-    ClipboardIsolation, ControlMessage, DeviceId, DeviceInfo, DisplaySpec, Edge, ImageFormat,
-    InlineClipboard, KeyCode, MouseButton, PROTOCOL_VERSION, PayloadId, PayloadKind, PayloadOffer,
-    PeerAccessPolicy, PeerRelation, PermissionPolicy, ScreenCaptureRequest,
+    ClipboardIsolation, ControlMessage, DeviceId, DeviceInfo, DeviceNotification,
+    DeviceNotificationDismiss, DisplaySpec, Edge, ImageFormat, InlineClipboard, KeyCode,
+    MouseButton, PROTOCOL_VERSION, PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy,
+    PeerRelation, PermissionPolicy, ScreenCaptureRequest,
 };
 use unbezel_transport::{
     ConnectionPath, NodeIdentity, PeerSession, PersonalLink, QuicConfig, QuicNode,
@@ -280,6 +281,16 @@ enum Request {
         key: String,
     },
     RemoteReleaseAllInput,
+    PublishDeviceNotification {
+        notification: DeviceNotification,
+        #[serde(default)]
+        target: Option<String>,
+    },
+    DismissDeviceNotification {
+        dismiss: DeviceNotificationDismiss,
+        #[serde(default)]
+        target: Option<String>,
+    },
 }
 
 const fn default_true() -> bool {
@@ -298,6 +309,14 @@ enum ActorCmd {
         targets: Vec<(DeviceId, u64, String)>,
         expires_at: Instant,
         reply: oneshot::Sender<Vec<String>>,
+    },
+    PublishDeviceNotification {
+        notification: DeviceNotification,
+        target: Option<String>,
+    },
+    DismissDeviceNotification {
+        dismiss: DeviceNotificationDismiss,
+        target: Option<String>,
     },
 }
 
@@ -733,6 +752,38 @@ impl MobileSpace {
     pub async fn push_otp(&self, code: String, sender: Option<String>) -> Result<usize> {
         Ok(self.push_otp_confirmed(code, sender).await?.confirmed_fps.len())
     }
+
+    /// Sends a lightweight, metadata-only notification to currently connected `PersonalSpace`
+    /// peers over the same capability-gated protocol as desktop nodes.
+    ///
+    /// Sanitizes and validates fields before forwarding; strictly in-memory (never persisted or
+    /// logged verbatim).
+    pub fn publish_device_notification(&self, notification: DeviceNotification) -> Result<()> {
+        let sanitized = notification.sanitized().map_err(|e| e.to_string())?;
+        if !self.space.joined() || self.space.is_blocked() {
+            return Ok(());
+        }
+        self.tx
+            .send(ActorCmd::PublishDeviceNotification {
+                notification: sanitized,
+                target: None,
+            })
+            .map_err(|_| "个人空间已停止".into())
+    }
+
+    /// Sends a notification dismissal to currently connected `PersonalSpace` peers.
+    pub fn dismiss_device_notification(&self, dismiss: DeviceNotificationDismiss) -> Result<()> {
+        let sanitized = dismiss.sanitized().map_err(|e| e.to_string())?;
+        if !self.space.joined() || self.space.is_blocked() {
+            return Ok(());
+        }
+        self.tx
+            .send(ActorCmd::DismissDeviceNotification {
+                dismiss: sanitized,
+                target: None,
+            })
+            .map_err(|_| "个人空间已停止".into())
+    }
 }
 
 struct Approval {
@@ -942,6 +993,16 @@ impl Actor {
                                     self.snapshot();
                                 }
                             }
+                        }
+                        ActorCmd::PublishDeviceNotification {
+                            notification,
+                            target,
+                        } => {
+                            let _ = self.send_device_notification(notification, target.as_deref());
+                        }
+                        ActorCmd::DismissDeviceNotification { dismiss, target } => {
+                            let _ =
+                                self.send_device_notification_dismiss(dismiss, target.as_deref());
                         }
                     }
                 }
@@ -2669,6 +2730,47 @@ impl Actor {
                     "materialized": materialized,
                 }));
             }
+            HubNotification::PeerNotificationReceived { from, notification } => {
+                if !self.space.joined() || self.space.is_blocked() {
+                    return;
+                }
+                let Some((_, route)) = self
+                    .peers
+                    .iter()
+                    .find(|(fp, r)| r.id == from && self.space.allows(fp))
+                else {
+                    return;
+                };
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "device_notification",
+                    "route": route.key,
+                    "source": from,
+                    "source_name": route.name,
+                    "notification": notification,
+                }));
+                return;
+            }
+            HubNotification::PeerNotificationDismissed { from, dismiss } => {
+                if !self.space.joined() || self.space.is_blocked() {
+                    return;
+                }
+                let Some((_, route)) = self
+                    .peers
+                    .iter()
+                    .find(|(fp, r)| r.id == from && self.space.allows(fp))
+                else {
+                    return;
+                };
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "device_notification_dismiss",
+                    "route": route.key,
+                    "source": from,
+                    "dismiss": dismiss,
+                }));
+                return;
+            }
             HubNotification::ShelfParked(item) => {
                 let Some(route) = self.peers.values().find(|r| r.id == item.offer.source) else {
                     return;
@@ -3357,9 +3459,88 @@ impl Actor {
                 self.flush_deferred_p2p_upgrades();
                 return Ok(());
             }
+            Request::PublishDeviceNotification {
+                notification,
+                target,
+            } => {
+                self.send_device_notification(notification, target.as_deref())?;
+                return Ok(());
+            }
+            Request::DismissDeviceNotification { dismiss, target } => {
+                self.send_device_notification_dismiss(dismiss, target.as_deref())?;
+                return Ok(());
+            }
             request => self.task(request)?,
         }
         self.snapshot();
+        Ok(())
+    }
+
+    fn send_device_notification(
+        &self,
+        mut notification: DeviceNotification,
+        target: Option<&str>,
+    ) -> Result<()> {
+        if !self.space.joined() || self.space.is_blocked() {
+            return Ok(());
+        }
+        if notification.timestamp_ms == 0 {
+            notification.timestamp_ms = now_ms();
+        }
+        notification.validate().map_err(|e| e.to_string())?;
+        if let Some(route_key) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            let route = self.route(route_key)?;
+            let _ = self
+                .hub
+                .client()
+                .for_connection(route.id.clone(), route.generation)
+                .publish_device_notification(notification, Some(route.id.clone()));
+            return Ok(());
+        }
+        for (fp, route) in &self.peers {
+            if !self.space.allows(fp) {
+                continue;
+            }
+            let _ = self
+                .hub
+                .client()
+                .for_connection(route.id.clone(), route.generation)
+                .publish_device_notification(notification.clone(), Some(route.id.clone()));
+        }
+        Ok(())
+    }
+
+    fn send_device_notification_dismiss(
+        &self,
+        mut dismiss: DeviceNotificationDismiss,
+        target: Option<&str>,
+    ) -> Result<()> {
+        if !self.space.joined() || self.space.is_blocked() {
+            return Ok(());
+        }
+        if dismiss.timestamp_ms == 0 {
+            dismiss.timestamp_ms = now_ms();
+        }
+        dismiss.validate().map_err(|e| e.to_string())?;
+        if let Some(route_key) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            let route = self.route(route_key)?;
+            let _ = self
+                .hub
+                .client()
+                .for_connection(route.id.clone(), route.generation)
+                .dismiss_device_notification(dismiss, Some(route.id.clone()));
+            return Ok(());
+        }
+        for (fp, route) in &self.peers {
+            if !self.space.allows(fp) {
+                continue;
+            }
+            let _ = self
+                .hub
+                .client()
+                .for_connection(route.id.clone(), route.generation)
+                .dismiss_device_notification(dismiss.clone(), Some(route.id.clone()));
+        }
         Ok(())
     }
 

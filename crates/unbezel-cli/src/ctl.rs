@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use unbezel_proto::{
     AgentAction, AgentKeyboardAction, AgentPointerAction, AgentUiAction, CallerIdentity,
-    CallerKind, DeviceGlobalAction, KeyCode, MouseButton, OverwritePolicy, PermissionPolicy,
-    ScreenRegion, UiScrollDirection,
+    CallerKind, DeviceGlobalAction, DeviceNotification, KeyCode, MouseButton, NotificationKind,
+    OverwritePolicy, PermissionPolicy, ScreenRegion, UiScrollDirection,
 };
 
 use unbezel_runtime::{IpcCommand, call_daemon, call_daemon_as, ipc::TaskOperation};
@@ -62,6 +62,7 @@ pub(crate) fn run_ctl_command(args: &[String]) {
         "escape" => rt.block_on(cmd_escape()),
         "workspace-mode" => rt.block_on(cmd_workspace_mode(&args[1..])),
         "wake" => rt.block_on(cmd_wake(&args[1..])),
+        "notify" => rt.block_on(cmd_notify(&args[1..])),
         "stream" => rt.block_on(cmd_stream(&args[1..])),
         _ => {
             print_ctl_help();
@@ -126,6 +127,9 @@ fn print_ctl_help() {
          \x20 focus --target <local|peer|<id>>                Switch KVM focus explicitly\n\
          \x20 workspace-mode --mode <desk|portable>           Switch host workspace mode (Desk vs Portable)\n\
          \x20 wake --target <id|fp:fingerprint> [--slide-in]  Wake a sleeping remote display\n\
+         \x20 notify --app <name> [--app-id <id>] [--summary <text>] [--count <n>] [--target <device>]\n\
+         \x20        [--id <notification_id>] [--kind app_alert|app_badge|task_event]\n\
+         \x20                                                 Send a lightweight metadata-only notification to Personal peers\n\
          \x20 stream start --target <id> [--mode hybrid|video|sharp] [--max-width <px>] [--display <idx>]\n\
          \x20              [--audio true|false] [--wait-secs <1..30>]\n\
          \x20 stream stop [--target <id>]                     Stop active USP stream and close viewer\n\
@@ -929,6 +933,97 @@ async fn cmd_wake(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_notify_args(args: &[String]) -> Result<IpcCommand, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut app_name: Option<String> = None;
+    let mut app_id: Option<String> = None;
+    let mut notification_id: Option<String> = None;
+    let mut summary: Option<String> = None;
+    let mut unread_count: Option<u32> = None;
+    let mut kind: Option<NotificationKind> = None;
+    let mut target: Option<String> = None;
+
+    let mut iter = args.iter();
+    while let Some(flag) = iter.next() {
+        let canonical = match flag.as_str() {
+            "--app" | "--app-id" | "--summary" | "--count" | "--target" | "--id" | "--kind"
+            | "--caller-id" => flag.as_str(),
+            _ => return Err(format!("unknown notify option: {flag}")),
+        };
+        if !seen.insert(canonical) {
+            return Err(format!("duplicate option: {canonical}"));
+        }
+        let Some(value) = iter.next().filter(|v| !v.starts_with("--")) else {
+            return Err(format!("missing value for {canonical}"));
+        };
+        match canonical {
+            "--app" => app_name = Some(value.clone()),
+            "--app-id" => app_id = Some(value.clone()),
+            "--summary" => summary = Some(value.clone()),
+            "--count" => {
+                let parsed = value
+                    .parse::<u32>()
+                    .map_err(|e| format!("invalid --count `{value}`: {e}"))?;
+                unread_count = Some(parsed);
+            }
+            "--target" => {
+                if value.trim().is_empty() {
+                    return Err("missing value for --target".to_owned());
+                }
+                target = Some(value.clone());
+            }
+            "--id" => notification_id = Some(value.clone()),
+            "--kind" => {
+                let parsed = NotificationKind::parse(value).ok_or_else(|| {
+                    format!(
+                        "invalid --kind `{value}` (expected `app_alert`, `app_badge`, or `task_event`)"
+                    )
+                })?;
+                kind = Some(parsed);
+            }
+            "--caller-id" => {}
+            _ => unreachable!(),
+        }
+    }
+
+    let app_name = app_name.ok_or_else(|| "missing required --app <name>".to_owned())?;
+    // Pre-validate locally before contacting the daemon so oversized or control-char inputs fail fast.
+    let probe = DeviceNotification {
+        notification_id: notification_id
+            .clone()
+            .unwrap_or_else(|| "cli-probe".to_owned()),
+        app_id: app_id.clone().unwrap_or_else(|| "cli.task".to_owned()),
+        app_name: app_name.clone(),
+        unread_count,
+        summary: summary.clone(),
+        kind: kind.unwrap_or(NotificationKind::TaskEvent),
+        timestamp_ms: 1,
+    };
+    probe
+        .validate()
+        .map_err(|e| format!("invalid notification: {e}"))?;
+
+    Ok(IpcCommand::Notify {
+        app_name,
+        app_id,
+        notification_id,
+        summary,
+        unread_count,
+        kind,
+        target,
+    })
+}
+
+async fn cmd_notify(args: &[String]) -> Result<(), String> {
+    let cmd = parse_notify_args(args)?;
+    let val = call_daemon_as(cmd, cli_caller(args), None).await?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&val).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 fn validate_stream_args(sub: &str, args: &[String]) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     let mut iter = args.iter().peekable();
@@ -1348,5 +1443,82 @@ mod stream_tests {
             stream_ready(&json!({"stream":{"state":"error","failure_code":"permission_denied"}})),
             Some(Err("stream_denied"))
         );
+    }
+
+    #[test]
+    fn notify_flags_parse_valid_and_reject_invalid_inputs() {
+        let ok = parse_notify_args(
+            &[
+                "--app",
+                "Cargo Build",
+                "--app-id",
+                "cli.cargo",
+                "--summary",
+                "构建完成",
+                "--count",
+                "3",
+                "--target",
+                "mac-mini",
+                "--id",
+                "build-42",
+                "--kind",
+                "task_event",
+                "--caller-id",
+                "ci-bot",
+            ]
+            .map(str::to_owned),
+        )
+        .expect("valid notify args");
+        match ok {
+            IpcCommand::Notify {
+                app_name,
+                app_id,
+                notification_id,
+                summary,
+                unread_count,
+                kind,
+                target,
+            } => {
+                assert_eq!(app_name, "Cargo Build");
+                assert_eq!(app_id.as_deref(), Some("cli.cargo"));
+                assert_eq!(notification_id.as_deref(), Some("build-42"));
+                assert_eq!(summary.as_deref(), Some("构建完成"));
+                assert_eq!(unread_count, Some(3));
+                assert_eq!(kind, Some(NotificationKind::TaskEvent));
+                assert_eq!(target.as_deref(), Some("mac-mini"));
+            }
+            other => panic!("expected IpcCommand::Notify, got {other:?}"),
+        }
+
+        // Minimal required flag: --app only
+        assert!(parse_notify_args(&["--app".into(), "WeChat".into()]).is_ok());
+
+        // Missing required --app, unknown/duplicate flags, bad count/kind, control chars, oversized
+        let bad_cases: &[&[&str]] = &[
+            &[],
+            &["--summary", "missing app"],
+            &["--app", "Build", "--unknown", "1"],
+            &["--app", "Build", "--app", "Dup"],
+            &["--app", "Build", "--count", "not-a-number"],
+            &["--app", "Build", "--kind", "bogus"],
+            &["--app", "Build", "--target", ""],
+            &["--app", "Build", "--summary", "line1\nline2"],
+            &["--app", "Build\x1b[31m"],
+        ];
+        for case in bad_cases {
+            let owned: Vec<String> = case.iter().map(|s| (*s).to_owned()).collect();
+            assert!(
+                parse_notify_args(&owned).is_err(),
+                "expected error for {case:?}"
+            );
+        }
+
+        let oversized = vec![
+            "--app".to_owned(),
+            "Build".to_owned(),
+            "--summary".to_owned(),
+            "x".repeat(200),
+        ];
+        assert!(parse_notify_args(&oversized).is_err());
     }
 }

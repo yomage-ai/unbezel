@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -29,9 +29,10 @@ use tokio::{
 };
 use unbezel_proto::{
     AgentAction, AgentStateSnapshot, CallerIdentity, CapabilityKind, CapabilityStatus,
-    CommandOutcome, DenialReason, DeviceCapabilityReport, DeviceId, DeviceInfo, FocusState,
-    ImageFormat, OverwritePolicy, PermissionPolicy, Platform, RemoteCommandRequest,
-    ScreenCaptureRequest, ScreenRegion, UiTreeRequest,
+    CommandOutcome, DenialReason, DeviceCapabilityReport, DeviceId, DeviceInfo, DeviceNotification,
+    FocusState, ImageFormat, MAX_NOTIFICATION_APP_ID_BYTES, NotificationKind, OverwritePolicy,
+    PermissionPolicy, Platform, RemoteCommandRequest, ScreenCaptureRequest, ScreenRegion,
+    UiTreeRequest, truncate_utf8_bytes,
 };
 use unbezel_transport::storage::{data_dir, write_atomic};
 
@@ -265,6 +266,46 @@ pub enum IpcCommand {
         #[serde(default)]
         target: Option<String>,
     },
+    Notify {
+        app_name: String,
+        #[serde(default)]
+        app_id: Option<String>,
+        #[serde(default)]
+        notification_id: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default)]
+        unread_count: Option<u32>,
+        #[serde(default)]
+        kind: Option<NotificationKind>,
+        #[serde(default)]
+        target: Option<String>,
+    },
+}
+
+static NEXT_IPC_NOTIFY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn derive_cli_app_id(app_name: &str) -> String {
+    let mut slug = String::from("cli.");
+    let mut prev_dash = true;
+    for ch in app_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && slug.len() > 4 {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.len() <= 4 {
+        return "cli.task".to_owned();
+    }
+    truncate_utf8_bytes(&slug, MAX_NOTIFICATION_APP_ID_BYTES)
+        .trim_end_matches('-')
+        .to_owned()
 }
 
 const fn default_use_shell() -> bool {
@@ -528,6 +569,7 @@ fn command_op_name(cmd: &IpcCommand) -> &'static str {
         IpcCommand::StreamStart { .. } => "stream_start",
         IpcCommand::StreamStop { .. } => "stream_stop",
         IpcCommand::StreamStats { .. } => "stream_stats",
+        IpcCommand::Notify { .. } => "notify",
     }
 }
 
@@ -1564,6 +1606,96 @@ async fn dispatch_ipc(
                 format!("wake requested (slide_in={slide_in})"),
             );
             Ok(json!({ "ok": true, "target": resolved_id.as_str(), "slide_in": slide_in }))
+        }
+        IpcCommand::Notify {
+            app_name,
+            app_id,
+            notification_id,
+            summary,
+            unread_count,
+            kind,
+            target,
+        } => {
+            let hub = state
+                .active_hub
+                .read()
+                .await
+                .clone()
+                .ok_or_else(|| "notify requires running DeskHubRuntime".to_owned())?;
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let seq = NEXT_IPC_NOTIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+            let resolved_notification_id =
+                notification_id.unwrap_or_else(|| format!("cli-{now_ms}-{seq}"));
+            let resolved_app_id = app_id.unwrap_or_else(|| derive_cli_app_id(&app_name));
+            let notification = DeviceNotification {
+                notification_id: resolved_notification_id.clone(),
+                app_id: resolved_app_id,
+                app_name,
+                unread_count,
+                summary,
+                kind: kind.unwrap_or(NotificationKind::TaskEvent),
+                timestamp_ms: now_ms,
+            };
+            notification
+                .validate()
+                .map_err(|e| format!("invalid_notification: {e}"))?;
+
+            let resolved_target = if let Some(raw_target) =
+                target.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                let peers = hub.list_peers().await?;
+                let found = if let Some(fp) = raw_target.strip_prefix("fp:") {
+                    peers
+                        .iter()
+                        .find(|p| {
+                            p.connected && !fp.is_empty() && p.fingerprint.eq_ignore_ascii_case(fp)
+                        })
+                        .map(|p| p.device.id.clone())
+                } else {
+                    peers
+                        .iter()
+                        .find(|p| p.connected && p.device.id.as_str() == raw_target)
+                        .map(|p| p.device.id.clone())
+                }
+                .ok_or_else(|| {
+                    format!(
+                        "{}: unknown or offline target `{raw_target}`",
+                        DenialReason::DeviceOffline.as_code()
+                    )
+                })?;
+                Some(found)
+            } else {
+                None
+            };
+
+            let audit_target = resolved_target
+                .as_ref()
+                .map_or("personal_peers", DeviceId::as_str)
+                .to_owned();
+            let sent_to = hub
+                .publish_device_notification_checked(notification, resolved_target)
+                .await?;
+            let sent_ids: Vec<String> = sent_to.iter().map(|id| id.as_str().to_owned()).collect();
+            // Privacy invariant: NEVER write raw notification summary, app_name, or app_id to logs/audit.
+            state.audit.record_activity(
+                caller,
+                &audit_target,
+                "notify",
+                None,
+                "quic",
+                true,
+                None,
+                format!("sent_count={}", sent_ids.len()),
+            );
+            Ok(json!({
+                "ok": true,
+                "notification_id": resolved_notification_id,
+                "sent_count": sent_ids.len(),
+                "sent_to": sent_ids,
+            }))
         }
         IpcCommand::StreamStart {
             target,

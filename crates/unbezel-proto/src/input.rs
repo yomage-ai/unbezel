@@ -491,4 +491,10 @@ pub enum ControlMessage {
     },
     /// Negotiated desktop drag, scoped to this control connection.
     FileDrag(Box<crate::payload::FileDrag>),
+    /// Lightweight, metadata-only cross-device notification between `Personal` peers
+    /// (append-only, gated by [`crate::DEVICE_NOTIFY_CAP_PROBE`]).
+    DeviceNotification(Box<crate::DeviceNotification>),
+    /// Dismisses a prior [`ControlMessage::DeviceNotification`] by ID and/or app between
+    /// `Personal` peers (append-only, gated by [`crate::DEVICE_NOTIFY_CAP_PROBE`]).
+    DeviceNotificationDismiss(Box<crate::DeviceNotificationDismiss>),
 }
