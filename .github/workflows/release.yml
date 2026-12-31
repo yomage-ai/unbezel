@@ -304,12 +304,12 @@ jobs:
     needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.6
+        Unbezel v0.3.7
 
+        - 新增常驻低开销延迟黑匣子与偶发卡顿自动冻结（`trace_anomalies/`）：按媒体/输入分轨常驻记录逐帧与链路事件，检测到掉帧卡顿、连续慢解码/慢准备、严重拥塞/丢包、边缘连弹或主线程/输入钩子停滞时自动锁定 `[t-20s .. t+5s]` 现场；设置页与画质浮层保留手动「录制 15s 延迟追踪」并新增「标记卡顿」（CLI 支持 `unbezel-cli ctl trace --mark`）。
         - 修复 Windows 外边缘（含多屏凹角边缘）推入跨屏时蓝条反复闪断、需要长按数秒才能进入远程画面的问题（消除 `WH_MOUSE_LL` 越界坐标差分符号反转导致的误打断）。
         - 修复 macOS `ScreenCaptureKit` 采集时间戳与内部单调时钟域不一致引发的跨网 OWD 异常飙升，以及 Apple Silicon 低延迟码控在低码率下连续 VBV 丢帧触发全 IDR 4 FPS 死循环的问题，跨网 Mac 共享画面稳态恢复至 55–60 FPS。
-        - 优化跨网 QUIC 传输缓冲策略：按实时限速码率动态缩放 Quinn 非紧急数据报缓冲上限，避免低码率下形成隐性排队积压并锁死拥塞控制。
-        - 修复混合自适应串流中部分动态区域（ROI）与全屏视频、静态文字频繁切换时的掩码卡死、乱序抢占与画面局部块状撕裂/花屏问题，并显著降低全屏视频阶段的帧准备耗时。
+        - 优化跨网 QUIC 传输缓冲策略并修复混合自适应串流中部分动态区域（ROI）与全屏视频、静态文字频繁切换时的掩码卡死、乱序抢占与画面局部块状撕裂/花屏问题，同时消除 macOS 自托管发布机大文件性能门禁的磁盘写回抖动。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
