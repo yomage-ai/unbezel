@@ -1,7 +1,9 @@
 package com.yomage.unbezel
 
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -49,6 +51,7 @@ object AppUpdater {
         "https://github.com/yomage-ai/unbezel/releases/latest/download/latest.json"
     const val RELEASE_PAGE_URL =
         "https://github.com/yomage-ai/unbezel/releases/latest"
+    const val ACTION_INSTALL_RESULT = "com.yomage.unbezel.INSTALL_RESULT"
 
     private const val PLATFORM_KEY = "android-universal"
     private const val UPDATES_DIR = "updates"
@@ -64,6 +67,7 @@ object AppUpdater {
     }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val downloadCancelled = AtomicBoolean(false)
+    private val installSubmitting = AtomicBoolean(false)
 
     @Volatile
     var state: AppUpdateState = AppUpdateState.Idle
@@ -274,6 +278,85 @@ object AppUpdater {
 
     fun cancelDownload() {
         downloadCancelled.set(true)
+    }
+
+    fun installApk(
+        context: Context,
+        apkFile: File,
+        onError: ((String) -> Unit)? = null,
+    ) {
+        if (!apkFile.isFile) {
+            onError?.let { cb -> mainHandler.post { cb("安装包已被清理，请重新下载") } }
+            return
+        }
+        if (!installSubmitting.compareAndSet(false, true)) {
+            return
+        }
+        val appCtx = context.applicationContext
+        executor.execute {
+            try {
+                installApkViaSession(appCtx, apkFile)
+            } catch (t: Throwable) {
+                UnbezelState.appendLog("warn", "会话式安装启动失败，回退系统安装器: ${t.message}")
+                mainHandler.post {
+                    runCatching { appCtx.startActivity(buildInstallIntent(appCtx, apkFile)) }
+                        .onFailure { fallbackErr ->
+                            onError?.invoke("无法拉起系统安装程序：${fallbackErr.message}")
+                        }
+                }
+            } finally {
+                installSubmitting.set(false)
+            }
+        }
+    }
+
+    internal fun installApkViaSession(context: Context, apkFile: File): Int {
+        val appCtx = context.applicationContext
+        val installer = appCtx.packageManager.packageInstaller
+        val size = apkFile.length().takeIf { it > 0L } ?: -1L
+        val params = PackageInstaller.SessionParams(
+            PackageInstaller.SessionParams.MODE_FULL_INSTALL,
+        ).apply {
+            setAppPackageName(appCtx.packageName)
+            setInstallReason(PackageManager.INSTALL_REASON_USER)
+            if (size > 0L) {
+                setSize(size)
+            }
+        }
+
+        val sessionId = installer.createSession(params)
+        var committed = false
+        try {
+            installer.openSession(sessionId).use { session ->
+                session.openWrite("base.apk", 0L, size).use { output ->
+                    FileInputStream(apkFile).use { input ->
+                        input.copyTo(output, 32 * 1024)
+                    }
+                    session.fsync(output)
+                }
+                val callbackIntent = Intent(appCtx, AppInstallResultReceiver::class.java).apply {
+                    action = ACTION_INSTALL_RESULT
+                }
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pendingIntent = PendingIntent.getBroadcast(
+                    appCtx,
+                    sessionId,
+                    callbackIntent,
+                    flags,
+                )
+                session.commit(pendingIntent.intentSender)
+                committed = true
+            }
+            return sessionId
+        } finally {
+            if (!committed) {
+                runCatching { installer.abandonSession(sessionId) }
+            }
+        }
     }
 
     fun buildInstallIntent(context: Context, apkFile: File): Intent {

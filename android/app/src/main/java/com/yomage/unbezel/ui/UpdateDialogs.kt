@@ -79,8 +79,9 @@ fun UpdateDialogsHost(
     val context = LocalContext.current
 
     fun launchInstaller(apkFile: File) {
-        runCatching { context.startActivity(AppUpdater.buildInstallIntent(context, apkFile)) }
-            .onFailure { onShowMessage("无法拉起系统安装程序：${it.message}") }
+        AppUpdater.installApk(context, apkFile) { err ->
+            onShowMessage(err)
+        }
     }
 
     val unknownSourcesLauncher = rememberLauncherForActivityResult(

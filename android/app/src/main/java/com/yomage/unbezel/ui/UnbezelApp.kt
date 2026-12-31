@@ -551,8 +551,9 @@ fun UnbezelApp(
                                 if (!context.packageManager.canRequestPackageInstalls()) {
                                     updateController.pendingUnknownSourcesApk = apk
                                 } else {
-                                    runCatching { context.startActivity(AppUpdater.buildInstallIntent(context, apk)) }
-                                        .onFailure { showMessage("无法拉起系统安装程序：${it.message}") }
+                                    AppUpdater.installApk(context, apk) { err ->
+                                        showMessage(err)
+                                    }
                                 }
                             },
                         )

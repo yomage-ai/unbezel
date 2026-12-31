@@ -72,7 +72,7 @@
 
         <service
             android:name=".UnbezelAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/accessibility_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -94,6 +94,10 @@
 
         <receiver
             android:name=".AdbPairingNotificationReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".AppInstallResultReceiver"
             android:exported="false" />
 
         <service
