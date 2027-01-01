@@ -39,8 +39,17 @@ fn make_dev(id: &str, platform: Platform) -> DeviceInfo {
     )
 }
 
+fn scaled_timeout(base_secs: u64) -> Duration {
+    let scale = std::env::var("UNBEZEL_TEST_TIMEOUT_SCALE")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    Duration::from_secs(base_secs.saturating_mul(scale))
+}
+
 async fn wait_for_zero_workers(hub: &DeskHubHandle, label: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + scaled_timeout(3);
     loop {
         let count = hub.client().usp_active_workers().await.unwrap_or(0);
         if count == 0 {
@@ -61,7 +70,7 @@ async fn wait_for_frames(
 ) -> (usize, unbezel_runtime::UspDecodedFrame) {
     let mut seen = 0usize;
     let mut last_frame = None;
-    let res = timeout(Duration::from_secs(6), async {
+    let res = timeout(scaled_timeout(6), async {
         while let Some(note) = hub.notifications.recv().await {
             if let HubNotification::UspStreamFrame(frame) = note
                 && frame.session_id == expected_session
@@ -858,7 +867,7 @@ async fn usp_phase2_cursor_plane_5ms_audio_mute_and_host_one_click_disconnect() 
     let mut cached_cursor_shape_ids: HashSet<u64> = HashSet::new();
     let mut saw_visible_lru_moves = 0usize;
     let mut saw_audio_telemetry = false;
-    let phase2_rx = timeout(Duration::from_secs(6), async {
+    let phase2_rx = timeout(scaled_timeout(6), async {
         while let Some(note) = viewer_hub.notifications.recv().await {
             match note {
                 HubNotification::UspStreamFrame(frame) if frame.session_id == sid => {
@@ -1272,7 +1281,7 @@ async fn concurrent_multi_peer_usp_viewer_streams_isolate_mute_keep_warm_stop_an
     // Wait until BOTH sessions deliver multiple live decoded frames concurrently.
     let mut frames_c = 0usize;
     let mut frames_d = 0usize;
-    let both_live = timeout(Duration::from_secs(6), async {
+    let both_live = timeout(scaled_timeout(6), async {
         while let Some(note) = viewer_hub.notifications.recv().await {
             if let HubNotification::UspStreamFrame(frame) = note {
                 if frame.session_id == sid_c {
@@ -1307,7 +1316,7 @@ async fn concurrent_multi_peer_usp_viewer_streams_isolate_mute_keep_warm_stop_an
         .client()
         .park_usp_stream_keep_warm(sid_c, 80)
         .unwrap();
-    let expired_c = timeout(Duration::from_secs(3), async {
+    let expired_c = timeout(scaled_timeout(3), async {
         while let Some(note) = viewer_hub.notifications.recv().await {
             if let HubNotification::UspStreamStopped {
                 session_id,

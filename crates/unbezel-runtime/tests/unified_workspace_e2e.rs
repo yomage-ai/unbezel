@@ -705,6 +705,23 @@ async fn lossless_three_way_view_handoff_physical_and_slide_screen() {
     })
     .await;
 
+    // Also wait for `hub_b` to finish PersonalSpace layout projection and clear `layout_conflict`;
+    // otherwise `FocusEnter` from `hub_a` can race ahead of `hub_b` unblocking the peer and be
+    // retired by `authorize_entry`.
+    let client_b = hub_b.client();
+    wait_until("hub_b clears layout_conflict for mac-handoff", || {
+        let client_b = client_b.clone();
+        let aid = a.device.id.clone();
+        Box::pin(async move {
+            let s = client_b.snapshot().await.ok()?;
+            s.peers
+                .iter()
+                .find(|p| p.device.id == aid && p.connected && !p.layout_conflict)
+                .map(|_| ())
+        })
+    })
+    .await;
+
     // Enter Physical remote focus.
     hub_a
         .send(HubCommand::FocusDevice {

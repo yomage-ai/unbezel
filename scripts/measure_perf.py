@@ -37,18 +37,31 @@ def environment():
                 free_gib=round(shutil.disk_usage(".").free / 2**30, 2), thermal=thermal)
 
 
+MAX_PREPARE_SAMPLES = 14
+PREPARE_SLEEP_SECS = 15
+
+
 def prepare(directory, attempt):
-    for sample in range(4):
+    prev_load = None
+    non_improving = 0
+    for sample in range(MAX_PREPARE_SAMPLES):
         env = environment()
         (directory / f"host-{attempt}-{sample}.json").write_text(json.dumps(env))
         note(f"- Attempt {attempt} · load {env['load']:.2f} / {env['cpus']} CPUs · "
              f"{env['free_gib']} GiB free · thermal {env['thermal']}")
         if env["free_gib"] < 1:
             raise SystemExit("Insufficient disk space for the file transfer benchmarks")
-        if env["load"] < env["cpus"] and env["thermal"] not in ("serious", "critical"):
+        overheated = env["thermal"] in ("serious", "critical")
+        if env["load"] < env["cpus"] and not overheated:
             return
-        if sample < 3:
-            time.sleep(20)
+        if prev_load is not None and (overheated or env["load"] >= prev_load * 0.95):
+            non_improving += 1
+        else:
+            non_improving = 0
+        prev_load = env["load"]
+        if non_improving >= 3 or sample + 1 == MAX_PREPARE_SAMPLES:
+            break
+        time.sleep(PREPARE_SLEEP_SECS)
     raise SystemExit("Runner remains overloaded or thermally constrained")
 
 
