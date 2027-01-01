@@ -600,7 +600,10 @@ fn concurrent_viewers_isolate_replace_mute_keep_warm_stop_and_disconnect() {
     // 4. Parking/expiring keep-warm on C stops ONLY C, never D.
     let t0 = Instant::now();
     assert!(mgr.park_viewer_stream_keep_warm(sid_c2, 50, t0));
-    assert!(mgr.sweep_expired_keep_warms(t0 + Duration::from_millis(20)).is_empty());
+    assert!(
+        mgr.sweep_expired_keep_warms(t0 + Duration::from_millis(20))
+            .is_empty()
+    );
     let expired = mgr.sweep_expired_keep_warms(t0 + Duration::from_millis(60));
     assert_eq!(expired, vec![(peer_c.clone(), sid_c2)]);
     assert!(!mgr.active_viewers.contains_key(&sid_c2));
@@ -636,10 +639,7 @@ fn concurrent_viewers_isolate_replace_mute_keep_warm_stop_and_disconnect() {
 
     let mut stopped_all = mgr.stop_viewer_stream(None, "stop all");
     stopped_all.sort_by_key(|(_, sid)| *sid);
-    assert_eq!(
-        stopped_all,
-        vec![(peer_d, sid_d), (peer_c, sid_c4)]
-    );
+    assert_eq!(stopped_all, vec![(peer_d, sid_d), (peer_c, sid_c4)]);
     assert!(mgr.active_viewers.is_empty());
     assert!(mgr.pending_viewers.is_empty());
     await_workers(&mgr, 0);

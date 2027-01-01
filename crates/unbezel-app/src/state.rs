@@ -466,20 +466,6 @@ pub(crate) fn layout_position_overlaps(
         }
         let ow = other.device.display.physical_width_mm.max(30.0);
         let oh = other.device.display.physical_height_mm.max(30.0);
-        // A portal-slotted SlideScreen peer visually occupies its proportional edge portal rect
-        // (not its legacy pre-slot `origin_x_mm`/`origin_y_mm`), so check overlap against that
-        // effective rect. This allows dragging a 3rd+ SlideScreen peer onto an already-slotted
-        // edge to detect the occupied edge and trigger `split_even(..., N)`, while freeing the
-        // peer's old legacy coordinates for unrelated edges.
-        if let Some(slot) = other.portal_slot
-            && (other.crossing_mode == CrossingMode::SlideScreen
-                || !other.physical_capable
-                || !other.connected)
-        {
-            let ((px, py), (pw, ph)) =
-                crate::stage::portal_slot_visual_rect_mm((lw, lh), (ow, oh), slot);
-            return overlaps(px, py, pw, ph);
-        }
         overlaps(other.origin_x_mm, other.origin_y_mm, ow, oh)
     })
 }
@@ -666,7 +652,8 @@ impl AppSnapshot {
         self.workspace_mode.is_portable()
     }
 
-    /// Online or WAN-reachable personal devices with input support belong to the unified 2D workspace.
+    /// All non-paused personal devices with input support (online, WAN-dormant, and offline
+    /// placeholders) belong to the unified 2D workspace so positions remain stable across disconnects.
     pub(crate) fn screen_peers(&self) -> impl Iterator<Item = &HubPeerSnapshot> {
         self.connected_peers
             .iter()
@@ -689,9 +676,21 @@ impl AppSnapshot {
             .map(|p| p.generation)
     }
 
+    /// Returns `(generation, normalized_fingerprint, admission)` for `id`, uniquely pinning
+    /// both live (`generation >= 1`) and offline/dormant (`generation == 0`) screen edits across
+    /// same-name member removal and re-admission.
+    pub(crate) fn screen_edit_identity(
+        &self,
+        id: &str,
+    ) -> Option<(u64, Option<String>, Option<String>)> {
+        let p = self.screen_peers().find(|p| p.device.id.as_str() == id)?;
+        let fp =
+            (!p.fingerprint.trim().is_empty()).then(|| p.fingerprint.trim().to_ascii_lowercase());
+        Some((p.generation, fp, p.admission.clone()))
+    }
+
     pub(crate) fn is_screen_peer(&self, peer: &HubPeerSnapshot) -> bool {
-        (peer.connected || peer.reachable)
-            && peer.device.role.accepts_edge_crossing()
+        peer.device.role.accepts_edge_crossing()
             && self
                 .personal_devices
                 .iter()
@@ -702,7 +701,7 @@ impl AppSnapshot {
         let peer = self
             .connected_peers
             .iter()
-            .find(|p| (p.connected || p.reachable) && p.device.id.as_str() == id)?;
+            .find(|p| p.device.id.as_str() == id)?;
         self.personal_devices
             .iter()
             .find(|d| !d.paused && d.fingerprint.eq_ignore_ascii_case(&peer.fingerprint))
@@ -710,8 +709,8 @@ impl AppSnapshot {
     }
 
     /// Returns whether the peer identified by `device_id` is currently using virtual edge slide-in
-    /// under the active workspace mode (Portable mode, WAN peers, dormant reachable peers, and
-    /// portal-slot peers all resolve to `SlideScreen`).
+    /// under the active workspace mode (Portable mode, WAN peers, and dormant reachable peers all
+    /// resolve to `SlideScreen`).
     pub(crate) fn is_slide_screen(&self, device_id: &str) -> bool {
         let dev = device_id.trim();
         if dev.is_empty() || dev == self.local_id() {
@@ -726,8 +725,7 @@ impl AppSnapshot {
             .find(|p| (p.connected || p.reachable) && p.device.id.as_str() == dev)
             && (peer.crossing_mode == CrossingMode::SlideScreen
                 || peer.connection_path.is_wan()
-                || (!peer.connected && peer.reachable)
-                || peer.portal_slot.is_some())
+                || (!peer.connected && peer.reachable))
         {
             return true;
         }
@@ -814,6 +812,9 @@ impl AppSnapshot {
 
     /// Formats compact connection path + RTT tooltip/telemetry copy per DESIGN.md.
     pub(crate) fn peer_path_tooltip(peer: &HubPeerSnapshot) -> String {
+        if !peer.connected && !peer.reachable {
+            return "当前离线".to_owned();
+        }
         if !peer.connected && peer.reachable {
             return "跨网待机 · 按需接通".to_owned();
         }
@@ -1029,6 +1030,7 @@ pub(crate) fn test_hub_peer(
         monitors: Vec::new(),
         device,
         fingerprint: fingerprint.into(),
+        admission: None,
         origin_x_mm,
         origin_y_mm,
         rtt_ms: 1.0,
@@ -1045,7 +1047,6 @@ pub(crate) fn test_hub_peer(
         configured_crossing_mode: CrossingMode::Physical,
         physical_capable: connected,
         can_demote_to_physical: connected,
-        portal_slot: None,
         seam_edge: None,
         is_bridged: false,
     }
@@ -1057,7 +1058,7 @@ mod tests {
     use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform};
 
     #[test]
-    fn screen_layout_excludes_pocket_unpaired_disconnected_and_paused_peers() {
+    fn screen_layout_retains_offline_personal_peers_and_excludes_pocket_unpaired_and_paused() {
         let mut snap = AppSnapshot::default();
         for (id, role) in [
             ("desktop", DeviceRole::Control),
@@ -1092,7 +1093,7 @@ mod tests {
             ));
         }
         let visible: Vec<_> = snap.screen_peers().map(|p| p.device.id.as_str()).collect();
-        assert_eq!(visible, ["desktop", "android"]);
+        assert_eq!(visible, ["desktop", "android", "offline"]);
         assert_eq!(snap.connected_peers.len(), 6);
     }
 
@@ -1302,9 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_position_overlaps_checks_portal_slot_visual_rect_not_legacy_origin() {
-        use unbezel_proto::{Edge, EdgePortalSlot};
-
+    fn layout_position_overlaps_enforces_2d_rects_including_stacked_and_offline_peers() {
         let local = DeviceInfo::new(
             DeviceId::new("local"),
             "Local",
@@ -1315,7 +1314,7 @@ mod tests {
         );
         let lw = local.display.physical_width_mm;
 
-        let mk_slide = |id: &str, ox: f32, oy: f32, slot: Option<EdgePortalSlot>| {
+        let mk_peer = |id: &str, ox: f32, oy: f32, connected: bool| {
             let mut p = test_hub_peer(
                 DeviceInfo::new(
                     DeviceId::new(id),
@@ -1328,44 +1327,39 @@ mod tests {
                 format!("fp-{id}"),
                 ox,
                 oy,
-                true,
+                connected,
             );
             p.crossing_mode = CrossingMode::SlideScreen;
-            p.portal_slot = slot;
             p
         };
 
-        // Peer A had legacy origin on the LEFT (-310, 0), but now occupies Right portal [0..0.5].
-        let peer_a = mk_slide(
-            "PeerA",
-            -310.0,
-            0.0,
-            Some(EdgePortalSlot {
-                edge: Edge::Right,
-                start_ratio: 0.0,
-                end_ratio: 0.5,
-            }),
-        );
-        let peer_b = mk_slide(
-            "PeerB",
-            lw,
-            0.0,
-            Some(EdgePortalSlot {
-                edge: Edge::Right,
-                start_ratio: 0.5,
-                end_ratio: 1.0,
-            }),
-        );
-        let peer_c = mk_slide("PeerC", -310.0, 0.0, None);
+        // Two peers stacked vertically along the Right edge in global 2D coordinates (one offline).
+        let peer_a = mk_peer("PeerA", lw, -80.0, true);
+        let ph = peer_a.device.display.physical_height_mm;
+        let peer_b = mk_peer("PeerB", lw, -80.0 + ph, false);
+        let peer_c = mk_peer("PeerC", -310.0, 0.0, true);
         let peers = vec![peer_a, peer_b, peer_c];
 
-        // Dragging 3rd SlideScreen peer onto Right edge MUST detect overlap with slotted edge.
-        assert!(layout_position_overlaps(&local, &peers, "PeerC", (lw, 0.0)));
-        // Dragging PeerC onto Left edge is free because PeerA's portal rect is on Right, not Left.
+        // Dropping PeerC on top of online PeerA or offline PeerB MUST be blocked.
+        assert!(layout_position_overlaps(
+            &local,
+            &peers,
+            "PeerC",
+            (lw, -80.0)
+        ));
+        assert!(layout_position_overlaps(
+            &local,
+            &peers,
+            "PeerC",
+            (lw, -80.0 + ph)
+        ));
+        // Dropping PeerC on the free Left edge succeeds cleanly.
         let cw = peers[2].device.display.physical_width_mm;
-        assert!(!layout_position_overlaps(&local, &peers, "PeerC", (-cw, 0.0)));
-        // Dragging portal-slotted PeerA away to free Left edge (with only PeerA & PeerB) does not
-        // collide with PeerB on Right.
-        assert!(!layout_position_overlaps(&local, &peers[..2], "PeerA", (-cw, 0.0)));
+        assert!(!layout_position_overlaps(
+            &local,
+            &peers,
+            "PeerC",
+            (-cw, 0.0)
+        ));
     }
 }

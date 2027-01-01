@@ -181,6 +181,9 @@ impl UnbezelApp {
             .find(|p| p.device.id.as_str() == id)
             .cloned()
         {
+            if !peer.connected && !peer.reachable {
+                return;
+            }
             if peer.screen_off {
                 self.begin_wake_remote_peer(id, true);
                 return;
@@ -202,7 +205,7 @@ impl UnbezelApp {
             && self
                 .snap
                 .screen_peers()
-                .any(|p| p.device.id.as_str() == focus)
+                .any(|p| p.connected && p.device.id.as_str() == focus)
     }
 
     // Return true to bring the canvas back into view after selecting a row far down the list.
@@ -460,12 +463,13 @@ impl UnbezelApp {
                 }
                 if self.snap.personal_joined {
                     let members = self.snap.personal_devices.clone();
-                    // Render reachable personal devices first (LAN online + WAN reachable together),
-                    // followed by offline / paused members at the tail.
-                    let mut offline_members = Vec::new();
+                    // Keep all non-paused personal devices in stable deterministic order so rows
+                    // never jump up and down when a device sleeps or loses network; keep only
+                    // paused members at the tail.
+                    let mut paused_members = Vec::new();
                     for member in members {
                         if member.paused {
-                            offline_members.push(member);
+                            paused_members.push(member);
                             continue;
                         }
                         if let Some(peer) = self
@@ -526,11 +530,11 @@ impl UnbezelApp {
                                 Some(member.fingerprint.as_str()),
                             );
                         } else {
-                            offline_members.push(member);
+                            reveal |= self.offline_member(ui, &member);
                         }
                     }
-                    for member in offline_members {
-                        self.offline_member(ui, &member);
+                    for member in paused_members {
+                        let _ = self.offline_member(ui, &member);
                     }
                 }
             });
@@ -542,7 +546,7 @@ impl UnbezelApp {
         &mut self,
         ui: &mut Ui<'_>,
         member: &unbezel_runtime::personal::PersonalDevice,
-    ) {
+    ) -> bool {
         let theme = ui.theme();
         let fp = &member.fingerprint;
         let wan = (!member.paused)
@@ -556,26 +560,86 @@ impl UnbezelApp {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("未能接通工作区")
             .to_owned();
+        let stage_id: Option<String> = (!member.paused)
+            .then(|| {
+                self.snap
+                    .screen_peers()
+                    .find(|p| p.fingerprint.eq_ignore_ascii_case(fp))
+                    .map(|p| p.device.id.as_str().to_owned())
+            })
+            .flatten();
+        let on_stage = stage_id.is_some();
+        let selected = stage_id
+            .as_deref()
+            .is_some_and(|id| !ui.files_hovering() && self.selected_peer_id.as_deref() == Some(id));
+        let bg = if selected {
+            brand_wash(&theme).alpha(0.68)
+        } else {
+            theme.surface
+        };
         ui.key(fp, |ui| {
-            ui.row()
+            let ((), response) = ui
+                .row()
                 .w_fill()
                 .px(12)
                 .py(9)
                 .gap(12)
                 .rounded(10)
+                .bg(bg)
+                .hover(|s| {
+                    if on_stage {
+                        s.bg(if selected {
+                            brand_wash(&theme)
+                        } else {
+                            theme.background
+                        })
+                    } else {
+                        s
+                    }
+                })
                 .items_center()
-                .children(|ui| {
+                .children_with_response(|ui| {
                     ui.row()
                         .p(9)
                         .rounded(10)
-                        .bg(theme.background)
+                        .bg(if selected {
+                            theme.surface
+                        } else {
+                            theme.background
+                        })
                         .children(|ui| {
-                            ui.icon(device_icon(member.platform))
-                                .size(22)
-                                .text_color(theme.muted_foreground);
+                            ui.icon(device_icon(member.platform)).size(22).text_color(
+                                if selected {
+                                    brand_ink(&theme)
+                                } else {
+                                    theme.muted_foreground
+                                },
+                            );
                         });
                     ui.column().w_fill().gap(2).children(|ui| {
                         ui.row().gap(8).items_center().children(|ui| {
+                            if !member.paused {
+                                let dot_col = if wan_failed {
+                                    Color::hex(0xEF4444).alpha(0.85)
+                                } else {
+                                    Color::hex(0x94A3B8).alpha(0.55)
+                                };
+                                let ((), dot_resp) = ui
+                                    .row()
+                                    .w(8)
+                                    .h(8)
+                                    .rounded(4)
+                                    .bg(dot_col)
+                                    .children_with_response(|_| {});
+                                ui.tooltip(
+                                    &dot_resp,
+                                    if wan_failed {
+                                        wan_reason.as_str()
+                                    } else {
+                                        "当前离线 · 位置已保留，上线后自动同步"
+                                    },
+                                );
+                            }
                             ui.text(&member.name)
                                 .font_semibold()
                                 .truncate()
@@ -612,11 +676,27 @@ impl UnbezelApp {
                             });
                         }
                     } else if wan_failed && ui.button("重试").outline().small().clicked() {
-                        self.enter_remote_workspace(&member.name, Some(fp.clone()), false);
+                        self.enter_remote_workspace(
+                            stage_id.as_deref().unwrap_or(&member.name),
+                            Some(fp.clone()),
+                            false,
+                        );
                     }
                     self.render_offline_member_menu(ui, fp, &member.name, member.paused);
                 });
-        });
+            if !on_stage {
+                return false;
+            }
+            if response.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if response.clicked()
+                && let Some(id) = stage_id
+            {
+                self.selected_peer_id = Some(id);
+            }
+            response.clicked()
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

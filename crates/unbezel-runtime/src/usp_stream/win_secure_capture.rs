@@ -128,7 +128,11 @@ impl<B: SecureDesktopFallbackBackend> SecureDesktopFallbackCapture<B> {
         id
     }
 
-    fn enter_elevated_fallback(&mut self, first_frame: CapturedFrame, prefetch: bool) -> CapturedFrame {
+    fn enter_elevated_fallback(
+        &mut self,
+        first_frame: CapturedFrame,
+        prefetch: bool,
+    ) -> CapturedFrame {
         let _ = self.primary.stop();
         self.mode = CaptureActiveMode::ElevatedFallback;
         self.transition_started_at = None;
@@ -147,12 +151,13 @@ impl<B: SecureDesktopFallbackBackend> SecureDesktopFallbackCapture<B> {
 
     fn format_secure_desktop_blocked_error(dxgi_err: &HwError, fallback_err: &HwError) -> HwError {
         let detail = match fallback_err {
-            HwError::Capture(msg) | HwError::PermissionDenied(msg) | HwError::Backend { message: msg, .. } => {
-                msg.as_str()
-            }
+            HwError::Capture(msg)
+            | HwError::PermissionDenied(msg)
+            | HwError::Backend { message: msg, .. } => msg.as_str(),
             _ => "",
         };
-        if detail.contains("系统权限") || detail.contains("更新服务") || detail.contains("系统服务") {
+        if detail.contains("系统权限") || detail.contains("更新服务") || detail.contains("系统服务")
+        {
             HwError::Capture(format!("secure_desktop_blocked: {detail}"))
         } else {
             HwError::Capture(format!(
@@ -281,9 +286,10 @@ impl<B: SecureDesktopFallbackBackend> VideoCaptureSource for SecureDesktopFallba
                         self.prefetched_frame = Some(stashed);
                         Ok(())
                     }
-                    Err(fallback_err) => {
-                        Err(Self::format_secure_desktop_blocked_error(&dxgi_err, &fallback_err))
-                    }
+                    Err(fallback_err) => Err(Self::format_secure_desktop_blocked_error(
+                        &dxgi_err,
+                        &fallback_err,
+                    )),
                 }
             }
         }
@@ -347,8 +353,10 @@ mod win_backend {
             &mut self,
             display_index: u32,
             max_width: u32,
-        ) -> Result<unbezel_platform::win_elevated::ElevatedCapturedFrame, unbezel_platform::PlatformError>
-        {
+        ) -> Result<
+            unbezel_platform::win_elevated::ElevatedCapturedFrame,
+            unbezel_platform::PlatformError,
+        > {
             if self.session.is_none() {
                 self.session = Some(ElevatedCaptureSession::connect(Duration::from_millis(400))?);
             }
@@ -508,7 +516,15 @@ mod tests {
     }
 
     impl MockElevatedBackend {
-        fn new(secure_active: bool) -> (Self, Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU32>, Arc<AtomicBool>) {
+        fn new(
+            secure_active: bool,
+        ) -> (
+            Self,
+            Arc<AtomicBool>,
+            Arc<AtomicU32>,
+            Arc<AtomicU32>,
+            Arc<AtomicBool>,
+        ) {
             let sec = Arc::new(AtomicBool::new(secure_active));
             let caps = Arc::new(AtomicU32::new(0));
             let discs = Arc::new(AtomicU32::new(0));
@@ -533,7 +549,11 @@ mod tests {
             self.secure_active.load(Ordering::Acquire)
         }
 
-        fn capture_frame(&mut self, _display_index: u32, _max_width: u32) -> HwResult<CapturedFrame> {
+        fn capture_frame(
+            &mut self,
+            _display_index: u32,
+            _max_width: u32,
+        ) -> HwResult<CapturedFrame> {
             if self.fail_capture.load(Ordering::Acquire) {
                 return Err(HwError::Capture(
                     "远端 Windows 正处于锁屏/登录安全桌面，需在远端「系统权限」安装 Unbezel 系统服务"
@@ -567,7 +587,8 @@ mod tests {
         cap.fallback_frame_interval = Duration::ZERO;
         cap.dxgi_probe_interval = Duration::ZERO;
 
-        cap.start().expect("fallback must allow stream start on Winlogon");
+        cap.start()
+            .expect("fallback must allow stream start on Winlogon");
         assert!(cap.is_running());
         assert_eq!(cap.mode, CaptureActiveMode::ElevatedFallback);
         assert_eq!(captures.load(Ordering::Acquire), 1);
@@ -588,7 +609,10 @@ mod tests {
         secure_active.store(false, Ordering::Release);
         let f2 = cap.next_frame(Duration::from_millis(5)).unwrap();
         assert_eq!(cap.mode, CaptureActiveMode::Primary);
-        assert_eq!(f2.frame_id, 2, "frame_id must remain strictly monotonic across recovery");
+        assert_eq!(
+            f2.frame_id, 2,
+            "frame_id must remain strictly monotonic across recovery"
+        );
         assert_eq!(f2.surface.read_bgra().unwrap()[0], 0x22);
         assert_eq!(disconnects.load(Ordering::Acquire), 1);
     }
@@ -636,7 +660,9 @@ mod tests {
         fail.store(true, Ordering::Release);
         let mut cap = SecureDesktopFallbackCapture::new(Box::new(primary), backend, 0, 2560);
 
-        let err = cap.start().expect_err("must fail when elevated service is unavailable");
+        let err = cap
+            .start()
+            .expect_err("must fail when elevated service is unavailable");
         let msg = err.to_string();
         assert!(msg.contains("secure_desktop_blocked:"), "got {msg}");
         assert!(msg.contains("系统权限"), "got {msg}");

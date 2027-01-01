@@ -23,8 +23,8 @@ pub use engine::{
 pub use error::CoreError;
 pub use keymap::{KeyTranslator, KeymapConfig};
 pub use layout::{
-    Alignment, CrossingMatch, MonitorEdgeKind, PlacedDevice, PortalSlot, SEAM_EPSILON_MM,
-    SpaceLayout, classify_monitor_edge, default_alignment_for_edge, find_adjacent_monitor,
+    Alignment, CrossingMatch, MonitorEdgeKind, PlacedDevice, SEAM_EPSILON_MM, SpaceLayout,
+    classify_monitor_edge, default_alignment_for_edge, find_adjacent_monitor,
     monitor_edge_has_adjacent, monitor_edge_to_desktop_px, screens_can_cross,
     select_entry_monitor_index,
 };

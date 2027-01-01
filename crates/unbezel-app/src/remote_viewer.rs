@@ -15,7 +15,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "macos")]
 use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use cpui::{
     Align, Bitmap, Color, CursorIcon, IconName, Key, Options, Rect, Side, Sizing, Style, Theme,
@@ -25,11 +24,9 @@ use unbezel_proto::{
     AgentUiAction, ButtonState, DeviceGlobalAction, KeyCode, MonitorRect, MouseButton, Platform,
     PrivacyCurtainConfig,
 };
-#[cfg(target_os = "macos")]
-use unbezel_runtime::MacVideoLayerHost;
 use unbezel_runtime::{
-    FrameSurface, RuntimeTrafficSnapshot, StreamTelemetrySnapshot, TraceStatus, UspStreamMode,
-    UspViewerPresentation,
+    FrameSurface, NativeVideoSurfaceHost, RuntimeTrafficSnapshot, StreamTelemetrySnapshot,
+    TraceStatus, UspStreamMode, UspViewerPresentation,
 };
 
 use crate::a_card_shadow;
@@ -753,7 +750,11 @@ pub(crate) fn format_usp_telemetry_detail(tel: &StreamTelemetrySnapshot) -> Stri
         String::new()
     };
     let gpu_part = if tel.gpu_zero_copy && tel.gpu_cas_active {
-        " · Metal GPU CAS"
+        if cfg!(target_os = "windows") {
+            " · D3D11 GPU CAS"
+        } else {
+            " · Metal GPU CAS"
+        }
     } else if tel.gpu_zero_copy {
         " · GPU 零拷贝"
     } else {
@@ -1128,12 +1129,12 @@ pub(crate) struct RemoteViewerState {
     pub(crate) reported_viewer_presentation: Option<UspViewerPresentation>,
     /// Last physical draw pixel size reported to the USP receiver worker for off-UI-thread scaling.
     pub(crate) reported_viewer_target_px: Option<(u32, u32)>,
-    /// Set when native macOS `MacVideoLayerHost` creation or `sync_surface` fails so subsequent
-    /// frames immediately switch to off-UI-thread CPU RGBA presentation.
-    pub(crate) mac_gpu_layer_failed: bool,
-    /// Native macOS `CALayer` sublayer host for zero-copy `IOSurface` video presentation behind `cpui`.
-    #[cfg(target_os = "macos")]
-    mac_video_layer: Option<MacVideoLayerHost>,
+    /// Set when native GPU compositor (`NativeVideoSurfaceHost`: macOS `CALayer` / Windows
+    /// `DirectComposition`) creation or `sync_surface` fails so subsequent frames immediately
+    /// switch to off-UI-thread CPU RGBA presentation.
+    pub(crate) native_gpu_layer_failed: bool,
+    /// Cross-platform zero-copy GPU surface host (macOS `CALayer` / Windows `DirectComposition`).
+    native_video_layer: Option<NativeVideoSurfaceHost>,
 }
 
 impl Default for RemoteViewerState {
@@ -1213,9 +1214,8 @@ impl Default for RemoteViewerState {
             viewer_presentation_owner: None,
             reported_viewer_presentation: None,
             reported_viewer_target_px: None,
-            mac_gpu_layer_failed: false,
-            #[cfg(target_os = "macos")]
-            mac_video_layer: None,
+            native_gpu_layer_failed: false,
+            native_video_layer: None,
         }
     }
 }
@@ -1336,7 +1336,7 @@ impl RemoteViewerState {
         self.hotkeys_open = false;
         self.clear_frame_state();
         dst.clear_usp_viewer_presentation();
-        dst.mac_gpu_layer_failed = false;
+        dst.native_gpu_layer_failed = false;
         cmds
     }
 
@@ -1460,9 +1460,9 @@ impl RemoteViewerState {
     }
 
     pub(crate) fn clear_frame_state(&mut self) {
-        self.hide_mac_video_layer();
+        self.hide_native_video_layer();
         self.clear_usp_viewer_presentation();
-        self.mac_gpu_layer_failed = false;
+        self.native_gpu_layer_failed = false;
         self.in_flight = false;
         self.active_request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
@@ -1576,7 +1576,7 @@ impl RemoteViewerState {
         self.remote_cursor = None;
         self.viewer_presentation_owner =
             Some(unbezel_runtime::allocate_usp_viewer_presentation_owner());
-        self.mac_gpu_layer_failed = false;
+        self.native_gpu_layer_failed = false;
         let enable_audio = self.audio_enabled && matches!(target, UiTarget::Peer(_));
         Some(UiCommand::StartUspStream {
             request_id: req_id,
@@ -1614,7 +1614,7 @@ impl RemoteViewerState {
         self.last_error = None;
         self.control_suspended_by_stop = false;
         self.auto_stream_pending = false;
-        self.mac_gpu_layer_failed = false;
+        self.native_gpu_layer_failed = false;
     }
 
     /// Enters `Starting` for a hub-initiated pre-warm/slide stream whose monotonic `request_id`
@@ -1633,7 +1633,7 @@ impl RemoteViewerState {
         self.last_error = None;
         self.control_suspended_by_stop = false;
         self.auto_stream_pending = false;
-        self.mac_gpu_layer_failed = false;
+        self.native_gpu_layer_failed = false;
     }
 
     pub(crate) fn matches_stream_request_id(&self, request_id: u64) -> bool {
@@ -1655,7 +1655,7 @@ impl RemoteViewerState {
     /// Variant of [`Self::stop_stream`] specifying the outgoing `target` explicitly (used when
     /// a UI dropdown has already mutated `self.target` to the new selection).
     pub(crate) fn stop_stream_for_target(&mut self, target: Option<&UiTarget>) -> Option<UiCommand> {
-        self.hide_mac_video_layer();
+        self.hide_native_video_layer();
         self.clear_usp_viewer_presentation();
         self.record_finished_hub_prewarm_request_id();
         self.awaiting_hub_prewarm_min_request_id = None;
@@ -1821,20 +1821,50 @@ impl RemoteViewerState {
         self.control_suspended_by_stop = false;
     }
 
-    /// Hides the native macOS `CALayer` video presenter and releases its displayed `IOSurface`.
-    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
-    pub(crate) fn hide_mac_video_layer(&mut self) {
-        #[cfg(target_os = "macos")]
-        if let Some(ref mut layer) = self.mac_video_layer {
+    /// Hides the cross-platform native GPU video layer (`CALayer` on macOS / `DirectComposition`
+    /// on Windows) and releases any retained GPU surface handle.
+    pub(crate) fn hide_native_video_layer(&mut self) {
+        if let Some(ref mut layer) = self.native_video_layer {
             layer.hide();
         }
     }
 
-    /// Returns `true` when the active stage is eligible for zero-copy macOS `CALayer` presentation
-    /// (independent of whether the currently held `last_frame` already carried a `gpu_surface`, so
-    /// the receiver worker can switch cleanly back from CPU animation frames to zero-copy GPU).
-    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
-    pub(crate) fn wants_mac_gpu_layer(
+    /// Compatibility alias forwarding callers in sibling modules to [`Self::hide_native_video_layer`].
+    pub(crate) fn hide_mac_video_layer(&mut self) {
+        self.hide_native_video_layer();
+    }
+
+    /// Returns `true` when any `cpui`-drawn stage overlay (header popover/menu, IME capsule,
+    /// stage-top drop/error/UIPI banner, or latency HUD) sits over the stage region.
+    ///
+    /// On Windows, `DirectComposition` composites above the `HWND`'s GDI redirection surface, so
+    /// [`Self::wants_native_gpu_layer`] yields to off-UI-thread `CpuScaled` while any of these
+    /// overlays are active so controls and notices are never occluded.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn has_windows_stage_overlay(&self, file_hover: bool) -> bool {
+        let has_undismissed_uipi_warning =
+            self.peer_uipi_warning
+                .as_ref()
+                .is_some_and(|(peer_id, _, _)| {
+                    self.peer_uipi_dismissed
+                        .as_ref()
+                        .is_none_or(|(dismissed_id, _)| dismissed_id != peer_id)
+                });
+        self.popover_open
+            || self.hotkeys_open
+            || self.ime_open
+            || self.drop_feedback.is_some()
+            || file_hover
+            || self.last_error.is_some()
+            || has_undismissed_uipi_warning
+            || self.latency_hud_enabled
+    }
+
+    /// Returns `true` when the active stage is eligible for zero-copy native GPU presentation
+    /// (macOS `CALayer` or Windows `DirectComposition`), independent of whether `last_frame`
+    /// already carried a `gpu_surface` so the receiver worker can switch cleanly back from CPU
+    /// animation frames to zero-copy GPU.
+    pub(crate) fn wants_native_gpu_layer(
         &self,
         ui: &Ui<'_>,
         allow_native_gpu_layer: bool,
@@ -1843,36 +1873,32 @@ impl RemoteViewerState {
         stage_w: f32,
         stage_h: f32,
     ) -> bool {
-        #[cfg(target_os = "macos")]
+        if !NativeVideoSurfaceHost::is_supported()
+            || !allow_native_gpu_layer
+            || self.native_gpu_layer_failed
+            || is_portrait_frame_on_landscape_host(frame_w, frame_h, stage_w, stage_h)
         {
-            if !allow_native_gpu_layer
-                || self.mac_gpu_layer_failed
-                || is_portrait_frame_on_landscape_host(frame_w, frame_h, stage_w, stage_h)
-            {
-                return false;
-            }
-            matches!(
-                ui.window_handle().ok().map(|h| h.as_raw()),
-                Some(RawWindowHandle::AppKit(_))
-            )
+            return false;
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (
-                ui,
-                allow_native_gpu_layer,
-                frame_w,
-                frame_h,
-                stage_w,
-                stage_h,
-            );
-            false
+        // On Windows, `cpui` paints popovers/hotkeys/IME/banners/HUD overlays onto the GDI
+        // redirection surface beneath the DirectComposition visual tree; yield cleanly to
+        // off-UI-thread `CpuScaled` while any stage overlay is active so controls and alerts
+        // are never occluded.
+        #[cfg(target_os = "windows")]
+        if self.has_windows_stage_overlay(ui.input().file_hover) {
+            return false;
         }
+        let Ok(handle) = ui.window_handle() else {
+            return false;
+        };
+        let raw = handle.as_raw();
+        matches!(raw, RawWindowHandle::AppKit(_) | RawWindowHandle::Win32(_))
+            && NativeVideoSurfaceHost::supports_raw_window_handle(raw)
     }
 
-    /// Returns `true` when the active frame can be presented via the zero-copy macOS `CALayer`
-    /// sublayer behind `cpui`'s transparent overlay.
-    pub(crate) fn can_use_mac_gpu_layer(
+    /// Returns `true` when the active frame can be presented via the zero-copy native GPU layer
+    /// (macOS `CALayer` or Windows `DirectComposition`).
+    pub(crate) fn can_use_native_gpu_layer(
         &self,
         ui: &Ui<'_>,
         allow_native_gpu_layer: bool,
@@ -1883,7 +1909,7 @@ impl RemoteViewerState {
             return false;
         };
         frame.gpu_surface.is_some()
-            && self.wants_mac_gpu_layer(
+            && self.wants_native_gpu_layer(
                 ui,
                 allow_native_gpu_layer,
                 frame.width,
@@ -1893,29 +1919,32 @@ impl RemoteViewerState {
             )
     }
 
-    #[cfg(target_os = "macos")]
-    fn sync_mac_video_layer(
+    fn sync_native_video_layer(
         &mut self,
         ui: &Ui<'_>,
         stage_rect: Rect,
         video_rect: Rect,
         surface: &dyn FrameSurface,
     ) -> bool {
-        let Ok(window_handle) = ui.window_handle() else {
-            self.hide_mac_video_layer();
-            return false;
-        };
-        if !matches!(window_handle.as_raw(), RawWindowHandle::AppKit(_)) {
-            self.hide_mac_video_layer();
+        if !NativeVideoSurfaceHost::is_supported() {
+            self.hide_native_video_layer();
             return false;
         }
-        if self.mac_video_layer.is_none() {
-            match MacVideoLayerHost::new() {
-                Ok(host) => self.mac_video_layer = Some(host),
+        let Ok(window_handle) = ui.window_handle() else {
+            self.hide_native_video_layer();
+            return false;
+        };
+        if !NativeVideoSurfaceHost::supports_window_handle(window_handle) {
+            self.hide_native_video_layer();
+            return false;
+        }
+        if self.native_video_layer.is_none() {
+            match NativeVideoSurfaceHost::new() {
+                Ok(host) => self.native_video_layer = Some(host),
                 Err(_) => return false,
             }
         }
-        let Some(ref mut host) = self.mac_video_layer else {
+        let Some(ref mut host) = self.native_video_layer else {
             return false;
         };
         let ok = host
@@ -2140,7 +2169,7 @@ impl RemoteViewerState {
             // Hide any native GPU video overlay and drop frozen frames immediately so a host-side
             // disconnect or stream tear-down never leaves stale remote visuals on screen or keeps
             // forwarding hover/keyboard input.
-            self.hide_mac_video_layer();
+            self.hide_native_video_layer();
             self.last_frame = None;
             self.last_cpu_bitmap = None;
             self.hover_coords = None;
@@ -2178,7 +2207,7 @@ impl RemoteViewerState {
         let stop_cmd = self.stop_stream();
         let release = self.release_all_control_now();
         self.pending_control_release.extend(release);
-        self.hide_mac_video_layer();
+        self.hide_native_video_layer();
         self.clear_usp_viewer_presentation();
         self.last_frame = None;
         self.last_cpu_bitmap = None;
@@ -3471,7 +3500,8 @@ pub(crate) fn render_viewer_window_with_focus(
         h: (win_h - VIEWER_HEADER_HEIGHT - 1.0 - nav_reserved).max(1.0),
     };
     let allow_native_gpu_layer = !is_phone;
-    let use_gpu_layer = viewer.can_use_mac_gpu_layer(ui, allow_native_gpu_layer, stage_w, stage_h);
+    let use_gpu_layer =
+        viewer.can_use_native_gpu_layer(ui, allow_native_gpu_layer, stage_w, stage_h);
 
     let mut root_col = ui.column().w_fill().h_fill();
     if !use_gpu_layer {
@@ -4777,13 +4807,13 @@ pub(crate) fn render_remote_frame_stage(
     let is_phone = is_phone_target(snap, viewer.target.as_ref());
     let is_windows = target_platform_for(snap, viewer.target.as_ref()) == Platform::Windows;
     let Some(frame) = viewer.last_frame.clone() else {
-        viewer.hide_mac_video_layer();
+        viewer.hide_native_video_layer();
         let pre_first_frame_pres = if viewer.is_usp_active()
             && let Some((est_w, est_h)) = viewer.accepted_stream_dims.or_else(|| {
                 estimate_target_display_pixels(snap, viewer.target.as_ref(), viewer.display_index)
             }) {
             let portrait = is_portrait_frame_on_landscape_host(est_w, est_h, stage_w, stage_h);
-            if viewer.wants_mac_gpu_layer(
+            if viewer.wants_native_gpu_layer(
                 ui,
                 allow_native_gpu_layer,
                 est_w,
@@ -4824,7 +4854,7 @@ pub(crate) fn render_remote_frame_stage(
     let portrait_card = is_portrait_frame_on_landscape_host(bw, bh, stage_w, stage_h);
 
     if portrait_card {
-        viewer.hide_mac_video_layer();
+        viewer.hide_native_video_layer();
         let (draw_w, draw_h) =
             compute_portrait_card_size(bw, bh, stage_w, stage_h, ui.scale_factor());
         let pre_target_px =
@@ -4910,23 +4940,16 @@ pub(crate) fn render_remote_frame_stage(
             h: draw_h,
         };
         let wants_gpu_layer =
-            viewer.wants_mac_gpu_layer(ui, allow_native_gpu_layer, bw, bh, stage_w, stage_h);
-        #[cfg(target_os = "macos")]
+            viewer.wants_native_gpu_layer(ui, allow_native_gpu_layer, bw, bh, stage_w, stage_h);
         let gpu_layer_active = if wants_gpu_layer && let Some(ref surf) = frame.gpu_surface {
-            if viewer.sync_mac_video_layer(ui, stage_rect, computed_video_rect, surf.as_ref()) {
+            if viewer.sync_native_video_layer(ui, stage_rect, computed_video_rect, surf.as_ref()) {
                 true
             } else {
-                viewer.mac_gpu_layer_failed = true;
+                viewer.native_gpu_layer_failed = true;
                 false
             }
         } else {
-            viewer.hide_mac_video_layer();
-            false
-        };
-        #[cfg(not(target_os = "macos"))]
-        let gpu_layer_active = {
-            let _ = (wants_gpu_layer, computed_video_rect);
-            viewer.hide_mac_video_layer();
+            viewer.hide_native_video_layer();
             false
         };
 
@@ -4934,11 +4957,18 @@ pub(crate) fn render_remote_frame_stage(
             .then(|| compute_viewer_target_physical_size(draw_w, draw_h, None, ui.scale_factor()))
             .flatten();
         // Publish presentation mode BEFORE rendering fallback frames so entering a slide animation
-        // or losing the native CALayer immediately requests background CPU scaling without any
-        // synchronous UI-thread GPU readback.
+        // or losing the native compositor layer immediately requests background CPU scaling without
+        // any synchronous UI-thread GPU readback.
         let pre_pres = if !viewer.is_usp_active() {
             None
-        } else if viewer.wants_mac_gpu_layer(ui, allow_native_gpu_layer, bw, bh, stage_w, stage_h) {
+        } else if viewer.wants_native_gpu_layer(
+            ui,
+            allow_native_gpu_layer,
+            bw,
+            bh,
+            stage_w,
+            stage_h,
+        ) {
             Some(UspViewerPresentation::NativeGpuLayer)
         } else {
             pre_target_px.map(|(width, height)| UspViewerPresentation::CpuScaled { width, height })
@@ -4968,7 +4998,6 @@ pub(crate) fn render_remote_frame_stage(
                 commands,
             )
         });
-        #[cfg(target_os = "macos")]
         if gpu_layer_active
             && let Some(r) = laid_out_rect
             && r.w > 1.0
@@ -4978,14 +5007,21 @@ pub(crate) fn render_remote_frame_stage(
             && ((r.x - computed_video_rect.x).abs() > 0.25
                 || (r.y - computed_video_rect.y).abs() > 0.25)
             && let Some(ref surf) = frame.gpu_surface
-            && !viewer.sync_mac_video_layer(ui, stage_rect, r, surf.as_ref())
+            && !viewer.sync_native_video_layer(ui, stage_rect, r, surf.as_ref())
         {
-            viewer.mac_gpu_layer_failed = true;
+            viewer.native_gpu_layer_failed = true;
         }
 
         let desired_pres = if !viewer.is_usp_active() {
             None
-        } else if viewer.wants_mac_gpu_layer(ui, allow_native_gpu_layer, bw, bh, stage_w, stage_h) {
+        } else if viewer.wants_native_gpu_layer(
+            ui,
+            allow_native_gpu_layer,
+            bw,
+            bh,
+            stage_w,
+            stage_h,
+        ) {
             Some(UspViewerPresentation::NativeGpuLayer)
         } else {
             compute_viewer_target_physical_size(draw_w, draw_h, laid_out_rect, ui.scale_factor())
@@ -7459,7 +7495,7 @@ mod tests {
                 let (stage_w, stage_h) = ui.window_size();
                 let stage_rect = Rect::new(0.0, 0.0, stage_w, stage_h);
                 if let Some(ref f) = self.viewer.last_frame {
-                    self.observed_wants_gpu = self.viewer.wants_mac_gpu_layer(
+                    self.observed_wants_gpu = self.viewer.wants_native_gpu_layer(
                         ui,
                         self.allow_native_gpu_layer,
                         f.width,
@@ -7467,7 +7503,7 @@ mod tests {
                         stage_w,
                         stage_h,
                     );
-                    self.observed_can_use_gpu = self.viewer.can_use_mac_gpu_layer(
+                    self.observed_can_use_gpu = self.viewer.can_use_native_gpu_layer(
                         ui,
                         self.allow_native_gpu_layer,
                         stage_w,
@@ -7606,15 +7642,15 @@ mod tests {
             other => panic!("expected CpuScaled when native layer unavailable, got {other:?}"),
         }
 
-        // 3. `mac_gpu_layer_failed` disables native layer and resets cleanly on new stream/clear.
-        app.viewer.mac_gpu_layer_failed = true;
+        // 3. `native_gpu_layer_failed` disables native layer and resets cleanly on new stream/clear.
+        app.viewer.native_gpu_layer_failed = true;
         ctx.frame(&mut surface, &mut app);
         assert!(!app.observed_wants_gpu && !app.observed_can_use_gpu);
         let _ = app.viewer.start_stream();
-        assert!(!app.viewer.mac_gpu_layer_failed);
-        app.viewer.mac_gpu_layer_failed = true;
+        assert!(!app.viewer.native_gpu_layer_failed);
+        app.viewer.native_gpu_layer_failed = true;
         app.viewer.clear_frame_state();
-        assert!(!app.viewer.mac_gpu_layer_failed);
+        assert!(!app.viewer.native_gpu_layer_failed);
         let _ = app.viewer.stop_stream();
         assert_eq!(unbezel_runtime::usp_viewer_presentation(), None);
     }
@@ -7921,8 +7957,8 @@ mod tests {
         let mut ctx = cpui::Context::new(theme);
         let mut surface = cpui::Offscreen::new(1280.0, 800.0, 2.0).unwrap();
 
-        // 1. Native layer unavailable / failed (`mac_gpu_layer_failed = true`) fallback:
-        app.viewer.mac_gpu_layer_failed = true;
+        // 1. Native layer unavailable / failed (`native_gpu_layer_failed = true`) fallback:
+        app.viewer.native_gpu_layer_failed = true;
         ctx.frame(&mut surface, &mut app);
         assert_eq!(
             gpu_4k.ui_readbacks.load(Ordering::Relaxed),
@@ -7935,7 +7971,7 @@ mod tests {
         ));
 
         // 2. Slide animation (`allow_native_gpu_layer = false`) fallback:
-        app.viewer.mac_gpu_layer_failed = false;
+        app.viewer.native_gpu_layer_failed = false;
         app.allow_native_gpu_layer = false;
         ctx.frame(&mut surface, &mut app);
         assert_eq!(
@@ -8448,5 +8484,54 @@ mod tests {
             traffic_node.x0 >= 0.0 && traffic_node.x1 <= 960.5 && traffic_node.y1 <= 600.5,
             "traffic line overflowed popover bounds: {traffic_node:?}"
         );
+    }
+
+    #[test]
+    fn windows_stage_overlay_guard_yields_for_menus_banners_uipi_and_latency_hud() {
+        let mut viewer = RemoteViewerState::default();
+        assert!(!viewer.has_windows_stage_overlay(false));
+
+        // 1. Header popovers & floating IME pill
+        viewer.popover_open = true;
+        assert!(viewer.has_windows_stage_overlay(false));
+        viewer.popover_open = false;
+
+        viewer.hotkeys_open = true;
+        assert!(viewer.has_windows_stage_overlay(false));
+        viewer.hotkeys_open = false;
+
+        viewer.ime_open = true;
+        assert!(viewer.has_windows_stage_overlay(false));
+        viewer.ime_open = false;
+
+        // 2. Stage-top file drop feedback & active file hover
+        viewer.drop_feedback = Some(("已发送 1 个文件".to_owned(), Instant::now()));
+        assert!(viewer.has_windows_stage_overlay(false));
+        viewer.drop_feedback = None;
+
+        assert!(viewer.has_windows_stage_overlay(true));
+
+        // 3. Stale-frame error toast
+        viewer.last_error = Some("连接超时".to_owned());
+        assert!(viewer.has_windows_stage_overlay(false));
+        viewer.last_error = None;
+
+        // 4. UIPI elevated-window warning (yields until dismissed for that peer)
+        viewer.peer_uipi_warning =
+            Some(("win-peer".to_owned(), "远端处于管理员窗口".to_owned(), 2));
+        assert!(viewer.has_windows_stage_overlay(false));
+        viewer.peer_uipi_dismissed = Some(("other-peer".to_owned(), 2));
+        assert!(viewer.has_windows_stage_overlay(false));
+        viewer.peer_uipi_dismissed = Some(("win-peer".to_owned(), 2));
+        assert!(!viewer.has_windows_stage_overlay(false));
+        viewer.peer_uipi_warning = None;
+        viewer.peer_uipi_dismissed = None;
+
+        // 5. Bottom-left latency HUD
+        viewer.latency_hud_enabled = true;
+        assert!(viewer.has_windows_stage_overlay(false));
+        viewer.latency_hud_enabled = false;
+
+        assert!(!viewer.has_windows_stage_overlay(false));
     }
 }

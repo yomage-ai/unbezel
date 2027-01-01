@@ -2225,10 +2225,10 @@ fn build_slide_space_layout(snap: &AppSnapshot) -> unbezel_runtime::SpaceLayout 
                 peer.monitors.clone(),
             );
         }
-        layout.set_screen_asleep(&peer.device.id, peer.screen_off);
-        if let (Some(local), Some(slot)) = (snap.local_device.as_ref(), peer.portal_slot) {
-            let _ = layout.set_portal_slot(&local.id, &peer.device.id, slot);
-        }
+        layout.set_screen_asleep(
+            &peer.device.id,
+            peer.screen_off || (!peer.connected && !peer.reachable),
+        );
     }
     layout
 }
@@ -2307,8 +2307,7 @@ fn has_chained_slide_neighbor(
         })
     };
     layout
-        .find_crossing_with_bridge(&from_id, push_edge, px, py, eligible)
-        .or_else(|| layout.find_slide_edge_fallback(&from_id, push_edge, px, py, eligible))
+        .resolve_slide_edge_crossing(&from_id, push_edge, px, py, false, true, eligible)
         .is_some()
 }
 

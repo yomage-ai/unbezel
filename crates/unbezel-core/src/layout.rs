@@ -1,12 +1,8 @@
 use std::collections::BTreeMap;
 
-use unbezel_proto::{DeviceId, DeviceInfo, DisplaySpec, Edge, EdgePortalSlot};
+use unbezel_proto::{DeviceId, DeviceInfo, DisplaySpec, Edge};
 
 use crate::error::CoreError;
-
-/// Proportional edge portal segment `[start_ratio, end_ratio]` (`0.0..=1.0`, non-empty)
-/// binding a `SlideScreen` peer to a sub-segment of a host's edge.
-pub type PortalSlot = EdgePortalSlot;
 
 /// Maximum millimeter gap tolerated between two adjacent screen seams.
 pub const SEAM_EPSILON_MM: f32 = 2.0;
@@ -488,13 +484,12 @@ pub struct CrossingMatch {
     pub entry_y_px: f32,
 }
 
-/// Physical millimeter topology of all devices on the desk, plus proportional edge portal slots.
+/// Physical millimeter topology of all devices on the desk.
 #[derive(Debug, Clone, Default)]
 pub struct SpaceLayout {
     devices: BTreeMap<DeviceId, PlacedDevice>,
     blocked: std::collections::BTreeSet<DeviceId>,
     asleep: std::collections::BTreeSet<DeviceId>,
-    portal_slots: BTreeMap<(DeviceId, DeviceId), PortalSlot>,
 }
 
 impl SpaceLayout {
@@ -524,106 +519,6 @@ impl SpaceLayout {
 
     pub fn is_asleep(&self, id: &DeviceId) -> bool {
         !self.asleep.is_empty() && self.asleep.contains(id)
-    }
-
-    /// Binds `target_id` to a proportional sub-segment `[start_ratio, end_ratio]` along one of
-    /// `host_id`'s four edges without requiring physical millimeter adjacency or triggering
-    /// millimeter overlap conflicts.
-    pub fn set_portal_slot(
-        &mut self,
-        host_id: &DeviceId,
-        target_id: &DeviceId,
-        slot: PortalSlot,
-    ) -> Result<PortalSlot, CoreError> {
-        if !self.devices.contains_key(host_id) {
-            return Err(CoreError::DeviceNotFound(host_id.clone()));
-        }
-        if !self.devices.contains_key(target_id) {
-            return Err(CoreError::DeviceNotFound(target_id.clone()));
-        }
-        if host_id == target_id {
-            return Err(CoreError::InvalidPortalSlot(target_id.clone()));
-        }
-        let normalized = slot
-            .normalized()
-            .ok_or_else(|| CoreError::InvalidPortalSlot(target_id.clone()))?;
-        self.portal_slots
-            .insert((host_id.clone(), target_id.clone()), normalized);
-        Ok(normalized)
-    }
-
-    /// Removes any proportional portal slot binding between `host_id` and `target_id`.
-    pub fn remove_portal_slot(
-        &mut self,
-        host_id: &DeviceId,
-        target_id: &DeviceId,
-    ) -> Option<PortalSlot> {
-        if self.portal_slots.is_empty() {
-            return None;
-        }
-        self.portal_slots.remove(&(host_id.clone(), target_id.clone()))
-    }
-
-    /// Returns the proportional edge portal slot binding `(host_id, target_id)`, if configured.
-    pub fn portal_slot(&self, host_id: &DeviceId, target_id: &DeviceId) -> Option<PortalSlot> {
-        if self.portal_slots.is_empty() {
-            return None;
-        }
-        self.portal_slots
-            .get(&(host_id.clone(), target_id.clone()))
-            .copied()
-    }
-
-    /// Returns `true` when `target_id` is bound to a proportional edge portal slot on `host_id`.
-    pub fn has_portal_slot(&self, host_id: &DeviceId, target_id: &DeviceId) -> bool {
-        self.portal_slot(host_id, target_id).is_some()
-    }
-
-    /// Returns all proportional edge portal slots registered on `host_id`.
-    pub fn portal_slots_for_host(&self, host_id: &DeviceId) -> Vec<(DeviceId, PortalSlot)> {
-        self.portal_slots
-            .iter()
-            .filter(|((h, _), _)| h == host_id)
-            .map(|((_, t), slot)| (t.clone(), *slot))
-            .collect()
-    }
-
-    /// Returns all proportional edge portal slots on `(host_id, edge)`, sorted by `(start_ratio, target)`.
-    pub fn portal_slots_on_edge(
-        &self,
-        host_id: &DeviceId,
-        edge: Edge,
-    ) -> Vec<(DeviceId, PortalSlot)> {
-        let mut list: Vec<(DeviceId, PortalSlot)> = self
-            .portal_slots
-            .iter()
-            .filter(|((h, _), slot)| h == host_id && slot.edge == edge)
-            .map(|((_, t), slot)| (t.clone(), *slot))
-            .collect();
-        list.sort_by(|(id_a, a), (id_b, b)| {
-            a.start_ratio
-                .total_cmp(&b.start_ratio)
-                .then_with(|| a.end_ratio.total_cmp(&b.end_ratio))
-                .then_with(|| id_a.cmp(id_b))
-        });
-        list
-    }
-
-    /// Evenly redistributes all existing portal slots bound on `(host_id, edge)` across `[0.0, 1.0]`.
-    pub fn redistribute_portal_slots_evenly(
-        &mut self,
-        host_id: &DeviceId,
-        edge: Edge,
-    ) -> Vec<(DeviceId, PortalSlot)> {
-        let existing = self.portal_slots_on_edge(host_id, edge);
-        let new_slots = PortalSlot::split_even(edge, existing.len());
-        let mut updated = Vec::with_capacity(existing.len());
-        for ((target_id, _), slot) in existing.into_iter().zip(new_slots) {
-            self.portal_slots
-                .insert((host_id.clone(), target_id.clone()), slot);
-            updated.push((target_id, slot));
-        }
-        updated
     }
 
     pub fn add_device(&mut self, placed: PlacedDevice) -> Result<(), CoreError> {
@@ -741,8 +636,6 @@ impl SpaceLayout {
     pub fn remove_device(&mut self, id: &DeviceId) -> Option<PlacedDevice> {
         self.blocked.remove(id);
         self.asleep.remove(id);
-        self.portal_slots
-            .retain(|(host, target), _| host != id && target != id);
         self.devices.remove(id)
     }
 
@@ -828,7 +721,15 @@ impl SpaceLayout {
         cursor_y_px: f32,
         is_available: impl FnMut(&DeviceId) -> bool,
     ) -> Option<CrossingMatch> {
-        self.find_crossing_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, false, is_available)
+        self.find_crossing_inner(
+            from_id,
+            exit_edge,
+            cursor_x_px,
+            cursor_y_px,
+            false,
+            false,
+            is_available,
+        )
     }
 
     /// Variant of [`Self::find_crossing_with_bridge`] that also considers asleep peers (used for
@@ -841,9 +742,87 @@ impl SpaceLayout {
         cursor_y_px: f32,
         is_available: impl FnMut(&DeviceId) -> bool,
     ) -> Option<CrossingMatch> {
-        self.find_crossing_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, true, is_available)
+        self.find_crossing_inner(
+            from_id,
+            exit_edge,
+            cursor_x_px,
+            cursor_y_px,
+            true,
+            false,
+            is_available,
+        )
     }
 
+    /// Resolves a `SlideScreen` edge crossing (used by both local and chained slide traversal).
+    ///
+    /// - Enforces strict perpendicular bounds (no ±2 mm bleed into uncovered gaps) and disables
+    ///   full-edge fallback whenever two or more eligible neighbors share `exit_edge`.
+    /// - Allows single-neighbor full-edge fallback when at most one eligible neighbor shares
+    ///   `exit_edge`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_slide_edge_crossing(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        allow_asleep: bool,
+        allow_slide_fallback: bool,
+        mut is_available: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<CrossingMatch> {
+        let shared_neighbors =
+            self.same_edge_neighbor_count(from_id, exit_edge, allow_asleep, &mut is_available);
+        let strict_perp = shared_neighbors > 1;
+        if let Some(crossing) = self.find_crossing_inner(
+            from_id,
+            exit_edge,
+            cursor_x_px,
+            cursor_y_px,
+            allow_asleep,
+            strict_perp,
+            &mut is_available,
+        ) {
+            return Some(crossing);
+        }
+        if allow_slide_fallback && !strict_perp {
+            return self.find_slide_edge_fallback_inner(
+                from_id,
+                exit_edge,
+                cursor_x_px,
+                cursor_y_px,
+                allow_asleep,
+                is_available,
+            );
+        }
+        None
+    }
+
+    /// Like [`Self::find_crossing_with_bridge`] / [`Self::find_crossing_including_asleep`], with
+    /// an explicit `strict_perp` flag when the caller already counted shared neighbors across a
+    /// broader candidate set (e.g. awake + asleep-wakeable peers on the same edge).
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_crossing_strict(
+        &self,
+        from_id: &DeviceId,
+        exit_edge: Edge,
+        cursor_x_px: f32,
+        cursor_y_px: f32,
+        allow_asleep: bool,
+        strict_perp: bool,
+        is_available: impl FnMut(&DeviceId) -> bool,
+    ) -> Option<CrossingMatch> {
+        self.find_crossing_inner(
+            from_id,
+            exit_edge,
+            cursor_x_px,
+            cursor_y_px,
+            allow_asleep,
+            strict_perp,
+            is_available,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn find_crossing_inner(
         &self,
         from_id: &DeviceId,
@@ -851,6 +830,7 @@ impl SpaceLayout {
         cursor_x_px: f32,
         cursor_y_px: f32,
         allow_asleep: bool,
+        strict_perp_override: bool,
         mut is_available: impl FnMut(&DeviceId) -> bool,
     ) -> Option<CrossingMatch> {
         if self.is_blocked(from_id) {
@@ -861,6 +841,9 @@ impl SpaceLayout {
             return None;
         }
         let (gx_mm, gy_mm) = from.pixel_to_global_mm(cursor_x_px, cursor_y_px);
+        let strict_perp = strict_perp_override
+            || self.same_edge_neighbor_count(from_id, exit_edge, allow_asleep, &mut is_available)
+                > 1;
 
         // Phase 1: Direct adjacent neighbor touching `from` on `exit_edge`.
         if let Some(direct) = self.find_direct_available_crossing(
@@ -870,6 +853,7 @@ impl SpaceLayout {
             gx_mm,
             gy_mm,
             allow_asleep,
+            strict_perp,
             &mut is_available,
         ) {
             return Some(direct);
@@ -891,7 +875,7 @@ impl SpaceLayout {
                 let gap = seam_gap_mm(cur, cand, exit_edge);
                 if gap > SEAM_EPSILON_MM
                     || !advances_along_edge(cur, cand, exit_edge)
-                    || !covers_perp_coord(cand, exit_edge, gx_mm, gy_mm)
+                    || !covers_perp_for_mode(cand, exit_edge, gx_mm, gy_mm, strict_perp)
                 {
                     continue;
                 }
@@ -910,6 +894,7 @@ impl SpaceLayout {
                 gx_mm,
                 gy_mm,
                 allow_asleep,
+                strict_perp,
                 &mut is_available,
             ) {
                 return Some(bridged);
@@ -920,7 +905,7 @@ impl SpaceLayout {
         // removed or never registered in `SpaceLayout`, bridge to the nearest available device
         // strictly beyond `exit_edge` covering `(gx_mm, gy_mm)`, without leapfrogging any
         // available direct neighbor whose perpendicular span already covers the candidate.
-        let mut best_gap_match: Option<(f32, CrossingMatch)> = None;
+        let mut best_gap_match: Option<(bool, f32, CrossingMatch)> = None;
         for cand in self.devices.values() {
             if cand.info.id == *from_id
                 || !self.is_candidate_open(cand, allow_asleep, &mut is_available)
@@ -928,7 +913,9 @@ impl SpaceLayout {
                 continue;
             }
             let gap = directed_gap_mm(from, cand, exit_edge);
-            if gap <= SEAM_EPSILON_MM || !covers_perp_coord(cand, exit_edge, gx_mm, gy_mm) {
+            if gap <= SEAM_EPSILON_MM
+                || !covers_perp_for_mode(cand, exit_edge, gx_mm, gy_mm, strict_perp)
+            {
                 continue;
             }
             // Do not leapfrog over an available direct neighbor that already sits in front of `cand`.
@@ -945,14 +932,22 @@ impl SpaceLayout {
             let Some(matched) = build_crossing_match(cand, exit_edge, gx_mm, gy_mm) else {
                 continue;
             };
-            if best_gap_match
+            let in_half_open = covers_perp_coord_half_open(cand, exit_edge, gx_mm, gy_mm);
+            let better = best_gap_match
                 .as_ref()
-                .is_none_or(|(best_gap, _)| gap < *best_gap)
-            {
-                best_gap_match = Some((gap, matched));
+                .is_none_or(|(best_ho, best_gap, best_m)| {
+                    (in_half_open && !*best_ho)
+                        || (in_half_open == *best_ho
+                            && (gap < *best_gap - f32::EPSILON
+                                || ((gap - *best_gap).abs() <= f32::EPSILON
+                                    && matched.target_device.as_str()
+                                        < best_m.target_device.as_str())))
+                });
+            if better {
+                best_gap_match = Some((in_half_open, gap, matched));
             }
         }
-        best_gap_match.map(|(_, m)| m)
+        best_gap_match.map(|(_, _, m)| m)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -964,9 +959,10 @@ impl SpaceLayout {
         gx_mm: f32,
         gy_mm: f32,
         allow_asleep: bool,
+        strict_perp: bool,
         is_available: &mut impl FnMut(&DeviceId) -> bool,
     ) -> Option<CrossingMatch> {
-        let mut best: Option<(f32, CrossingMatch)> = None;
+        let mut best: Option<(bool, f32, CrossingMatch)> = None;
         for candidate in self.devices.values() {
             if candidate.info.id == anchor.info.id
                 || candidate.info.id == *from_id
@@ -976,18 +972,29 @@ impl SpaceLayout {
             }
             let seam_gap = seam_gap_mm(anchor, candidate, exit_edge);
             if seam_gap > SEAM_EPSILON_MM
-                || !covers_perp_coord(candidate, exit_edge, gx_mm, gy_mm)
+                || !covers_perp_for_mode(candidate, exit_edge, gx_mm, gy_mm, strict_perp)
             {
                 continue;
             }
             let Some(matched) = build_crossing_match(candidate, exit_edge, gx_mm, gy_mm) else {
                 continue;
             };
-            if best.as_ref().is_none_or(|(gap, _)| seam_gap < *gap) {
-                best = Some((seam_gap, matched));
+            // Half-open [start, end) interior preference gives deterministic ownership at shared
+            // boundaries between stacked neighbors (e.g. [0..150] vs [150..300] at y=150 -> lower),
+            // with deterministic target_device tie-breaking so HashMap order never matters.
+            let in_half_open = covers_perp_coord_half_open(candidate, exit_edge, gx_mm, gy_mm);
+            let better = best.as_ref().is_none_or(|(best_ho, best_gap, best_m)| {
+                (in_half_open && !*best_ho)
+                    || (in_half_open == *best_ho
+                        && (seam_gap < *best_gap - f32::EPSILON
+                            || ((seam_gap - *best_gap).abs() <= f32::EPSILON
+                                && matched.target_device.as_str() < best_m.target_device.as_str())))
+            });
+            if better {
+                best = Some((in_half_open, seam_gap, matched));
             }
         }
-        best.map(|(_, m)| m)
+        best.map(|(_, _, m)| m)
     }
 
     fn is_candidate_open(
@@ -1002,92 +1009,103 @@ impl SpaceLayout {
             && is_available(&candidate.info.id)
     }
 
-    /// Resolves a proportional edge portal slot crossing on `(from_id, exit_edge)` at
-    /// `(cursor_x_px, cursor_y_px)` for awake peers matching `predicate`.
-    pub fn find_portal_crossing(
+    /// Counts open neighbors reachable along `exit_edge` from `from_id`, including both direct
+    /// touching neighbors and unshadowed bridged neighbors behind offline intermediate nodes.
+    pub fn same_edge_neighbor_count(
         &self,
         from_id: &DeviceId,
         exit_edge: Edge,
-        cursor_x_px: f32,
-        cursor_y_px: f32,
-        predicate: impl FnMut(&DeviceId) -> bool,
-    ) -> Option<(CrossingMatch, PortalSlot)> {
-        self.find_portal_crossing_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, false, predicate)
+        allow_asleep: bool,
+        mut is_available: impl FnMut(&DeviceId) -> bool,
+    ) -> usize {
+        let Some(from) = self.devices.get(from_id) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for cand in self.devices.values() {
+            if cand.info.id == *from_id
+                || !self.is_candidate_open(cand, allow_asleep, &mut is_available)
+                || !perp_spans_overlap(from, cand, exit_edge)
+            {
+                continue;
+            }
+            if seam_gap_mm(from, cand, exit_edge) <= SEAM_EPSILON_MM {
+                count += 1;
+                continue;
+            }
+            let gap = directed_gap_mm(from, cand, exit_edge);
+            if gap > SEAM_EPSILON_MM {
+                let shadowed_by_direct = self.devices.values().any(|direct| {
+                    direct.info.id != *from_id
+                        && direct.info.id != cand.info.id
+                        && seam_gap_mm(from, direct, exit_edge) <= SEAM_EPSILON_MM
+                        && self.is_candidate_open(direct, allow_asleep, &mut is_available)
+                        && perp_spans_overlap(direct, cand, exit_edge)
+                });
+                if !shadowed_by_direct {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
-    /// Variant of [`Self::find_portal_crossing`] that also considers asleep peers (for wake-on-slide).
-    pub fn find_portal_crossing_including_asleep(
+    /// Returns the normalized `[start_ratio, end_ratio]` (`0.0..=1.0`) highlight band on the
+    /// monitor containing `(cursor_x_px, cursor_y_px)` along `exit_edge` for `target_id`.
+    ///
+    /// - When only one available neighbor shares `exit_edge`, returns `(0.0, 1.0)`.
+    /// - When two or more available neighbors share `exit_edge` in global 2D coordinates,
+    ///   returns the exact normalized sub-segment shared between `from_id`'s monitor and
+    ///   `target_id` so the edge pre-warm glow clearly delineates each device's entry span.
+    #[allow(clippy::too_many_arguments)]
+    pub fn edge_approach_segment(
         &self,
         from_id: &DeviceId,
-        exit_edge: Edge,
-        cursor_x_px: f32,
-        cursor_y_px: f32,
-        predicate: impl FnMut(&DeviceId) -> bool,
-    ) -> Option<(CrossingMatch, PortalSlot)> {
-        self.find_portal_crossing_inner(from_id, exit_edge, cursor_x_px, cursor_y_px, true, predicate)
-    }
-
-    fn find_portal_crossing_inner(
-        &self,
-        from_id: &DeviceId,
+        target_id: &DeviceId,
         exit_edge: Edge,
         cursor_x_px: f32,
         cursor_y_px: f32,
         allow_asleep: bool,
-        mut predicate: impl FnMut(&DeviceId) -> bool,
-    ) -> Option<(CrossingMatch, PortalSlot)> {
-        if self.portal_slots.is_empty() || self.is_blocked(from_id) {
-            return None;
-        }
-        let from = self.devices.get(from_id)?;
-        if !from.contains_pixel(cursor_x_px, cursor_y_px) {
-            return None;
+        is_available: impl FnMut(&DeviceId) -> bool,
+    ) -> (f32, f32) {
+        let (Some(from), Some(target)) = (self.devices.get(from_id), self.devices.get(target_id))
+        else {
+            return (0.0, 1.0);
+        };
+        if self.same_edge_neighbor_count(from_id, exit_edge, allow_asleep, is_available) < 2 {
+            return (0.0, 1.0);
         }
         let (mx, my, mw, mh) = monitor_rect_containing(from, cursor_x_px, cursor_y_px);
-        let ratio = if exit_edge.is_horizontal_crossing() {
-            ((cursor_y_px - my) / (mh - 1.0).max(1.0)).clamp(0.0, 1.0)
+        let (m_start_mm, m_end_mm) = if exit_edge.is_horizontal_crossing() {
+            let sy = from.info.display.px_per_mm_y();
+            (
+                from.origin_y_mm + my / sy,
+                from.origin_y_mm + (my + mh) / sy,
+            )
         } else {
-            ((cursor_x_px - mx) / (mw - 1.0).max(1.0)).clamp(0.0, 1.0)
+            let sx = from.info.display.px_per_mm_x();
+            (
+                from.origin_x_mm + mx / sx,
+                from.origin_x_mm + (mx + mw) / sx,
+            )
         };
-
-        // Rank: (partition_tier: 0 = half-open exact, 1 = closed boundary fallback;
-        //        dist_to_midpoint; slot_span; target_id)
-        let mut best: Option<(u8, f32, f32, CrossingMatch, PortalSlot)> = None;
-        for ((host, target), &slot) in &self.portal_slots {
-            if host != from_id || slot.edge != exit_edge || target == from_id {
-                continue;
-            }
-            let tier = if slot.contains_ratio_partition(ratio) {
-                0_u8
-            } else if slot.contains_ratio(ratio) {
-                1_u8
-            } else {
-                continue;
-            };
-            let Some(cand) = self.devices.get(target) else {
-                continue;
-            };
-            if !self.is_candidate_open(cand, allow_asleep, &mut predicate) {
-                continue;
-            }
-            let local_frac = ((ratio - slot.start_ratio) / slot.span().max(f32::EPSILON)).clamp(0.0, 1.0);
-            let matched = build_portal_crossing_match(cand, exit_edge, local_frac);
-            let dist = (ratio - slot.midpoint()).abs();
-            let span = slot.span();
-            let better = best.as_ref().is_none_or(|(b_tier, b_dist, b_span, b_match, _)| {
-                tier < *b_tier
-                    || (tier == *b_tier
-                        && (dist < *b_dist - f32::EPSILON
-                            || ((dist - *b_dist).abs() <= f32::EPSILON
-                                && (span < *b_span - f32::EPSILON
-                                    || ((span - *b_span).abs() <= f32::EPSILON
-                                        && matched.target_device < b_match.target_device)))))
-            });
-            if better {
-                best = Some((tier, dist, span, matched, slot));
-            }
+        let m_len = (m_end_mm - m_start_mm).max(f32::EPSILON);
+        let (t_start_mm, t_end_mm) = if exit_edge.is_horizontal_crossing() {
+            (target.top_mm(), target.bottom_mm())
+        } else {
+            (target.left_mm(), target.right_mm())
+        };
+        let overlap_start = m_start_mm.max(t_start_mm);
+        let overlap_end = m_end_mm.min(t_end_mm);
+        if overlap_end <= overlap_start {
+            return (0.0, 1.0);
         }
-        best.map(|(_, _, _, matched, slot)| (matched, slot))
+        let start_ratio = ((overlap_start - m_start_mm) / m_len).clamp(0.0, 1.0);
+        let end_ratio = ((overlap_end - m_start_mm) / m_len).clamp(0.0, 1.0);
+        if end_ratio <= start_ratio {
+            return (0.0, 1.0);
+        }
+        (start_ratio, end_ratio)
     }
 
     /// Fallback edge-crossing lookup for `SlideScreen` peers (such as compact phones docked along
@@ -1209,9 +1227,6 @@ impl SpaceLayout {
         target_id: &DeviceId,
         mut is_available: impl FnMut(&DeviceId) -> bool,
     ) -> Option<Edge> {
-        if let Some(slot) = self.portal_slot(from_id, target_id) {
-            return Some(slot.edge);
-        }
         let from = self.devices.get(from_id)?;
         let target = self.devices.get(target_id)?;
         if !target.info.role.accepts_edge_crossing()
@@ -1259,9 +1274,7 @@ impl SpaceLayout {
     /// space) should open on.
     ///
     /// - Single-monitor targets always return `0`.
-    /// - Pairs bound by a proportional [`PortalSlot`] (or missing from layout) fall back to
-    ///   proportional [`select_entry_monitor_index`] using `fallback_frac`.
-    /// - Otherwise projects `from_cursor_px` through 2D Desk Space millimeters onto `target_id`'s
+    /// - Projects `from_cursor_px` through 2D Desk Space millimeters onto `target_id`'s
     ///   perpendicular span so a narrower host docked above/beside one monitor of a wider
     ///   multi-monitor peer enters the physically aligned monitor instead of mapping `0..1`
     ///   across the peer's entire multi-monitor union.
@@ -1280,11 +1293,7 @@ impl SpaceLayout {
         if target.monitors().len() < 2 {
             return 0;
         }
-        if self.portal_slot(from_id, target_id).is_some()
-            || self.portal_slot(target_id, from_id).is_some()
-            || !from_cursor_px.0.is_finite()
-            || !from_cursor_px.1.is_finite()
-        {
+        if !from_cursor_px.0.is_finite() || !from_cursor_px.1.is_finite() {
             return select_entry_monitor_index(target.monitors(), travel_edge, fallback_frac);
         }
         let Some(from) = self.devices.get(from_id) else {
@@ -1305,8 +1314,8 @@ impl SpaceLayout {
     /// connects to `target_id` in the 2D millimeter Desk Space topology (used to decide whether
     /// pushing a `SlideScreen` viewport's `return_edge` should step back to `target_id`).
     ///
-    /// - Single-monitor peers (`monitors().len() < 2`), missing devices, or pairs bound by a
-    ///   proportional [`PortalSlot`] always return `true` (preserving full-edge return).
+    /// - Single-monitor peers (`monitors().len() < 2`) or missing devices always return `true`
+    ///   (preserving full-edge return).
     /// - For multi-monitor peers in 2D millimeter placement, compares each monitor sitting on
     ///   `from_id`'s outer boundary along `push_edge` against the opposing-edge monitor intervals
     ///   of `target_id` (`push_edge.opposite()`):
@@ -1332,8 +1341,7 @@ impl SpaceLayout {
     }
 
     /// Strict variant of [`Self::monitor_edge_connects_to_target`] used for chained `SlideScreen`
-    /// peer crossings (P3): preserves single-monitor and `PortalSlot` fallback behavior, while
-    /// preventing a disconnected monitor of a multi-monitor peer from borrowing a neighbor docked
+    /// peer crossings (P3): preserves single-monitor fallback behavior, while preventing a disconnected monitor of a multi-monitor peer from borrowing a neighbor docked
     /// against a different monitor (returns `false` when no monitor or only another monitor
     /// overlaps `target_id` along `push_edge`).
     #[must_use]
@@ -1366,11 +1374,6 @@ impl SpaceLayout {
         };
         let monitors = from.monitors();
         if monitors.len() < 2 {
-            return MonitorEdgeTargetOverlap::AlwaysConnected;
-        }
-        if self.portal_slot(from_id, target_id).is_some()
-            || self.portal_slot(target_id, from_id).is_some()
-        {
             return MonitorEdgeTargetOverlap::AlwaysConnected;
         }
         let Some(cur_mon) = monitors.get(display_index) else {
@@ -1519,6 +1522,24 @@ fn advances_along_edge(cur: &PlacedDevice, next: &PlacedDevice, exit_edge: Edge)
     }
 }
 
+fn covers_perp_for_mode(
+    candidate: &PlacedDevice,
+    exit_edge: Edge,
+    gx_mm: f32,
+    gy_mm: f32,
+    strict_perp: bool,
+) -> bool {
+    if strict_perp {
+        if exit_edge.is_horizontal_crossing() {
+            gy_mm >= candidate.top_mm() && gy_mm <= candidate.bottom_mm()
+        } else {
+            gx_mm >= candidate.left_mm() && gx_mm <= candidate.right_mm()
+        }
+    } else {
+        covers_perp_coord(candidate, exit_edge, gx_mm, gy_mm)
+    }
+}
+
 fn covers_perp_coord(candidate: &PlacedDevice, exit_edge: Edge, gx_mm: f32, gy_mm: f32) -> bool {
     if exit_edge.is_horizontal_crossing() {
         gy_mm >= candidate.top_mm() - SEAM_EPSILON_MM
@@ -1526,6 +1547,19 @@ fn covers_perp_coord(candidate: &PlacedDevice, exit_edge: Edge, gx_mm: f32, gy_m
     } else {
         gx_mm >= candidate.left_mm() - SEAM_EPSILON_MM
             && gx_mm <= candidate.right_mm() + SEAM_EPSILON_MM
+    }
+}
+
+fn covers_perp_coord_half_open(
+    candidate: &PlacedDevice,
+    exit_edge: Edge,
+    gx_mm: f32,
+    gy_mm: f32,
+) -> bool {
+    if exit_edge.is_horizontal_crossing() {
+        gy_mm >= candidate.top_mm() && gy_mm < candidate.bottom_mm()
+    } else {
+        gx_mm >= candidate.left_mm() && gx_mm < candidate.right_mm()
     }
 }
 
@@ -1570,34 +1604,6 @@ fn monitor_rect_containing(device: &PlacedDevice, x_px: f32, y_px: f32) -> (f32,
             device.info.display.pixel_width as f32,
             device.info.display.pixel_height as f32,
         )
-    }
-}
-
-fn build_portal_crossing_match(
-    candidate: &PlacedDevice,
-    exit_edge: Edge,
-    local_frac: f32,
-) -> CrossingMatch {
-    let frac = if local_frac.is_finite() {
-        local_frac.clamp(0.0, 1.0)
-    } else {
-        0.5
-    };
-    let gx_mm = candidate.left_mm() + frac * candidate.info.display.physical_width_mm;
-    let gy_mm = candidate.top_mm() + frac * candidate.info.display.physical_height_mm;
-    if let Some(matched) = build_crossing_match(candidate, exit_edge, gx_mm, gy_mm) {
-        return matched;
-    }
-    // Fallback for multi-monitor cutouts: land safely at primary center.
-    let (cx, cy) = candidate.primary_center();
-    let (mx, my) = candidate.pixel_to_global_mm(cx, cy);
-    CrossingMatch {
-        target_device: candidate.info.id.clone(),
-        entry_edge: exit_edge.opposite(),
-        entry_x_mm: mx,
-        entry_y_mm: my,
-        entry_x_px: cx,
-        entry_y_px: cy,
     }
 }
 
@@ -1902,9 +1908,10 @@ mod tests {
     }
 
     #[test]
-    fn proportional_edge_portal_slots_split_shared_edge_without_mm_overlap_rejection() {
+    fn shared_edge_multiple_2d_devices_route_by_global_coords_and_compute_highlight_segments() {
         let mut layout = SpaceLayout::new();
         let local = win_27_4k();
+        let lh = local.display.physical_height_mm;
         let peer_b = mac_14_retina();
         let peer_c = DeviceInfo::new(
             DeviceId::new("mini"),
@@ -1914,61 +1921,75 @@ mod tests {
             DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
             DeviceCapabilities::desktop_full(),
         );
-        // Intentionally give peer_b and peer_c identical overlapping physical coords — portal slots
-        // must still bind and route accurately without overlap rejection.
+        // Place peer_b touching the top half [0, lh/2] of local's Left edge and peer_c touching
+        // the bottom half [lh/2, lh] in non-overlapping global 2D millimeter coordinates.
+        let bw = peer_b.display.physical_width_mm;
+        let bh = peer_b.display.physical_height_mm;
+        let cw = peer_c.display.physical_width_mm;
         layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
-        layout.add_device(PlacedDevice::new(peer_b.clone(), -400.0, 0.0)).unwrap();
-        layout.add_device(PlacedDevice::new(peer_c.clone(), -400.0, 0.0)).unwrap();
-
-        // Invalid slots (empty / NaN / self-binding) are rejected.
-        assert_eq!(
-            layout.set_portal_slot(&local.id, &peer_b.id, PortalSlot { edge: Edge::Left, start_ratio: 0.5, end_ratio: 0.5 }),
-            Err(CoreError::InvalidPortalSlot(peer_b.id.clone()))
-        );
-        assert_eq!(
-            layout.set_portal_slot(&local.id, &local.id, PortalSlot::full(Edge::Left)),
-            Err(CoreError::InvalidPortalSlot(local.id.clone()))
-        );
-
-        // Out-of-range finite ratios clamp cleanly to 0.0..=1.0.
-        let top = layout
-            .set_portal_slot(&local.id, &peer_b.id, PortalSlot { edge: Edge::Left, start_ratio: -0.25, end_ratio: 0.5 })
+        layout
+            .add_device(PlacedDevice::new(peer_b.clone(), -bw, lh * 0.5 - bh))
             .unwrap();
-        assert_eq!(top, PortalSlot { edge: Edge::Left, start_ratio: 0.0, end_ratio: 0.5 });
-        let bottom = layout
-            .set_portal_slot(&local.id, &peer_c.id, PortalSlot { edge: Edge::Left, start_ratio: 0.5, end_ratio: 1.4 })
+        layout
+            .add_device(PlacedDevice::new(peer_c.clone(), -cw, lh * 0.5))
             .unwrap();
-        assert_eq!(bottom, PortalSlot { edge: Edge::Left, start_ratio: 0.5, end_ratio: 1.0 });
 
-        // Top half (y = 25% of 2160 = 540) routes to peer_b with [0.0, 0.5].
-        let (m_top, slot_top) = layout
-            .find_portal_crossing(&local.id, Edge::Left, 0.0, 540.0, |_| true)
+        // Top half (y = 25% of 2160 = 540) routes to peer_b with highlight segment [0.0, 0.5].
+        let m_top = layout
+            .find_crossing(&local.id, Edge::Left, 0.0, 540.0)
             .expect("top segment matches peer_b");
         assert_eq!(m_top.target_device, peer_b.id);
-        assert_eq!(slot_top, top);
+        let seg_top = layout.edge_approach_segment(
+            &local.id,
+            &peer_b.id,
+            Edge::Left,
+            0.0,
+            540.0,
+            false,
+            |_| true,
+        );
+        assert!(
+            (seg_top.0 - 0.0).abs() < 0.01 && (seg_top.1 - 0.5).abs() < 0.01,
+            "seg_top={seg_top:?}"
+        );
 
-        // Bottom half (y = 75% of 2160 = 1620) routes to peer_c with [0.5, 1.0].
-        let (m_bot, slot_bot) = layout
-            .find_portal_crossing(&local.id, Edge::Left, 0.0, 1620.0, |_| true)
+        // Bottom half (y = 75% of 2160 = 1620) routes to peer_c with highlight segment [0.5, 1.0].
+        let m_bot = layout
+            .find_crossing(&local.id, Edge::Left, 0.0, 1620.0)
             .expect("bottom segment matches peer_c");
         assert_eq!(m_bot.target_device, peer_c.id);
-        assert_eq!(slot_bot, bottom);
+        let seg_bot = layout.edge_approach_segment(
+            &local.id,
+            &peer_c.id,
+            Edge::Left,
+            0.0,
+            1620.0,
+            false,
+            |_| true,
+        );
+        assert!(
+            (seg_bot.0 - 0.5).abs() < 0.01 && (seg_bot.1 - 1.0).abs() < 0.01,
+            "seg_bot={seg_bot:?}"
+        );
 
-        // Opposite edge (Right) has no portal slots -> None.
-        assert!(layout.find_portal_crossing(&local.id, Edge::Right, 3839.0, 540.0, |_| true).is_none());
+        // Opposite edge (Right) has no neighbor -> None.
+        assert!(
+            layout
+                .find_crossing(&local.id, Edge::Right, 3839.0, 540.0)
+                .is_none()
+        );
 
-        // Gap between [0.0, 0.4] and [0.6, 1.0]: hitting 0.5 returns None.
-        layout.set_portal_slot(&local.id, &peer_b.id, PortalSlot { edge: Edge::Left, start_ratio: 0.0, end_ratio: 0.4 }).unwrap();
-        layout.set_portal_slot(&local.id, &peer_c.id, PortalSlot { edge: Edge::Left, start_ratio: 0.6, end_ratio: 1.0 }).unwrap();
-        assert!(layout.find_portal_crossing(&local.id, Edge::Left, 0.0, 1080.0, |_| true).is_none());
-
-        // Even redistribution restores contiguous [0.0, 0.5] and [0.5, 1.0].
-        let redistributed = layout.redistribute_portal_slots_evenly(&local.id, Edge::Left);
-        assert_eq!(redistributed.len(), 2);
-        assert_eq!(redistributed[0].1.start_ratio, 0.0);
-        assert_eq!(redistributed[0].1.end_ratio, 0.5);
-        assert_eq!(redistributed[1].1.start_ratio, 0.5);
-        assert_eq!(redistributed[1].1.end_ratio, 1.0);
+        // When peer_c is offline (only 1 available neighbor on Left), highlight expands to [0.0, 1.0].
+        let seg_solo = layout.edge_approach_segment(
+            &local.id,
+            &peer_b.id,
+            Edge::Left,
+            0.0,
+            540.0,
+            false,
+            |id| *id != peer_c.id,
+        );
+        assert_eq!(seg_solo, (0.0, 1.0));
     }
 
     #[test]
@@ -2190,27 +2211,9 @@ mod tests {
         assert!(!layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
         assert!(layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));
 
-        // 6. PortalSlot binding falls back to proportional entry and preserves full-edge return.
-        layout.set_device_position(&mac.id, 0.0, 0.0).unwrap();
-        layout
-            .set_portal_slot(&mac.id, &win.id, PortalSlot::full(Edge::Bottom))
-            .unwrap();
-        assert_eq!(
-            layout.select_entry_monitor_index_from(
-                &mac.id,
-                &win.id,
-                Edge::Bottom,
-                (1400.0, 981.0),
-                0.93
-            ),
-            1
-        );
-        assert!(layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));
-
-        // 7. Anti-trap safety fallback: when NO monitor overlaps Mac (e.g. manual entry while Mac
+        // 6. Anti-trap safety fallback: when NO monitor overlaps Mac (e.g. manual entry while Mac
         //    is completely off to the left at [-600..-255.76mm]), return stays allowed on both,
         //    whereas strict chaining rejects both monitors so a disconnected monitor stays solid.
-        layout.remove_portal_slot(&mac.id, &win.id);
         layout.set_device_position(&mac.id, -600.0, 0.0).unwrap();
         assert!(layout.monitor_edge_connects_to_target(&win.id, 0, Edge::Top, &mac.id));
         assert!(layout.monitor_edge_connects_to_target(&win.id, 1, Edge::Top, &mac.id));

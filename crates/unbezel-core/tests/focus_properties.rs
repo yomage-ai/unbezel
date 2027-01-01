@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use unbezel_core::{
     Alignment, CrossingMode, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice,
-    PortalSlot, SpaceLayout, WorkspaceMode,
+    SpaceLayout, WorkspaceMode,
 };
 use unbezel_proto::{
     ButtonState, ControlMessage, DatagramFrame, DeviceCapabilities, DeviceId, DeviceInfo,
@@ -794,7 +794,7 @@ enum UnifiedStep {
     SetWorkspaceMode(bool),
     SetCrossingMode(usize, bool),
     SetSlideOverrideFlag(bool),
-    TogglePortalSlot(usize, bool),
+    ToggleSharedLeftEdge(bool, bool),
     PromoteToSlide,
     DemoteToPhysical,
     SetControl(Option<usize>, bool),
@@ -829,7 +829,7 @@ fn unified_step() -> impl Strategy<Value = UnifiedStep> {
         2 => any::<bool>().prop_map(UnifiedStep::SetWorkspaceMode),
         2 => (peer.clone(), any::<bool>()).prop_map(|(p, s)| UnifiedStep::SetCrossingMode(p, s)),
         2 => any::<bool>().prop_map(UnifiedStep::SetSlideOverrideFlag),
-        3 => (peer.clone(), any::<bool>()).prop_map(|(p, on)| UnifiedStep::TogglePortalSlot(p, on)),
+        4 => (any::<bool>(), any::<bool>()).prop_map(|(s, sl)| UnifiedStep::ToggleSharedLeftEdge(s, sl)),
         3 => Just(UnifiedStep::PromoteToSlide),
         3 => Just(UnifiedStep::DemoteToPhysical),
         3 => (prop::option::of(peer.clone()), any::<bool>())
@@ -1055,21 +1055,51 @@ impl UnifiedSim {
             UnifiedStep::SetSlideOverrideFlag(active) => self
                 .engine
                 .handle(EngineInput::SetSlideOverrideActive { active: *active }),
-            UnifiedStep::TogglePortalSlot(p, on) => {
-                let slot = if *on {
-                    let (start_ratio, end_ratio) = if *p == 0 { (0.0, 0.5) } else { (0.5, 1.0) };
-                    Some(PortalSlot {
-                        edge: Edge::Left,
-                        start_ratio,
-                        end_ratio,
-                    })
-                } else {
-                    None
-                };
-                self.engine.handle(EngineInput::SetPeerPortalSlot {
-                    device: id(*p),
-                    slot,
-                })
+            UnifiedStep::ToggleSharedLeftEdge(stack_left, slide) => {
+                let mut out = Vec::new();
+                let local_rect = self.engine.layout().get(&DeviceId::new(LOCAL)).cloned();
+                if let Some(local) = local_rect {
+                    let lh = local.info.display.physical_height_mm;
+                    let lw = local.info.display.physical_width_mm;
+                    if *stack_left {
+                        // Place both peers along local's Left edge in non-overlapping 2D segments.
+                        if let Some(p0) = self.engine.layout().get(&id(0)).cloned() {
+                            let _ = self.engine.update_device_position(
+                                &id(0),
+                                -p0.info.display.physical_width_mm,
+                                lh * 0.5 - p0.info.display.physical_height_mm,
+                            );
+                        }
+                        if let Some(p1) = self.engine.layout().get(&id(1)).cloned() {
+                            let _ = self.engine.update_device_position(
+                                &id(1),
+                                -p1.info.display.physical_width_mm,
+                                lh * 0.5,
+                            );
+                        }
+                        if *slide {
+                            for (p, peer_name) in PEERS.iter().enumerate() {
+                                self.world
+                                    .saved_modes
+                                    .insert((*peer_name).to_owned(), CrossingMode::SlideScreen);
+                                out.extend(self.engine.handle(EngineInput::SetPeerCrossingMode {
+                                    device: id(p),
+                                    mode: CrossingMode::SlideScreen,
+                                }));
+                            }
+                        }
+                    } else {
+                        // Restore chained Right topology: local <-> p0 <-> p1.
+                        let _ = self.engine.update_device_position(&id(0), lw, 0.0);
+                        let p0_right = self
+                            .engine
+                            .layout()
+                            .get(&id(0))
+                            .map_or(lw * 2.0, PlacedDevice::right_mm);
+                        let _ = self.engine.update_device_position(&id(1), p0_right, 0.0);
+                    }
+                }
+                out
             }
             UnifiedStep::PromoteToSlide => self.engine.handle(EngineInput::PromotePhysicalToSlide {
                 edge: None,
@@ -1242,7 +1272,6 @@ fn unified_random_steps_reach_all_new_workspace_states() {
                             && override_active
                             && sim.engine.configured_peer_crossing_mode(target)
                                 == CrossingMode::Physical
-                            && sim.engine.peer_portal_slot(target).is_none()
                             && !*needs_connect
                         {
                             modifier_override_slides += 1;

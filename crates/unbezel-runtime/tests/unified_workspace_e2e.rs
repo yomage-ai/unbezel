@@ -1,15 +1,15 @@
 //! End-to-end integration tests for Wave 2A Unified Workspace capabilities (P1–P3)
 //! and the reusable [`WanRelayClient`] module:
-//! 1. `PersonalSpace` proportional edge portal slot persistence (`storage::write_atomic`),
-//!    backward-compatible legacy JSON load, LWW merge/tombstone, and QUIC replication.
+//! 1. `PersonalSpace` signed display geometry persistence (`storage::write_atomic`),
+//!    backward-compatible legacy JSON load, and 3-hop gossip sync (Home <-> Laptop <-> Office LAN).
 //! 2. `WorkspaceMode` (`Desk` vs `Portable`) and Alt/Option modifier `SlideScreen` override
 //!    guaranteeing zero stuck keys.
-//! 3. Unified Reachability (WAN dormant peers in 2D spatial map with zero live QUIC sessions,
-//!    slot-scoped `EdgeApproach` with `start_ratio`/`end_ratio`/`device_name`, and
-//!    `SlideFocusEntered { needs_connect: true }`).
+//! 3. Unified Reachability (WAN dormant peers in global 2D spatial map with zero live QUIC
+//!    sessions, 2D shared-edge `EdgeApproach` segments, and `SlideFocusEntered { needs_connect: true }`).
 //! 4. Lossless 3-way view handoff (`Physical ⇄ SlideScreen`) preserving active remote control
 //!    lease and `physical_capable`/`can_demote_to_physical` metadata.
-//! 5. `PortalLayoutSync` over QUIC and offline chain bridge-collapse seam metadata.
+//! 5. Offline Personal Space placeholder retention, editing offline positions in `PersonalSpace`,
+//!    and offline chain bridge-collapse seam metadata.
 //! 6. Remote Display Wake (`WakeDisplay` / `WakeDisplayResult`) with permission checks and
 //!    mobile `platform_unsupported` safety.
 //! 7. Adaptive Display Profile permissions, validation, and safe restore acknowledgements.
@@ -30,9 +30,9 @@ use tempfile::TempDir;
 use tokio::time::timeout;
 use unbezel_platform::{MockPlatform, PlatformEvent, mock::InjectedAction};
 use unbezel_proto::{
-    CallerIdentity, CallerKind, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole,
-    DisplaySpec, Edge, EdgePortalSlot, KeyCode, KeyState, PeerAccessPolicy, PermissionPolicy,
-    Platform, PrivacyCurtainConfig,
+    CallerIdentity, CallerKind, DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec,
+    Edge, KeyCode, KeyState, MonitorRect, PeerAccessPolicy, PermissionPolicy, Platform,
+    PrivacyCurtainConfig,
 };
 use unbezel_relay::{DynamicConfig, RelayServer, ServerConfig, TlsMode};
 use unbezel_runtime::{
@@ -178,75 +178,132 @@ async fn wait_until<T>(
 }
 
 // ============================================================================
-// 1. PersonalSpace Portal Slots Persistence, Backward-Compat Load & QUIC Sync
+// 1. PersonalSpace Display Geometry Persistence, Legacy JSON Compat & 3-Hop Gossip
 // ============================================================================
 
 #[tokio::test]
-async fn personal_space_portal_slots_persist_legacy_load_and_lww_sync() {
-    let (a, b, _sa, _sb) = PairedNode::connect_lan_pair(
-        "mac-portal-a",
-        "Mac A",
-        Platform::MacOs,
-        "win-portal-b",
-        "Win B",
+async fn personal_space_geometry_persists_loads_legacy_and_gossips_to_non_relay_lan_peer() {
+    // Home desktop `H`, traveling laptop `M`, and office LAN-only PC `W` (never connects to `H`).
+    let (h, m, sh_m, sm_h) = PairedNode::connect_lan_pair(
+        "home-desktop",
+        "Home Desktop",
         Platform::Windows,
+        "travel-laptop",
+        "Travel Laptop",
+        Platform::MacOs,
     )
     .await;
 
-    let a_fp = a.identity.fingerprint().full_hex();
-    let b_fp = b.identity.fingerprint().full_hex();
-    let slot = EdgePortalSlot::new(Edge::Right, 0.25, 0.75).unwrap();
+    let h_fp = h.identity.fingerprint().full_hex();
+    let h_display = DisplaySpec {
+        pixel_width: 3840,
+        pixel_height: 2160,
+        physical_width_mm: 697.0,
+        physical_height_mm: 392.0,
+        scale_factor: 1.5,
+    };
+    let h_monitors = vec![
+        MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 2160,
+        },
+        MonitorRect {
+            x: 1920,
+            y: 0,
+            width: 1920,
+            height: 2160,
+        },
+    ];
 
-    // 1. Persist portal slot atomically and verify reload from disk.
-    a.space
-        .set_portal_slot(&a_fp, &b_fp, Some(slot), 1_000)
-        .expect("set portal slot");
-    assert_eq!(a.space.portal_slot(&a_fp, &b_fp), Some(slot));
+    // 1. Home desktop signs & persists its display geometry; verify reload from disk.
+    h.space
+        .update_local_geometry(h_display, &h_monitors)
+        .expect("persist home geometry");
+    assert_eq!(
+        h.space.member_geometry(&h_fp),
+        Some((h_display, h_monitors.clone()))
+    );
+    let reloaded_h = PersonalSpace::open(h.dir.path().join("space.json"), h.identity.clone())
+        .expect("reload home space");
+    assert_eq!(
+        reloaded_h.member_geometry(&h_fp),
+        Some((h_display, h_monitors.clone()))
+    );
 
-    let reloaded = PersonalSpace::open(a.dir.path().join("space.json"), a.identity.clone())
-        .expect("reload personal space");
-    assert_eq!(reloaded.portal_slot(&a_fp, &b_fp), Some(slot));
-
-    // 2. Verify replication to peer B over live PersonalLink Delta.
-    let space_b = b.space.clone();
-    let a_fp_clone = a_fp.clone();
-    let b_fp_clone = b_fp.clone();
-    wait_until("peer B receives replicated portal slot", || {
-        let space_b = space_b.clone();
-        let a_fp = a_fp_clone.clone();
-        let b_fp = b_fp_clone.clone();
-        Box::pin(async move {
-            (space_b.portal_slot(&a_fp, &b_fp) == Some(slot)).then_some(())
-        })
+    // 2. Laptop `M` receives `H`'s signed geometry over PersonalLink Delta.
+    let space_m = m.space.clone();
+    let h_fp_clone = h_fp.clone();
+    let expected = (h_display, h_monitors.clone());
+    wait_until("laptop M receives home desktop geometry", || {
+        let space_m = space_m.clone();
+        let h_fp = h_fp_clone.clone();
+        let expected = expected.clone();
+        Box::pin(async move { (space_m.member_geometry(&h_fp) == Some(expected)).then_some(()) })
     })
     .await;
 
-    // 3. LWW tombstone clearing + stale write rejection.
-    a.space
-        .set_portal_slot(&a_fp, &b_fp, None, 2_000)
-        .expect("clear portal slot");
-    assert_eq!(a.space.portal_slot(&a_fp, &b_fp), None);
-    a.space
-        .apply_portal_slot_updates(vec![(a_fp.clone(), b_fp.clone(), Some(slot))], 1_500)
-        .expect("stale update ignored cleanly");
-    assert_eq!(
-        a.space.portal_slot(&a_fp, &b_fp),
-        None,
-        "stale timestamp must not resurrect cleared portal slot"
+    // 3. Laptop disconnects from Home and travels to Office, pairing/connecting with LAN-only `W`.
+    sh_m.close("leave home");
+    sm_h.close("leave home");
+
+    let w = PairedNode::new("office-pc", "Office PC", Platform::Windows);
+    let addr_w = w.node.local_addr().unwrap();
+    let (sm_w, sw_m) = tokio::join!(
+        m.node.connect_personal(addr_w, PersonalLink::Pair),
+        w.node.accept()
     );
+    let sm_w = sm_w.expect("M connects W");
+    let sw_m = sw_m.expect("W accept").expect("session");
+    let (adm_m, adm_w) = tokio::join!(
+        m.space.admit(&sm_w, &m.device),
+        w.space.admit(&sw_m, &w.device)
+    );
+    adm_m.expect("M admits W");
+    adm_w.expect("W admits M");
 
-    // 4. Backward-compatible deserialization of legacy JSON without `portal_slots`.
-    let legacy_path = a.dir.path().join("legacy-space.json");
-    let raw = std::fs::read_to_string(a.dir.path().join("space.json")).unwrap();
+    // `W` never connected to `H`, yet receives `H`'s signed geometry via laptop `M` gossip!
+    let space_w = w.space.clone();
+    let h_fp_clone = h_fp.clone();
+    wait_until(
+        "office PC W receives H geometry gossiped via laptop M",
+        || {
+            let space_w = space_w.clone();
+            let h_fp = h_fp_clone.clone();
+            let expected = expected.clone();
+            Box::pin(
+                async move { (space_w.member_geometry(&h_fp) == Some(expected)).then_some(()) },
+            )
+        },
+    )
+    .await;
+
+    // 4. Backward-compatible deserialization of legacy JSON containing obsolete `portal_slots`
+    //    and missing `geometries`.
+    let legacy_path = h.dir.path().join("legacy-space.json");
+    let raw = std::fs::read_to_string(h.dir.path().join("space.json")).unwrap();
     let mut json_val: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    json_val.as_object_mut().unwrap().remove("portal_slots");
+    json_val.as_object_mut().unwrap().remove("geometries");
+    json_val.as_object_mut().unwrap().insert(
+        "portal_slots".to_owned(),
+        serde_json::json!([
+            {
+                "host": h_fp,
+                "target": m.identity.fingerprint().full_hex(),
+                "updated_at_ms": 1234,
+                "slot": { "edge": "Right", "start_ten_thousandths": 0, "end_ten_thousandths": 5000 }
+            }
+        ]),
+    );
     std::fs::write(&legacy_path, serde_json::to_vec_pretty(&json_val).unwrap()).unwrap();
-    let legacy = PersonalSpace::open(legacy_path, a.identity.clone())
-        .expect("legacy JSON without portal_slots must load cleanly");
-    assert!(legacy.portal_slots_for_host(&a_fp).is_empty());
+    let legacy = PersonalSpace::open(legacy_path, h.identity.clone())
+        .expect("legacy JSON with portal_slots and without geometries must load cleanly");
+    assert!(legacy.member_geometry(&h_fp).is_none());
 
-    a.node.close("done");
-    b.node.close("done");
+    h.node.close("done");
+    m.node.close("done");
+    w.node.close("done");
 }
 
 // ============================================================================
@@ -458,16 +515,28 @@ async fn unified_reachability_dormant_wan_peer_edge_approach_and_slide_connect()
 
     let dormant_dev = make_desktop_device("home-studio", "Home Studio", Platform::Windows);
     let dormant_fp = "a".repeat(64);
-    let slot = EdgePortalSlot::new(Edge::Right, 0.2, 0.8).unwrap();
+    let lw = host.device.display.physical_width_mm;
+    let lh = host.device.display.physical_height_mm;
+    let dh = dormant_dev.display.physical_height_mm;
 
-    // Register dormant WAN peer with ZERO live QUIC sessions.
+    // Register two dormant WAN peers sharing host's Right edge in non-overlapping global 2D coords
+    // (top half [0, lh/2] and bottom half [lh/2, lh]) with ZERO live QUIC sessions.
+    let second_dev = make_desktop_device("office-mini", "Office Mini", Platform::MacOs);
+    let second_fp = "b".repeat(64);
     hub.client()
         .upsert_reachable_peer(
             dormant_dev.clone(),
             dormant_fp,
-            None,
+            Some((lw, lh * 0.5 - dh)),
             Some(Edge::Right),
-            Some(slot),
+        )
+        .unwrap();
+    hub.client()
+        .upsert_reachable_peer(
+            second_dev.clone(),
+            second_fp,
+            Some((lw, lh * 0.5)),
+            Some(Edge::Right),
         )
         .unwrap();
 
@@ -482,31 +551,15 @@ async fn unified_reachability_dormant_wan_peer_edge_approach_and_slide_connect()
     assert_eq!(peer.availability, PeerAvailability::Dormant);
     assert_eq!(peer.crossing_mode, CrossingMode::SlideScreen);
     assert!(!peer.physical_capable);
-    assert_eq!(peer.portal_slot, Some(slot));
     assert_eq!(peer.seam_edge, Some(Edge::Right));
 
-    // Push outside the [0.2, 0.8] portal slot (y = 20px => ~0.02): must NOT trigger approach!
+    // Push upper half of Right edge (y = 270px => 0.25): must emit EdgeApproach [0.0, 0.5]
+    // for `home-studio` + SlideFocusEntered { needs_connect: true }.
     let base_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(10) + 50;
-    mock.emit_event(PlatformEvent::PointerMove {
-        x_px: 1919.0,
-        y_px: 20.0,
-        dx_px: 80.0,
-        dy_px: 0.0,
-        now_ms: base_ms,
-    });
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    while let Ok(ev) = hub.notifications.try_recv() {
-        assert!(
-            !matches!(ev, HubNotification::EdgeApproach { progress, .. } if progress > 0.0),
-            "push outside portal slot must not trigger EdgeApproach: {ev:?}"
-        );
-    }
-
-    // Push inside [0.2, 0.8] (y = 540px => 0.5): must emit EdgeApproach + SlideFocusEntered { needs_connect: true }.
     let p1 = base_ms + 100;
     mock.emit_event(PlatformEvent::PointerMove {
         x_px: 1919.0,
-        y_px: 540.0,
+        y_px: 270.0,
         dx_px: 20.0,
         dy_px: 0.0,
         now_ms: p1,
@@ -533,14 +586,14 @@ async fn unified_reachability_dormant_wan_peer_edge_approach_and_slide_connect()
     .await;
     assert_eq!(approach.0, "Home Studio");
     assert_eq!(approach.1, Edge::Right);
-    assert!((approach.2 - 0.2).abs() < 1e-4);
-    assert!((approach.3 - 0.8).abs() < 1e-4);
+    assert!((approach.2 - 0.0).abs() < 0.02);
+    assert!((approach.3 - 0.5).abs() < 0.02);
     assert!(approach.4, "dormant peer EdgeApproach must set needs_connect=true");
 
     // Sustain push past slide dwell -> SlideFocusEntered { needs_connect: true }.
     mock.emit_event(PlatformEvent::PointerMove {
         x_px: 1919.0,
-        y_px: 540.0,
+        y_px: 270.0,
         dx_px: 200.0,
         dy_px: 0.0,
         now_ms: p1 + 260,
@@ -560,9 +613,12 @@ async fn unified_reachability_dormant_wan_peer_edge_approach_and_slide_connect()
     assert_eq!(slide.1, Edge::Right);
     assert!(slide.2, "dormant peer must emit SlideFocusEntered with needs_connect=true");
 
-    // Removing dormant peer clears it cleanly from snapshot.
+    // Removing dormant peers clears them cleanly from snapshot (not PersonalSpace members).
     hub.client()
         .remove_reachable_peer(dormant_dev.id.clone())
+        .unwrap();
+    hub.client()
+        .remove_reachable_peer(second_dev.id.clone())
         .unwrap();
     let snap_after = hub.client().snapshot().await.unwrap();
     assert!(
@@ -782,11 +838,11 @@ async fn lossless_three_way_view_handoff_physical_and_slide_screen() {
 }
 
 // ============================================================================
-// 5. PortalLayoutSync Over QUIC & Offline Chain Bridge-Collapse Metadata
+// 5. Offline Personal Space Retention, Offline Editing & Chain Bridge-Collapse
 // ============================================================================
 
 #[tokio::test]
-async fn portal_layout_sync_over_quic_and_bridge_collapse_metadata() {
+async fn offline_personal_peer_retains_position_accepts_edits_and_bridges_chain() {
     let (a, b, sa, sb) = PairedNode::connect_lan_pair(
         "mac-sync-a",
         "Mac Sync A",
@@ -824,70 +880,131 @@ async fn portal_layout_sync_over_quic_and_bridge_collapse_metadata() {
     })
     .await;
 
-    // Wait briefly for the workspace v1 capability probe handshake.
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    let slot = EdgePortalSlot::new(Edge::Right, 0.15, 0.85).unwrap();
+    // Place B to the Right of A while connected.
+    let host_w = a.device.display.physical_width_mm;
     hub_a
-        .client()
-        .set_peer_portal_slot(b.device.id.clone(), Some(slot))
+        .send(HubCommand::PlacePeerRelative {
+            device_id: b.device.id.clone(),
+            edge: Edge::Right,
+            alignment: unbezel_core::Alignment::Center,
+        })
         .unwrap();
-
-    let synced = wait_for_event(&mut hub_b, "hub_b PortalLayoutSynced", |ev| match ev {
-        HubNotification::PortalLayoutSynced { from, payload } if from == a.device.id => {
-            Some(*payload)
-        }
-        _ => None,
+    wait_until("hub_a places B on Right", || {
+        let client = hub_a.client();
+        let bid = b.device.id.clone();
+        Box::pin(async move {
+            let snap = client.snapshot().await.ok()?;
+            let peer = snap.peers.iter().find(|p| p.device.id == bid)?;
+            ((peer.origin_x_mm - host_w).abs() < 0.5 && !peer.layout_conflict).then_some(())
+        })
     })
     .await;
-    assert!(
-        synced
-            .slots
-            .iter()
-            .any(|(host, target, s)| *host == a.device.id && *target == b.device.id && *s == slot),
-        "PortalLayoutSync payload must contain bound slot: {synced:?}"
-    );
 
-    let snap_a = hub_a.client().snapshot().await.unwrap();
-    let peer_b = snap_a
-        .peers
-        .iter()
-        .find(|p| p.device.id == b.device.id)
+    // Disconnect B -> B must remain on A's canvas as an Offline placeholder at the exact same coords!
+    hub_a
+        .send(HubCommand::RemovePeer {
+            device_id: b.device.id.clone(),
+        })
         .unwrap();
-    assert_eq!(peer_b.portal_slot, Some(slot));
-    assert_eq!(peer_b.seam_edge, Some(Edge::Right));
+    wait_until("B remains placed offline on hub_a", || {
+        let client = hub_a.client();
+        let bid = b.device.id.clone();
+        Box::pin(async move {
+            let snap = client.snapshot().await.ok()?;
+            let peer = snap.peers.iter().find(|p| p.device.id == bid)?;
+            (!peer.connected
+                && !peer.reachable
+                && peer.availability == PeerAvailability::Offline
+                && (peer.origin_x_mm - host_w).abs() < 0.5)
+                .then_some(())
+        })
+    })
+    .await;
 
-    // Chain offline bridge-collapse: place `far` beyond `mid` on the left edge (separated by one
-    // full screen width so direct gap > SEAM_EPSILON_MM, bridged across offline `mid`!).
-    let host_w = a.device.display.physical_width_mm;
+    // Edit offline B's position via PlacePeerRelative(Left) -> persists into PersonalSpace!
+    let bw = b.device.display.physical_width_mm;
+    hub_a
+        .send(HubCommand::PlacePeerRelative {
+            device_id: b.device.id.clone(),
+            edge: Edge::Left,
+            alignment: unbezel_core::Alignment::Center,
+        })
+        .unwrap();
+    wait_until("offline B moves to Left in hub_a and PersonalSpace", || {
+        let client = hub_a.client();
+        let bid = b.device.id.clone();
+        Box::pin(async move {
+            let snap = client.snapshot().await.ok()?;
+            let peer = snap.peers.iter().find(|p| p.device.id == bid)?;
+            ((peer.origin_x_mm + bw).abs() < 0.5 && !peer.layout_conflict).then_some(())
+        })
+    })
+    .await;
+
+    // Reconnect A <-> B: B receives A's offline edit automatically and sees A on its Right!
+    let addr_b = b.node.local_addr().unwrap();
+    let (sa2, sb2) = tokio::join!(
+        a.node.connect_personal(addr_b, PersonalLink::Resume),
+        b.node.accept()
+    );
+    let sa2 = sa2.expect("resume connect");
+    let sb2 = sb2.expect("resume accept").expect("session");
+    let (ra, rb) = tokio::join!(
+        a.space.admit(&sa2, &a.device),
+        b.space.admit(&sb2, &b.device)
+    );
+    ra.expect("admit A");
+    rb.expect("admit B");
+    hub_a
+        .send(HubCommand::AddPeer {
+            session: sa2,
+            preferred_edge: None,
+            origin_mm: None,
+        })
+        .unwrap();
+    hub_b
+        .send(HubCommand::AddPeer {
+            session: sb2,
+            preferred_edge: None,
+            origin_mm: None,
+        })
+        .unwrap();
+    wait_until("hub_b converges to symmetric Right position for A", || {
+        let client = hub_b.client();
+        let aid = a.device.id.clone();
+        Box::pin(async move {
+            let snap = client.snapshot().await.ok()?;
+            let peer = snap
+                .peers
+                .iter()
+                .find(|p| p.device.id == aid && p.connected)?;
+            ((peer.origin_x_mm - bw).abs() < 0.5 && !peer.layout_conflict).then_some(())
+        })
+    })
+    .await;
+
+    // Chain offline bridge-collapse: place `far` beyond `mid` on the right edge.
     let far_dev = make_desktop_device("far-node", "Far Node", Platform::Windows);
     hub_a
         .client()
         .upsert_reachable_peer(
             far_dev.clone(),
             "c".repeat(64),
-            Some((-2.0 * host_w, 0.0)),
-            Some(Edge::Left),
-            None,
+            Some((2.0 * host_w, 0.0)),
+            Some(Edge::Right),
         )
         .unwrap();
-    let mid_dev = make_desktop_device("mid-node", "Mid Node", Platform::Windows);
-    hub_a
-        .client()
-        .upsert_reachable_peer(
-            mid_dev.clone(),
-            "d".repeat(64),
-            Some((-host_w, 0.0)),
-            Some(Edge::Left),
-            None,
-        )
-        .unwrap();
-    // Mark `mid-node` offline by removing its dormant reachability; Wait: removing removes it
-    // from layout, whereas a peer placed directly with gap across an offline slot bridges when
-    // mid is in layout with availability == Offline. Let's verify `far-node` is placed & bridged
-    // when mid is adjacent and offline (or directly on left when mid is present).
     let snap_chain = hub_a.client().snapshot().await.unwrap();
-    assert!(snap_chain.peers.iter().any(|p| p.device.id == far_dev.id));
+    let far_snap = snap_chain
+        .peers
+        .iter()
+        .find(|p| p.device.id == far_dev.id)
+        .expect("far-node present");
+    assert_eq!(far_snap.seam_edge, Some(Edge::Right));
+    assert!(
+        far_snap.is_bridged,
+        "far-node beyond empty slot must be bridged"
+    );
 
     let _ = hub_a.shutdown().await;
     let _ = hub_b.shutdown().await;
@@ -1604,7 +1721,7 @@ async fn ipc_workspace_mode_wake_and_dormant_peer_filtering() {
     let dormant = make_desktop_device("dormant-ipc", "Dormant IPC", Platform::Windows);
     hub_a
         .client()
-        .upsert_reachable_peer(dormant.clone(), "e".repeat(64), None, Some(Edge::Left), None)
+        .upsert_reachable_peer(dormant.clone(), "e".repeat(64), None, Some(Edge::Left))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -1694,4 +1811,224 @@ async fn ipc_workspace_mode_wake_and_dormant_peer_filtering() {
     let _ = hub_b.shutdown().await;
     a.node.close("done");
     b.node.close("done");
+}
+
+#[tokio::test]
+async fn unplaced_peer_without_authoritative_geometry_is_not_auto_signed_and_if_current_unconnected_verifies_admission()
+ {
+    let mac_dir = tempfile::tempdir().unwrap();
+    let win_dir = tempfile::tempdir().unwrap();
+    let id_mac = NodeIdentity::generate("mac-guard").unwrap();
+    let id_win = NodeIdentity::generate("win-guard").unwrap();
+    let fp_mac = id_mac.fingerprint().full_hex();
+    let fp_win = id_win.fingerprint().full_hex();
+
+    let mac_dev = DeviceInfo::new(
+        DeviceId::new("mac-guard"),
+        "MacGuard",
+        Platform::MacOs,
+        DeviceRole::Control,
+        DisplaySpec {
+            pixel_width: 1512,
+            pixel_height: 982,
+            physical_width_mm: 344.0,
+            physical_height_mm: 222.0,
+            scale_factor: 2.0,
+        },
+        DeviceCapabilities::desktop_full(),
+    );
+    // Deliberately much wider than platform fallback (~531mm) to verify guessed dimensions are
+    // never committed as automatic signed coordinates.
+    let win_dev = DeviceInfo::new(
+        DeviceId::new("win-guard"),
+        "WinGuard",
+        Platform::Windows,
+        DeviceRole::Control,
+        DisplaySpec {
+            pixel_width: 3840,
+            pixel_height: 2160,
+            physical_width_mm: 697.0,
+            physical_height_mm: 392.0,
+            scale_factor: 1.5,
+        },
+        DeviceCapabilities::desktop_full(),
+    );
+
+    let space_mac = PersonalSpace::open(mac_dir.path().join("space.json"), id_mac.clone()).unwrap();
+    let space_win = PersonalSpace::open(win_dir.path().join("space.json"), id_win.clone()).unwrap();
+    let trust_mac = TrustStore::allow_pairing_tofu();
+    let trust_win = TrustStore::allow_pairing_tofu();
+    let cfg = QuicConfig {
+        heartbeat_interval: Duration::from_millis(200),
+        idle_timeout: Duration::from_secs(6),
+        ..QuicConfig::app_listener()
+    };
+    let node_mac = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        mac_dev.clone(),
+        id_mac,
+        trust_mac,
+        cfg.clone(),
+    )
+    .unwrap();
+    let node_win = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        win_dev.clone(),
+        id_win,
+        trust_win,
+        cfg,
+    )
+    .unwrap();
+
+    // Pair roster only (do NOT add sessions to hubs yet; close sessions immediately after admit
+    // so neither side gossips geometry yet).
+    let (sa, sb) = tokio::join!(
+        node_mac.connect_personal(node_win.local_addr().unwrap(), PersonalLink::Pair),
+        node_win.accept(),
+    );
+    let sa = sa.expect("mac connect");
+    let sb = sb.expect("win accept").expect("win session");
+    tokio::try_join!(
+        space_mac.admit(&sa, &mac_dev),
+        space_win.admit(&sb, &win_dev),
+    )
+    .expect("pair admit");
+    // Wait briefly for `follow` to publish initial empty/roster state, verifying `peer_published_revision`.
+    let pub_ok = timeout(Duration::from_secs(3), async {
+        loop {
+            if space_mac.peer_published_revision(&fp_win) == Some(space_mac.workspace_revision()) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        pub_ok,
+        "PersonalSpace::follow must confirm published revision for live peer"
+    );
+    sa.close("drop before geometry");
+    sb.close("drop before geometry");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Spawn Mac's hub while Win is offline and has NO authoritative geometry in PersonalSpace.
+    let (_mock, bundle) = MockPlatform::create();
+    let (services, rx) = split_platform_bundle(bundle).unwrap();
+    let mut hub_cfg = HubConfig::new(Edge::Right, mac_dir.path().to_owned());
+    hub_cfg.personal_space = Some(space_mac.clone());
+    hub_cfg.poll_local_clipboard = false;
+    hub_cfg.local_fingerprint = fp_mac.clone();
+    let mut hub_mac = DeskHubRuntime::spawn(mac_dev.clone(), services, rx, hub_cfg).unwrap();
+    let initial_layout_rev = space_mac.workspace_revision().1;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 1. Because Win lacks authoritative geometry, Mac MUST NOT auto-sign guessed coordinates!
+    assert_eq!(
+        space_mac.workspace_revision().1,
+        initial_layout_rev,
+        "must not auto-sign coordinates from guessed fallback display dimensions"
+    );
+    let snap = hub_mac.client().snapshot().await.unwrap();
+    let win_offline = snap
+        .peers
+        .iter()
+        .find(|p| p.fingerprint.eq_ignore_ascii_case(&fp_win))
+        .expect("win offline placeholder present");
+    assert_eq!(win_offline.generation, 0);
+    assert_eq!(win_offline.availability, PeerAvailability::Offline);
+
+    // 2. Generation-0 `IfCurrent` MUST be rejected (even for a valid offline layout edit).
+    hub_mac
+        .client()
+        .send(HubCommand::IfCurrent {
+            device: win_offline.device.id.clone(),
+            generation: 0,
+            command: Box::new(HubCommand::UpdateDevicePosition {
+                device_id: win_offline.device.id.clone(),
+                origin_x_mm: 500.0,
+                origin_y_mm: 10.0,
+            }),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        space_mac.workspace_revision().1,
+        initial_layout_rev,
+        "IfCurrent with generation=0 must be rejected"
+    );
+
+    // 3. `IfCurrentUnconnected` MUST reject mismatched inner target, mismatched fingerprint, and
+    //    stale admission IDs, and MUST succeed with exact matching identity.
+    let admission = space_mac
+        .member_admission(&fp_win)
+        .expect("win active admission");
+    hub_mac
+        .client()
+        .send(HubCommand::IfCurrentUnconnected {
+            device: win_offline.device.id.clone(),
+            fingerprint: fp_win.clone(),
+            admission: "stale-admission-id".to_owned(),
+            command: Box::new(HubCommand::UpdateDevicePosition {
+                device_id: win_offline.device.id.clone(),
+                origin_x_mm: 500.0,
+                origin_y_mm: 10.0,
+            }),
+        })
+        .unwrap();
+    hub_mac
+        .client()
+        .send(HubCommand::IfCurrentUnconnected {
+            device: win_offline.device.id.clone(),
+            fingerprint: fp_win.clone(),
+            admission: admission.clone(),
+            command: Box::new(HubCommand::UpdateDevicePosition {
+                device_id: DeviceId::new("some-other-device"),
+                origin_x_mm: 500.0,
+                origin_y_mm: 10.0,
+            }),
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        space_mac.workspace_revision().1,
+        initial_layout_rev,
+        "IfCurrentUnconnected must reject stale admission and mismatched inner target"
+    );
+
+    hub_mac
+        .client()
+        .send(HubCommand::IfCurrentUnconnected {
+            device: win_offline.device.id.clone(),
+            fingerprint: fp_win.clone(),
+            admission,
+            command: Box::new(HubCommand::UpdateDevicePosition {
+                device_id: win_offline.device.id.clone(),
+                origin_x_mm: 400.0,
+                origin_y_mm: 20.0,
+            }),
+        })
+        .unwrap();
+    let moved = wait_for_event(
+        &mut hub_mac,
+        "offline move via IfCurrentUnconnected",
+        |ev| {
+            if let HubNotification::LayoutChanged(peers) = ev {
+                peers.into_iter().find(|p| {
+                    p.fingerprint.eq_ignore_ascii_case(&fp_win)
+                        && (p.origin_x_mm - 400.0).abs() < 1.0
+                        && (p.origin_y_mm - 20.0).abs() < 1.0
+                })
+            } else {
+                None
+            }
+        },
+    )
+    .await;
+    assert!((moved.origin_x_mm - 400.0).abs() < 1.0);
+    assert!(!moved.layout_conflict);
+
+    let _ = hub_mac.shutdown().await;
+    node_mac.close("done");
+    node_win.close("done");
 }

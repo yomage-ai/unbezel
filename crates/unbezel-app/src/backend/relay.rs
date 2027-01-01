@@ -18,10 +18,10 @@ use tokio::time;
 use unbezel_proto::{ClipboardIsolation, DeviceId, PeerAccessPolicy, PeerRelation, WanP2pSignal};
 use unbezel_runtime::{CrossingMode, HubCommand, HubPeerSnapshot};
 use unbezel_transport::{
-    ConnectionPath, PeerFingerprint, PersonalLink, RelayControlEndpoint, RelayPresenceClient,
-    RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport, RelayProfileUri,
-    bind_and_discover_wan_udp_candidates, generate_p2p_punch_token, probe_relay_endpoint,
-    punch_udp_hole_async,
+    ConnectionPath, PeerFingerprint, PeerSession, PersonalLink, RelayControlEndpoint,
+    RelayPresenceClient, RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport,
+    RelayProfileUri, bind_and_discover_wan_udp_candidates, generate_p2p_punch_token,
+    probe_relay_endpoint, punch_udp_hole_async,
 };
 
 use crate::{
@@ -40,6 +40,12 @@ const P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(3);
 const P2P_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const P2P_PENDING_OFFER_TTL: Duration = Duration::from_secs(8);
 const P2P_MAX_AUTO_FAILURES: u32 = 3;
+/// Debounce window before pushing a workspace layout/geometry/roster edit to dormant WAN peers.
+const METADATA_SYNC_DEBOUNCE: Duration = Duration::from_millis(1_500);
+/// Quiescent idle duration before an outbound silent metadata-sync relay circuit auto-sleeps.
+const METADATA_SYNC_IDLE_SLEEP_OUTBOUND: Duration = Duration::from_secs(12);
+/// Maximum wait for an outbound metadata-sync dial to confirm activation via `LayoutChanged`.
+const METADATA_SYNC_PENDING_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Redacted wrapper for bearer tokens passed in UI commands so raw secrets never appear in `Debug`.
 #[derive(Clone, Default)]
@@ -68,6 +74,19 @@ impl std::fmt::Debug for SecretRelayUri {
 pub(super) struct RelayRetry {
     next: Option<time::Instant>,
     failures: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MetadataSyncLease {
+    /// Dial finished and `AddPeer` was submitted; awaiting hub `PeerConnected`/`LayoutChanged`
+    /// confirmation with the authoritative `generation`.
+    PendingActivation { created_at: time::Instant },
+    /// Live hub connection confirmed at `generation`, awaiting confirmed delivery + quiescence.
+    Active {
+        generation: u64,
+        settled_at: time::Instant,
+        settled_rev: (u64, u64, u64),
+    },
 }
 
 pub(super) struct PendingP2pOffer {
@@ -103,6 +122,25 @@ pub(super) struct RelayState {
     /// Per-peer P2P upgrade retry/backoff tracker (prevents repeated punching on symmetric NATs).
     pub(super) p2p_attempts: HashMap<String, RelayRetry>,
     next_p2p_attempt_id: u64,
+    /// Last observed `PersonalSpace::workspace_revision()` used to detect local or LAN-gossiped changes.
+    last_workspace_rev: Option<(u64, u64, u64)>,
+    workspace_rev_changed_at: time::Instant,
+    /// Per-peer (lowercase 64-hex) workspace revision last known synchronized with that peer.
+    pub(super) synced_workspace_rev: HashMap<String, (u64, u64, u64)>,
+    /// Peers with pending dirty local edits or failed/interrupted metadata syncs that must retry
+    /// regardless of the initial `local_fp < remote_fp` tie-break.
+    pub(super) dirty_sync_fps: HashSet<String>,
+    /// Fingerprints currently performing an outbound silent metadata-sync dial.
+    pub(super) metadata_sync_in_flight: HashSet<String>,
+    /// Active outbound silent metadata-sync sessions that auto-sleep after idle quiescence.
+    pub(super) metadata_sync_sessions: HashMap<String, MetadataSyncLease>,
+    /// Inbound `on_demand_only` relay sessions before any active control/stream starts (suppresses noisy toasts).
+    pub(super) inbound_on_demand_fps: HashSet<String>,
+    /// Fingerprints intentionally put to sleep by metadata sync, scoped to exact connection `generation`.
+    pub(super) silent_disconnect_fps: HashMap<String, u64>,
+    /// Relay metadata-sync sessions whose shared-table attachment is deferred until promotion so
+    /// silent layout syncs never retransmit shared-table history over relay.
+    pub(super) deferred_tea_sessions: HashMap<String, PeerSession>,
 }
 
 impl RelayState {
@@ -136,6 +174,15 @@ impl RelayState {
             p2p_pending_offers: HashMap::new(),
             p2p_attempts: HashMap::new(),
             next_p2p_attempt_id: 1,
+            last_workspace_rev: None,
+            workspace_rev_changed_at: time::Instant::now(),
+            synced_workspace_rev: HashMap::new(),
+            dirty_sync_fps: HashSet::new(),
+            metadata_sync_in_flight: HashSet::new(),
+            metadata_sync_sessions: HashMap::new(),
+            inbound_on_demand_fps: HashSet::new(),
+            silent_disconnect_fps: HashMap::new(),
+            deferred_tea_sessions: HashMap::new(),
         }
     }
 }
@@ -272,6 +319,58 @@ impl BackendState {
         }
     }
 
+    /// Promotes a silent metadata-sync / on-demand relay session to a full interactive session,
+    /// cancelling auto-sleep and attaching any deferred shared-table session immediately.
+    pub(super) fn promote_metadata_sync_session(&mut self, fp_lower: &str) {
+        let fp = fp_lower.trim().to_ascii_lowercase();
+        if fp.is_empty() {
+            return;
+        }
+        self.relay.metadata_sync_in_flight.remove(&fp);
+        self.relay.metadata_sync_sessions.remove(&fp);
+        self.relay.inbound_on_demand_fps.remove(&fp);
+        self.relay.silent_disconnect_fps.remove(&fp);
+        if let Some(session) = self.relay.deferred_tea_sessions.remove(&fp)
+            && !session.is_closed()
+        {
+            self.tea.engine.attach(session);
+        }
+    }
+
+    /// Promotes any silent metadata-sync session associated with `device_id`.
+    pub(super) fn promote_metadata_sync_for_device(&mut self, device_id: &str) {
+        let fp = self.peer_fingerprints.get(device_id).cloned().or_else(|| {
+            self.connected_peers
+                .iter()
+                .find(|p| p.device.id.as_str() == device_id && !p.fingerprint.trim().is_empty())
+                .map(|p| p.fingerprint.clone())
+        });
+        if let Some(fp) = fp {
+            self.promote_metadata_sync_session(&fp);
+        }
+    }
+
+    /// Records exponential retry backoff after a premature disconnect or failed metadata sync.
+    pub(super) fn record_metadata_sync_retry_backoff(&mut self, fp_lower: &str) {
+        let entry = self
+            .relay
+            .auto_dial_attempts
+            .entry(fp_lower.to_owned())
+            .or_insert(RelayRetry {
+                next: None,
+                failures: 0,
+            });
+        let delay = (2_u64 << entry.failures.min(4)).min(30);
+        entry.failures = entry.failures.saturating_add(1);
+        entry.next = Some(time::Instant::now() + Duration::from_secs(delay));
+    }
+
+    /// Returns `true` when the local workspace revision changed within the quiescence window,
+    /// indicating an unexpected disconnect may have occurred before a buffered delta was acknowledged.
+    pub(super) fn is_workspace_rev_recently_changed(&self) -> bool {
+        self.relay.workspace_rev_changed_at.elapsed() < METADATA_SYNC_IDLE_SLEEP_OUTBOUND
+    }
+
     /// Starts, restarts, or stops the background `RelayPresenceClient` to match `self.config.relay`.
     pub(super) fn reconcile_relay_client(&mut self) {
         if let Some(handle) = self.relay.presence_handle.take() {
@@ -282,6 +381,30 @@ impl BackendState {
         self.relay.online_fps.clear();
         self.relay.in_flight_dials.clear();
         self.relay.auto_dial_attempts.clear();
+        self.relay.metadata_sync_in_flight.clear();
+        self.relay.metadata_sync_sessions.clear();
+        self.relay.inbound_on_demand_fps.clear();
+        self.relay.silent_disconnect_fps.clear();
+        let deferred: Vec<(String, PeerSession)> =
+            self.relay.deferred_tea_sessions.drain().collect();
+        if self.config.relay.enabled && !self.config.relay.on_demand_only {
+            for (_, session) in deferred {
+                if !session.is_closed() {
+                    self.tea.engine.attach(session);
+                }
+            }
+        }
+        let connected_fps: HashSet<String> = self
+            .connected_peers
+            .iter()
+            .filter(|p| p.connected)
+            .map(|p| p.fingerprint.trim().to_ascii_lowercase())
+            .filter(|fp| !fp.is_empty())
+            .collect();
+        self.relay
+            .synced_workspace_rev
+            .retain(|fp, _| connected_fps.contains(fp));
+        self.relay.dirty_sync_fps.clear();
 
         self.sync_hub_relay_endpoint();
         self.sync_all_peer_policies();
@@ -389,7 +512,9 @@ impl BackendState {
             if is_online {
                 online_personal += 1;
             }
-            if self.relay.in_flight_dials.contains(fp) {
+            if self.relay.in_flight_dials.contains(fp)
+                && !self.relay.metadata_sync_in_flight.contains(fp)
+            {
                 next.insert(
                     fp.clone(),
                     WanPeerState {
@@ -427,6 +552,13 @@ impl BackendState {
         self.relay.p2p_in_flight.clear();
         self.relay.p2p_pending_offers.clear();
         self.relay.p2p_attempts.clear();
+        self.relay.metadata_sync_in_flight.clear();
+        self.relay.metadata_sync_sessions.clear();
+        self.relay.inbound_on_demand_fps.clear();
+        self.relay.silent_disconnect_fps.clear();
+        self.relay.deferred_tea_sessions.clear();
+        self.relay.synced_workspace_rev.clear();
+        self.relay.dirty_sync_fps.clear();
         self.recompute_wan_peers();
     }
 
@@ -488,6 +620,21 @@ impl BackendState {
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| s.len() == 64 && !s.eq_ignore_ascii_case(&local_hex))
                     .collect();
+                let connected_fps: HashSet<String> = self
+                    .connected_peers
+                    .iter()
+                    .filter(|p| p.connected)
+                    .map(|p| p.fingerprint.trim().to_ascii_lowercase())
+                    .filter(|fp| !fp.is_empty())
+                    .collect();
+                // Peers that went offline may have edited their layout locally; re-align once
+                // when they return to presence.
+                self.relay.synced_workspace_rev.retain(|fp, _| {
+                    self.relay.online_fps.contains(fp) || connected_fps.contains(fp)
+                });
+                self.relay
+                    .dirty_sync_fps
+                    .retain(|fp| self.relay.online_fps.contains(fp) || connected_fps.contains(fp));
                 self.recompute_wan_peers();
                 self.push_state();
             }
@@ -543,13 +690,17 @@ impl BackendState {
                 };
 
                 self.relay.in_flight_dials.insert(fp_lower.clone());
-                self.relay.wan_peers.insert(
-                    fp_lower.clone(),
-                    WanPeerState {
-                        status: "connecting".to_owned(),
-                        detail: None,
-                    },
-                );
+                if self.config.relay.on_demand_only {
+                    self.relay.inbound_on_demand_fps.insert(fp_lower.clone());
+                } else {
+                    self.relay.wan_peers.insert(
+                        fp_lower.clone(),
+                        WanPeerState {
+                            status: "connecting".to_owned(),
+                            detail: None,
+                        },
+                    );
+                }
                 self.push_state();
 
                 let space = self.personal.clone();
@@ -609,6 +760,16 @@ impl BackendState {
                 self.relay.status.tls_rtt_ms = None;
                 self.relay.status.error = Some(friendly.clone());
                 self.relay.online_fps.clear();
+                let connected_fps: HashSet<String> = self
+                    .connected_peers
+                    .iter()
+                    .filter(|p| p.connected)
+                    .map(|p| p.fingerprint.trim().to_ascii_lowercase())
+                    .filter(|fp| !fp.is_empty())
+                    .collect();
+                self.relay
+                    .synced_workspace_rev
+                    .retain(|fp, _| connected_fps.contains(fp));
                 self.recompute_wan_peers();
                 self.push_diag_log("warn", "relay", &friendly);
                 self.push_state();
@@ -663,10 +824,26 @@ impl BackendState {
         open_viewer: Option<serde_json::Value>,
         manual: bool,
     ) {
+        self.connect_peer_via_relay_inner(fingerprint, open_viewer, manual, false)
+            .await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn connect_peer_via_relay_inner(
+        &mut self,
+        fingerprint: String,
+        open_viewer: Option<serde_json::Value>,
+        manual: bool,
+        silent_metadata_sync: bool,
+    ) {
         let fp_lower = fingerprint.trim().to_ascii_lowercase();
         if fp_lower.is_empty() {
             self.fail_pending_viewer(open_viewer.as_ref(), "invalid fingerprint");
             return;
+        }
+        if !silent_metadata_sync {
+            // User-triggered or persistent session always promotes any background metadata sync.
+            self.promote_metadata_sync_session(&fp_lower);
         }
         if self.personal.is_blocked() || !self.personal.allows(&fp_lower) {
             self.fail_pending_viewer(open_viewer.as_ref(), "user_denied: device not allowed");
@@ -748,6 +925,16 @@ impl BackendState {
                 .insert(fp_lower.clone(), (time::Instant::now(), opts));
         }
         if self.relay.in_flight_dials.contains(&fp_lower) {
+            if !silent_metadata_sync {
+                self.relay.wan_peers.insert(
+                    fp_lower,
+                    WanPeerState {
+                        status: "connecting".to_owned(),
+                        detail: None,
+                    },
+                );
+                self.push_state();
+            }
             return;
         }
 
@@ -766,14 +953,23 @@ impl BackendState {
         };
 
         self.relay.in_flight_dials.insert(fp_lower.clone());
-        self.relay.wan_peers.insert(
-            fp_lower.clone(),
-            WanPeerState {
-                status: "connecting".to_owned(),
-                detail: None,
-            },
-        );
-        self.push_state();
+        if silent_metadata_sync {
+            self.relay.metadata_sync_in_flight.insert(fp_lower.clone());
+            self.push_diag_log(
+                "info",
+                "relay",
+                "检测到工作空间状态更新，正在后台静默同步布局与设备几何…",
+            );
+        } else {
+            self.relay.wan_peers.insert(
+                fp_lower.clone(),
+                WanPeerState {
+                    status: "connecting".to_owned(),
+                    detail: None,
+                },
+            );
+            self.push_state();
+        }
 
         let space = self.personal.clone();
         let device = self.local_device.clone();
@@ -822,10 +1018,23 @@ impl BackendState {
 
     pub(super) fn finish_relay_dial_error(&mut self, fp: &str, manual: bool, err: &str) {
         self.relay.in_flight_dials.remove(fp);
+        let was_silent_sync = self.relay.metadata_sync_in_flight.remove(fp);
+        self.relay.metadata_sync_sessions.remove(fp);
+        self.relay.deferred_tea_sessions.remove(fp);
+        self.relay.inbound_on_demand_fps.remove(fp);
+        // Preserve the last confirmed revision instead of dropping back to `None` (which would
+        // disable retries on the higher-fingerprint peer), and mark dirty for backoff retry.
+        let cur_rev = self.personal.workspace_revision();
+        if self.relay.synced_workspace_rev.get(fp) == Some(&cur_rev) {
+            self.relay.synced_workspace_rev.remove(fp);
+        }
+        if was_silent_sync {
+            self.relay.dirty_sync_fps.insert(fp.to_owned());
+        }
         let pending = self.relay.pending_open_viewer.remove(fp);
         let safe = redact_secret(err, &self.relay.secret.bearer_token);
         let friendly = format_relay_error(&safe);
-        if let Some((_, opts)) = pending
+        if let Some((_, opts)) = &pending
             && let Some(target) = opts["device_id"].as_str()
             && let Some(rec) = self.usp_stream_stats.get_mut(target)
         {
@@ -843,6 +1052,24 @@ impl BackendState {
         let delay = (2_u64 << entry.failures.min(4)).min(30);
         entry.failures = entry.failures.saturating_add(1);
         entry.next = Some(time::Instant::now() + Duration::from_secs(delay));
+
+        if was_silent_sync && !manual && pending.is_none() {
+            if self.relay.online_fps.contains(fp) {
+                self.relay.wan_peers.insert(
+                    fp.to_owned(),
+                    WanPeerState {
+                        status: "reachable".to_owned(),
+                        detail: None,
+                    },
+                );
+            }
+            self.push_diag_log(
+                "info",
+                "relay",
+                &format!("后台静默同步未接通（将按退避策略重试）：{friendly}"),
+            );
+            return;
+        }
 
         self.relay.wan_peers.insert(
             fp.to_owned(),
@@ -862,10 +1089,68 @@ impl BackendState {
         self.relay.in_flight_dials.remove(fp);
         self.relay.auto_dial_attempts.remove(fp);
         self.relay.relayed_fps.insert(fp.to_owned());
+        let was_silent_sync = self.relay.metadata_sync_in_flight.remove(fp);
+        let is_inbound_on_demand = self.relay.inbound_on_demand_fps.contains(fp);
+        // Never mark `synced_workspace_rev` optimistically on dial success: `drive_relay` only
+        // advances it once `PersonalSpace::follow` confirms remote ingest acknowledgement.
+        if was_silent_sync && self.config.relay.on_demand_only && !self.is_fp_user_busy(fp, None) {
+            self.relay.metadata_sync_sessions.insert(
+                fp.to_owned(),
+                MetadataSyncLease::PendingActivation {
+                    created_at: time::Instant::now(),
+                },
+            );
+        } else if is_inbound_on_demand
+            && self.config.relay.on_demand_only
+            && !self.is_fp_user_busy(fp, None)
+        {
+            // Retain `inbound_on_demand_fps` until interactive activity or LAN upgrade so
+            // background sync circuits stay quiet and never trigger persistent P2P upgrades.
+        } else {
+            self.promote_metadata_sync_session(fp);
+        }
         if let Some(entry) = self.relay.wan_peers.get_mut(fp) {
             "reachable".clone_into(&mut entry.status);
             entry.detail = None;
         }
+    }
+
+    fn is_fp_user_busy(&self, fp_lower: &str, peer_id: Option<&str>) -> bool {
+        if self.relay.pending_open_viewer.contains_key(fp_lower)
+            || self.pending_wan_slide.contains_key(fp_lower)
+            || self.pending_wan_files.contains_key(fp_lower)
+        {
+            return true;
+        }
+        let Some(pid) = peer_id else {
+            return false;
+        };
+        if self.active_focus == pid {
+            return true;
+        }
+        if self.controlled_by.as_ref().is_some_and(|c| {
+            c.peer_id == pid || c.all_viewer_ids.iter().any(|viewer| viewer == pid)
+        }) {
+            return true;
+        }
+        if self.active_file_sends.get(pid).is_some_and(|&n| n > 0) {
+            return true;
+        }
+        if self.parked_shelf.iter().any(|item| {
+            item.source == pid && matches!(item.status.as_str(), "pending" | "receiving")
+        }) {
+            return true;
+        }
+        if self
+            .usp_stream_stats
+            .get(pid)
+            .is_some_and(|r| matches!(r.state.as_str(), "active" | "starting" | "reconnecting"))
+        {
+            return true;
+        }
+        self.slide_stacks
+            .values()
+            .any(|stack| stack.iter().any(|id| id == pid))
     }
 
     /// Emits `open_remote_viewer` for any newly connected peer that had a 1-click viewer request.
@@ -909,7 +1194,179 @@ impl BackendState {
             return;
         }
 
-        // 1. Auto-connect reachable WAN personal members when on_demand_only is disabled.
+        // 0. Track workspace revision (roster + 2D layout + signed display geometry), keep
+        //    `synced_workspace_rev` fresh for connected peers, promote active sessions, and
+        //    auto-sleep quiescent outbound metadata-sync circuits.
+        let current_rev = self.personal.workspace_revision();
+        match self.relay.last_workspace_rev {
+            None => {
+                self.relay.last_workspace_rev = Some(current_rev);
+            }
+            Some(prev) if prev != current_rev => {
+                self.relay.last_workspace_rev = Some(current_rev);
+                self.relay.workspace_rev_changed_at = now;
+                for fp in &self.relay.online_fps {
+                    if self.relay.synced_workspace_rev.get(fp) != Some(&current_rev) {
+                        self.relay.dirty_sync_fps.insert(fp.clone());
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+
+        let mut connected_info: HashMap<String, (DeviceId, u64, bool)> = HashMap::new();
+        for peer in &self.connected_peers {
+            if !peer.connected {
+                continue;
+            }
+            let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
+            if fp_lower.is_empty() {
+                continue;
+            }
+            // Only advance `synced_workspace_rev` once `PersonalSpace::follow` has received remote
+            // ingest acknowledgement (or legacy publication confirmation) for `current_rev`.
+            if self.personal.peer_published_revision(&fp_lower) == Some(current_rev) {
+                self.relay
+                    .synced_workspace_rev
+                    .insert(fp_lower.clone(), current_rev);
+                self.relay.dirty_sync_fps.remove(&fp_lower);
+            }
+            connected_info.insert(
+                fp_lower,
+                (
+                    peer.device.id.clone(),
+                    peer.generation,
+                    self.is_connected_peer_wan(peer),
+                ),
+            );
+        }
+
+        // Advance pending activation leases, promote active/upgraded sessions, and collect
+        // quiescent confirmed metadata-sync sessions ready to auto-sleep.
+        let mut to_promote: Vec<String> = Vec::new();
+        let mut to_drop_stale: Vec<String> = Vec::new();
+        let mut to_sleep: Vec<(String, DeviceId, u64)> = Vec::new();
+        let on_demand = self.config.relay.on_demand_only;
+        let lease_keys: Vec<String> = self.relay.metadata_sync_sessions.keys().cloned().collect();
+        for fp in lease_keys {
+            let Some(lease) = self.relay.metadata_sync_sessions.get(&fp).copied() else {
+                continue;
+            };
+            match lease {
+                MetadataSyncLease::PendingActivation { created_at } => {
+                    if let Some((peer_id, generation, is_wan)) = connected_info.get(&fp) {
+                        if !on_demand
+                            || !*is_wan
+                            || self.is_fp_user_busy(&fp, Some(peer_id.as_str()))
+                        {
+                            to_promote.push(fp);
+                        } else {
+                            self.relay.metadata_sync_sessions.insert(
+                                fp,
+                                MetadataSyncLease::Active {
+                                    generation: *generation,
+                                    settled_at: now,
+                                    settled_rev: current_rev,
+                                },
+                            );
+                        }
+                    } else if now.saturating_duration_since(created_at)
+                        >= METADATA_SYNC_PENDING_TIMEOUT
+                    {
+                        to_drop_stale.push(fp);
+                    }
+                }
+                MetadataSyncLease::Active {
+                    generation,
+                    settled_at,
+                    settled_rev,
+                } => {
+                    let Some((peer_id, cur_gen, is_wan)) = connected_info.get(&fp) else {
+                        to_drop_stale.push(fp);
+                        continue;
+                    };
+                    if *cur_gen != generation
+                        || !on_demand
+                        || !*is_wan
+                        || self.is_fp_user_busy(&fp, Some(peer_id.as_str()))
+                    {
+                        to_promote.push(fp);
+                        continue;
+                    }
+                    let published_confirmed =
+                        self.personal.peer_published_revision(&fp) == Some(current_rev);
+                    if !published_confirmed || settled_rev != current_rev {
+                        self.relay.metadata_sync_sessions.insert(
+                            fp,
+                            MetadataSyncLease::Active {
+                                generation,
+                                settled_at: now,
+                                settled_rev: current_rev,
+                            },
+                        );
+                    } else if now.saturating_duration_since(settled_at)
+                        >= METADATA_SYNC_IDLE_SLEEP_OUTBOUND
+                    {
+                        to_sleep.push((fp, peer_id.clone(), generation));
+                    }
+                }
+            }
+        }
+        for fp in to_promote {
+            self.promote_metadata_sync_session(&fp);
+        }
+        for fp in to_drop_stale {
+            self.relay.metadata_sync_sessions.remove(&fp);
+            self.relay.deferred_tea_sessions.remove(&fp);
+            if self.relay.synced_workspace_rev.get(&fp) != Some(&current_rev) {
+                self.relay.dirty_sync_fps.insert(fp.clone());
+                self.record_metadata_sync_retry_backoff(&fp);
+            }
+        }
+        let busy_inbound: Vec<String> = self
+            .relay
+            .inbound_on_demand_fps
+            .iter()
+            .filter(|fp| {
+                connected_info.get(*fp).is_some_and(|(pid, _, is_wan)| {
+                    !self.config.relay.on_demand_only
+                        || !*is_wan
+                        || self.is_fp_user_busy(fp, Some(pid.as_str()))
+                })
+            })
+            .cloned()
+            .collect();
+        for fp in busy_inbound {
+            self.promote_metadata_sync_session(&fp);
+        }
+
+        // Auto-sleep quiescent outbound metadata-sync circuits pinned to their exact generation so
+        // a concurrent LAN upgrade or replacement connection can never be closed.
+        for (fp, device_id, generation) in to_sleep {
+            self.relay.metadata_sync_sessions.remove(&fp);
+            self.relay.deferred_tea_sessions.remove(&fp);
+            self.relay
+                .synced_workspace_rev
+                .insert(fp.clone(), current_rev);
+            self.relay.dirty_sync_fps.remove(&fp);
+            self.relay.silent_disconnect_fps.insert(fp, generation);
+            if let Some(ref hub) = self.hub_client {
+                let _ = hub
+                    .clone()
+                    .for_connection(device_id.clone(), generation)
+                    .send(HubCommand::RemovePeer {
+                        device_id: device_id.clone(),
+                    });
+            }
+            self.push_diag_log(
+                "info",
+                "relay",
+                &format!("工作空间同步已完成，跨网同步会话「{device_id}」已自动休眠"),
+            );
+        }
+
+        // 1. Auto-connect reachable WAN personal members when on_demand_only is disabled,
+        //    or perform lightweight Sync-on-Change metadata sync when on_demand_only is enabled.
         if self.config.relay.enabled
             && !self.config.relay.on_demand_only
             && self.build_relay_endpoint().is_some()
@@ -925,6 +1382,7 @@ impl BackendState {
                         && self.relay.online_fps.contains(fp)
                         && !self.is_peer_connected_by_fp(fp)
                         && !self.relay.in_flight_dials.contains(fp)
+                        && !self.relay.metadata_sync_sessions.contains_key(fp)
                         && self.lan_addresses_for_fp(fp).is_none()
                         && self
                             .relay
@@ -934,7 +1392,48 @@ impl BackendState {
                 })
                 .collect();
             for fp in candidates {
-                self.connect_peer_via_relay(fp, None, false).await;
+                self.connect_peer_via_relay_inner(fp, None, false, false)
+                    .await;
+            }
+        } else if self.config.relay.enabled
+            && self.config.relay.on_demand_only
+            && self.relay.presence_connected
+            && self.build_relay_endpoint().is_some()
+        {
+            let local_fp = self.identity.fingerprint().full_hex().to_ascii_lowercase();
+            let elapsed_since_change =
+                now.saturating_duration_since(self.relay.workspace_rev_changed_at);
+            let sync_candidates: Vec<String> = self
+                .personal
+                .devices()
+                .into_iter()
+                .filter(|d| !d.paused)
+                .map(|d| d.fingerprint.trim().to_ascii_lowercase())
+                .filter(|fp| {
+                    !fp.is_empty()
+                        && self.relay.online_fps.contains(fp)
+                        && !self.is_peer_connected_by_fp(fp)
+                        && !self.relay.in_flight_dials.contains(fp)
+                        && !self.relay.metadata_sync_sessions.contains_key(fp)
+                        && self.lan_addresses_for_fp(fp).is_none()
+                        && self
+                            .relay
+                            .auto_dial_attempts
+                            .get(fp)
+                            .is_none_or(|r| r.next.is_some_and(|next| next <= now))
+                        && should_trigger_metadata_sync(
+                            &local_fp,
+                            fp,
+                            self.relay.synced_workspace_rev.get(fp).copied(),
+                            current_rev,
+                            self.relay.dirty_sync_fps.contains(fp),
+                            elapsed_since_change,
+                        )
+                })
+                .collect();
+            for fp in sync_candidates {
+                self.connect_peer_via_relay_inner(fp, None, false, true)
+                    .await;
             }
         }
 
@@ -969,6 +1468,8 @@ impl BackendState {
                     if fp_lower.is_empty()
                         || !self.relay.p2p_capable_fps.contains(&fp_lower)
                         || self.relay.p2p_in_flight.contains(&fp_lower)
+                        || self.relay.metadata_sync_sessions.contains_key(&fp_lower)
+                        || self.relay.inbound_on_demand_fps.contains(&fp_lower)
                         || self.lan_addresses_for_fp(&fp_lower).is_some()
                     {
                         return None;
@@ -983,11 +1484,10 @@ impl BackendState {
                     if self.active_focus == peer_id {
                         return None;
                     }
-                    if self
-                        .controlled_by
-                        .as_ref()
-                        .is_some_and(|c| c.peer_id == peer_id && c.input_active)
-                    {
+                    if self.controlled_by.as_ref().is_some_and(|c| {
+                        (c.peer_id == peer_id && c.input_active)
+                            || c.all_viewer_ids.iter().any(|viewer| viewer == peer_id)
+                    }) {
                         return None;
                     }
                     if let Some(retry) = self.relay.p2p_attempts.get(&fp_lower)
@@ -1019,11 +1519,10 @@ impl BackendState {
                     if self.active_focus == peer_id {
                         return None;
                     }
-                    if self
-                        .controlled_by
-                        .as_ref()
-                        .is_some_and(|c| c.peer_id == peer.device.id.as_str() && c.input_active)
-                    {
+                    if self.controlled_by.as_ref().is_some_and(|c| {
+                        (c.peer_id == peer_id && c.input_active)
+                            || c.all_viewer_ids.iter().any(|viewer| viewer == peer_id)
+                    }) {
                         return None;
                     }
                     let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
@@ -1517,11 +2016,15 @@ impl BackendState {
                     return;
                 }
                 let busy = self.relay.p2p_in_flight.contains(&fp_lower)
+                    || self.relay.metadata_sync_sessions.contains_key(&fp_lower)
+                    || self.relay.inbound_on_demand_fps.contains(&fp_lower)
                     || self.active_focus == from.as_str()
-                    || self
-                        .controlled_by
-                        .as_ref()
-                        .is_some_and(|c| c.peer_id == from.as_str() && c.input_active);
+                    || self.controlled_by.as_ref().is_some_and(|c| {
+                        (c.peer_id == from.as_str() && c.input_active)
+                            || c.all_viewer_ids
+                                .iter()
+                                .any(|viewer| viewer == from.as_str())
+                    });
                 if busy {
                     if let Some(ref hub) = self.hub_client {
                         let _ = hub.send_wan_p2p_signal(
@@ -1723,6 +2226,27 @@ impl BackendState {
     }
 }
 
+pub(super) fn should_trigger_metadata_sync(
+    local_fp_lower: &str,
+    remote_fp_lower: &str,
+    synced_rev: Option<(u64, u64, u64)>,
+    current_rev: (u64, u64, u64),
+    dirty_retry: bool,
+    elapsed_since_change: Duration,
+) -> bool {
+    if dirty_retry {
+        return synced_rev != Some(current_rev) && elapsed_since_change >= METADATA_SYNC_DEBOUNCE;
+    }
+    match synced_rev {
+        // Initial alignment when a WAN peer first comes online: deterministic lower fingerprint
+        // dials to prevent simultaneous glare.
+        None => local_fp_lower < remote_fp_lower,
+        // Change-driven sync: either side pushes local or LAN-gossiped workspace edits after a
+        // short debounce window so continuous canvas dragging does not dial mid-drag.
+        Some(prev) => prev != current_rev && elapsed_since_change >= METADATA_SYNC_DEBOUNCE,
+    }
+}
+
 pub(super) fn apply_probe_to_relay_status(
     status: &mut RelayStatusSnapshot,
     presence_connected: bool,
@@ -1772,6 +2296,88 @@ pub(super) fn format_relay_error(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_sync_trigger_avoids_glare_debounces_edits_and_prevents_ping_pong() {
+        let fp_low = "0000000000000000000000000000000000000000000000000000000000000001";
+        let fp_high = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        let rev1 = (3, 1, 1);
+        let rev2 = (3, 2, 1);
+
+        // 1. First appearance online (not dirty): only the lower fingerprint initiates to prevent glare.
+        assert!(should_trigger_metadata_sync(
+            fp_low,
+            fp_high,
+            None,
+            rev1,
+            false,
+            Duration::ZERO
+        ));
+        assert!(!should_trigger_metadata_sync(
+            fp_high,
+            fp_low,
+            None,
+            rev1,
+            false,
+            Duration::from_secs(60)
+        ));
+
+        // 2. Once converged and sleeping at `rev1`, neither side dials back (zero ping-pong).
+        assert!(!should_trigger_metadata_sync(
+            fp_low,
+            fp_high,
+            Some(rev1),
+            rev1,
+            false,
+            Duration::from_secs(60)
+        ));
+        assert!(!should_trigger_metadata_sync(
+            fp_high,
+            fp_low,
+            Some(rev1),
+            rev1,
+            false,
+            Duration::from_secs(60)
+        ));
+
+        // 3. When the higher-fingerprint peer edits layout (`rev2`), it waits for debounce,
+        //    then pushes its change even though `fp_high > fp_low`.
+        assert!(!should_trigger_metadata_sync(
+            fp_high,
+            fp_low,
+            Some(rev1),
+            rev2,
+            false,
+            Duration::from_millis(500)
+        ));
+        assert!(should_trigger_metadata_sync(
+            fp_high,
+            fp_low,
+            Some(rev1),
+            rev2,
+            false,
+            METADATA_SYNC_DEBOUNCE
+        ));
+
+        // 4. Explicit `dirty_retry == true` preserves retry eligibility on the higher-fingerprint
+        //    peer even if `synced_rev` is `None`, and stops once `rev2` is confirmed.
+        assert!(should_trigger_metadata_sync(
+            fp_high,
+            fp_low,
+            None,
+            rev2,
+            true,
+            METADATA_SYNC_DEBOUNCE
+        ));
+        assert!(!should_trigger_metadata_sync(
+            fp_high,
+            fp_low,
+            Some(rev2),
+            rev2,
+            true,
+            METADATA_SYNC_DEBOUNCE
+        ));
+    }
 
     #[test]
     fn secret_wrappers_never_leak_token_in_debug() {

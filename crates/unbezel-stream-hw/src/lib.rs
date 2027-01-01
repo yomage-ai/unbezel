@@ -18,9 +18,11 @@ pub mod error;
 pub(crate) mod mf_geometry;
 pub(crate) mod mf_ltr;
 pub mod nalu;
+pub mod present;
 pub mod synthetic;
 pub mod traits;
 pub mod types;
+pub mod win_present;
 
 #[cfg(target_os = "macos")]
 pub mod mac;
@@ -34,6 +36,7 @@ pub mod win_av;
 pub use error::{HwError, HwResult};
 #[cfg(target_os = "macos")]
 pub use mac::{MacDisplayLinkVblank, MacMetalSurfacePresenter, MacVideoLayerHost};
+pub use present::{NativeVideoSurfaceCapabilities, NativeVideoSurfaceHost};
 pub use synthetic::{
     NullAudioRenderSink, SyntheticAudioCaptureSource, SyntheticCaptureSource,
     SyntheticCursorSource, SyntheticVideoDecoder, SyntheticVideoEncoder,
@@ -48,6 +51,11 @@ pub use types::{
     EncodeConfig, EncodedSlice, FrameSurface, GpuComposeTiming, GpuPresentTiming, MoveRect,
     NativeSurfaceHandle, ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
 };
+#[cfg(target_os = "windows")]
+pub use win::{WinD3D11Surface, WinDxgiSurface};
+pub use win_present::{HybridOverlayInput, WinCasUniforms, WinColorSpace, WinPresentLayout};
+#[cfg(target_os = "windows")]
+pub use win_present::{WinD3D11HybridCasComposer, WinVideoLayerHost};
 
 /// Probes whether a native hardware video decoder for `codec` is actually available on this host.
 ///

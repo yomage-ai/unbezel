@@ -590,7 +590,7 @@ async fn a_dark_phone_returns_the_pointer_and_refuses_it_until_it_wakes() {
 
 #[tokio::test]
 async fn screen_state_is_only_sent_to_peers_that_understand_it() {
-    let mac = Peer::new("mac", Platform::MacOs);
+    let mac = Peer::new_legacy_v3("mac", Platform::MacOs);
     let phone = Peer::new("android", Platform::Android);
     let (_b, mobile) = hub(&phone);
     // A desktop released before screen states existed: it never sends the probe.
@@ -683,7 +683,7 @@ async fn monitor_details_wait_for_the_remote_capability() {
     use unbezel_platform::InputInjector;
     use unbezel_proto::MonitorRect;
     let mac = Peer::new("mac", Platform::MacOs);
-    let win = Peer::new("pc", Platform::Windows);
+    let win = Peer::new_legacy_v3("pc", Platform::Windows);
     let (mock, desktop) = hub(&mac);
     let (a, old) = mac.connect(&win, Pair).await.unwrap();
     add(&desktop, a);

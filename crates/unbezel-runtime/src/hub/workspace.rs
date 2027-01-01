@@ -1,13 +1,11 @@
 //! Unified Workspace (P1–P3) runtime helpers for [`DeskHubRuntime`]:
 //! - `WorkspaceMode` (`Desk` / `Portable`) & modifier-key `SlideScreen` override (zero stuck keys)
-//! - Unified Reachability (WAN dormant peers in the 2D spatial map)
-//! - Proportional Edge Portal Slots (`EdgePortalSlot`) persistence & `PortalLayoutSync`
+//! - Unified Reachability (WAN dormant and offline Personal Space peers in the global 2D map)
 //! - Chain bridge-collapse seam metadata
 //! - Remote Display Wake (`WakeDisplay` / `WakeDisplayResult`)
 //! - Adaptive Resolution / DPI Matching (`DisplayProfileGuard` RAII + USP mid-stream resize)
 //! - Controlled-side Privacy Curtain (`PrivacyCurtainGuard` RAII + `Esc×3` + lock-on-disconnect)
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,12 +19,12 @@ use unbezel_platform::{
     PrivacyCurtainConfig as PlatformPrivacyCurtainConfig, PrivacyCurtainGuard,
 };
 use unbezel_proto::{
-    ControlMessage, DeviceId, DeviceInfo, DisplayProfileAck, DisplayProfileRequest, Edge,
-    EdgePortalSlot, KeyCode, MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT, PeerRelation, Platform,
-    PortalLayoutSync, PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
+    ControlMessage, DeviceId, DeviceInfo, DisplayProfileAck, DisplayProfileRequest, Edge, KeyCode,
+    MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT, PeerRelation, Platform, PrivacyCurtainConfig,
+    PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
 };
 
-use super::{DeskHubRuntime, HubNotification, HubSnapshot, PeerWireEvent, now_epoch_ms};
+use super::{DeskHubRuntime, HubNotification, HubSnapshot, PeerWireEvent};
 use crate::telemetry::FlightEventKind;
 
 /// Backward-compatible v3 capability probe indicating support for Unified Workspace P1–P3
@@ -141,7 +139,6 @@ pub(super) struct DormantPeer {
     pub fingerprint: String,
     pub origin_mm: Option<(f32, f32)>,
     pub preferred_edge: Option<Edge>,
-    pub portal_slot: Option<EdgePortalSlot>,
 }
 
 #[derive(Debug)]
@@ -178,19 +175,9 @@ impl DeskHubRuntime {
         id.to_string()
     }
 
-    pub(super) fn peer_fingerprint_for(&self, id: &DeviceId) -> Option<String> {
-        if let Some(peer) = self.peers.get(id) {
-            return Some(peer.session.peer_key().to_ascii_lowercase());
-        }
-        self.dormant_peers
-            .get(id)
-            .map(|d| d.fingerprint.to_ascii_lowercase())
-            .filter(|fp| !fp.is_empty())
-    }
-
     /// Computes the effective crossing mode for `id` matching `DeskEngine`'s runtime resolution:
-    /// `Portable`, dormant WAN peers, non-physical-capable peers, and portal-slot peers always
-    /// resolve to `SlideScreen` while `configured_crossing_mode` preserves the saved preference.
+    /// `Portable`, dormant WAN peers, and non-physical-capable peers always resolve to
+    /// `SlideScreen` while `configured_crossing_mode` preserves the saved preference.
     pub(super) fn effective_peer_crossing_mode(&self, id: &DeviceId) -> CrossingMode {
         if *id == self.local_device.id {
             return CrossingMode::Physical;
@@ -203,7 +190,6 @@ impl DeskHubRuntime {
         if self.engine.workspace_mode() == WorkspaceMode::Portable
             || is_dormant
             || !physical_capable
-            || self.engine.peer_portal_slot(id).is_some()
         {
             return CrossingMode::SlideScreen;
         }
@@ -219,9 +205,6 @@ impl DeskHubRuntime {
         let Some(edge) = seam else {
             return (None, false);
         };
-        if layout.has_portal_slot(&self.local_device.id, target_id) {
-            return (Some(edge), false);
-        }
         let (Some(local), Some(target)) =
             (layout.get(&self.local_device.id), layout.get(target_id))
         else {
@@ -237,10 +220,6 @@ impl DeskHubRuntime {
     }
 
     pub(super) fn build_hub_snapshot(&self) -> HubSnapshot {
-        let portal_slots = self
-            .engine
-            .layout()
-            .portal_slots_for_host(&self.local_device.id);
         HubSnapshot {
             workspace_mode: self.engine.workspace_mode(),
             slide_override_modifier: self.config.engine_config.resistance.slide_override_modifier,
@@ -260,7 +239,6 @@ impl DeskHubRuntime {
                 .collect(),
             slide_stacks: self.engine.slide_stacks(),
             peers: self.build_peer_snapshots(),
-            portal_slots,
         }
     }
 
@@ -354,23 +332,28 @@ impl DeskHubRuntime {
 
     pub(super) fn upsert_reachable_peer(
         &mut self,
-        device: DeviceInfo,
+        mut device: DeviceInfo,
         fingerprint: &str,
         origin_mm: Option<(f32, f32)>,
         preferred_edge: Option<Edge>,
-        portal_slot: Option<EdgePortalSlot>,
     ) {
         let device_id = device.id.clone();
         if device_id == self.local_device.id {
             return;
         }
         let fp = fingerprint.trim().to_ascii_lowercase();
-        let effective_slot = portal_slot
-            .and_then(EdgePortalSlot::normalized)
-            .or_else(|| self.remembered_portal_slots.get(&device_id).copied())
-            .or_else(|| (!fp.is_empty()).then(|| self.personal_portal_slot_for(&fp)).flatten());
-        if let Some(slot) = effective_slot {
-            self.remembered_portal_slots.insert(device_id.clone(), slot);
+        let mut known_monitors = Vec::new();
+        if !fp.is_empty()
+            && let Some(desk) = &self.personal_desk
+            && let Some((display, monitors)) = desk.space().member_geometry(&fp)
+        {
+            device.display = display;
+            known_monitors = monitors;
+        } else if !fp.is_empty()
+            && let Some((display, monitors)) = self.last_seen_geometries.get(&fp)
+        {
+            device.display = *display;
+            known_monitors.clone_from(monitors);
         }
 
         self.dormant_peers.insert(
@@ -380,21 +363,14 @@ impl DeskHubRuntime {
                 fingerprint: fp.clone(),
                 origin_mm,
                 preferred_edge,
-                portal_slot: effective_slot,
             },
         );
 
         if self.peers.contains_key(&device_id) {
             self.dispatch_engine(EngineInput::SetPeerReachable {
-                device: device_id.clone(),
+                device: device_id,
                 reachable: true,
             });
-            if let Some(slot) = portal_slot.and_then(EdgePortalSlot::normalized) {
-                self.dispatch_engine(EngineInput::SetPeerPortalSlot {
-                    device: device_id,
-                    slot: Some(slot),
-                });
-            }
             let _ = self
                 .notify_tx
                 .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
@@ -402,14 +378,20 @@ impl DeskHubRuntime {
         }
 
         let (ox, oy) = self.resolve_dormant_peer_origin(&device, &fp, origin_mm, preferred_edge);
+        let display = device.display;
         if let Err(err) = self
             .engine
-            .upsert_reachable_peer(PlacedDevice::new(device, ox, oy), effective_slot)
+            .upsert_reachable_peer(PlacedDevice::new(device, ox, oy))
         {
             let _ = self.notify_tx.send(HubNotification::Warning(format!(
                 "注册跨网可达设备 `{device_id}` 失败: {err}"
             )));
             return;
+        }
+        if !known_monitors.is_empty() {
+            let _ = self
+                .engine
+                .update_desktop(&device_id, display, known_monitors);
         }
         self.engine.set_peer_physical_capable(&device_id, false);
         if !self.explicit_crossing_modes.contains_key(&device_id) {
@@ -418,6 +400,7 @@ impl DeskHubRuntime {
                 mode: CrossingMode::SlideScreen,
             });
         }
+        self.project_screens(false);
         let _ = self
             .notify_tx
             .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
@@ -446,6 +429,26 @@ impl DeskHubRuntime {
         }
         if let Some(existing) = self.engine.layout().get(&device.id) {
             return (existing.origin_x_mm, existing.origin_y_mm);
+        }
+        // Deterministic fallback for Personal Space members not yet placed: avoid per-OS
+        // asymmetric default_edge guessing (macOS left vs Windows right).
+        if !fp.is_empty()
+            && let Some(desk) = &self.personal_desk
+            && desk.space().joined()
+        {
+            let local_fp = desk.space().local_fingerprint().full_hex();
+            let edge = if fp > local_fp.as_str() {
+                Edge::Right
+            } else {
+                Edge::Left
+            };
+            let align = default_alignment_for_edge(edge);
+            let mut preview: SpaceLayout = self.engine.layout().clone();
+            if let Ok(placed) =
+                preview.place_or_move_relative(device.clone(), &self.local_device.id, edge, align)
+            {
+                return (placed.origin_x_mm, placed.origin_y_mm);
+            }
         }
         let edge = self.choose_free_edge(preferred_edge.unwrap_or(self.config.default_edge));
         let align = default_alignment_for_edge(edge);
@@ -477,6 +480,9 @@ impl DeskHubRuntime {
             for effect in effects {
                 self.execute_effect(effect);
             }
+            // If this peer is still an active non-paused Personal Space member, immediately
+            // keep its offline placeholder at its saved global 2D coordinates.
+            self.project_screens(false);
         }
         let _ = self
             .notify_tx
@@ -495,236 +501,13 @@ impl DeskHubRuntime {
             dormant.origin_mm,
             dormant.preferred_edge,
         );
-        let slot = self
-            .remembered_portal_slots
-            .get(peer_id)
-            .copied()
-            .or(dormant.portal_slot);
         if self
             .engine
-            .upsert_reachable_peer(PlacedDevice::new(dormant.device, ox, oy), slot)
+            .upsert_reachable_peer(PlacedDevice::new(dormant.device, ox, oy))
             .is_ok()
         {
             self.engine.set_peer_physical_capable(peer_id, false);
         }
-    }
-
-    pub(super) fn set_peer_portal_slot(
-        &mut self,
-        device_id: &DeviceId,
-        slot: Option<EdgePortalSlot>,
-    ) {
-        if *device_id == self.local_device.id {
-            return;
-        }
-        let normalized = match slot {
-            Some(s) => {
-                if let Some(valid) = s.normalized() {
-                    Some(valid)
-                } else {
-                    let _ = self.notify_tx.send(HubNotification::Warning(format!(
-                        "门户边段比例无效，已忽略对 `{device_id}` 的更新"
-                    )));
-                    return;
-                }
-            }
-            None => None,
-        };
-        if let Some(s) = normalized {
-            self.remembered_portal_slots.insert(device_id.clone(), s);
-        } else {
-            self.remembered_portal_slots.remove(device_id);
-        }
-        if let Some(dormant) = self.dormant_peers.get_mut(device_id) {
-            dormant.portal_slot = normalized;
-        }
-
-        if self.engine.layout().get(device_id).is_some() {
-            self.dispatch_engine(EngineInput::SetPeerPortalSlot {
-                device: device_id.clone(),
-                slot: normalized,
-            });
-        }
-
-        let updated_at_ms = now_epoch_ms().max(self.portal_sync_updated_at_ms.saturating_add(1));
-        self.portal_sync_updated_at_ms = updated_at_ms;
-        if let Some(fp) = self.peer_fingerprint_for(device_id) {
-            self.persist_personal_portal_slot(&fp, normalized, updated_at_ms);
-        }
-
-        self.broadcast_portal_layout_sync();
-        let _ = self
-            .notify_tx
-            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
-    }
-
-    pub(super) fn build_portal_layout_sync(&self) -> PortalLayoutSync {
-        let mut slots: Vec<(DeviceId, DeviceId, EdgePortalSlot)> = self
-            .remembered_portal_slots
-            .iter()
-            .map(|(target, slot)| (self.local_device.id.clone(), target.clone(), *slot))
-            .collect();
-        for ((host, target), slot) in &self.remote_portal_slots {
-            if *host != self.local_device.id {
-                slots.push((host.clone(), target.clone(), *slot));
-            }
-        }
-        slots.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        PortalLayoutSync {
-            updated_at_ms: self.portal_sync_updated_at_ms.max(now_epoch_ms()),
-            slots,
-        }
-    }
-
-    pub(super) fn send_portal_layout_sync_to(&self, peer_id: &DeviceId) {
-        let Some(peer) = self.peers.get(peer_id) else {
-            return;
-        };
-        if !peer.supports_workspace_v1
-            || self.effective_peer_policy(peer_id).relation == PeerRelation::CircleMember
-        {
-            return;
-        }
-        if self.remembered_portal_slots.is_empty() && self.remote_portal_slots.is_empty() {
-            return;
-        }
-        let payload = self.build_portal_layout_sync();
-        let _ = self.enqueue_control(
-            peer_id,
-            ControlMessage::PortalLayoutSync(Box::new(payload)),
-        );
-    }
-
-    pub(super) fn broadcast_portal_layout_sync(&self) {
-        let payload = self.build_portal_layout_sync();
-        let msg = ControlMessage::PortalLayoutSync(Box::new(payload));
-        for (id, peer) in &self.peers {
-            if peer.supports_workspace_v1
-                && self.effective_peer_policy(id).relation != PeerRelation::CircleMember
-            {
-                let _ = self.enqueue_control(id, msg.clone());
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    pub(super) fn handle_incoming_portal_layout_sync(
-        &mut self,
-        from: &DeviceId,
-        payload: PortalLayoutSync,
-    ) {
-        if let Some(peer) = self.peers.get_mut(from) {
-            peer.supports_workspace_v1 = true;
-        }
-        if self.effective_peer_policy(from).relation == PeerRelation::CircleMember {
-            return;
-        }
-        if payload.updated_at_ms < self.portal_sync_updated_at_ms {
-            return;
-        }
-        let is_strictly_newer = payload.updated_at_ms > self.portal_sync_updated_at_ms;
-        self.portal_sync_updated_at_ms = payload.updated_at_ms;
-
-        // Track known DeviceId -> fingerprint mappings for optional PersonalSpace persistence.
-        let mut fp_by_id: HashMap<DeviceId, String> = HashMap::new();
-        if let Some(ref desk) = self.personal_desk {
-            fp_by_id.insert(
-                self.local_device.id.clone(),
-                desk.space().local_fingerprint().full_hex(),
-            );
-        } else if !self.config.local_fingerprint.trim().is_empty() {
-            fp_by_id.insert(
-                self.local_device.id.clone(),
-                self.config.local_fingerprint.trim().to_ascii_lowercase(),
-            );
-        }
-        for (id, peer) in &self.peers {
-            fp_by_id.insert(id.clone(), peer.session.peer_key().to_ascii_lowercase());
-        }
-        for (id, dormant) in &self.dormant_peers {
-            if !dormant.fingerprint.is_empty() {
-                fp_by_id
-                    .entry(id.clone())
-                    .or_insert_with(|| dormant.fingerprint.to_ascii_lowercase());
-            }
-        }
-
-        let mut incoming_local: HashMap<DeviceId, EdgePortalSlot> = HashMap::new();
-        let mut persist_updates: Vec<(String, String, Option<EdgePortalSlot>)> = Vec::new();
-        let mut seen_hosts: HashSet<DeviceId> = HashSet::new();
-
-        for (host, target, raw_slot) in &payload.slots {
-            if host == target {
-                continue;
-            }
-            let Some(slot) = raw_slot.normalized() else {
-                continue;
-            };
-            seen_hosts.insert(host.clone());
-            if *host == self.local_device.id {
-                incoming_local.insert(target.clone(), slot);
-            } else {
-                self.remote_portal_slots
-                    .insert((host.clone(), target.clone()), slot);
-            }
-            if let (Some(h_fp), Some(t_fp)) = (fp_by_id.get(host), fp_by_id.get(target)) {
-                persist_updates.push((h_fp.clone(), t_fp.clone(), Some(slot)));
-            }
-        }
-
-        // Only replace our own host's local bindings when the remote sync explicitly carries
-        // bindings for our local device (or clears them on a strictly newer timestamp).
-        if seen_hosts.contains(&self.local_device.id) {
-            let stale_targets: Vec<DeviceId> = self
-                .remembered_portal_slots
-                .keys()
-                .filter(|t| !incoming_local.contains_key(*t))
-                .cloned()
-                .collect();
-            for stale in stale_targets {
-                if is_strictly_newer {
-                    self.remembered_portal_slots.remove(&stale);
-                    if let Some(d) = self.dormant_peers.get_mut(&stale) {
-                        d.portal_slot = None;
-                    }
-                    if self.engine.layout().get(&stale).is_some() {
-                        self.dispatch_engine(EngineInput::SetPeerPortalSlot {
-                            device: stale.clone(),
-                            slot: None,
-                        });
-                    }
-                    if let (Some(h_fp), Some(t_fp)) =
-                        (fp_by_id.get(&self.local_device.id), fp_by_id.get(&stale))
-                    {
-                        persist_updates.push((h_fp.clone(), t_fp.clone(), None));
-                    }
-                }
-            }
-            for (target, slot) in incoming_local {
-                self.remembered_portal_slots.insert(target.clone(), slot);
-                if let Some(d) = self.dormant_peers.get_mut(&target) {
-                    d.portal_slot = Some(slot);
-                }
-                if self.engine.layout().get(&target).is_some() {
-                    self.dispatch_engine(EngineInput::SetPeerPortalSlot {
-                        device: target,
-                        slot: Some(slot),
-                    });
-                }
-            }
-        }
-
-        if !persist_updates.is_empty() {
-            self.persist_personal_portal_updates(persist_updates, payload.updated_at_ms);
-        }
-
-        let _ = self.notify_tx.send(HubNotification::PortalLayoutSynced {
-            from: from.clone(),
-            payload: Box::new(payload),
-        });
-        let _ = self
-            .notify_tx
-            .send(HubNotification::LayoutChanged(self.build_peer_snapshots()));
     }
 
     pub(super) fn wake_remote_display(&mut self, device_id: DeviceId, slide_in: bool) {

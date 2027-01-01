@@ -30,6 +30,7 @@ mod ffi {
     use std::mem::{ManuallyDrop, size_of};
     use std::ptr;
     use std::slice;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -603,6 +604,11 @@ mod ffi {
 
     type GpuScaleCache = Arc<Mutex<Option<GpuRgbaScaler>>>;
 
+    /// Monotonic surface instance counter stamped onto each [`D3d11SurfaceInner`] so presentation
+    /// hosts can safely deduplicate static UI repaints even when pooled `ID3D11Texture2D` / DXGI
+    /// shared handles are recycled across frames.
+    static NEXT_D3D11_SURFACE_SEQ: AtomicU64 = AtomicU64::new(1);
+
     pub(super) struct D3d11SurfaceInner {
         texture: ID3D11Texture2D,
         context: Arc<Mutex<ID3D11DeviceContext>>,
@@ -612,6 +618,7 @@ mod ffi {
         pixel_format: PixelFormat,
         adapter_luid: u64,
         shared_handle: usize,
+        surface_seq: u64,
         /// Optional shared reusable `D3D11_USAGE_STAGING` texture cache so CPU readbacks do not
         /// allocate and destroy a 19.8 MB staging texture on every frame.
         staging_cache: Option<StagingTextureCache>,
@@ -653,6 +660,7 @@ mod ffi {
                 pixel_format,
                 adapter_luid,
                 shared_handle,
+                surface_seq: NEXT_D3D11_SURFACE_SEQ.fetch_add(1, Ordering::Relaxed),
                 staging_cache,
                 scale_cache,
                 _pool_token: pool_token,
@@ -679,8 +687,16 @@ mod ffi {
             self.shared_handle
         }
 
+        pub(super) const fn surface_seq(&self) -> u64 {
+            self.surface_seq
+        }
+
         pub(super) fn texture(&self) -> &ID3D11Texture2D {
             &self.texture
+        }
+
+        pub(super) fn device(&self) -> &ID3D11Device {
+            &self.device
         }
 
         pub(super) fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()> {
@@ -3744,6 +3760,56 @@ mod ffi {
             Some((decoded_tex, subresource_idx))
         }
 
+        fn create_shared_bgra_texture(
+            &self,
+            disp_w: u32,
+            disp_h: u32,
+        ) -> Option<(ID3D11Texture2D, usize)> {
+            let mut desc = D3D11_TEXTURE2D_DESC {
+                Width: disp_w,
+                Height: disp_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+            };
+            let mut owned: Option<ID3D11Texture2D> = None;
+            // SAFETY: Valid descriptor on `self.device`.
+            let shared_ok = unsafe {
+                self.device
+                    .CreateTexture2D(&raw const desc, None, Some(&raw mut owned))
+            }
+            .is_ok();
+            if !shared_ok {
+                desc.MiscFlags = 0;
+                // SAFETY: Fallback without `MISC_SHARED` on virtual/restricted adapters.
+                unsafe {
+                    self.device
+                        .CreateTexture2D(&raw const desc, None, Some(&raw mut owned))
+                }
+                .ok()?;
+            }
+            let owned = owned?;
+            let shared_handle = if shared_ok {
+                owned
+                    .cast::<IDXGIResource>()
+                    .ok()
+                    // SAFETY: Texture was created with `D3D11_RESOURCE_MISC_SHARED`.
+                    .and_then(|res| unsafe { res.GetSharedHandle() }.ok())
+                    .map_or(0, |h| h.0 as usize)
+            } else {
+                0
+            };
+            Some((owned, shared_handle))
+        }
+
         fn try_gpu_sample_to_decoded(
             &mut self,
             sample: &IMFSample,
@@ -3777,29 +3843,7 @@ mod ffi {
                 });
             }
 
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: disp_w,
-                Height: disp_h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let mut owned: Option<ID3D11Texture2D> = None;
-            // SAFETY: Valid descriptor on `self.device`.
-            unsafe {
-                self.device
-                    .CreateTexture2D(&raw const desc, None, Some(&raw mut owned))
-            }
-            .ok()?;
-            let owned = owned?;
+            let (owned, shared_handle) = self.create_shared_bgra_texture(disp_w, disp_h)?;
             let ctx = self.context.lock().ok()?;
             let src_box = D3D11_BOX {
                 left: self.geometry.crop_x,
@@ -3821,6 +3865,10 @@ mod ffi {
                     subresource_idx,
                     Some(&raw const src_box),
                 );
+                if shared_handle != 0 {
+                    // Ensure cross-device `OpenSharedResource` presenters observe completed writes.
+                    ctx.Flush();
+                }
             }
             drop(ctx);
             let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -3833,7 +3881,7 @@ mod ffi {
                     disp_h,
                     PixelFormat::Bgra8,
                     self.adapter_luid,
-                    0,
+                    shared_handle,
                     Some(Arc::clone(&self.staging_cache)),
                     Some(Arc::clone(&self.scale_cache)),
                     None,
@@ -4350,11 +4398,72 @@ pub struct WinDxgiSurface {
     inner: ffi::D3d11SurfaceInner,
 }
 
+/// Alias for [`WinDxgiSurface`] emphasizing its underlying D3D11 GPU texture backing.
+pub type WinD3D11Surface = WinDxgiSurface;
+
 impl WinDxgiSurface {
     /// Direct single-pass readback converting the GPU surface (`BGRA8` / `NV12` / `P010`) straight
     /// into tightly-packed opaque RGBA8 without allocating an intermediate BGRA buffer.
     pub fn read_rgba_into(&self, dst: &mut [u8]) -> HwResult<()> {
         self.inner.read_rgba_into(dst)
+    }
+
+    /// Packed adapter LUID `(high << 32) | low` of the D3D11 device owning this texture.
+    pub const fn adapter_luid(&self) -> u64 {
+        self.inner.adapter_luid()
+    }
+
+    /// Cross-device DXGI shared handle (`0` when this texture is device-local only).
+    pub const fn shared_handle(&self) -> usize {
+        self.inner.shared_handle()
+    }
+
+    /// Crate-internal monotonic surface instance sequence for presentation deduplication
+    /// (distinct across recycled pooled textures sharing the same COM pointer or DXGI handle).
+    pub(crate) const fn surface_seq(&self) -> u64 {
+        self.inner.surface_seq()
+    }
+
+    /// Crate-internal borrow of the underlying D3D11 GPU texture for zero-copy `DirectComposition`
+    /// presentation and D3D11 compute shader compositing.
+    pub(crate) fn d3d11_texture(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
+        self.inner.texture()
+    }
+
+    /// Crate-internal borrow of the D3D11 device that owns [`Self::d3d11_texture`].
+    pub(crate) fn d3d11_device(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Device {
+        self.inner.device()
+    }
+
+    /// Crate-internal constructor wrapping a composed GPU `ID3D11Texture2D` (e.g. output from
+    /// `WinD3D11HybridCasComposer`) into a zero-copy [`WinDxgiSurface`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_d3d11_texture(
+        texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        context: Arc<std::sync::Mutex<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext>>,
+        device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        width: u32,
+        height: u32,
+        pixel_format: PixelFormat,
+        adapter_luid: u64,
+        shared_handle: usize,
+        pool_token: Option<Arc<()>>,
+    ) -> Self {
+        Self {
+            inner: ffi::D3d11SurfaceInner::new(
+                texture,
+                context,
+                device,
+                width,
+                height,
+                pixel_format,
+                adapter_luid,
+                shared_handle,
+                None,
+                None,
+                pool_token,
+            ),
+        }
     }
 }
 

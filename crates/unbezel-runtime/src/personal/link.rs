@@ -2,14 +2,14 @@
 //! consumed here. The caller may add a session to the Hub only after `admit()`.
 use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{sync::Arc, time::Duration};
-use tokio::time::timeout;
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+use tokio::{sync::mpsc, time::timeout};
 use unbezel_proto::DeviceInfo;
 use unbezel_transport::{PeerSession, PersonalLink};
 
 use super::{
     MAX_BYTES, PersonalSpace, Receipts, Result, State,
-    layout::{PortalSlotRecord, Position},
+    layout::{Geometry, Position},
     roster::{Device, Ids, Record, Records, Roster, encode},
     updates::Report,
 };
@@ -29,6 +29,9 @@ struct Saved {
     layouts: bool,
     #[serde(default)]
     reports: bool,
+    /// Optional client-to-client ingest acknowledgement support (backward compatible with v0.3.0).
+    #[serde(default)]
+    acks: bool,
     accepted: bool,
     receipts: Receipts,
 }
@@ -40,17 +43,23 @@ struct Delta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     positions: Vec<Position>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    portal_slots: Vec<PortalSlotRecord>,
+    geometries: Vec<Geometry>,
+    /// Monotonic sender sequence number requesting a durable ingest ACK when both sides support `acks`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seq: Option<u64>,
+    /// Cumulative ingest ACK echoing the remote peer's `seq` after `ingest()` succeeds durably.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ack: Option<u64>,
     records: Records,
     receipts: Receipts,
 }
 
 // Peers can share the same immutable state instead of cloning all receipts,
-// screen positions and update reports on every change.
+// screen positions, geometries and update reports on every change.
 struct Published {
     roster: Arc<State>,
     positions: Option<Arc<State>>,
-    portal_slots: Option<Arc<State>>,
+    geometries: Option<Arc<State>>,
     reports: Option<Arc<State>>,
 }
 
@@ -138,7 +147,8 @@ impl PersonalSpace {
             PersonalLink::Resume => {}
         }
 
-        let (sent, layouts, reports, roster) = self.synchronize(&fp, &mut tx, &mut rx).await?;
+        let (sent, layouts, reports, acks, roster) =
+            self.synchronize(&fp, &mut tx, &mut rx).await?;
         // The initial membership exchange may carry a revocation. Never send
         // layout until *both* sides have confirmed current membership.
         let positions = if layouts {
@@ -146,11 +156,8 @@ impl PersonalSpace {
             let ours: Vec<_> = snapshot.layout.positions.values().collect();
             let ((), positions) = tokio::try_join!(send(&mut tx, &ours), read(&mut rx))?;
             self.ingest(Delta {
-                reports: Vec::new(),
-                records: Records::new(),
-                receipts: Receipts::new(),
                 positions,
-                portal_slots: Vec::new(),
+                ..Delta::default()
             })
             .await?;
             // Keep exactly what was sent. A concurrent edit must still be
@@ -162,14 +169,18 @@ impl PersonalSpace {
         let published = Published {
             roster,
             positions,
-            portal_slots: layouts.then(Arc::default),
+            geometries: layouts.then(Arc::default),
             reports: reports.then(Arc::default),
         };
         let admitted = self.state.borrow().clone();
+        let link_id = self.alloc_link_id(&fp);
         let space = self.clone();
         let session = session.clone();
         tokio::spawn(async move {
-            let _ = space.follow(&admitted, &session, tx, rx, sent, published).await;
+            let _ = space
+                .follow(&admitted, &session, link_id, acks, tx, rx, sent, published)
+                .await;
+            space.clear_peer_published_if(&fp, link_id);
             session.close("personal space link ended");
         });
         Ok(())
@@ -250,7 +261,7 @@ impl PersonalSpace {
         fp: &str,
         tx: &mut SendStream,
         rx: &mut RecvStream,
-    ) -> Result<(Ids, bool, bool, Arc<State>)> {
+    ) -> Result<(Ids, bool, bool, bool, Arc<State>)> {
         // A newcomer can introduce itself to a device that has not yet
         // received its admission. Unknown peers never receive our roster.
         let before = self.state.borrow().clone();
@@ -269,7 +280,7 @@ impl PersonalSpace {
         };
         if !incoming.positions.is_empty()
             || !incoming.reports.is_empty()
-            || !incoming.portal_slots.is_empty()
+            || !incoming.geometries.is_empty()
         {
             return Err("成员确认前不能同步设备状态".into());
         }
@@ -281,13 +292,7 @@ impl PersonalSpace {
             let reply = if accepted {
                 current.delta(&mut sent, &Receipts::new())
             } else {
-                Delta {
-                    reports: Vec::new(),
-                    positions: Vec::new(),
-                    portal_slots: Vec::new(),
-                    records: Records::new(),
-                    receipts: Receipts::new(),
-                }
+                Delta::default()
             };
             send(tx, &reply).await?;
         }
@@ -296,6 +301,7 @@ impl PersonalSpace {
         let saved = Saved {
             layouts: true,
             reports: true,
+            acks: true,
             accepted,
             receipts: current
                 .receipts
@@ -314,11 +320,8 @@ impl PersonalSpace {
         let ((), reply) = tokio::try_join!(send(tx, &saved), read::<Saved>(rx))?;
         if !reply.receipts.is_empty() {
             self.ingest(Delta {
-                reports: Vec::new(),
-                positions: Vec::new(),
-                portal_slots: Vec::new(),
-                records: Records::new(),
                 receipts: reply.receipts,
+                ..Delta::default()
             })
             .await?;
         }
@@ -332,6 +335,7 @@ impl PersonalSpace {
             sent,
             reply.layouts,
             reply.reports,
+            reply.acks,
             if known { before } else { current },
         ))
     }
@@ -346,7 +350,7 @@ impl PersonalSpace {
                 s.roster.merge(delta.records)?;
                 s.apply_receipts(delta.receipts)?;
                 s.apply_positions(delta.positions)?;
-                s.apply_portal_slots(delta.portal_slots)?;
+                s.apply_geometries(delta.geometries)?;
                 s.apply_reports(delta.reports)
             })
         })
@@ -354,10 +358,13 @@ impl PersonalSpace {
         .map_err(|e| e.to_string())?
     }
 
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn follow(
         &self,
         admitted: &State,
         session: &PeerSession,
+        link_id: u64,
+        acks: bool,
         mut tx: SendStream,
         mut rx: RecvStream,
         mut sent: Ids,
@@ -367,6 +374,8 @@ impl PersonalSpace {
         let layouts = published.positions.is_some();
         let reports = published.reports.is_some();
         let mut updates = self.state.subscribe();
+        let (peer_ack_tx, mut peer_ack_rx) = mpsc::unbounded_channel::<u64>();
+        let (reply_ack_tx, mut reply_ack_rx) = mpsc::unbounded_channel::<u64>();
         let same_admission = |state: &State, id: &str| {
             state.roster.members.get(id).is_some_and(|member| {
                 admitted
@@ -377,38 +386,99 @@ impl PersonalSpace {
             })
         };
         let writer = async {
+            let mut next_seq: u64 = 1;
+            let mut pending_acks: VecDeque<(u64, (u64, u64, u64))> = VecDeque::new();
+            let mut last_sent_ws_rev: Option<(u64, u64, u64)> = None;
+            let mut check_state = true;
             loop {
-                let state = Arc::clone(&updates.borrow_and_update());
-                if !state.allows(fp)
-                    || !same_admission(&state, fp)
-                    || (state.active(&self.owner) && !same_admission(&state, &self.owner))
-                {
-                    return Err::<(), String>("设备已暂停或移除".into());
+                if check_state {
+                    check_state = false;
+                    let state = Arc::clone(&updates.borrow_and_update());
+                    if !state.allows(fp)
+                        || !same_admission(&state, fp)
+                        || (state.active(&self.owner) && !same_admission(&state, &self.owner))
+                    {
+                        return Err::<(), String>("设备已暂停或移除".into());
+                    }
+                    let mut delta = published.changes(&state, &mut sent, state.active(&self.owner));
+                    let ws_rev = (
+                        state.revision,
+                        state.layout_revision,
+                        state.geometry_revision,
+                    );
+                    let need_ack_barrier = layouts
+                        && acks
+                        && state.active(&self.owner)
+                        && last_sent_ws_rev != Some(ws_rev);
+                    if !delta.is_empty() || need_ack_barrier {
+                        if layouts && acks && state.active(&self.owner) {
+                            let seq = next_seq;
+                            next_seq = next_seq.saturating_add(1);
+                            delta.seq = Some(seq);
+                            pending_acks.push_back((seq, ws_rev));
+                            last_sent_ws_rev = Some(ws_rev);
+                        }
+                        timeout(Duration::from_secs(10), send(&mut tx, &delta))
+                            .await
+                            .map_err(|_| "发送名册超时")??;
+                    }
+                    if !state.active(&self.owner) {
+                        // An exit statement is the last thing this connection may send. Closing
+                        // discards whatever the peer has not read yet, and a transport ACK does not
+                        // prove it was read. The peer closes once it has applied the exit.
+                        let _ = tx.finish();
+                        let _ = timeout(EXIT_TIMEOUT, session.closed()).await;
+                        return Ok(());
+                    }
+                    // Legacy peers without `acks` fall back to transport publication confirmation,
+                    // strictly only when `layouts` was negotiated.
+                    if layouts && !acks {
+                        self.record_peer_published(fp, link_id, ws_rev);
+                    }
                 }
-                let delta = published.changes(&state, &mut sent, state.active(&self.owner));
-                if !delta.is_empty() {
-                    timeout(Duration::from_secs(10), send(&mut tx, &delta))
-                        .await
-                        .map_err(|_| "发送名册超时")??;
+                tokio::select! {
+                    changed = updates.changed() => {
+                        changed.map_err(|e| e.to_string())?;
+                        check_state = true;
+                    }
+                    Some(reply_seq) = reply_ack_rx.recv() => {
+                        let ack_frame = Delta {
+                            ack: Some(reply_seq),
+                            ..Delta::default()
+                        };
+                        timeout(Duration::from_secs(10), send(&mut tx, &ack_frame))
+                            .await
+                            .map_err(|_| "发送同步确认超时")??;
+                    }
+                    Some(acked_seq) = peer_ack_rx.recv() => {
+                        let mut latest_rev = None;
+                        while let Some(&(seq, rev)) = pending_acks.front() {
+                            if seq <= acked_seq {
+                                pending_acks.pop_front();
+                                latest_rev = Some(rev);
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(rev) = latest_rev {
+                            self.record_peer_published(fp, link_id, rev);
+                        }
+                    }
                 }
-                if !state.active(&self.owner) {
-                    // An exit statement is the last thing this connection may send. Closing
-                    // discards whatever the peer has not read yet, and a transport ACK does not
-                    // prove it was read. The peer closes once it has applied the exit.
-                    let _ = tx.finish();
-                    let _ = timeout(EXIT_TIMEOUT, session.closed()).await;
-                    return Ok(());
-                }
-                updates.changed().await.map_err(|e| e.to_string())?;
             }
         };
         let reader = async {
             loop {
-                let delta: Delta = read(&mut rx).await?;
-                if (!layouts && (!delta.positions.is_empty() || !delta.portal_slots.is_empty()))
+                let mut delta: Delta = read(&mut rx).await?;
+                if (!layouts && (!delta.positions.is_empty() || !delta.geometries.is_empty()))
                     || (!reports && !delta.reports.is_empty())
                 {
                     return Err("双方尚未协商设备状态同步".into());
+                }
+                let incoming_seq = delta.seq.take();
+                let incoming_ack = delta.ack.take();
+                if let Some(a) = incoming_ack {
+                    let _ = peer_ack_tx.send(a);
                 }
                 let current = self.state.borrow().clone();
                 if !current.allows(fp)
@@ -418,6 +488,9 @@ impl PersonalSpace {
                     return Err("成员已失效".into());
                 }
                 self.ingest(delta).await?;
+                if acks && let Some(s) = incoming_seq {
+                    let _ = reply_ack_tx.send(s);
+                }
             }
         };
         // A receipt can arrive immediately after we leave. The reader must
@@ -441,7 +514,7 @@ impl Delta {
         self.records.is_empty()
             && self.receipts.is_empty()
             && self.positions.is_empty()
-            && self.portal_slots.is_empty()
+            && self.geometries.is_empty()
             && self.reports.is_empty()
     }
 }
@@ -469,16 +542,17 @@ impl Published {
             }
             *previous = state.clone();
         }
-        if let Some(previous) = &mut self.portal_slots {
-            if previous.layout_revision != state.layout_revision
-                || previous.layout.portal_slots.len() != state.layout.portal_slots.len()
+        if let Some(previous) = &mut self.geometries {
+            // Persisted geometries also need an initial send after restart,
+            // when the in-memory revision is still zero.
+            if previous.geometry_revision != state.geometry_revision
+                || previous.geometries.len() != state.geometries.len()
             {
-                delta.portal_slots = state
-                    .layout
-                    .portal_slots
+                delta.geometries = state
+                    .geometries
                     .iter()
-                    .filter(|(k, r)| previous.layout.portal_slots.get(*k) != Some(*r))
-                    .map(|(_, r)| r.clone())
+                    .filter(|(id, g)| previous.geometries.get(*id) != Some(*g))
+                    .map(|(_, g)| g.clone())
                     .collect();
             }
             *previous = state.clone();
@@ -527,11 +601,9 @@ impl State {
             }
         }
         Delta {
-            reports: Vec::new(),
-            positions: Vec::new(),
-            portal_slots: Vec::new(),
             records,
             receipts,
+            ..Delta::default()
         }
     }
 }
@@ -554,7 +626,7 @@ mod tests {
         let mut published = Published {
             roster: state.clone(),
             positions: Some(state.clone()),
-            portal_slots: Some(state.clone()),
+            geometries: Some(state.clone()),
             reports: Some(state.clone()),
         };
         let mut sent = Ids::new();

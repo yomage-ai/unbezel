@@ -18,6 +18,21 @@ struct Peer {
 
 impl Peer {
     fn new(name: &str, platform: Platform) -> Self {
+        Self::with_config(name, platform, QuicConfig::app_listener())
+    }
+
+    fn new_legacy_v3(name: &str, platform: Platform) -> Self {
+        Self::with_config(
+            name,
+            platform,
+            QuicConfig {
+                prefer_protocol_v4: false,
+                ..QuicConfig::app_listener()
+            },
+        )
+    }
+
+    fn with_config(name: &str, platform: Platform, config: QuicConfig) -> Self {
         let info = DeviceInfo::new(
             name.into(),
             name,
@@ -34,7 +49,7 @@ impl Peer {
             info.clone(),
             identity,
             TrustStore::allow_pairing_tofu(),
-            QuicConfig::app_listener(),
+            config,
         )
         .unwrap();
         Self {
@@ -563,7 +578,7 @@ async fn auto_fetch_revalidates_actual_payload_size_and_live_disable_and_legacy_
     use unbezel_proto::{PayloadId, PayloadKind, PayloadOffer};
 
     let receiver = Peer::new("mac-rx", Platform::MacOs);
-    let sender = Peer::new("win-tx", Platform::Windows);
+    let sender = Peer::new_legacy_v3("win-tx", Platform::Windows);
 
     let mut cfg_rx = HubConfig::new(Edge::Left, receiver.dir.path().to_owned());
     cfg_rx.personal_space = Some(receiver.space.clone());

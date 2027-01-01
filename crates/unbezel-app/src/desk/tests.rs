@@ -1657,3 +1657,172 @@ fn offline_member_wan_states_support_one_click_viewer_retry_and_pause_isolation(
     );
     assert!(desk.app.snap.is_slide_screen("HomePC"));
 }
+
+#[test]
+fn offline_personal_device_keeps_stable_list_order_and_canvas_dock_selection() {
+    for (w, h) in [(920., 620.), (1180., 780.)] {
+        let mut desk = Desk::new();
+        desk.surface = cpui::Offscreen::new(w, h, 1.).unwrap();
+        let dev = |id: &str| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                id,
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 15.6, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let lw = desk
+            .app
+            .snap
+            .local_device
+            .as_ref()
+            .unwrap()
+            .display
+            .physical_width_mm;
+        let offline_alpha =
+            crate::state::test_hub_peer(dev("AlphaPC"), "fp-alpha", -lw, 0.0, false);
+        let online_beta = crate::state::test_hub_peer(dev("BetaPC"), "fp-beta", lw, 0.0, true);
+        let paused_gamma = unbezel_runtime::personal::PersonalDevice {
+            name: "GammaPaused".into(),
+            fingerprint: "fp-gamma".into(),
+            platform: Platform::Windows,
+            paused: true,
+        };
+        desk.app.apply_snapshot(AppSnapshot {
+            local_device: desk.app.snap.local_device.clone(),
+            active_focus: "Mac".into(),
+            personal_joined: true,
+            personal_devices: vec![
+                unbezel_runtime::personal::PersonalDevice {
+                    name: "AlphaPC".into(),
+                    fingerprint: "fp-alpha".into(),
+                    platform: Platform::Windows,
+                    paused: false,
+                },
+                unbezel_runtime::personal::PersonalDevice {
+                    name: "BetaPC".into(),
+                    fingerprint: "fp-beta".into(),
+                    platform: Platform::Windows,
+                    paused: false,
+                },
+                paused_gamma,
+            ],
+            connected_peers: vec![offline_alpha, online_beta],
+            ..Default::default()
+        });
+        desk.render();
+
+        // Stable list order: AlphaPC (offline) stays ABOVE BetaPC (online) rather than jumping
+        // to the bottom; GammaPaused remains at the tail.
+        let (_, alpha_y) = desk.center("AlphaPC");
+        let (_, beta_y) = desk.center("BetaPC");
+        assert!(
+            alpha_y < beta_y,
+            "non-paused offline device must stay in stable order above later online device ({w}x{h}): alpha={alpha_y}, beta={beta_y}"
+        );
+        // Offline device must NOT trigger an amber detached warning banner.
+        let has_detached_warn = desk.ctx.accessibility().nodes.iter().any(|(_, n)| {
+            [n.label(), n.value()]
+                .into_iter()
+                .flatten()
+                .any(|t| t.contains("未贴合"))
+        });
+        assert!(
+            !has_detached_warn,
+            "offline placeholder must not show 未贴合 warning"
+        );
+
+        // Clicking the offline row selects it on the 2D canvas and opens the offline quick dock.
+        desk.click(desk.center("AlphaPC"));
+        desk.render();
+        assert_eq!(desk.app.selected_peer_id.as_deref(), Some("AlphaPC"));
+        desk.center("离线 · 上线后自动同步");
+        desk.center("取消选中");
+
+        // Quick-docking the selected offline screen to the Top emits UpdateDevicePosition with generation 0.
+        desk.click(desk.center("上"));
+        let mut saw_move = false;
+        while let Ok(cmd) = desk.commands.try_recv() {
+            if matches!(
+                cmd,
+                UiCommand::UpdateDevicePosition {
+                    ref device_id,
+                    generation: 0,
+                    ..
+                } if device_id == "AlphaPC"
+            ) {
+                saw_move = true;
+            }
+        }
+        assert!(
+            saw_move,
+            "quick-docking offline screen must emit UpdateDevicePosition(gen=0)"
+        );
+    }
+}
+
+#[test]
+fn duplicate_name_offline_row_selects_collision_safe_spatial_id() {
+    let mut desk = Desk::new();
+    let fp1 = "1111111111111111111111111111111111111111111111111111111111111111";
+    let fp2 = "2222222222222222222222222222222222222222222222222222222222222222";
+    let mut peer1 = crate::state::test_hub_peer(
+        DeviceInfo::new(
+            DeviceId::new("Studio (1111)"),
+            "Studio",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 2.0),
+            DeviceCapabilities::desktop_full(),
+        ),
+        fp1,
+        344.0,
+        0.0,
+        false,
+    );
+    peer1.admission = Some("adm-1".into());
+    let mut peer2 = crate::state::test_hub_peer(
+        DeviceInfo::new(
+            DeviceId::new("Studio (2222)"),
+            "Studio",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        ),
+        fp2,
+        -597.0,
+        0.0,
+        false,
+    );
+    peer2.admission = Some("adm-2".into());
+    desk.app.apply_snapshot(AppSnapshot {
+        local_device: desk.app.snap.local_device.clone(),
+        active_focus: "Mac".into(),
+        personal_joined: true,
+        personal_devices: vec![
+            unbezel_runtime::personal::PersonalDevice {
+                fingerprint: fp1.into(),
+                name: "Studio".into(),
+                platform: Platform::MacOs,
+                paused: false,
+            },
+            unbezel_runtime::personal::PersonalDevice {
+                fingerprint: fp2.into(),
+                name: "Studio".into(),
+                platform: Platform::Windows,
+                paused: false,
+            },
+        ],
+        connected_peers: vec![peer1, peer2],
+        ..Default::default()
+    });
+    desk.render();
+
+    // Clicking the first "Studio" row must select its collision-safe spatial ID `Studio (1111)`.
+    desk.click(desk.center("Studio"));
+    desk.render();
+    assert_eq!(desk.app.selected_peer_id.as_deref(), Some("Studio (1111)"));
+}

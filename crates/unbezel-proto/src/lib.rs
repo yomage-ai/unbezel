@@ -21,6 +21,7 @@ pub mod ops;
 pub mod payload;
 pub mod stream;
 pub mod update;
+pub mod v4;
 pub mod workspace;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -61,6 +62,12 @@ pub use ops::{
 pub use payload::{FileEntry, InlineClipboard, PayloadId, PayloadKind, PayloadOffer, ShelfItem};
 pub use stream::{ChannelClass, StreamKind, StreamRoute};
 pub use update::{DeviceUpdateStatus, UpdateStage, UpdateTriggerRequest};
+pub use v4::{
+    CapabilityTlv, ControlCapabilities, ControlHandshakeV4, HandshakeMode, HandshakeRole,
+    MAX_CAPABILITY_TLV_TOTAL_BYTES, MAX_CAPABILITY_TLV_VALUE_BYTES, MAX_CAPABILITY_TLVS,
+    MAX_V4_HANDSHAKE_BYTES, PROTOCOL_VERSION_V4, TLV_TAG_APP_VERSION, TLV_TAG_SPACE_METADATA,
+    decode_v4_handshake, encode_v4_handshake,
+};
 pub use workspace::{
     DisplayProfileAck, DisplayProfileRequest, EdgePortalSlot, PortalLayoutSync,
     PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
@@ -84,6 +91,8 @@ pub enum WireError {
     Encode(#[from] postcard::Error),
     #[error("failed to decode wire frame: {0}")]
     Decode(postcard::Error),
+    #[error("invalid control handshake frame: {0}")]
+    InvalidHandshake(String),
 }
 
 /// Encodes any protocol message into a caller-provided stack/reusable buffer

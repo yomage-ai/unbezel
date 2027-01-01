@@ -90,7 +90,8 @@ PIPELINE_REPLAYS = {
     "EncoderRecovery": [("unbezel-stream", "sender::tests::commit::tlc_encoder_recovery")],
     "ClockDomain": [("unbezel-stream-hw", "clock_domain::tlc_clock_domain")],
     "CongestionLoop": [("unbezel-stream", "sender::tests::commit::tlc_congestion_loop"),
-                       ("unbezel-stream-transport", "fallback::tests::tlc_congestion_loop")],
+                       ("unbezel-stream-transport", "fallback::tests::tlc_congestion_loop"),
+                       ("unbezel-runtime", "usp_stream::pipeline::tlc_congestion_loop")],
     "EdgeResistance": [("unbezel-runtime", "usp_stream::pipeline::tlc_edge_resistance")],
     "Presentation": [("unbezel-runtime", "usp_stream::pipeline::tlc_presentation")],
 }

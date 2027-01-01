@@ -41,7 +41,9 @@ RULES = {
         "stream-core/src/cc.rs": r"UspCc|SendTimestampTracker|feedback|rate_control|pacer|queue|control_step|target_bitrate",
         "stream-transport/src/fallback.rs": r"pump|quinn_buffer|pacer|QuicPacedTxConfig",
         "stream/src/sender.rs": r"feedback_ack|pacer|twcc|queue_wait|bitrate",
-        "runtime/src/usp_stream.rs": r"PEER_QUIC|pacer|bitrate_bps|tx_queue_wait",
+        "runtime/src/usp_stream/types.rs": r"PEER_QUIC|pacer|bitrate_bps|tx_queue_wait",
+        "runtime/src/usp_stream/transport_dialer.rs": r"PEER_QUIC|pacer|bitrate_bps|tx_queue_wait",
+        "runtime/src/usp_stream/sender_pipeline.rs": r"PEER_QUIC|pacer|bitrate_bps|tx_queue_wait",
         "runtime/src/usp_stream/worker_stop.rs": r"tx_queue|pacer",
     }),
     "EdgeResistance": ("Direction", RUNTIME, {
@@ -51,7 +53,8 @@ RULES = {
         "core/src/engine.rs": r"edge_push|resistance|inward_delta",
     }),
     "Presentation": ("Visible", RUNTIME, {
-        "runtime/src/usp_stream.rs": r"presented_pixels|presentation|gpu_surface|compositor_rgba|PreparedVisualFrame|PresentedPixels",
+        "runtime/src/usp_stream/presentation.rs": r"presented_pixels|presentation|gpu_surface|compositor_rgba|PreparedVisualFrame|PresentedPixels",
+        "runtime/src/usp_stream/receiver_pipeline.rs": r"presented_pixels|presentation|gpu_surface|compositor_rgba|PreparedVisualFrame|PresentedPixels",
         "app/src/remote_viewer.rs": r"mac_gpu_layer|sync_surface|gpu_surface",
         "stream-hw/src/mac_vt.m": r"video_layer|iosurface|TransferFunction|colorSpaceName",
         "stream-hw/src/win.rs": r"ColorSpace|AutoProcessingMode",
@@ -131,7 +134,7 @@ def violations(models, edits):
         if model == "HybridRoi":
             tested |= "roi" in edits.get(test, ())
         if model == "CongestionLoop":
-            tested |= replay in edits.get(PUMP, ())
+            tested |= replay in edits.get(PUMP, ()) or replay in edits.get(RUNTIME, ())
         if not (edits.get(spec) or review) or not tested:
             yield f"{model}.{prop} needs a model change or review in coverage.md and a regression in {test}::{replay}"
 

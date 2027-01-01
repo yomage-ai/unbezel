@@ -22,3 +22,6 @@
 - CongestionLoop.LocalOnly 本地积压只约束媒体产生量。重放在每条反馈轨迹末尾模拟两个拥塞窗口和一次恢复，检查编码预算边界、网络目标和节流速率。
 - EncoderRecovery.CleanSkip 可信的空输出仍是模型中的跳帧事件。重放逐步检查只有成功提交的关键帧才增加视频关键帧计数，空输出、恢复请求和普通帧均不得增加计数。
 - Presentation.Visible 呈现刷新继续沿用原始画面。重放核对来源、帧号和采集尺寸不变，并检查未完成的读回不会替换可见缓冲与尺寸。
+- EdgeResistance.Direction 移除 PortalSlot 后，边缘推送方向判定、内缩清零与停留计时保持不变；2D 共享边分段仅按全局坐标计算预热区间与目标邻居。重放在保留全部轨迹逐向核对的基础上，增加同边双设备 2D 堆叠场景，核对推边方向与 `EdgeApproach` 子区间、内缩撤回清零及达标越界切入目标。
+- Presentation.Visible 拆分 `usp_stream` 为模块化目录并接入 Windows D3D11 + DirectComposition 零拷贝呈现后，接收管线通过会话级 `ViewerPresentationHandle`/`ViewerPresentationReader` 无锁读取呈现目标，沿用原有原始画面与只读降级路径（Windows 端在启用 `PREFER_GPU_SURFACE` 时优先交付 `WinD3D11HybridCasComposer` / 共享句柄零拷贝 `WinDxgiSurface`，降级或不可用时安全回落 CPU RGBA）。重放在 `tlc_presentation` 中全程经由 `ViewerPresentationHandle::standalone` 与 `reader.resolve` 驱动每一条轨迹，并核对句柄释放后状态清零且未污染可见画面。
+- CongestionLoop.LocalOnly 拆分 `MediaTransportDialer` 与 `SenderPipeline` 后，Peer QUIC 发送回退沿用 1.25x 微秒限速、64 KiB 内部缓冲上限与 32 KiB 紧急预留，WAN 发送配置保持限速与有界细化而不污染网络速率估算。新增运行时重放 `usp_stream::pipeline::tlc_congestion_loop` 对每条 `CongestionLoop` 轨迹核对运行时限速比例、缓冲上限和 WAN 发送器配置。

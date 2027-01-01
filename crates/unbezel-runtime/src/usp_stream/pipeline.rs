@@ -1,8 +1,13 @@
 //! Replay presentation and edge events without moving the user's pointer.
 use super::*;
-use unbezel_core::{EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker};
+use unbezel_core::{
+    CrossingMode, DeskEngine, EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker,
+    EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout,
+};
 use unbezel_platform::win_elevated::compute_win_unlocked_pointer_delta;
-use unbezel_proto::Edge;
+use unbezel_proto::{
+    DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge, Platform,
+};
 use unbezel_stream_hw::{FrameSurface, NativeSurfaceHandle};
 
 #[path = "../../../../formal/usp/replay.rs"]
@@ -10,6 +15,7 @@ mod replay;
 
 #[test]
 #[ignore = "scripts/verify-usp.py supplies the TLC table"]
+#[allow(clippy::too_many_lines)]
 fn tlc_edge_resistance() {
     replay::check("EdgeResistance", |[path, samples, crossed]| {
         for edge in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
@@ -75,6 +81,131 @@ fn tlc_edge_resistance() {
             }
         }
     });
+
+    // Regression: removing PortalSlot and resolving shared-edge neighbors purely via 2D global
+    // coordinates must preserve EdgeResistance.Direction (outward push accumulates on the target's
+    // 2D sub-segment, inward withdrawal resets immediately, and deliberate dwell enters the peer).
+    let local = DeviceInfo::new(
+        DeviceId::new("local"),
+        "Local",
+        Platform::MacOs,
+        DeviceRole::Control,
+        DisplaySpec {
+            pixel_width: 2000,
+            pixel_height: 1000,
+            physical_width_mm: 600.0,
+            physical_height_mm: 300.0,
+            scale_factor: 1.0,
+        },
+        DeviceCapabilities::desktop_full(),
+    );
+    let peer_dev = |id: &str| {
+        DeviceInfo::new(
+            DeviceId::new(id),
+            id,
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec {
+                pixel_width: 1000,
+                pixel_height: 500,
+                physical_width_mm: 300.0,
+                physical_height_mm: 150.0,
+                scale_factor: 1.0,
+            },
+            DeviceCapabilities::desktop_full(),
+        )
+    };
+    let mut layout = SpaceLayout::new();
+    layout
+        .upsert_device(PlacedDevice::new(local.clone(), 0.0, 0.0))
+        .expect("local");
+    layout
+        .upsert_device(PlacedDevice::new(peer_dev("top"), 600.0, 0.0))
+        .expect("top peer");
+    layout
+        .upsert_device(PlacedDevice::new(peer_dev("bot"), 600.0, 150.0))
+        .expect("bot peer");
+    let mut engine = DeskEngine::new(local.id, layout, EngineConfig::default()).expect("engine");
+    let _ = engine.handle(EngineInput::PeerConnected {
+        device: DeviceId::new("top"),
+        now_ms: 100,
+    });
+    let _ = engine.handle(EngineInput::PeerConnected {
+        device: DeviceId::new("bot"),
+        now_ms: 100,
+    });
+    let _ = engine.handle(EngineInput::SetPeerCrossingMode {
+        device: DeviceId::new("top"),
+        mode: CrossingMode::SlideScreen,
+    });
+    let _ = engine.handle(EngineInput::SetPeerCrossingMode {
+        device: DeviceId::new("bot"),
+        mode: CrossingMode::SlideScreen,
+    });
+
+    // Push into upper half of Right edge -> EdgeApproach reports [0.0, 0.5] sub-segment for `top`.
+    let out1 = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 1999.0,
+        y_px: 250.0,
+        dx_px: 4.0,
+        dy_px: 0.0,
+        now_ms: 1_000,
+    });
+    assert!(out1.iter().any(|o| matches!(
+        o,
+        EngineEffect::EdgeApproach {
+            target,
+            edge: Edge::Right,
+            start_ratio,
+            end_ratio,
+            progress,
+            ..
+        } if target == &DeviceId::new("top")
+            && *start_ratio < 0.01
+            && (*end_ratio - 0.5).abs() < 0.01
+            && *progress > 0.0
+    )));
+
+    // Withdraw inward -> resets dwell progress immediately (EdgeResistance.Direction).
+    let out_withdraw = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 1995.0,
+        y_px: 250.0,
+        dx_px: -4.0,
+        dy_px: 0.0,
+        now_ms: 1_100,
+    });
+    assert!(!out_withdraw.iter().any(|o| matches!(
+        o,
+        EngineEffect::SlideFocusEntered { .. } | EngineEffect::FocusChanged(_)
+    )));
+
+    // Fresh deliberate push across 3 samples (>= 200 ms) enters `top` cleanly.
+    let _ = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 1999.0,
+        y_px: 250.0,
+        dx_px: 4.0,
+        dy_px: 0.0,
+        now_ms: 1_200,
+    });
+    let _ = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 1999.0,
+        y_px: 250.0,
+        dx_px: 2.0,
+        dy_px: 0.0,
+        now_ms: 1_300,
+    });
+    let out_cross = engine.handle(EngineInput::LocalPointerMove {
+        x_px: 1999.0,
+        y_px: 250.0,
+        dx_px: 4.0,
+        dy_px: 0.0,
+        now_ms: 1_450,
+    });
+    assert!(out_cross.iter().any(|o| matches!(
+        o,
+        EngineEffect::SlideFocusEntered { target, edge: Edge::Right, .. }
+            if target == &DeviceId::new("top")
+    )));
 }
 
 #[derive(Debug)]
@@ -143,6 +274,8 @@ fn tlc_presentation() {
     replay::check("Presentation", |[path, gpu, desktop, size, epoch]| {
         let unavailable = Arc::new(AtomicBool::new(false));
         let surface = |id, desktop| presentation_surface(id, desktop, &unavailable);
+        let handle = ViewerPresentationHandle::standalone(None, true);
+        let reader = handle.reader();
         let mut p = surface(0, true);
         let mut cache = Arc::new(Vec::new());
         let mut dims = (0, 0);
@@ -153,12 +286,9 @@ fn tlc_presentation() {
         let mut cas = false;
         for op in path.to_string().bytes() {
             if matches!(op, b'1' | b'2') {
-                let (native, target) = resolve_receiver_presentation(
-                    Some(UspViewerPresentation::NativeGpuLayer),
-                    true,
-                    64,
-                    32,
-                );
+                handle.set(UspViewerPresentation::NativeGpuLayer);
+                let (pres, native, target) = reader.resolve(64, 32);
+                assert_eq!(pres, Some(UspViewerPresentation::NativeGpuLayer));
                 assert!(native && target.is_none());
                 p = surface(1 - p.frame_id, op == b'1');
                 dims = (0, 0);
@@ -176,7 +306,9 @@ fn tlc_presentation() {
             } else {
                 UspViewerPresentation::CpuScaled { width, height }
             };
-            let (_, target) = resolve_receiver_presentation(Some(pres), true, 64, 32);
+            handle.set(pres);
+            let (resolved_pres, _, target) = reader.resolve(64, 32);
+            assert_eq!(resolved_pres, Some(pres));
             // A video frame can coexist with an older desktop compositor.
             // Poison that unrelated source to catch accidental reuse.
             let color = if p.from_desktop_compositor {
@@ -191,7 +323,7 @@ fn tlc_presentation() {
             unavailable.store(fail, Ordering::Relaxed);
             let changed = refresh_idle_presented_pixels(
                 &mut p,
-                Some(pres),
+                resolved_pres,
                 target,
                 (!fail).then_some(&fb),
                 &mut cache,
@@ -239,5 +371,41 @@ fn tlc_presentation() {
                 50 + epoch as u8
             );
         }
+        drop(handle);
+        assert_eq!(reader.current(), None);
+    });
+}
+
+#[test]
+#[ignore = "scripts/verify-usp.py supplies the TLC table"]
+fn tlc_congestion_loop() {
+    replay::check("CongestionLoop", |[path, rate, pacing, cap, _]| {
+        // Runtime transport_dialer + sender_pipeline invariants for CongestionLoop.LocalOnly:
+        // peer-QUIC fallback uses the 1.25x pacer ratio and caps Quinn's internal send buffer
+        // at PEER_QUIC_MAX_BUFFERED_BYTES (64 KiB) with urgent headroom reserved so local
+        // backpressure constrains media admission without poisoning network rate estimation.
+        assert_eq!(PEER_QUIC_MAX_BUFFERED_BYTES, 64 * 1024);
+        const { assert!(PEER_QUIC_URGENT_HEADROOM_BYTES >= 32 * 1024) };
+        let pacer = MicrosecondPacer::new(rate * 1250, WAN_RELAY_PACER_BURST_US);
+        assert_eq!(pacer.target_bps(), pacing * 1000, "pacer ratio {path}");
+        let expected_cap =
+            (pacer.target_bps() / 800).clamp(4 * 1024, PEER_QUIC_MAX_BUFFERED_BYTES as u64);
+        assert_eq!(expected_cap, cap, "runtime Quinn backlog cap {path}");
+        assert!(cap * 8 <= 14 * pacing, "bounded queue {path}");
+
+        let mut cfg = SenderConfig::new(1920, 1080, 60, StreamMode::HybridAdaptive);
+        configure_wan_relay_sender(&mut cfg, 80_000, Some(rate as u32));
+        assert!(cfg.enable_pacer, "pacer enabled {path}");
+        assert_eq!(cfg.cc.profile, LinkProfile::WanRelay);
+        assert_eq!(
+            cfg.cc.initial_bitrate_bps,
+            (rate * 1000).clamp(WAN_RELAY_MIN_BITRATE_BPS, WAN_RELAY_MAX_BITRATE_BPS),
+            "wan initial bitrate {path}"
+        );
+        const { assert!(PEER_QUIC_MEDIA_QUEUE_CAPACITY > 0) };
+        assert!(
+            cfg.hybrid.classifier.max_settle_bytes_per_frame
+                <= WAN_RELAY_MAX_SETTLE_BYTES_PER_FRAME
+        );
     });
 }

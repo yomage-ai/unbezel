@@ -46,8 +46,9 @@ use tokio::{
     time::timeout,
 };
 use unbezel_proto::{
-    CapturedScreen, CircleInviteOffer, ControlMessage, DatagramFrame, DeviceInfo, PROTOCOL_VERSION,
-    PayloadId, SpaceAttestation, SpaceSyncMessage, encode_frame,
+    CapabilityTlv, CapturedScreen, CircleInviteOffer, ControlCapabilities, ControlHandshakeV4,
+    ControlMessage, DatagramFrame, DeviceInfo, HandshakeMode, HandshakeRole, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V4, PayloadId, Platform, SpaceAttestation, SpaceSyncMessage, encode_frame,
 };
 
 use crate::{
@@ -60,13 +61,18 @@ use crate::{
     error::TransportError,
     framing::{
         BulkStats, STREAM_TAG_CONTROL, decode_datagram_bytes, encode_datagram_bytes,
-        read_bulk_stream, read_control_frame, write_bulk_stream, write_control_frame,
+        read_bulk_stream, read_control_frame, read_v4_handshake_frame, write_bulk_stream,
+        write_control_frame, write_v4_handshake_frame,
     },
     identity::{FingerprintVerifier, NodeIdentity, PeerFingerprint, TrustStore, ring_provider},
 };
 
-/// ALPN protocol identifier for primary interactive `unbezel` QUIC connections (Lane 1 + Lane 2).
+/// ALPN protocol identifier for legacy v3 interactive `unbezel` QUIC connections (Lane 1 + Lane 2).
 pub const UNBEZEL_ALPN: &[u8] = b"unbezel/1";
+
+/// ALPN protocol identifier for Control Protocol v4 interactive `unbezel` QUIC connections,
+/// carrying a unified handshake envelope and capability bitmask without post-connect probes.
+pub const UNBEZEL_V2_ALPN: &[u8] = b"unbezel/2";
 
 /// ALPN protocol identifier for companion bulk `unbezel` QUIC connections (Lane 3).
 pub const UNBEZEL_BULK_ALPN: &[u8] = b"unbezel-bulk/1";
@@ -272,6 +278,13 @@ pub struct QuicConfig {
     pub accept_personal_links: bool,
     /// Allow the isolated table protocol. It never enters a desk session.
     pub accept_table_links: bool,
+    /// Prefer Control Protocol v4 (`unbezel/2` ALPN + unified capability handshake) with
+    /// seamless fallback to legacy v3 (`unbezel/1`). Enabled by [`Self::mesh`] and
+    /// [`Self::app_listener`]; standalone [`Self::default`] remains v3 for legacy clients.
+    pub prefer_protocol_v4: bool,
+    /// Explicit Control Protocol v4 capabilities advertised on `unbezel/2` handshakes.
+    /// When `None`, defaults to [`ControlCapabilities::for_platform`] scoped for the link mode.
+    pub local_capabilities: Option<ControlCapabilities>,
     pub heartbeat_interval: Duration,
     pub idle_timeout: Duration,
     pub datagram_buffer_bytes: usize,
@@ -285,6 +298,8 @@ impl Default for QuicConfig {
             require_signed_links: false,
             accept_personal_links: false,
             accept_table_links: false,
+            prefer_protocol_v4: false,
+            local_capabilities: None,
             heartbeat_interval: Duration::from_millis(250),
             idle_timeout: Duration::from_millis(6_000),
             // 2 MiB QUIC datagram send/receive buffer (~1,700 MTU-sized USP packets) so large
@@ -312,10 +327,41 @@ impl QuicConfig {
     /// lanes, including during pairing. Keep standalone clients' defaults.
     pub fn mesh() -> Self {
         Self {
+            prefer_protocol_v4: true,
             heartbeat_interval: Duration::from_secs(20),
             idle_timeout: Duration::from_secs(45),
             ..Self::default()
         }
+    }
+
+    /// Standalone transport configuration opting into Control Protocol v4 (`unbezel/2`) with
+    /// automatic fallback to legacy v3 (`unbezel/1`).
+    pub fn v4() -> Self {
+        Self {
+            prefer_protocol_v4: true,
+            ..Self::default()
+        }
+    }
+
+    /// Explicit legacy v3 (`unbezel/1`-only) transport configuration for interop testing.
+    pub fn legacy_v3() -> Self {
+        Self {
+            prefer_protocol_v4: false,
+            ..Self::default()
+        }
+    }
+
+    /// Resolves the local [`ControlCapabilities`] bitmask to advertise for `platform` and `mode`.
+    #[must_use]
+    pub fn effective_capabilities_for(
+        &self,
+        platform: Platform,
+        mode: HandshakeMode,
+    ) -> ControlCapabilities {
+        let base = self
+            .local_capabilities
+            .unwrap_or_else(|| ControlCapabilities::for_platform(platform));
+        base.scoped_for_mode(mode)
     }
 }
 
@@ -475,6 +521,7 @@ struct QuicNodeInner {
     trust: TrustStore,
     config: QuicConfig,
     local_space_attestation: Arc<StdRwLock<Option<SpaceAttestation>>>,
+    last_peer_v4: StdMutex<HashMap<SocketAddr, bool>>,
     accepted_rx: Mutex<mpsc::UnboundedReceiver<PeerSession>>,
     active_err_tx: ActiveErrSlot,
     acceptor_task: JoinHandle<()>,
@@ -514,6 +561,51 @@ enum InitialHandshakePayload<'a> {
     Table,
     CircleInvite(&'a CircleInviteOffer),
     SpaceAttest(&'a SpaceAttestation),
+}
+
+impl InitialHandshakePayload<'_> {
+    const fn handshake_mode(&self) -> HandshakeMode {
+        match self {
+            Self::None => HandshakeMode::Standard,
+            Self::Personal(PersonalLink::Pair) => HandshakeMode::PersonalPair,
+            Self::Personal(PersonalLink::Resume) => HandshakeMode::PersonalResume,
+            Self::Table => HandshakeMode::TableOnly,
+            Self::CircleInvite(_) => HandshakeMode::CircleInvite,
+            Self::SpaceAttest(_) => HandshakeMode::SpaceAttest,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct NegotiatedProtocol {
+    protocol_version: u16,
+    local_capabilities: ControlCapabilities,
+    remote_capabilities: ControlCapabilities,
+    remote_capability_tlvs: Arc<[CapabilityTlv]>,
+}
+
+impl NegotiatedProtocol {
+    pub(super) fn legacy_v3() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            local_capabilities: ControlCapabilities::NONE,
+            remote_capabilities: ControlCapabilities::NONE,
+            remote_capability_tlvs: Arc::from([]),
+        }
+    }
+
+    pub(super) fn v4(
+        local_capabilities: ControlCapabilities,
+        remote_capabilities: ControlCapabilities,
+        remote_tlvs: Vec<CapabilityTlv>,
+    ) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION_V4,
+            local_capabilities,
+            remote_capabilities,
+            remote_capability_tlvs: Arc::from(remote_tlvs),
+        }
+    }
 }
 
 /// Bound QUIC node capable of both accepting and initiating dual-connection isolated peer sessions.
@@ -623,6 +715,7 @@ impl QuicNode {
                 trust,
                 config,
                 local_space_attestation,
+                last_peer_v4: StdMutex::new(HashMap::new()),
                 accepted_rx: Mutex::new(sessions_rx),
                 active_err_tx,
                 acceptor_task,
@@ -688,7 +781,7 @@ impl QuicNode {
 
         let session = match primary_connecting.into_0rtt() {
             Ok((primary_conn, primary_zra)) => {
-                self.connect_with_zero_rtt(primary_conn, primary_zra, bulk_connecting)
+                self.connect_with_zero_rtt(addr, primary_conn, primary_zra, bulk_connecting)
                     .await?
             }
             Err(primary_connecting) => {
@@ -700,6 +793,7 @@ impl QuicNode {
                 .await?
             }
         };
+        self.record_peer_v4(addr, session.is_protocol_v4());
 
         if session.has_dedicated_bulk_connection() {
             spawn_client_stripe_lane_connector(
@@ -1073,14 +1167,34 @@ impl QuicNode {
         Err(last_err.unwrap_or(TransportError::Disconnected))
     }
 
+    fn record_peer_v4(&self, addr: SocketAddr, is_v4: bool) {
+        if let Ok(mut map) = self.inner.last_peer_v4.lock() {
+            if map.len() >= 64 && !map.contains_key(&addr) {
+                map.clear();
+            }
+            map.insert(addr, is_v4);
+        }
+    }
+
+    fn expected_zero_rtt_v4(&self, addr: SocketAddr) -> bool {
+        self.inner
+            .last_peer_v4
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&addr).copied())
+            .unwrap_or(self.inner.config.prefer_protocol_v4)
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn connect_with_zero_rtt(
         &self,
+        addr: SocketAddr,
         primary_conn: Connection,
         primary_zra: ZeroRttAccepted,
         bulk_connecting: Option<Connecting>,
     ) -> Result<PeerSession, TransportError> {
         let token = generate_pair_token()?;
+        let early_is_v4 = self.expected_zero_rtt_v4(addr);
         let hello = ControlMessage::Hello {
             protocol_version: PROTOCOL_VERSION,
             device: self.inner.local_device.clone(),
@@ -1088,6 +1202,10 @@ impl QuicNode {
         let ctrl_prio = self.inner.config.control_stream_priority;
 
         let declare_dual = bulk_connecting.is_some();
+        let early_v4_caps = self
+            .inner
+            .config
+            .effective_capabilities_for(self.inner.local_device.platform, HandshakeMode::Standard);
         let (bulk_attempt, early_ctrl) = tokio::join!(
             async {
                 match bulk_connecting {
@@ -1111,7 +1229,15 @@ impl QuicNode {
                 match primary_conn.open_bi().await {
                     Ok((mut tx, rx)) => {
                         let _ = tx.set_priority(ctrl_prio);
-                        let res = if declare_dual {
+                        let res = if early_is_v4 {
+                            let hs = build_client_v4_handshake(
+                                &self.inner.local_device,
+                                &self.inner.config,
+                                &InitialHandshakePayload::None,
+                                declare_dual.then_some(token),
+                            );
+                            write_v4_handshake_frame(&mut tx, true, &hs).await
+                        } else if declare_dual {
                             let mut prefix = [0u8; 17];
                             prefix[0] = STREAM_TAG_CONTROL_DUAL;
                             prefix[1..17].copy_from_slice(&token);
@@ -1187,29 +1313,55 @@ impl QuicNode {
             }
         }
 
-        let (ctrl_tx, mut ctrl_rx, used_zero_rtt) =
-            if primary_accepted && let Some((tx, rx)) = early_ctrl {
-                (tx, rx, true)
+        let negotiated_is_v4 = is_v4_alpn(&primary_conn);
+        let (ctrl_tx, mut ctrl_rx, used_zero_rtt, is_v4) = if primary_accepted
+            && early_is_v4 == negotiated_is_v4
+            && let Some((tx, rx)) = early_ctrl
+        {
+            (tx, rx, true, negotiated_is_v4)
+        } else {
+            // Seamless 1-RTT fallback when server rejected 0-RTT early data.
+            drop(early_ctrl);
+            let is_v4 = negotiated_is_v4;
+            let (mut tx, rx) = primary_conn.open_bi().await?;
+            let _ = tx.set_priority(ctrl_prio);
+            if is_v4 {
+                let hs = build_client_v4_handshake(
+                    &self.inner.local_device,
+                    &self.inner.config,
+                    &InitialHandshakePayload::None,
+                    (bulk_bind_accepted && bulk_conn.is_some()).then_some(token),
+                );
+                write_v4_handshake_frame(&mut tx, true, &hs).await?;
+            } else if bulk_bind_accepted && bulk_conn.is_some() {
+                let mut prefix = [0u8; 17];
+                prefix[0] = STREAM_TAG_CONTROL_DUAL;
+                prefix[1..17].copy_from_slice(&token);
+                write_prefixed_control_frame(&mut tx, &prefix, &hello).await?;
             } else {
-                // Seamless 1-RTT fallback when server rejected 0-RTT early data.
-                drop(early_ctrl);
-                let (mut tx, rx) = primary_conn.open_bi().await?;
-                let _ = tx.set_priority(ctrl_prio);
-                if bulk_bind_accepted && bulk_conn.is_some() {
-                    let mut prefix = [0u8; 17];
-                    prefix[0] = STREAM_TAG_CONTROL_DUAL;
-                    prefix[1..17].copy_from_slice(&token);
-                    write_prefixed_control_frame(&mut tx, &prefix, &hello).await?;
-                } else {
-                    write_prefixed_control_frame(&mut tx, &[STREAM_TAG_CONTROL], &hello).await?;
-                }
-                (tx, rx, false)
-            };
+                write_prefixed_control_frame(&mut tx, &[STREAM_TAG_CONTROL], &hello).await?;
+            }
+            (tx, rx, false, is_v4)
+        };
 
-        let peer_hello = read_control_frame(&mut ctrl_rx)
-            .await?
-            .ok_or_else(|| TransportError::Handshake("server closed before Hello".to_owned()))?;
-        let remote_device = validate_hello(peer_hello)?;
+        let (remote_device, protocol) = if is_v4 {
+            let server_hs = read_v4_handshake_frame(&mut ctrl_rx, false)
+                .await?
+                .ok_or_else(|| {
+                    TransportError::Handshake("server closed before v4 handshake".to_owned())
+                })?;
+            let (dev, remote_caps, remote_tlvs, _) =
+                validate_v4_server_handshake(server_hs, HandshakeMode::Standard)?;
+            (
+                dev,
+                NegotiatedProtocol::v4(early_v4_caps, remote_caps, remote_tlvs),
+            )
+        } else {
+            let peer_hello = read_control_frame(&mut ctrl_rx).await?.ok_or_else(|| {
+                TransportError::Handshake("server closed before Hello".to_owned())
+            })?;
+            (validate_hello(peer_hello)?, NegotiatedProtocol::legacy_v3())
+        };
 
         Ok(PeerSession::new(
             primary_conn,
@@ -1223,6 +1375,7 @@ impl QuicNode {
             used_zero_rtt,
             None,
             None,
+            protocol,
         ))
     }
 
@@ -1283,11 +1436,6 @@ impl QuicNode {
         let (mut ctrl_tx, mut ctrl_rx) = connection.open_bi().await?;
         let _ = ctrl_tx.set_priority(self.inner.config.control_stream_priority);
 
-        let hello = ControlMessage::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            device: self.inner.local_device.clone(),
-        };
-
         let mut pair_token: Option<[u8; 16]> = None;
         if let Some(ref bc) = bulk_conn {
             let token = generate_pair_token()?;
@@ -1302,75 +1450,109 @@ impl QuicNode {
             }
         }
 
-        if let Some(token) = pair_token {
-            let mut prefix = [0u8; 17];
-            prefix[0] = match initial_payload {
-                InitialHandshakePayload::Table => TABLE_ONLY,
-                InitialHandshakePayload::None => STREAM_TAG_CONTROL_DUAL,
-                InitialHandshakePayload::Personal(PersonalLink::Pair) => PAIR_DUAL,
-                InitialHandshakePayload::Personal(PersonalLink::Resume) => RESUME_DUAL,
-                InitialHandshakePayload::CircleInvite(_) => STREAM_TAG_CONTROL_DUAL_INVITE,
-                InitialHandshakePayload::SpaceAttest(_) => STREAM_TAG_CONTROL_DUAL_ATTEST,
-            };
-            prefix[1..17].copy_from_slice(&token);
-            write_prefixed_control_frame(&mut ctrl_tx, &prefix, &hello).await?;
-        } else {
-            let tag = match initial_payload {
-                InitialHandshakePayload::Table => TABLE_ONLY,
-                InitialHandshakePayload::None => STREAM_TAG_CONTROL,
-                InitialHandshakePayload::Personal(PersonalLink::Pair) => PAIR,
-                InitialHandshakePayload::Personal(PersonalLink::Resume) => RESUME,
-                InitialHandshakePayload::CircleInvite(_) => STREAM_TAG_CONTROL_INVITE,
-                InitialHandshakePayload::SpaceAttest(_) => STREAM_TAG_CONTROL_ATTEST,
-            };
-            write_prefixed_control_frame(&mut ctrl_tx, &[tag], &hello).await?;
-        }
-        match initial_payload {
-            InitialHandshakePayload::None
-            | InitialHandshakePayload::Personal(_)
-            | InitialHandshakePayload::Table => {}
-            InitialHandshakePayload::CircleInvite(offer) => {
-                write_control_frame(
-                    &mut ctrl_tx,
-                    &ControlMessage::CircleInviteOffer(Box::new(offer.clone())),
-                )
-                .await?;
-            }
-            InitialHandshakePayload::SpaceAttest(att) => {
-                write_control_frame(
-                    &mut ctrl_tx,
-                    &ControlMessage::SpaceSync(Box::new(SpaceSyncMessage {
-                        attestation: att.clone(),
-                        personal: None,
-                    })),
-                )
-                .await?;
-            }
-        }
+        let (remote_device, server_attestation, protocol) = if is_v4_alpn(&connection) {
+            let mode = initial_payload.handshake_mode();
+            let client_hs = build_client_v4_handshake(
+                &self.inner.local_device,
+                &self.inner.config,
+                &initial_payload,
+                pair_token,
+            );
+            let local_caps = client_hs.capabilities;
+            write_v4_handshake_frame(&mut ctrl_tx, true, &client_hs).await?;
 
-        let peer_hello = read_control_frame(&mut ctrl_rx)
-            .await?
-            .ok_or_else(|| TransportError::Handshake("server closed before Hello".to_owned()))?;
-        let remote_device = validate_hello(peer_hello)?;
-
-        let server_attestation = if matches!(initial_payload, InitialHandshakePayload::SpaceAttest(_))
-        {
-            match timeout(BULK_BIND_READ_TIMEOUT, read_control_frame(&mut ctrl_rx)).await {
-                Ok(Ok(Some(ControlMessage::SpaceSync(sync)))) => Some(sync.attestation),
-                Ok(Ok(_)) => {
-                    return Err(TransportError::Handshake(
-                        "expected SpaceSync attestation after attested Hello".to_owned(),
-                    ));
+            let server_hs = read_v4_handshake_frame(&mut ctrl_rx, false)
+                .await?
+                .ok_or_else(|| {
+                    TransportError::Handshake("server closed before v4 handshake".to_owned())
+                })?;
+            let (dev, remote_caps, remote_tlvs, server_att) =
+                validate_v4_server_handshake(server_hs, mode)?;
+            (
+                dev,
+                server_att,
+                NegotiatedProtocol::v4(local_caps, remote_caps, remote_tlvs),
+            )
+        } else {
+            let hello = ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                device: self.inner.local_device.clone(),
+            };
+            if let Some(token) = pair_token {
+                let mut prefix = [0u8; 17];
+                prefix[0] = match initial_payload {
+                    InitialHandshakePayload::Table => TABLE_ONLY,
+                    InitialHandshakePayload::None => STREAM_TAG_CONTROL_DUAL,
+                    InitialHandshakePayload::Personal(PersonalLink::Pair) => PAIR_DUAL,
+                    InitialHandshakePayload::Personal(PersonalLink::Resume) => RESUME_DUAL,
+                    InitialHandshakePayload::CircleInvite(_) => STREAM_TAG_CONTROL_DUAL_INVITE,
+                    InitialHandshakePayload::SpaceAttest(_) => STREAM_TAG_CONTROL_DUAL_ATTEST,
+                };
+                prefix[1..17].copy_from_slice(&token);
+                write_prefixed_control_frame(&mut ctrl_tx, &prefix, &hello).await?;
+            } else {
+                let tag = match initial_payload {
+                    InitialHandshakePayload::Table => TABLE_ONLY,
+                    InitialHandshakePayload::None => STREAM_TAG_CONTROL,
+                    InitialHandshakePayload::Personal(PersonalLink::Pair) => PAIR,
+                    InitialHandshakePayload::Personal(PersonalLink::Resume) => RESUME,
+                    InitialHandshakePayload::CircleInvite(_) => STREAM_TAG_CONTROL_INVITE,
+                    InitialHandshakePayload::SpaceAttest(_) => STREAM_TAG_CONTROL_ATTEST,
+                };
+                write_prefixed_control_frame(&mut ctrl_tx, &[tag], &hello).await?;
+            }
+            match initial_payload {
+                InitialHandshakePayload::None
+                | InitialHandshakePayload::Personal(_)
+                | InitialHandshakePayload::Table => {}
+                InitialHandshakePayload::CircleInvite(offer) => {
+                    write_control_frame(
+                        &mut ctrl_tx,
+                        &ControlMessage::CircleInviteOffer(Box::new(offer.clone())),
+                    )
+                    .await?;
                 }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    return Err(TransportError::Handshake(
-                        "timed out reading server SpaceAttestation".to_owned(),
-                    ));
+                InitialHandshakePayload::SpaceAttest(att) => {
+                    write_control_frame(
+                        &mut ctrl_tx,
+                        &ControlMessage::SpaceSync(Box::new(SpaceSyncMessage {
+                            attestation: att.clone(),
+                            personal: None,
+                        })),
+                    )
+                    .await?;
                 }
             }
-        } else {
-            None
+
+            let peer_hello = read_control_frame(&mut ctrl_rx).await?.ok_or_else(|| {
+                TransportError::Handshake("server closed before Hello".to_owned())
+            })?;
+            let remote_device = validate_hello(peer_hello)?;
+
+            let server_attestation =
+                if matches!(initial_payload, InitialHandshakePayload::SpaceAttest(_)) {
+                    match timeout(BULK_BIND_READ_TIMEOUT, read_control_frame(&mut ctrl_rx)).await {
+                        Ok(Ok(Some(ControlMessage::SpaceSync(sync)))) => Some(sync.attestation),
+                        Ok(Ok(_)) => {
+                            return Err(TransportError::Handshake(
+                                "expected SpaceSync attestation after attested Hello".to_owned(),
+                            ));
+                        }
+                        Ok(Err(e)) => return Err(e),
+                        Err(_) => {
+                            return Err(TransportError::Handshake(
+                                "timed out reading server SpaceAttestation".to_owned(),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
+            (
+                remote_device,
+                server_attestation,
+                NegotiatedProtocol::legacy_v3(),
+            )
         };
 
         let mut session = PeerSession::new(
@@ -1385,6 +1567,7 @@ impl QuicNode {
             false,
             None,
             server_attestation,
+            protocol,
         );
         if let InitialHandshakePayload::Personal(mode) = initial_payload {
             session.personal_link = Some(mode);
@@ -1629,6 +1812,21 @@ async fn handle_incoming_primary(
         )));
     }
 
+    if is_v4_alpn(&connection) {
+        return handle_incoming_primary_v4(
+            connection,
+            remote_fp,
+            trusted,
+            primary_port,
+            stripe_ports,
+            local_device,
+            config,
+            pairing,
+            local_space_attestation,
+        )
+        .await;
+    }
+
     let (mut ctrl_tx, mut ctrl_rx) = connection.accept_bi().await?;
     let mut tag = [0u8; 1];
     ctrl_rx.read_exact(&mut tag).await?;
@@ -1791,6 +1989,7 @@ async fn handle_incoming_primary(
         false,
         initial_invite,
         initial_attest,
+        NegotiatedProtocol::legacy_v3(),
     );
     session.personal_link = personal_link;
     session.table_only = tag[0] == TABLE_ONLY;
@@ -1805,6 +2004,202 @@ async fn handle_incoming_primary(
     }
 
     Ok(session)
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_incoming_primary_v4(
+    connection: Connection,
+    remote_fp: PeerFingerprint,
+    trusted: bool,
+    primary_port: u16,
+    stripe_ports: [u16; EXTRA_STRIPE_LANES],
+    local_device: &DeviceInfo,
+    config: &QuicConfig,
+    pairing: &Arc<BulkPairingTable>,
+    local_space_attestation: &Arc<StdRwLock<Option<SpaceAttestation>>>,
+) -> Result<PeerSession, TransportError> {
+    let (mut ctrl_tx, mut ctrl_rx) = connection.accept_bi().await?;
+    let _ = ctrl_tx.set_priority(config.control_stream_priority);
+
+    let client_hs = read_v4_handshake_frame(&mut ctrl_rx, true)
+        .await?
+        .ok_or_else(|| TransportError::Handshake("peer closed before v4 handshake".to_owned()))?;
+    if client_hs.role != HandshakeRole::Client {
+        return Err(TransportError::Handshake(
+            "expected Client role in incoming v4 handshake".to_owned(),
+        ));
+    }
+    if client_hs.protocol_version != PROTOCOL_VERSION_V4 {
+        let reply = ControlHandshakeV4::new(
+            HandshakeRole::Server,
+            HandshakeMode::Standard,
+            local_device.clone(),
+            ControlCapabilities::NONE,
+        );
+        let _ = write_v4_handshake_frame(&mut ctrl_tx, false, &reply).await;
+        let _ = ctrl_tx.finish();
+        let _ = timeout(Duration::from_millis(250), ctrl_tx.stopped()).await;
+        return Err(TransportError::VersionMismatch {
+            peer_id: client_hs.device.id.as_str().to_owned(),
+            local_version: PROTOCOL_VERSION_V4,
+            remote_version: client_hs.protocol_version,
+        });
+    }
+
+    let mode = client_hs.mode;
+    if !trusted && mode != HandshakeMode::TableOnly {
+        connection.close(VarInt::from_u32(0), b"only table access permitted");
+        return Err(TransportError::Handshake(
+            "only table access permitted".into(),
+        ));
+    }
+    if mode == HandshakeMode::TableOnly && !config.accept_table_links {
+        return Err(TransportError::Handshake("table links disabled".into()));
+    }
+    let personal_link = match mode {
+        HandshakeMode::PersonalPair => Some(PersonalLink::Pair),
+        HandshakeMode::PersonalResume => Some(PersonalLink::Resume),
+        _ => None,
+    };
+    if config.require_signed_links && personal_link.is_none() && mode != HandshakeMode::TableOnly {
+        connection.close(VarInt::from_u32(0), b"signed link required");
+        return Err(TransportError::Handshake("signed link required".into()));
+    }
+    if personal_link.is_some() && !config.accept_personal_links {
+        return Err(TransportError::Handshake("personal links disabled".into()));
+    }
+
+    let server_attestation = if mode == HandshakeMode::SpaceAttest {
+        let att = local_space_attestation
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| {
+                TransportError::Handshake(
+                    "server has no local space attestation configured".to_owned(),
+                )
+            })?;
+        Some(att)
+    } else {
+        None
+    };
+
+    // Wait for companion bulk pairing BEFORE replying with server handshake so both ends have
+    // their bulk connection ready immediately when `connect()` and `accept()` return.
+    let bulk_conn = if let Some(token) = client_hs.bulk_pair_token {
+        pairing
+            .take_or_wait((remote_fp, token), BULK_PAIR_TIMEOUT)
+            .await
+    } else {
+        None
+    };
+
+    let local_caps = config.effective_capabilities_for(local_device.platform, mode);
+    let mut server_hs = ControlHandshakeV4::new(
+        HandshakeRole::Server,
+        mode,
+        local_device.clone(),
+        local_caps,
+    );
+    server_hs.space_attestation = server_attestation.map(Box::new);
+    write_v4_handshake_frame(&mut ctrl_tx, false, &server_hs).await?;
+
+    let mut session = PeerSession::new(
+        connection,
+        bulk_conn,
+        client_hs.device,
+        remote_fp,
+        ctrl_tx,
+        ctrl_rx,
+        config.clone(),
+        false,
+        false,
+        client_hs.circle_invite.map(|o| *o),
+        client_hs.space_attestation.map(|a| *a),
+        NegotiatedProtocol::v4(local_caps, client_hs.capabilities, client_hs.tlvs),
+    );
+    session.personal_link = personal_link;
+    session.table_only = mode == HandshakeMode::TableOnly;
+
+    if session.has_dedicated_bulk_connection() {
+        spawn_server_stripe_lane_advertiser(
+            session.clone(),
+            primary_port,
+            stripe_ports,
+            Arc::clone(pairing),
+        );
+    }
+
+    Ok(session)
+}
+
+fn build_client_v4_handshake(
+    local_device: &DeviceInfo,
+    config: &QuicConfig,
+    initial_payload: &InitialHandshakePayload<'_>,
+    pair_token: Option<[u8; 16]>,
+) -> ControlHandshakeV4 {
+    let mode = initial_payload.handshake_mode();
+    let local_caps = config.effective_capabilities_for(local_device.platform, mode);
+    let mut hs = ControlHandshakeV4::new(
+        HandshakeRole::Client,
+        mode,
+        local_device.clone(),
+        local_caps,
+    );
+    if mode != HandshakeMode::TableOnly {
+        hs.bulk_pair_token = pair_token;
+    }
+    match initial_payload {
+        InitialHandshakePayload::CircleInvite(offer) => {
+            hs.circle_invite = Some(Box::new((*offer).clone()));
+        }
+        InitialHandshakePayload::SpaceAttest(att) => {
+            hs.space_attestation = Some(Box::new((*att).clone()));
+        }
+        InitialHandshakePayload::None
+        | InitialHandshakePayload::Personal(_)
+        | InitialHandshakePayload::Table => {}
+    }
+    hs
+}
+
+fn validate_v4_server_handshake(
+    server_hs: ControlHandshakeV4,
+    expected_mode: HandshakeMode,
+) -> Result<
+    (
+        DeviceInfo,
+        ControlCapabilities,
+        Vec<CapabilityTlv>,
+        Option<SpaceAttestation>,
+    ),
+    TransportError,
+> {
+    if server_hs.role != HandshakeRole::Server {
+        return Err(TransportError::Handshake(
+            "expected Server role in v4 handshake reply".to_owned(),
+        ));
+    }
+    if server_hs.protocol_version != PROTOCOL_VERSION_V4 {
+        return Err(TransportError::VersionMismatch {
+            peer_id: server_hs.device.id.as_str().to_owned(),
+            local_version: PROTOCOL_VERSION_V4,
+            remote_version: server_hs.protocol_version,
+        });
+    }
+    if server_hs.mode != expected_mode {
+        return Err(TransportError::Handshake(format!(
+            "v4 handshake mode mismatch: expected {expected_mode:?}, got {:?}",
+            server_hs.mode
+        )));
+    }
+    Ok((
+        server_hs.device,
+        server_hs.capabilities,
+        server_hs.tlvs,
+        server_hs.space_attestation.map(|a| *a),
+    ))
 }
 
 fn derive_lane_token(base: &[u8; 16], lane_idx: usize) -> [u8; 16] {
@@ -2035,6 +2430,10 @@ fn negotiated_alpn(conn: &Connection) -> Option<Vec<u8>> {
     tls_data.protocol
 }
 
+pub(super) fn is_v4_alpn(conn: &Connection) -> bool {
+    negotiated_alpn(conn).as_deref() == Some(UNBEZEL_V2_ALPN)
+}
+
 async fn accept_any_lane_uni(lanes: &[Connection]) -> (usize, Result<RecvStream, quinn::ConnectionError>) {
     match lanes {
         [c0] => (0, c0.accept_uni().await),
@@ -2083,11 +2482,12 @@ pub struct PeerSession {
     pending_bulk_handles: Arc<Mutex<VecDeque<IncomingBulkStream>>>,
     initial_circle_invite: Arc<StdMutex<Option<CircleInviteOffer>>>,
     initial_space_attestation: Arc<StdMutex<Option<SpaceAttestation>>>,
+    protocol: NegotiatedProtocol,
 }
 
 impl PeerSession {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(super) fn new(
         connection: Connection,
         bulk_connection: Option<Connection>,
         remote_device: DeviceInfo,
@@ -2099,6 +2499,7 @@ impl PeerSession {
         used_zero_rtt: bool,
         initial_circle_invite: Option<CircleInviteOffer>,
         initial_space_attestation: Option<SpaceAttestation>,
+        protocol: NegotiatedProtocol,
     ) -> Self {
         let mut lanes = Vec::with_capacity(1 + EXTRA_STRIPE_LANES);
         let has_bulk = bulk_connection.is_some();
@@ -2126,7 +2527,56 @@ impl PeerSession {
             pending_bulk_handles: Arc::new(Mutex::new(VecDeque::new())),
             initial_circle_invite: Arc::new(StdMutex::new(initial_circle_invite)),
             initial_space_attestation: Arc::new(StdMutex::new(initial_space_attestation)),
+            protocol,
         }
+    }
+
+    /// Wire control protocol version negotiated for this session (`3` for `unbezel/1`, `4` for `unbezel/2`).
+    #[must_use]
+    pub fn protocol_version(&self) -> u16 {
+        self.protocol.protocol_version
+    }
+
+    /// Returns `true` when this session negotiated Control Protocol v4 (`unbezel/2`).
+    #[must_use]
+    pub fn is_protocol_v4(&self) -> bool {
+        self.protocol.protocol_version >= PROTOCOL_VERSION_V4
+    }
+
+    /// Local [`ControlCapabilities`] advertised during the handshake (`NONE` on legacy v3 sessions).
+    #[must_use]
+    pub fn local_capabilities(&self) -> ControlCapabilities {
+        self.protocol.local_capabilities
+    }
+
+    /// Remote peer's [`ControlCapabilities`] advertised during the handshake (`NONE` on legacy v3 sessions).
+    #[must_use]
+    pub fn remote_capabilities(&self) -> ControlCapabilities {
+        self.protocol.remote_capabilities
+    }
+
+    /// Mutually supported [`ControlCapabilities`] intersection (`local & remote`).
+    #[must_use]
+    pub fn negotiated_capabilities(&self) -> ControlCapabilities {
+        self.protocol
+            .local_capabilities
+            .intersection(self.protocol.remote_capabilities)
+    }
+
+    /// Forward-compatible TLV extensions advertised by the remote peer during a v4 handshake.
+    #[must_use]
+    pub fn remote_capability_tlvs(&self) -> &[CapabilityTlv] {
+        &self.protocol.remote_capability_tlvs
+    }
+
+    /// Returns the first remote v4 TLV extension value matching `tag`, if present.
+    #[must_use]
+    pub fn remote_capability_tlv(&self, tag: u16) -> Option<&[u8]> {
+        self.protocol
+            .remote_capability_tlvs
+            .iter()
+            .find(|tlv| tlv.tag == tag)
+            .map(|tlv| tlv.value.as_slice())
     }
 
     /// Takes the initial [`CircleInviteOffer`] delivered atomically in the handshake, if any.
@@ -2860,7 +3310,11 @@ fn build_server_config(
         .with_client_cert_verifier(verifier)
         .with_single_cert(identity.cert_chain(), identity.private_key())
         .map_err(|e| TransportError::Tls(e.to_string()))?;
-    tls.alpn_protocols = vec![UNBEZEL_ALPN.to_vec()];
+    tls.alpn_protocols = if cfg.prefer_protocol_v4 {
+        vec![UNBEZEL_V2_ALPN.to_vec(), UNBEZEL_ALPN.to_vec()]
+    } else {
+        vec![UNBEZEL_ALPN.to_vec()]
+    };
     if relay_only {
         tls.send_tls13_tickets = 0;
     } else {
@@ -2891,7 +3345,11 @@ fn build_interactive_client_config(
         .with_custom_certificate_verifier(verifier)
         .with_client_auth_cert(identity.cert_chain(), identity.private_key())
         .map_err(|e| TransportError::Tls(e.to_string()))?;
-    tls.alpn_protocols = vec![UNBEZEL_ALPN.to_vec()];
+    tls.alpn_protocols = if cfg.prefer_protocol_v4 {
+        vec![UNBEZEL_V2_ALPN.to_vec(), UNBEZEL_ALPN.to_vec()]
+    } else {
+        vec![UNBEZEL_ALPN.to_vec()]
+    };
     tls.resumption = Resumption::in_memory_sessions(TLS_RESUMPTION_SESSIONS);
     tls.enable_early_data = !table_only;
 

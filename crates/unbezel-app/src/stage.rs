@@ -6,7 +6,7 @@ use cpui::{
     Color, ColorStop, CursorIcon, FillRule, Font, GradientShape, IconName, LineCap, Painter, Path,
     Rect, Sizing, StrokeStyle, Theme, Ui,
 };
-use unbezel_proto::{Edge, EdgePortalSlot, Platform};
+use unbezel_proto::{Edge, Platform};
 use unbezel_runtime::{SEAM_EPSILON_MM, screens_can_cross};
 
 use crate::{
@@ -19,12 +19,9 @@ use crate::{
 
 type Point = (f32, f32);
 
-const MIN_PORTAL_SPAN: f32 = 0.20;
-
 #[derive(Debug)]
 pub(super) struct StageDragState {
     active: Option<ScreenDrag>,
-    portal_resize: Option<PortalResizeDrag>,
     transform: Transform,
     zoom_pct: u16,
     menu: Option<ScreenMenu>,
@@ -36,7 +33,6 @@ impl Default for StageDragState {
     fn default() -> Self {
         Self {
             active: None,
-            portal_resize: None,
             transform: Transform::default(),
             zoom_pct: 100,
             menu: None,
@@ -44,26 +40,6 @@ impl Default for StageDragState {
             last_click: None,
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct PortalResizeDrag {
-    device_id: String,
-    generation: u64,
-    edge: Edge,
-    is_start: bool,
-    slot: EdgePortalSlot,
-    adjacent_peer: Option<(String, EdgePortalSlot)>,
-}
-
-#[derive(Debug, Clone)]
-struct PortalResizeHandle {
-    device_id: String,
-    generation: u64,
-    edge: Edge,
-    is_start: bool,
-    slot: EdgePortalSlot,
-    center: Point,
 }
 
 #[derive(Debug)]
@@ -77,6 +53,8 @@ struct ScreenMenu {
 struct ScreenDrag {
     id: String,
     generation: u64,
+    fingerprint: Option<String>,
+    admission: Option<String>,
     start_px: Point,
     start_mm: Point,
     live_mm: Point,
@@ -132,19 +110,11 @@ struct SeamMidpoint {
 impl StageDragState {
     pub(super) fn retain_connected(&mut self, snap: &AppSnapshot) {
         let gone = |id: &str| !snap.screen_peers().any(|p| p.device.id.as_str() == id);
-        if self
-            .active
-            .as_ref()
-            .is_some_and(|d| snap.screen_generation(&d.id) != Some(d.generation))
-        {
+        if self.active.as_ref().is_some_and(|d| {
+            snap.screen_edit_identity(&d.id)
+                != Some((d.generation, d.fingerprint.clone(), d.admission.clone()))
+        }) {
             self.active = None;
-        }
-        if self
-            .portal_resize
-            .as_ref()
-            .is_some_and(|d| snap.screen_generation(&d.device_id) != Some(d.generation))
-        {
-            self.portal_resize = None;
         }
         if self.menu.as_ref().is_some_and(|menu| gone(&menu.id)) {
             self.menu = None;
@@ -247,7 +217,7 @@ struct ScreenBox {
     is_slide_screen: bool,
     is_viewing: bool,
     is_dormant: bool,
-    portal_slot: Option<EdgePortalSlot>,
+    is_offline: bool,
     seam_edge: Option<Edge>,
     is_bridged: bool,
     path_tooltip: String,
@@ -259,90 +229,10 @@ struct ScreenBox {
     lift: f32,
 }
 
-/// Snaps a proportional edge ratio (`0.0..=1.0`) to 1/3, 1/2, and 2/3 ticks within ±3%.
-pub(crate) fn snap_portal_ratio(raw: f32) -> f32 {
-    let clamped = raw.clamp(0.0, 1.0);
-    for tick in [0.0_f32, 1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0] {
-        if (clamped - tick).abs() <= 0.03 {
-            return tick;
-        }
-    }
-    (clamped * 100.0).round() / 100.0
-}
-
-/// Applies a live drag on either boundary of `slot`, preserving a minimum 20% span and snapping
-/// cleanly to `1/2` and `1/3` edge ticks.
-pub(crate) fn apply_portal_handle_drag(
-    slot: EdgePortalSlot,
-    is_start: bool,
-    raw_ratio: f32,
-) -> EdgePortalSlot {
-    let snapped = snap_portal_ratio(raw_ratio);
-    if is_start {
-        let start = snapped.clamp(0.0, (slot.end_ratio - MIN_PORTAL_SPAN).max(0.0));
-        EdgePortalSlot::new(slot.edge, start, slot.end_ratio).unwrap_or(slot)
-    } else {
-        let end = snapped.clamp((slot.start_ratio + MIN_PORTAL_SPAN).min(1.0), 1.0);
-        EdgePortalSlot::new(slot.edge, slot.start_ratio, end).unwrap_or(slot)
-    }
-}
-
-/// Computes non-overlapping visual `(origin_mm, size_mm)` along `local`'s `slot.edge` strictly
-/// scoped to `[slot.start_ratio .. slot.end_ratio]` so multiple `SlideScreen` peers sharing an
-/// edge render cleanly side-by-side without physical millimeter overlap collisions.
-pub(crate) fn portal_slot_visual_rect_mm(
-    local_size: Point,
-    peer_size: Point,
-    slot: EdgePortalSlot,
-) -> (Point, Point) {
-    let (lw, lh) = (local_size.0.max(30.0), local_size.1.max(30.0));
-    let (pw, ph) = (peer_size.0.max(30.0), peer_size.1.max(30.0));
-    let aspect = (pw / ph).clamp(0.35, 2.8);
-    let span = slot.span().clamp(MIN_PORTAL_SPAN, 1.0);
-    let mid = slot.midpoint().clamp(0.0, 1.0);
-    let gap = if span < 0.99 { 6.0 } else { 0.0 };
-
-    match slot.edge {
-        Edge::Right => {
-            let max_h = (lh * span - gap).max(32.0);
-            let h = ph.min(max_h);
-            let w = (h * aspect).clamp(36.0, pw.min(lw * 1.15));
-            (
-                (lw, (lh * mid - h * 0.5).clamp(lh * slot.start_ratio, (lh * slot.end_ratio - h).max(0.0))),
-                (w, h),
-            )
-        }
-        Edge::Left => {
-            let max_h = (lh * span - gap).max(32.0);
-            let h = ph.min(max_h);
-            let w = (h * aspect).clamp(36.0, pw.min(lw * 1.15));
-            (
-                (-w, (lh * mid - h * 0.5).clamp(lh * slot.start_ratio, (lh * slot.end_ratio - h).max(0.0))),
-                (w, h),
-            )
-        }
-        Edge::Top => {
-            let max_w = (lw * span - gap).max(32.0);
-            let w = pw.min(max_w);
-            let h = (w / aspect).clamp(32.0, ph.min(lh * 1.15));
-            (
-                ((lw * mid - w * 0.5).clamp(lw * slot.start_ratio, (lw * slot.end_ratio - w).max(0.0)), -h),
-                (w, h),
-            )
-        }
-        Edge::Bottom => {
-            let max_w = (lw * span - gap).max(32.0);
-            let w = pw.min(max_w);
-            let h = (w / aspect).clamp(32.0, ph.min(lh * 1.15));
-            (
-                ((lw * mid - w * 0.5).clamp(lw * slot.start_ratio, (lw * slot.end_ratio - w).max(0.0)), lh),
-                (w, h),
-            )
-        }
-    }
-}
-
-fn monitor_geometry(display: unbezel_proto::DisplaySpec, monitors: &[unbezel_proto::MonitorRect]) -> Vec<(Point, Point)> {
+fn monitor_geometry(
+    display: unbezel_proto::DisplaySpec,
+    monitors: &[unbezel_proto::MonitorRect],
+) -> Vec<(Point, Point)> {
     let (sx, sy) = (display.px_per_mm_x(), display.px_per_mm_y());
     monitors.iter().map(|m| (
         (m.x as f32 / sx, m.y as f32 / sy),
@@ -419,7 +309,7 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
         is_slide_screen: false,
         is_viewing: false,
         is_dormant: false,
-        portal_slot: None,
+        is_offline: false,
         seam_edge: None,
         is_bridged: false,
         path_tooltip: "本机".to_owned(),
@@ -438,34 +328,11 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
         } else {
             (72., 54.)
         };
-        let is_slide = snap.is_slide_screen(id);
-        let active_portal = app
-            .stage_drag
-            .portal_resize
-            .as_ref()
-            .and_then(|r| {
-                if r.device_id == id {
-                    Some(r.slot)
-                } else {
-                    r.adjacent_peer
-                        .as_ref()
-                        .filter(|(aid, _)| aid == id)
-                        .map(|(_, s)| *s)
-                }
-            })
-            .or(peer.portal_slot);
-        let (resolved_origin, resolved_size, panels) =
-            if pos.is_none() && is_slide && let Some(slot) = active_portal {
-                let (o, s) = portal_slot_visual_rect_mm(local_size, base_size_mm, slot);
-                (o, s, Vec::new())
-            } else {
-                (
-                    pos.map_or((peer.origin_x_mm, peer.origin_y_mm), |d| d.live_mm),
-                    base_size_mm,
-                    monitor_geometry(display, &peer.monitors),
-                )
-            };
-        let receiving = app.delivery.highlights(id);
+        let is_offline = !peer.connected && !peer.reachable;
+        let is_slide = !is_offline && snap.is_slide_screen(id);
+        let resolved_origin = pos.map_or((peer.origin_x_mm, peer.origin_y_mm), |d| d.live_mm);
+        let panels = monitor_geometry(display, &peer.monitors);
+        let receiving = !is_offline && app.delivery.highlights(id);
         boxes.push(ScreenBox {
             panels,
             panel_number: 0,
@@ -474,20 +341,20 @@ fn screens(ui: &mut Ui<'_>, app: &UnbezelApp) -> Vec<ScreenBox> {
             icon: device_icon(peer.device.platform),
             form: form_for_platform(peer.device.platform, base_size_mm),
             is_local: false,
-            is_focused: snap.active_focus == id,
+            is_focused: !is_offline && snap.active_focus == id,
             is_selected: selected == Some(id) || receiving,
             is_receiving: receiving,
             is_slide_screen: is_slide,
-            is_viewing: app.is_viewing_remote_peer(id),
+            is_viewing: !is_offline && app.is_viewing_remote_peer(id),
             is_dormant: !peer.connected && peer.reachable,
-            portal_slot: active_portal,
+            is_offline,
             seam_edge: peer.seam_edge,
-            is_bridged: peer.is_bridged,
+            is_bridged: !is_offline && peer.is_bridged,
             path_tooltip: AppSnapshot::peer_path_tooltip(peer),
-            accepts_crossing: (!peer.layout_conflict || active_portal.is_some()) || pos.is_some(),
-            screen_off: peer.screen_off,
+            accepts_crossing: !peer.layout_conflict || pos.is_some(),
+            screen_off: !is_offline && peer.screen_off,
             origin_mm: resolved_origin,
-            size_mm: resolved_size,
+            size_mm: base_size_mm,
             lift: ui.animate(("screen lift", id), if pos.is_some() { 1. } else { 0. }),
         });
     }
@@ -516,6 +383,8 @@ impl UnbezelApp {
                     &boxes,
                     &boxes[i].id,
                     boxes[i].generation,
+                    active.and_then(|d| d.fingerprint.clone()),
+                    active.and_then(|d| d.admission.clone()),
                     boxes[i].origin_mm,
                 ),
                 StageDragOutcome::Blocked
@@ -528,7 +397,6 @@ impl UnbezelApp {
             .flat_map(|(group, &ok)| group.split_panels().map(move |panel| (panel, ok)))
             .unzip();
         let mut seam_midpoints = Vec::new();
-        let mut portal_handles = Vec::new();
 
         ui.column().w_fill().h(height).children(|ui| {
             let response = ui
@@ -541,10 +409,10 @@ impl UnbezelApp {
                     if size.0 <= 1. || size.1 <= 1. {
                         return;
                     }
-                    if (!fixed && self.stage_drag.portal_resize.is_none()) || view.scale <= 0. {
+                    if !fixed || view.scale <= 0. {
                         view = Transform::fit(&boxes, size, zoom_pct);
                     }
-                    let (mids, handles) = paint_stage(
+                    seam_midpoints = paint_stage(
                         p,
                         &panels,
                         &panel_reach,
@@ -554,12 +422,10 @@ impl UnbezelApp {
                         &ghost_slots,
                         &guides,
                     );
-                    seam_midpoints = mids;
-                    portal_handles = handles;
                 });
             self.stage_drag.transform = view;
             let rect = response.rect();
-            for screen in panels.iter().filter(|b| !b.is_local) {
+            for screen in panels.iter().filter(|b| !b.is_local && !b.is_offline) {
                 if let Some(recipient) = self.snap.file_recipient(&screen.id) {
                     let r = view.rect(screen);
                     let abs = Rect::new(r.x + rect.x, r.y + rect.y, r.w, r.h);
@@ -580,9 +446,7 @@ impl UnbezelApp {
                 .and_then(|(x, y)| panels.iter().rev().find(|b| view.rect(b).contains(x, y)));
             if !ui.files_hovering() {
                 let hovered = hit.filter(|_| response.hovered());
-                if !self.stage_portal_resize_input(ui, &boxes, &portal_handles, &response, pointer) {
-                    self.stage_input(ui, &boxes, response, pointer, hit);
-                }
+                self.stage_input(ui, &boxes, response, pointer, hit);
                 self.stage_menu(ui, &boxes, hovered, pointer, view, rect);
             }
         });
@@ -769,121 +633,6 @@ impl UnbezelApp {
         });
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn stage_portal_resize_input(
-        &mut self,
-        ui: &mut Ui<'_>,
-        boxes: &[ScreenBox],
-        handles: &[PortalResizeHandle],
-        response: &cpui::Response,
-        pointer: Option<Point>,
-    ) -> bool {
-        let local_rect = self.stage_drag.transform.rect(&boxes[0]);
-        if let Some(mut drag) = self.stage_drag.portal_resize.clone() {
-            if let Some((px, py)) = pointer {
-                let raw_ratio = match drag.edge {
-                    Edge::Left | Edge::Right => {
-                        ((py - local_rect.y) / local_rect.h.max(1.0)).clamp(0.0, 1.0)
-                    }
-                    Edge::Top | Edge::Bottom => {
-                        ((px - local_rect.x) / local_rect.w.max(1.0)).clamp(0.0, 1.0)
-                    }
-                };
-                let next_slot = apply_portal_handle_drag(drag.slot, drag.is_start, raw_ratio);
-                let boundary = if drag.is_start {
-                    next_slot.start_ratio
-                } else {
-                    next_slot.end_ratio
-                };
-                if let Some((adj_id, adj_orig)) = drag.adjacent_peer.clone() {
-                    let adj_next = apply_portal_handle_drag(adj_orig, !drag.is_start, boundary);
-                    if adj_next.span() >= MIN_PORTAL_SPAN - 0.001 && !next_slot.overlaps(&adj_next)
-                    {
-                        drag.slot = next_slot;
-                        drag.adjacent_peer = Some((adj_id, adj_next));
-                    }
-                } else {
-                    drag.slot = next_slot;
-                }
-                self.stage_drag.portal_resize = Some(drag.clone());
-                ui.set_cursor(if drag.edge.is_horizontal_crossing() {
-                    CursorIcon::ResizeVertical
-                } else {
-                    CursorIcon::ResizeHorizontal
-                });
-                ui.request_repaint();
-            }
-            if !response.pressed() {
-                self.stage_drag.portal_resize = None;
-                self.stage_drag.was_pressed = false;
-                if self.snap.screen_generation(&drag.device_id) == Some(drag.generation) {
-                    self.send(UiCommand::SetPeerPortalSlot {
-                        device_id: drag.device_id,
-                        slot: Some(drag.slot),
-                    });
-                    if let Some((adj_id, adj_slot)) = drag.adjacent_peer {
-                        self.send(UiCommand::SetPeerPortalSlot {
-                            device_id: adj_id,
-                            slot: Some(adj_slot),
-                        });
-                    }
-                }
-                ui.request_repaint();
-            }
-            return true;
-        }
-
-        let Some((px, py)) = pointer else {
-            return false;
-        };
-        let hit_handle = handles
-            .iter()
-            .find(|h| (h.center.0 - px).hypot(h.center.1 - py) <= 9.0);
-        if let Some(h) = hit_handle {
-            ui.set_cursor(if h.edge.is_horizontal_crossing() {
-                CursorIcon::ResizeVertical
-            } else {
-                CursorIcon::ResizeHorizontal
-            });
-            ui.tooltip(response, "拖动调整门户边段比例（最小 20%，自动吸附 1/2 与 1/3）");
-            let started = response.pressed() && !self.stage_drag.was_pressed;
-            if started {
-                self.stage_drag.was_pressed = true;
-                let boundary = if h.is_start {
-                    h.slot.start_ratio
-                } else {
-                    h.slot.end_ratio
-                };
-                let adjacent_peer = boxes.iter().find_map(|b| {
-                    if b.is_local || b.id == h.device_id {
-                        return None;
-                    }
-                    let other_slot = b.portal_slot?;
-                    if other_slot.edge != h.edge {
-                        return None;
-                    }
-                    let touches = if h.is_start {
-                        (other_slot.end_ratio - boundary).abs() <= 0.03
-                    } else {
-                        (other_slot.start_ratio - boundary).abs() <= 0.03
-                    };
-                    touches.then(|| (b.id.clone(), other_slot))
-                });
-                self.stage_drag.portal_resize = Some(PortalResizeDrag {
-                    device_id: h.device_id.clone(),
-                    generation: h.generation,
-                    edge: h.edge,
-                    is_start: h.is_start,
-                    slot: h.slot,
-                    adjacent_peer,
-                });
-                ui.request_repaint();
-                return true;
-            }
-        }
-        false
-    }
-
     fn stage_cursor(
         ui: &mut Ui<'_>,
         response: &cpui::Response,
@@ -900,6 +649,18 @@ impl UnbezelApp {
             } else {
                 CursorIcon::Grab
             });
+            if screen.is_offline {
+                ui.tooltip(
+                    response,
+                    format!(
+                        "{}（{} × {} mm）· 拖动调整预设位置 · 当前离线 · 上线后自动同步",
+                        screen.id,
+                        screen.size_mm.0.round() as i32,
+                        screen.size_mm.1.round() as i32,
+                    ),
+                );
+                return;
+            }
             let is_phone = screen.form == DeviceForm::Phone;
             let mode_suffix = if screen.is_local {
                 ""
@@ -980,10 +741,13 @@ impl UnbezelApp {
             self.selected_peer_id = Some(b.id.clone());
             if !b.is_local
                 && let Some(group) = boxes.iter().find(|group| group.id == b.id)
-                && let Some(generation) = self.snap.screen_generation(&b.id)
+                && let Some((generation, fingerprint, admission)) =
+                    self.snap.screen_edit_identity(&b.id)
             {
                 drag.active = Some(ScreenDrag {
                     generation,
+                    fingerprint,
+                    admission,
                     id: b.id.clone(),
                     start_px,
                     start_mm: group.origin_mm,
@@ -1028,9 +792,17 @@ impl UnbezelApp {
             drag.last_click = None;
             if response.released()
                 && pointer.is_some()
-                && self.snap.screen_generation(&d.id) == Some(d.generation)
-                && let StageDragOutcome::Commit(cmds) =
-                    plan_stage_drag_drop(&self.snap, boxes, &d.id, d.generation, d.live_mm)
+                && self.snap.screen_edit_identity(&d.id)
+                    == Some((d.generation, d.fingerprint.clone(), d.admission.clone()))
+                && let StageDragOutcome::Commit(cmds) = plan_stage_drag_drop(
+                    &self.snap,
+                    boxes,
+                    &d.id,
+                    d.generation,
+                    d.fingerprint,
+                    d.admission,
+                    d.live_mm,
+                )
             {
                 for cmd in cmds {
                     self.send(cmd);
@@ -1046,6 +818,7 @@ impl UnbezelApp {
             if response.double_clicked()
                 && same_screen
                 && let Some(b) = hit
+                && !b.is_offline
             {
                 self.focus_screen(ui, &b.id);
             }
@@ -1082,7 +855,8 @@ impl UnbezelApp {
         } else {
             "位置重叠"
         };
-        let generation = self.snap.screen_generation(&b.id);
+        let edit_identity = self.snap.screen_edit_identity(&b.id);
+        let generation = edit_identity.as_ref().map(|(g, _, _)| *g);
         let (action, resp) = ui
             .row()
             .px(12)
@@ -1119,11 +893,16 @@ impl UnbezelApp {
             });
         self.delivery.block(resp.rect());
         if let Some((gen_id, origin)) = action
-            && self.snap.screen_generation(&b.id) == Some(gen_id)
+            && let Some((cur_gen, fingerprint, admission)) = edit_identity
+            && cur_gen == gen_id
+            && self.snap.screen_edit_identity(&b.id)
+                == Some((gen_id, fingerprint.clone(), admission.clone()))
         {
             self.send(UiCommand::UpdateDevicePosition {
                 device_id: b.id.clone(),
                 generation: gen_id,
+                fingerprint,
+                admission,
                 origin_x_mm: origin.0,
                 origin_y_mm: origin.1,
             });
@@ -1203,18 +982,18 @@ impl UnbezelApp {
         let detached = boxes
             .iter()
             .enumerate()
-            .filter(|(i, _)| !reachable[*i])
+            .filter(|(i, b)| !reachable[*i] && !b.is_offline)
             .max_by_key(|(_, b)| (b.is_selected, !b.accepts_crossing));
         let selected_remote = self
             .selected_peer_id
             .as_deref()
             .and_then(|id| boxes.iter().enumerate().find(|(_, b)| !b.is_local && b.id == id));
-        let selected_reachable = selected_remote.filter(|&(idx, _)| reachable[idx]);
+        let selected_dockable = selected_remote.filter(|&(idx, b)| reachable[idx] || b.is_offline);
 
-        // If a reachable screen is selected while an unrelated screen is detached,
+        // If a reachable/offline screen is selected while an unrelated online screen is detached,
         // keep the selected screen's dock below and surface the unrelated recovery notice at top-left.
         if moving.is_none()
-            && selected_reachable.is_some()
+            && selected_dockable.is_some()
             && let Some((det_idx, det_box)) = detached
         {
             ui.row()
@@ -1229,7 +1008,8 @@ impl UnbezelApp {
         }
 
         if moving.is_none()
-            && let Some((_, sel)) = selected_reachable
+            && let Some((_, sel)) = selected_dockable
+            && !sel.is_offline
         {
             let (cur_side, _, touching_local) = relative_side_and_align(sel, &boxes[0]);
             if slide_tea_table_edge_conflict(&self.snap, sel, touching_local, cur_side) {
@@ -1246,8 +1026,14 @@ impl UnbezelApp {
             .justify_center()
             .children(|ui| {
                 if let Some(i) = moving {
-                    self.render_drag_hint_pill(ui, reachable[i], blocked);
-                } else if let Some((sel_idx, sel)) = selected_reachable {
+                    let attached = reachable[i]
+                        || (boxes[i].is_offline
+                            && boxes
+                                .iter()
+                                .enumerate()
+                                .any(|(j, other)| j != i && boxes_touch_mm(&boxes[i], other)));
+                    self.render_drag_hint_pill(ui, attached, blocked);
+                } else if let Some((sel_idx, sel)) = selected_dockable {
                     self.render_quick_position_dock(ui, boxes, reachable, sel_idx, sel);
                 } else if let Some((det_idx, det_box)) = detached {
                     self.render_detached_recovery_pill(ui, boxes, reachable, det_idx, det_box);
@@ -1337,20 +1123,15 @@ impl UnbezelApp {
         let is_lr = matches!(cur_side, RelativeSide::Left | RelativeSide::Right);
         let is_slide = sel.is_slide_screen;
         let is_viewing = sel.is_viewing;
+        let is_offline = sel.is_offline;
         let is_portable = self.snap.is_portable_mode();
-        let active_edge = sel.portal_slot.map_or_else(
-            || match cur_side {
-                RelativeSide::Left => Edge::Left,
-                RelativeSide::Right => Edge::Right,
-                RelativeSide::Top => Edge::Top,
-                RelativeSide::Bottom => Edge::Bottom,
-            },
-            |s| s.edge,
-        );
-        let compact_name_w = if ui.window_size().0 < 1060. { 72. } else { 116. };
+        let compact_name_w = if ui.window_size().0 < 1060. {
+            72.
+        } else {
+            116.
+        };
         let mut requested: Option<(RelativeSide, EdgeAlign)> = None;
         let mut slide_mode_request: Option<bool> = None;
-        let mut portal_slot_request: Option<EdgePortalSlot> = None;
         let mut open_remote = false;
         let mut clear_selection = false;
 
@@ -1366,7 +1147,11 @@ impl UnbezelApp {
                 .border(1, theme.border)
                 .items_center()
                 .children_with_response(|ui| {
-                    ui.icon(sel.icon).size(15).text_color(brand_ink(&theme));
+                    ui.icon(sel.icon).size(15).text_color(if is_offline {
+                        theme.muted_foreground
+                    } else {
+                        brand_ink(&theme)
+                    });
                     ui.row().max_w(compact_name_w).items_center().children(|ui| {
                         ui.text(&sel.id)
                             .text_sm()
@@ -1395,113 +1180,95 @@ impl UnbezelApp {
 
                     ui.text("·").text_sm().muted();
 
-                    if is_slide {
-                        let cur_slot = sel
-                            .portal_slot
-                            .unwrap_or_else(|| EdgePortalSlot::full(active_edge));
-                        let (first_half, second_half) =
-                            if matches!(active_edge, Edge::Left | Edge::Right) {
-                                ("上半边", "下半边")
-                            } else {
-                                ("左半边", "右半边")
-                            };
-                        let presets = [
-                            ("占满整边", 0.0_f32, 1.0_f32, "占满该侧整条边缘触发滑入"),
-                            (first_half, 0.0_f32, 0.5_f32, "分配至该侧前半段（0%–50%）"),
-                            (second_half, 0.5_f32, 1.0_f32, "分配至该侧后半段（50%–100%）"),
-                        ];
-                        for (label, s0, s1, tip) in presets {
-                            let active = (cur_slot.start_ratio - s0).abs() <= 0.03
-                                && (cur_slot.end_ratio - s1).abs() <= 0.03;
-                            if dock_choice_button(ui, label, None, active, tip)
-                                && let Some(slot) = EdgePortalSlot::new(active_edge, s0, s1)
-                            {
-                                portal_slot_request = Some(slot);
-                            }
-                        }
+                    let align_opts = if is_lr {
+                        [
+                            (EdgeAlign::Start, "顶对齐", "与本机顶边对齐"),
+                            (EdgeAlign::Center, "居中", "与本机垂直居中"),
+                            (EdgeAlign::End, "底对齐", "与本机底边对齐"),
+                        ]
                     } else {
-                        let align_opts = if is_lr {
-                            [
-                                (EdgeAlign::Start, "顶对齐", "与本机顶边对齐"),
-                                (EdgeAlign::Center, "居中", "与本机垂直居中"),
-                                (EdgeAlign::End, "底对齐", "与本机底边对齐"),
-                            ]
+                        [
+                            (EdgeAlign::Start, "左对齐", "与本机左边对齐"),
+                            (EdgeAlign::Center, "居中", "与本机水平居中"),
+                            (EdgeAlign::End, "右对齐", "与本机右边对齐"),
+                        ]
+                    };
+                    for (align, label, tip) in align_opts {
+                        let active = touching_local && cur_align == Some(align);
+                        if dock_choice_button(ui, label, None, active, tip) {
+                            requested = Some((cur_side, align));
+                        }
+                    }
+
+                    ui.text("·").text_sm().muted();
+
+                    if is_offline {
+                        ui.badge("离线 · 上线后自动同步");
+                    } else {
+                        let is_phone = sel.form == DeviceForm::Phone;
+                        if is_portable {
+                            ui.badge("随身态自动滑入").primary();
                         } else {
-                            [
-                                (EdgeAlign::Start, "左对齐", "与本机左边对齐"),
-                                (EdgeAlign::Center, "居中", "与本机水平居中"),
-                                (EdgeAlign::End, "右对齐", "与本机右边对齐"),
-                            ]
-                        };
-                        for (align, label, tip) in align_opts {
-                            let active = touching_local && cur_align == Some(align);
-                            if dock_choice_button(ui, label, None, active, tip) {
-                                requested = Some((cur_side, align));
+                            if dock_choice_button(
+                                ui,
+                                "实体邻屏",
+                                None,
+                                !is_slide,
+                                if is_phone {
+                                    "实体邻屏：鼠标越过蓝线直接控制桌上的实体手机"
+                                } else {
+                                    "实体邻屏：鼠标越过蓝线直接进入对方显示器"
+                                },
+                            ) {
+                                slide_mode_request = Some(false);
+                            }
+                            if dock_choice_button(
+                                ui,
+                                if is_phone {
+                                    "滑出小窗"
+                                } else {
+                                    "滑入本屏"
+                                },
+                                None,
+                                is_slide,
+                                if is_phone {
+                                    "滑出小窗：鼠标推过蓝线从屏边滑出紧凑手机小窗"
+                                } else {
+                                    "滑入本屏：鼠标推过蓝线将对方画面滑入当前屏幕"
+                                },
+                            ) {
+                                slide_mode_request = Some(true);
                             }
                         }
-                    }
 
-                    ui.text("·").text_sm().muted();
+                        ui.text("·").text_sm().muted();
 
-                    let is_phone = sel.form == DeviceForm::Phone;
-                    if is_portable {
-                        ui.badge("随身态自动滑入").primary();
-                    } else {
+                        let remote_label = match (is_phone, is_viewing) {
+                            (true, true) => "回到小窗",
+                            (true, false) => "手机小窗",
+                            (false, true) => "回到画面",
+                            (false, false) => "进入画面",
+                        };
+                        let remote_icon = if is_phone {
+                            IconName::Smartphone
+                        } else {
+                            IconName::Monitor
+                        };
+                        let remote_tip = match (is_phone, is_viewing) {
+                            (true, true) => "回到当前正在查看的手机小窗",
+                            (true, false) => "打开可置顶的独立手机小窗",
+                            (false, true) => "回到当前正在查看的远程画面",
+                            (false, false) => "进入该设备的远程画面",
+                        };
                         if dock_choice_button(
                             ui,
-                            "实体邻屏",
-                            None,
-                            !is_slide,
-                            if is_phone {
-                                "实体邻屏：鼠标越过蓝线直接控制桌上的实体手机"
-                            } else {
-                                "实体邻屏：鼠标越过蓝线直接进入对方显示器"
-                            },
+                            remote_label,
+                            Some(remote_icon),
+                            is_viewing,
+                            remote_tip,
                         ) {
-                            slide_mode_request = Some(false);
+                            open_remote = true;
                         }
-                        if dock_choice_button(
-                            ui,
-                            if is_phone { "滑出小窗" } else { "滑入本屏" },
-                            None,
-                            is_slide,
-                            if is_phone {
-                                "滑出小窗：鼠标推过蓝线从屏边滑出紧凑手机小窗"
-                            } else {
-                                "滑入本屏：鼠标推过蓝线将对方画面滑入当前屏幕"
-                            },
-                        ) {
-                            slide_mode_request = Some(true);
-                        }
-                    }
-
-                    ui.text("·").text_sm().muted();
-
-                    let remote_label = match (is_phone, is_viewing) {
-                        (true, true) => "回到小窗",
-                        (true, false) => "手机小窗",
-                        (false, true) => "回到画面",
-                        (false, false) => "进入画面",
-                    };
-                    let remote_icon = if is_phone {
-                        IconName::Smartphone
-                    } else {
-                        IconName::Monitor
-                    };
-                    let remote_tip = match (is_phone, is_viewing) {
-                        (true, true) => "回到当前正在查看的手机小窗",
-                        (true, false) => "打开可置顶的独立手机小窗",
-                        (false, true) => "回到当前正在查看的远程画面",
-                        (false, false) => "进入该设备的远程画面",
-                    };
-                    if dock_choice_button(
-                        ui,
-                        remote_label,
-                        Some(remote_icon),
-                        is_viewing,
-                        remote_tip,
-                    ) {
-                        open_remote = true;
                     }
 
                     if ui
@@ -1524,44 +1291,19 @@ impl UnbezelApp {
             self.selected_peer_id = None;
             return;
         }
-        if let Some(slot) = portal_slot_request
-            && self.snap.screen_generation(&sel.id) == Some(generation)
-        {
-            self.send(UiCommand::SetPeerPortalSlot {
-                device_id: sel.id.clone(),
-                slot: Some(slot),
-            });
-        }
         if let Some(target_slide) = slide_mode_request
             && self.snap.screen_generation(&sel.id) == Some(generation)
             && let Some(cmd) = quick_dock_mode_toggle_command(&sel.id, is_slide, target_slide)
         {
             self.send(cmd);
         }
-        if open_remote && self.snap.screen_generation(&sel.id) == Some(generation) {
+        if open_remote && !is_offline && self.snap.screen_generation(&sel.id) == Some(generation) {
             self.enter_remote_workspace(&sel.id, None, true);
         }
         if let Some((side, align)) = requested
             && self.snap.screen_generation(&sel.id) == Some(generation)
         {
-            if sel.portal_slot.is_some() {
-                let next_edge = match side {
-                    RelativeSide::Left => Edge::Left,
-                    RelativeSide::Right => Edge::Right,
-                    RelativeSide::Top => Edge::Top,
-                    RelativeSide::Bottom => Edge::Bottom,
-                };
-                if let Some(cur) = sel.portal_slot
-                    && let Some(moved) = EdgePortalSlot::new(next_edge, cur.start_ratio, cur.end_ratio)
-                {
-                    self.send(UiCommand::SetPeerPortalSlot {
-                        device_id: sel.id.clone(),
-                        slot: Some(moved),
-                    });
-                }
-            } else {
-                self.apply_quick_placement(ui, boxes, reachable, sel_idx, sel, generation, side, align);
-            }
+            self.apply_quick_placement(ui, boxes, reachable, sel_idx, sel, generation, side, align);
         }
     }
 
@@ -1579,9 +1321,19 @@ impl UnbezelApp {
     ) {
         match compute_quick_placement(&self.snap, boxes, reachable, sel_idx, side, align) {
             QuickPlacement::Ok(origin) => {
+                let Some((cur_gen, fingerprint, admission)) =
+                    self.snap.screen_edit_identity(&sel.id)
+                else {
+                    return;
+                };
+                if cur_gen != generation {
+                    return;
+                }
                 self.send(UiCommand::UpdateDevicePosition {
                     device_id: sel.id.clone(),
                     generation,
+                    fingerprint,
+                    admission,
                     origin_x_mm: origin.0,
                     origin_y_mm: origin.1,
                 });
@@ -1854,6 +1606,7 @@ enum QuickPlacement {
     Occupied,
 }
 
+#[allow(clippy::too_many_lines)]
 fn compute_quick_placement(
     snap: &AppSnapshot,
     boxes: &[ScreenBox],
@@ -1876,7 +1629,7 @@ fn compute_quick_placement(
         let lost: Vec<String> = before_reach
             .iter()
             .enumerate()
-            .filter(|&(i, &was_ok)| was_ok && !after[i])
+            .filter(|&(i, &was_ok)| was_ok && !boxes[i].is_offline && !after[i])
             .map(|(i, _)| boxes[i].id.clone())
             .collect();
         Some(lost)
@@ -1902,6 +1655,73 @@ fn compute_quick_placement(
         RelativeSide::Top => c.1 + th <= ly0 + SEAM_EPSILON_MM,
         RelativeSide::Bottom => c.1 >= ly0 + lh - SEAM_EPSILON_MM,
     };
+
+    // 1. Prefer stacking flush against `local`'s requested edge directly beside existing
+    //    neighbors whenever meaningful shared edge span (>= 10 mm) remains (multi-device same edge).
+    let mut best_same_edge: Option<(f32, Point)> = None;
+    let mut flush_cands: Vec<Point> = Vec::new();
+    match side {
+        RelativeSide::Left | RelativeSide::Right => {
+            let fx = if side == RelativeSide::Right {
+                lx0 + lw
+            } else {
+                lx0 - tw
+            };
+            flush_cands.push((fx, ly0));
+            flush_cands.push((fx, ly0 + lh - th));
+            for (i, other) in boxes.iter().enumerate().skip(1) {
+                if i == target_idx {
+                    continue;
+                }
+                flush_cands.push((fx, other.origin_mm.1 - th));
+                flush_cands.push((fx, other.origin_mm.1 + other.size_mm.1));
+            }
+        }
+        RelativeSide::Top | RelativeSide::Bottom => {
+            let fy = if side == RelativeSide::Bottom {
+                ly0 + lh
+            } else {
+                ly0 - th
+            };
+            flush_cands.push((lx0, fy));
+            flush_cands.push((lx0 + lw - tw, fy));
+            for (i, other) in boxes.iter().enumerate().skip(1) {
+                if i == target_idx {
+                    continue;
+                }
+                flush_cands.push((other.origin_mm.0 - tw, fy));
+                flush_cands.push((other.origin_mm.0 + other.size_mm.0, fy));
+            }
+        }
+    }
+    let local_edge_overlap = |c: Point| -> f32 {
+        match side {
+            RelativeSide::Left | RelativeSide::Right => {
+                ((c.1 + th).min(ly0 + lh) - c.1.max(ly0)).max(0.0)
+            }
+            RelativeSide::Top | RelativeSide::Bottom => {
+                ((c.0 + tw).min(lx0 + lw) - c.0.max(lx0)).max(0.0)
+            }
+        }
+    };
+    for cand in flush_cands {
+        if local_edge_overlap(cand) < 10.0 {
+            continue;
+        }
+        if let Some(lost) = lost_screens(cand) {
+            if lost.is_empty() {
+                let dist = (cand.0 - ideal.0).hypot(cand.1 - ideal.1);
+                if best_same_edge.is_none_or(|(best_d, _)| dist < best_d) {
+                    best_same_edge = Some((dist, cand));
+                }
+            } else if disconnected_fallback.is_none() {
+                disconnected_fallback = Some(lost);
+            }
+        }
+    }
+    if let Some((_, cand)) = best_same_edge {
+        return QuickPlacement::Ok(cand);
+    }
 
     let mut best: Option<(f32, Point)> = None;
     for (i, anchor) in boxes.iter().enumerate() {
@@ -1947,10 +1767,18 @@ fn compute_quick_placement(
 }
 
 fn crossing_hint(boxes: &[ScreenBox]) -> (IconName, &'static str) {
-    if boxes.len() > 1 && boxes[1..].iter().all(|b| b.screen_off) {
+    let live_remotes: Vec<&ScreenBox> = boxes.iter().skip(1).filter(|b| !b.is_offline).collect();
+    if boxes.len() > 1 && live_remotes.is_empty() {
+        return (
+            IconName::Moon,
+            "其他设备当前离线 · 可提前拖动排列，上线后自动同步",
+        );
+    }
+    if !live_remotes.is_empty() && live_remotes.iter().all(|b| b.screen_off) {
         return (IconName::Moon, "对方屏幕已息屏，亮屏后即可滑入");
     }
     if let [a, b] = boxes
+        && !b.is_offline
         && (a.is_focused || b.is_focused)
     {
         let (from, to) = if a.is_focused { (a, b) } else { (b, a) };
@@ -2004,7 +1832,7 @@ fn crossing_hint(boxes: &[ScreenBox]) -> (IconName, &'static str) {
             },
         );
     }
-    if boxes.iter().any(|b| b.is_slide_screen) {
+    if live_remotes.iter().any(|b| b.is_slide_screen) {
         return (IconName::Layers, "滑过蓝线跨屏 · 双轨蓝线可滑入画面");
     }
     (IconName::ArrowLeftRight, "滑过蓝线即可跨屏")
@@ -2033,54 +1861,16 @@ fn rect_overlaps_mm(a_origin: Point, a_size: Point, b_origin: Point, b_size: Poi
         && (a_origin.1 + a_size.1 - eps > b_origin.1)
 }
 
-fn axis_center_for_edge(edge: Edge, origin: Point, size: Point) -> f32 {
-    match edge {
-        Edge::Left | Edge::Right => origin.1 + size.1 * 0.5,
-        Edge::Top | Edge::Bottom => origin.0 + size.0 * 0.5,
-    }
-}
-
-fn rebalance_remaining_portal_edge(
-    boxes: &[ScreenBox],
-    edge: Edge,
-    exclude_id: &str,
-    commands: &mut Vec<UiCommand>,
-) {
-    let mut remaining: Vec<(&str, f32)> = boxes
-        .iter()
-        .skip(1)
-        .filter(|b| b.id != exclude_id && b.is_slide_screen)
-        .filter_map(|b| {
-            let slot = b.portal_slot.filter(|s| s.edge == edge)?;
-            Some((b.id.as_str(), slot.start_ratio))
-        })
-        .collect();
-    if remaining.is_empty() {
-        return;
-    }
-    remaining.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-    let splits = EdgePortalSlot::split_even(edge, remaining.len());
-    for ((peer_id, _), slot) in remaining.into_iter().zip(splits) {
-        commands.push(UiCommand::SetPeerPortalSlot {
-            device_id: peer_id.to_owned(),
-            slot: Some(slot),
-        });
-    }
-}
-
-/// Plans the exact commands emitted when dropping `device_id` at `live_mm` on the 2D workspace
-/// stage:
-/// - Dragging a 2nd/3rd/4th `SlideScreen` peer onto an edge occupied by `SlideScreen` peer(s)
-///   (whether already portal-slotted or overlapping) splits that edge evenly via
-///   `EdgePortalSlot::split_even(..., N)`.
-/// - Dragging an existing portal-slotted peer to a different/free edge or detached position
-///   explicitly clears its `portal_slot` (`None`) before updating its millimeter position so it
-///   never snaps back, and rebalances any remaining portal peers left on its old edge.
+/// Plans the global 2D coordinate update when dropping `device_id` at `live_mm`.
+/// Global 2D coordinates are the sole spatial entry source of truth (multiple devices may share
+/// one edge cleanly as long as their physical millimeter rects do not overlap).
 fn plan_stage_drag_drop(
     snap: &AppSnapshot,
     boxes: &[ScreenBox],
     device_id: &str,
     generation: u64,
+    fingerprint: Option<String>,
+    admission: Option<String>,
     live_mm: Point,
 ) -> StageDragOutcome {
     let Some(local) = boxes.first() else {
@@ -2093,98 +1883,18 @@ fn plan_stage_drag_drop(
     if rect_overlaps_mm(live_mm, moving_box.size_mm, local.origin_mm, local.size_mm) {
         return StageDragOutcome::Blocked;
     }
-
-    let is_slide = snap.is_slide_screen(device_id) || moving_box.is_slide_screen;
-    let mut preview_box = moving_box.clone();
-    preview_box.origin_mm = live_mm;
-    let (side, _, touching_local) = relative_side_and_align(&preview_box, local);
-    let target_edge = match side {
-        RelativeSide::Left => Edge::Left,
-        RelativeSide::Right => Edge::Right,
-        RelativeSide::Top => Edge::Top,
-        RelativeSide::Bottom => Edge::Bottom,
-    };
-
-    if is_slide && touching_local {
-        let same_edge_peers: Vec<&ScreenBox> = boxes
-            .iter()
-            .skip(1)
-            .filter(|b| {
-                b.id != device_id && b.is_slide_screen && {
-                    let (s, _, tl) = relative_side_and_align(b, local);
-                    b.portal_slot.is_some_and(|ps| ps.edge == target_edge)
-                        || (tl && relative_side_matches_edge(s, target_edge))
-                }
-            })
-            .collect();
-
-        let overlaps_unrelated = boxes.iter().skip(1).any(|other| {
-            if other.id == device_id || same_edge_peers.iter().any(|p| p.id == other.id) {
-                return false;
-            }
-            rect_overlaps_mm(live_mm, moving_box.size_mm, other.origin_mm, other.size_mm)
-        });
-        if overlaps_unrelated {
-            return StageDragOutcome::Blocked;
-        }
-
-        let edge_already_slotted = same_edge_peers.iter().any(|b| b.portal_slot.is_some());
-        let overlaps_same_edge = same_edge_peers.iter().any(|other| {
-            rect_overlaps_mm(live_mm, moving_box.size_mm, other.origin_mm, other.size_mm)
-        });
-        if !same_edge_peers.is_empty() && (edge_already_slotted || overlaps_same_edge) {
-            if same_edge_peers.len() >= 4 {
-                return StageDragOutcome::Blocked;
-            }
-            let mut ordered: Vec<(String, f32)> = same_edge_peers
-                .iter()
-                .map(|b| {
-                    let key = axis_center_for_edge(target_edge, b.origin_mm, b.size_mm);
-                    (b.id.clone(), key)
-                })
-                .collect();
-            ordered.push((
-                device_id.to_owned(),
-                axis_center_for_edge(target_edge, live_mm, moving_box.size_mm),
-            ));
-            ordered.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-            let mut cmds = Vec::new();
-            let splits = EdgePortalSlot::split_even(target_edge, ordered.len());
-            for ((peer_id, _), slot) in ordered.into_iter().zip(splits) {
-                cmds.push(UiCommand::SetPeerPortalSlot {
-                    device_id: peer_id,
-                    slot: Some(slot),
-                });
-            }
-            if let Some(old_slot) = moving_box.portal_slot
-                && old_slot.edge != target_edge
-            {
-                rebalance_remaining_portal_edge(boxes, old_slot.edge, device_id, &mut cmds);
-            }
-            return StageDragOutcome::Commit(cmds);
-        }
-    }
-
     if overlaps(snap, device_id, live_mm) {
         return StageDragOutcome::Blocked;
     }
 
-    let mut cmds = Vec::new();
-    if let Some(old_slot) = moving_box.portal_slot {
-        cmds.push(UiCommand::SetPeerPortalSlot {
-            device_id: device_id.to_owned(),
-            slot: None,
-        });
-        rebalance_remaining_portal_edge(boxes, old_slot.edge, device_id, &mut cmds);
-    }
-    cmds.push(UiCommand::UpdateDevicePosition {
+    StageDragOutcome::Commit(vec![UiCommand::UpdateDevicePosition {
         device_id: device_id.to_owned(),
         generation,
+        fingerprint,
+        admission,
         origin_x_mm: live_mm.0,
         origin_y_mm: live_mm.1,
-    });
-    StageDragOutcome::Commit(cmds)
+    }])
 }
 
 fn nearest_placement(
@@ -2266,16 +1976,44 @@ fn compute_ghost_slots(
     let (ax, ay) = anchor.origin_mm;
     let (aw, ah) = anchor.size_mm;
     let (mw, mh) = mb.size_mm;
-    let cands = [
+    let mut cands = vec![
         (ax + aw, ay + ah - mh),
         (ax - mw, ay + ah - mh),
         (ax + (aw - mw) * 0.5, ay - mh),
         (ax + (aw - mw) * 0.5, ay + ah),
     ];
+    // Offer non-overlapping same-edge stacked ghost slots beside any existing peer sharing an
+    // edge with `anchor` so dragging a 2nd+ device onto an occupied edge gives instant guidance.
+    for (j, other) in boxes.iter().enumerate() {
+        if j == moving_idx || other.id == anchor.id {
+            continue;
+        }
+        let (ox, oy) = other.origin_mm;
+        let (ow, oh) = other.size_mm;
+        if (ox - (ax + aw)).abs() <= SEAM_EPSILON_MM {
+            cands.push((ax + aw, oy - mh));
+            cands.push((ax + aw, oy + oh));
+        } else if ((ox + ow) - ax).abs() <= SEAM_EPSILON_MM {
+            cands.push((ax - mw, oy - mh));
+            cands.push((ax - mw, oy + oh));
+        } else if (oy - (ay + ah)).abs() <= SEAM_EPSILON_MM {
+            cands.push((ox - mw, ay + ah));
+            cands.push((ox + ow, ay + ah));
+        } else if ((oy + oh) - ay).abs() <= SEAM_EPSILON_MM {
+            cands.push((ox - mw, ay - mh));
+            cands.push((ox + ow, ay - mh));
+        }
+    }
 
-    let mut out = Vec::new();
+    let mut out: Vec<GhostSlot> = Vec::new();
     for origin in cands {
         if !overlaps(snap, &mb.id, origin) && mb.touches_at(origin, anchor, anchor.origin_mm) {
+            if out
+                .iter()
+                .any(|g| (g.origin.0 - origin.0).abs() < 4.0 && (g.origin.1 - origin.1).abs() < 4.0)
+            {
+                continue;
+            }
             let dist = (origin.0 - mb.origin_mm.0).hypot(origin.1 - mb.origin_mm.1);
             out.push(GhostSlot {
                 origin,
@@ -2398,7 +2136,7 @@ fn paint_stage(
     blocked: bool,
     ghost_slots: &[GhostSlot],
     guides: &[SnapGuide],
-) -> (Vec<SeamMidpoint>, Vec<PortalResizeHandle>) {
+) -> Vec<SeamMidpoint> {
     let (w, h) = p.size();
     paint_stage_backdrop(p, w, h);
 
@@ -2413,16 +2151,21 @@ fn paint_stage(
     for i in 0..boxes.len() {
         for j in i + 1..boxes.len() {
             let preview = dragging(i) || dragging(j);
-            if boxes[i].id != boxes[j].id
-                && reachable[i]
-                && reachable[j]
-                && !(preview && blocked)
-                && boxes_touch_mm(&boxes[i], &boxes[j])
-            {
-                let (ai, aj) = (&boxes[i], &boxes[j]);
-                let awake = preview || !(ai.screen_off || aj.screen_off);
-                let has_h_btn =
-                    awake && moving.is_none() && seam_button_allowed(rects[i], rects[j], false);
+            let (ai, aj) = (&boxes[i], &boxes[j]);
+            let either_offline = ai.is_offline || aj.is_offline;
+            let pair_eligible = if either_offline {
+                // Offline placeholders never emit live crossable seams; only draw preview feedback
+                // while actively dragging to help align them cleanly in 2D space.
+                preview && !blocked && (reachable[i] || reachable[j] || ai.is_local || aj.is_local)
+            } else {
+                reachable[i] && reachable[j] && !(preview && blocked)
+            };
+            if ai.id != aj.id && pair_eligible && boxes_touch_mm(ai, aj) {
+                let awake = preview || !(ai.screen_off || aj.screen_off || either_offline);
+                let has_h_btn = awake
+                    && !either_offline
+                    && moving.is_none()
+                    && seam_button_allowed(rects[i], rects[j], false);
                 if (aj.origin_mm.1 - (ai.origin_mm.1 + ai.size_mm.1)).abs() <= SEAM_EPSILON_MM {
                     bottom_touching[i] = true;
                     if has_h_btn {
@@ -2446,7 +2189,15 @@ fn paint_stage(
     }
 
     if moving.is_some() {
-        let attached = (0..boxes.len()).any(|i| dragging(i) && reachable[i]);
+        let attached = (0..boxes.len()).any(|i| {
+            dragging(i)
+                && (reachable[i]
+                    || (boxes[i].is_offline
+                        && boxes
+                            .iter()
+                            .enumerate()
+                            .any(|(j, other)| j != i && boxes_touch_mm(&boxes[i], other))))
+        });
         paint_ghost_slots(p, view, ghost_slots, !blocked && attached, blocked);
     }
 
@@ -2455,10 +2206,7 @@ fn paint_stage(
     if !boxes.is_empty() {
         let local_r = rects[0];
         for (i, b) in boxes.iter().enumerate().skip(1) {
-            if b.is_bridged
-                && reachable[i]
-                && !boxes_touch_mm(&boxes[0], b)
-            {
+            if b.is_bridged && !b.is_offline && reachable[i] && !boxes_touch_mm(&boxes[0], b) {
                 paint_bridged_connector(p, local_r, rects[i], b.seam_edge);
             }
         }
@@ -2469,7 +2217,7 @@ fn paint_stage(
         .chain((0..boxes.len()).filter(|&i| dragging(i)))
     {
         let flags = ScreenPaintFlags {
-            detached: !reachable[i],
+            detached: !reachable[i] && !boxes[i].is_offline,
             blocked: blocked && dragging(i),
             bottom_touching: bottom_touching[i],
             top_seam_btn: top_seam_btn[i],
@@ -2499,52 +2247,7 @@ fn paint_stage(
         }
     }
 
-    // Proportional edge portal divider ticks & resize handles on local edges.
-    let mut portal_handles = Vec::new();
-    if !boxes.is_empty() && moving.is_none() {
-        let local_r = rects[0];
-        for b in boxes.iter().skip(1) {
-            if b.is_slide_screen
-                && let Some(slot) = b.portal_slot
-            {
-                let mut emit_handle = |ratio: f32, is_start: bool| {
-                    let center = match slot.edge {
-                        Edge::Left => (local_r.x, local_r.y + local_r.h * ratio),
-                        Edge::Right => (local_r.x + local_r.w, local_r.y + local_r.h * ratio),
-                        Edge::Top => (local_r.x + local_r.w * ratio, local_r.y),
-                        Edge::Bottom => (local_r.x + local_r.w * ratio, local_r.y + local_r.h),
-                    };
-                    // Crisp portal boundary divider knob
-                    p.rounded(
-                        Rect::new(center.0 - 5.5, center.1 - 5.5, 11.0, 11.0),
-                        5.5,
-                        Color::hex(0xFFFFFF).alpha(0.95),
-                    );
-                    p.rounded(
-                        Rect::new(center.0 - 3.5, center.1 - 3.5, 7.0, 7.0),
-                        3.5,
-                        Color::hex(0x284EF5),
-                    );
-                    portal_handles.push(PortalResizeHandle {
-                        device_id: b.id.clone(),
-                        generation: b.generation,
-                        edge: slot.edge,
-                        is_start,
-                        slot,
-                        center,
-                    });
-                };
-                if slot.start_ratio > 0.01 {
-                    emit_handle(slot.start_ratio, true);
-                }
-                if slot.end_ratio < 0.99 {
-                    emit_handle(slot.end_ratio, false);
-                }
-            }
-        }
-    }
-
-    (midpoints, portal_handles)
+    midpoints
 }
 
 fn paint_bridged_connector(p: &mut Painter<'_>, local: Rect, peer: Rect, edge: Option<Edge>) {
@@ -2720,8 +2423,14 @@ fn paint_screen(
         );
     }
 
-    // 3. Outer halo ring for Selected / Viewing / Detached / Overlap / File-Drop states
-    if blocked || detached || screen.is_selected || screen.is_receiving || screen.is_viewing {
+    // 3. Outer halo ring for Selected / Viewing / Detached / Overlap / Offline / File-Drop states
+    if blocked
+        || detached
+        || screen.is_offline
+        || screen.is_selected
+        || screen.is_receiving
+        || screen.is_viewing
+    {
         let halo_rect = Rect::new(rect.x - 3.5, rect.y - 3.5, rect.w + 7.0, rect.h + 7.0);
         let halo_r = radius + 3.5;
         let mut ring = Path::new();
@@ -2743,13 +2452,25 @@ fn paint_screen(
             );
         } else if screen.is_selected {
             p.stroke_path(&ring, StrokeStyle::new(2.0), blue);
+        } else if screen.is_offline {
+            p.stroke_path(
+                &ring,
+                StrokeStyle::new(1.5).cap(LineCap::Round).dash(&dashes, 0.0),
+                Color::hex(0x94A3B8).alpha(if dark { 0.45 } else { 0.65 }),
+            );
         } else {
             p.stroke_path(&ring, StrokeStyle::new(2.0), blue.alpha(0.76));
         }
     }
 
     // 4. Hardware bezel outer backing
-    let bezel_alpha = if blocked { 0.80 } else { 1.0 };
+    let bezel_alpha = if blocked {
+        0.80
+    } else if screen.is_offline {
+        0.68
+    } else {
+        1.0
+    };
     p.fill_gradient(
         rect,
         radius,
@@ -2761,8 +2482,23 @@ fn paint_screen(
         ],
     );
 
-    // 5. Inner 2D panoramic screen glass (continuous cobalt caustics when reachable, desaturated slate when detached!)
-    if screen.screen_off {
+    // 5. Inner 2D panoramic screen glass (continuous cobalt caustics when reachable, muted slate when offline/detached!)
+    if screen.is_offline {
+        let stops = if dark {
+            [
+                ColorStop::new(Color::hex(0x323A48).alpha(0.82), 0.0),
+                ColorStop::new(Color::hex(0x252B36).alpha(0.82), 0.55),
+                ColorStop::new(Color::hex(0x1C212A).alpha(0.82), 1.0),
+            ]
+        } else {
+            [
+                ColorStop::new(Color::hex(0xDDE4EE).alpha(0.90), 0.0),
+                ColorStop::new(Color::hex(0xC6D0DF).alpha(0.90), 0.55),
+                ColorStop::new(Color::hex(0xB0BCCF).alpha(0.90), 1.0),
+            ]
+        };
+        p.fill_gradient(glass, glass_r, GradientShape::Linear(155.), &stops);
+    } else if screen.screen_off {
         p.fill_gradient(
             glass,
             glass_r,
@@ -2945,13 +2681,16 @@ enum ScreenBadgeKind {
     Slide,
     PhoneDrawer,
     Viewing,
+    Offline,
 }
 
 fn screen_badge_kind(screen: &ScreenBox) -> ScreenBadgeKind {
     if screen.is_local || screen.panel_number > 1 {
         return ScreenBadgeKind::None;
     }
-    if screen.is_viewing {
+    if screen.is_offline {
+        ScreenBadgeKind::Offline
+    } else if screen.is_viewing {
         ScreenBadgeKind::Viewing
     } else if screen.is_slide_screen && !screen.screen_off {
         if screen.form == DeviceForm::Phone {
@@ -3181,6 +2920,13 @@ fn paint_embedded_badge(
             Color::hex(0x13276E).alpha(0.84),
             Color::hex(0x8BB2FF).alpha(0.60),
             Color::hex(0xE9EEFF),
+        ),
+        ScreenBadgeKind::Offline => (
+            "离线",
+            IconName::Moon,
+            Color::hex(0x334155).alpha(0.80),
+            Color::hex(0xCBD5E1).alpha(0.45),
+            Color::hex(0xF1F5F9),
         ),
         ScreenBadgeKind::None => return,
     };
@@ -3529,17 +3275,17 @@ fn compute_reachable_screens(boxes: &[ScreenBox]) -> Vec<bool> {
     }
     visited[0] = true;
     let mut queue = vec![0usize];
-    // Portal-slot-bound peers and bridged peers across an offline intermediate node are reachable
-    // directly from local even when not physically adjacent in millimeters.
+    // Bridged live peers across an offline/asleep intermediate node are reachable directly from
+    // local even when separated by the offline placeholder in global 2D coordinates.
     for (idx, b) in boxes.iter().enumerate().skip(1) {
-        if b.accepts_crossing && (b.portal_slot.is_some() || b.is_bridged) {
+        if b.accepts_crossing && !b.is_offline && b.is_bridged {
             visited[idx] = true;
             queue.push(idx);
         }
     }
     while let Some(cur) = queue.pop() {
         for next in 0..boxes.len() {
-            if visited[next] || !boxes[next].accepts_crossing {
+            if visited[next] || boxes[next].is_offline || !boxes[next].accepts_crossing {
                 continue;
             }
             if boxes_touch_mm(&boxes[cur], &boxes[next]) {
@@ -3798,7 +3544,7 @@ mod tests {
             is_slide_screen: false,
             is_viewing: false,
             is_dormant: false,
-            portal_slot: None,
+            is_offline: false,
             seam_edge: None,
             is_bridged: false,
             path_tooltip: String::new(),
@@ -4243,8 +3989,7 @@ mod tests {
                 let midpoints = &mut self.midpoints;
                 ui.canvas(Sizing::FILL, 320.0).paint(|p| {
                     let view = Transform::fit(boxes, p.size(), 100);
-                    let (m, _) = paint_stage(p, boxes, reach, view, None, false, &[], &[]);
-        *midpoints = m;
+                    *midpoints = paint_stage(p, boxes, reach, view, None, false, &[], &[]);
                 });
             }
         }
@@ -4271,78 +4016,40 @@ mod tests {
     }
 
     #[test]
-    fn portal_edge_slot_snapping_min_span_and_bridged_reachability_work() {
-        use unbezel_proto::EdgePortalSlot;
-
-        // Snapping honors 1/2 and 1/3 ticks cleanly.
-        assert!((snap_portal_ratio(0.49) - 0.5).abs() < 0.001);
-        assert!((snap_portal_ratio(0.34) - (1.0 / 3.0)).abs() < 0.001);
-        assert!((snap_portal_ratio(0.66) - (2.0 / 3.0)).abs() < 0.001);
-        assert!((snap_portal_ratio(0.01) - 0.0).abs() < 0.001);
-        assert!((snap_portal_ratio(0.99) - 1.0).abs() < 0.001);
-
-        // Minimum span 20% enforced when dragging start or end handle.
-        let slot = EdgePortalSlot {
-            edge: Edge::Right,
-            start_ratio: 0.0,
-            end_ratio: 0.5,
-        };
-        let dragged_start = apply_portal_handle_drag(slot, true, 0.48);
-        assert!(
-            dragged_start.end_ratio - dragged_start.start_ratio >= 0.199,
-            "start drag violated min 20% span: {dragged_start:?}"
-        );
-        let dragged_end = apply_portal_handle_drag(slot, false, 0.05);
-        assert!(
-            dragged_end.end_ratio - dragged_end.start_ratio >= 0.199,
-            "end drag violated min 20% span: {dragged_end:?}"
-        );
-
-        // Portal-slotted SlideScreen peers and bridge-collapsed peers are reachable on the 2D map.
-        let local = mk_box("local", (0.0, 0.0), (310.0, 195.0), true);
-        let mut top_half = mk_box("OfficeMac", (310.0, 0.0), (310.0, 97.5), true);
-        top_half.is_slide_screen = true;
-        top_half.portal_slot = Some(EdgePortalSlot {
-            edge: Edge::Right,
-            start_ratio: 0.0,
-            end_ratio: 0.5,
-        });
-        let mut bridged = mk_box("StudioWin", (900.0, 0.0), (310.0, 195.0), true);
-        bridged.is_bridged = true;
-        bridged.seam_edge = Some(Edge::Right);
-
-        let boxes = vec![local, top_half, bridged];
-        let reach = compute_reachable_screens(&boxes);
-        assert_eq!(reach, vec![true, true, true]);
-    }
-
-    #[test]
     #[allow(clippy::too_many_lines)]
-    fn stage_portal_drag_splits_third_peer_evenly_and_clears_slot_when_dragged_to_free_edge() {
+    fn multi_device_same_edge_2d_stacking_ghost_slots_and_drop_plan() {
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
         use unbezel_runtime::CrossingMode;
-        use unbezel_proto::{
-            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, EdgePortalSlot,
-        };
 
+        // Large 27" local monitor (597 x 336 mm) with two compact 14" / phone peers sharing its Right edge.
         let local_info = DeviceInfo::new(
             DeviceId::new("local"),
             "Local",
             Platform::MacOs,
             DeviceRole::Control,
-            DisplaySpec::from_diagonal_inches(2880, 1800, 14.2, 2.0),
+            DisplaySpec {
+                pixel_width: 2560,
+                pixel_height: 1440,
+                physical_width_mm: 597.0,
+                physical_height_mm: 336.0,
+                scale_factor: 1.0,
+            },
             DeviceCapabilities::desktop_full(),
         );
-        let lw = local_info.display.physical_width_mm;
-        let lh = local_info.display.physical_height_mm;
-
-        let mk_peer = |id: &str, ox: f32, oy: f32, slot: Option<EdgePortalSlot>| {
+        let mk_peer = |id: &str, w: f32, h: f32, ox: f32, oy: f32| {
             let mut p = crate::state::test_hub_peer(
                 DeviceInfo::new(
                     DeviceId::new(id),
                     id,
                     Platform::Windows,
                     DeviceRole::Control,
-                    DisplaySpec::from_diagonal_inches(1920, 1080, 14.0, 1.0),
+                    DisplaySpec {
+                        pixel_width: 1920,
+                        pixel_height: 1080,
+                        physical_width_mm: w,
+                        physical_height_mm: h,
+                        scale_factor: 1.0,
+                    },
                     DeviceCapabilities::desktop_full(),
                 ),
                 format!("fp-{id}"),
@@ -4351,104 +4058,227 @@ mod tests {
                 true,
             );
             p.crossing_mode = CrossingMode::SlideScreen;
-            p.portal_slot = slot;
             p
         };
+        let mk_personal = |id: &str| unbezel_runtime::personal::PersonalDevice {
+            name: id.into(),
+            fingerprint: format!("fp-{id}"),
+            platform: Platform::Windows,
+            paused: false,
+        };
 
-        let slot_a = EdgePortalSlot {
-            edge: Edge::Right,
-            start_ratio: 0.0,
-            end_ratio: 0.5,
-        };
-        let slot_b = EdgePortalSlot {
-            edge: Edge::Right,
-            start_ratio: 0.5,
-            end_ratio: 1.0,
-        };
-        let peer_a = mk_peer("PeerA", lw, 0.0, Some(slot_a));
-        let peer_b = mk_peer("PeerB", lw, 0.0, Some(slot_b));
-        let peer_c = mk_peer("PeerC", -310.0, 0.0, None);
-        let pw = peer_a.device.display.physical_width_mm;
-        let ph = peer_a.device.display.physical_height_mm;
+        // PeerA sits on the top portion of Local's Right edge (y = 0..160).
+        let peer_a = mk_peer("PeerA", 260.0, 160.0, 597.0, 0.0);
+        // PeerB starts on the Left edge and is dragged to stack beneath PeerA on Right (y = 160..320).
+        let peer_b = mk_peer("PeerB", 260.0, 160.0, -260.0, 0.0);
 
         let snap = AppSnapshot {
             local_device: Some(local_info),
-            connected_peers: vec![peer_a, peer_b, peer_c],
+            personal_joined: true,
+            personal_devices: vec![mk_personal("PeerA"), mk_personal("PeerB")],
+            connected_peers: vec![peer_a, peer_b],
+            ..AppSnapshot::default()
+        };
+
+        let local_box = mk_box("local", (0.0, 0.0), (597.0, 336.0), true);
+        let mut box_a = mk_box("PeerA", (597.0, 0.0), (260.0, 160.0), true);
+        box_a.is_slide_screen = true;
+        let mut box_b = mk_box("PeerB", (597.0, 160.0), (260.0, 160.0), true);
+        box_b.is_slide_screen = true;
+        let boxes = vec![local_box, box_a, box_b];
+        let reach = compute_reachable_screens(&boxes);
+
+        // 1. Ghost slots offer the non-overlapping stacked slot right beneath PeerA on Local's Right edge.
+        let ghosts = compute_ghost_slots(&snap, &boxes, &reach, 2);
+        assert!(
+            ghosts
+                .iter()
+                .any(|g| (g.origin.0 - 597.0).abs() < 0.5 && (g.origin.1 - 160.0).abs() < 0.5),
+            "expected stacked same-edge ghost slot at (597, 160), got {:?}",
+            ghosts.iter().map(|g| g.origin).collect::<Vec<_>>()
+        );
+
+        // 2. Dropping PeerB at (597, 160) emits a pure 2D UpdateDevicePosition (no PortalSlot).
+        let StageDragOutcome::Commit(cmds) = plan_stage_drag_drop(
+            &snap,
+            &boxes,
+            "PeerB",
+            3,
+            Some("fp-peerb".into()),
+            Some("adm-b".into()),
+            (597.0, 160.0),
+        ) else {
+            panic!("non-overlapping stacked drop on same edge must commit");
+        };
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            &cmds[0],
+            UiCommand::UpdateDevicePosition {
+                device_id,
+                generation: 3,
+                origin_x_mm,
+                origin_y_mm,
+                ..
+            } if device_id == "PeerB"
+                && (*origin_x_mm - 597.0).abs() < 0.01
+                && (*origin_y_mm - 160.0).abs() < 0.01
+        ));
+
+        // 3. Dropping PeerB directly on top of PeerA at (597, 0) is cleanly blocked.
+        assert!(matches!(
+            plan_stage_drag_drop(
+                &snap,
+                &boxes,
+                "PeerB",
+                3,
+                Some("fp-peerb".into()),
+                Some("adm-b".into()),
+                (597.0, 0.0),
+            ),
+            StageDragOutcome::Blocked
+        ));
+
+        // 4. Quick-placing PeerB to Right stacks flush along Local's Right edge below PeerA.
+        let QuickPlacement::Ok(placed) = compute_quick_placement(
+            &snap,
+            &boxes,
+            &reach,
+            2,
+            RelativeSide::Right,
+            EdgeAlign::End,
+        ) else {
+            panic!("quick placement must stack PeerB cleanly along the uncovered Right edge");
+        };
+        assert!((placed.0 - 597.0).abs() < 0.01, "placed={placed:?}");
+        assert!(
+            placed.1 >= 159.9,
+            "must not overlap PeerA: placed={placed:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn offline_screen_keeps_position_allows_drag_and_does_not_block_bridged_peer() {
+        use unbezel_proto::{DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec};
+
+        let local_info = DeviceInfo::new(
+            DeviceId::new("local"),
+            "Local",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 15.6, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let lw = local_info.display.physical_width_mm;
+        let lh = local_info.display.physical_height_mm;
+        let mk_personal = |id: &str| unbezel_runtime::personal::PersonalDevice {
+            name: id.into(),
+            fingerprint: format!("fp-{id}"),
+            platform: Platform::Windows,
+            paused: false,
+        };
+        let offline_mid = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("OfficePC"),
+                "OfficePC",
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 15.6, 1.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "fp-OfficePC",
+            lw,
+            0.0,
+            false,
+        );
+        let mut bridged_far = crate::state::test_hub_peer(
+            DeviceInfo::new(
+                DeviceId::new("HomePC"),
+                "HomePC",
+                Platform::Windows,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 15.6, 1.0),
+                DeviceCapabilities::desktop_full(),
+            ),
+            "fp-HomePC",
+            lw * 2.0,
+            0.0,
+            true,
+        );
+        bridged_far.is_bridged = true;
+        bridged_far.seam_edge = Some(Edge::Right);
+
+        let snap = AppSnapshot {
+            local_device: Some(local_info),
+            personal_joined: true,
+            personal_devices: vec![mk_personal("OfficePC"), mk_personal("HomePC")],
+            connected_peers: vec![offline_mid, bridged_far],
             ..AppSnapshot::default()
         };
 
         let local_box = mk_box("local", (0.0, 0.0), (lw, lh), true);
-        let (oa, sa) = portal_slot_visual_rect_mm((lw, lh), (pw, ph), slot_a);
-        let mut box_a = mk_box("PeerA", oa, sa, true);
-        box_a.is_slide_screen = true;
-        box_a.portal_slot = Some(slot_a);
-        let (ob, sb) = portal_slot_visual_rect_mm((lw, lh), (pw, ph), slot_b);
-        let mut box_b = mk_box("PeerB", ob, sb, true);
-        box_b.is_slide_screen = true;
-        box_b.portal_slot = Some(slot_b);
-        let mut box_c = mk_box("PeerC", (-pw, 0.0), (pw, ph), true);
-        box_c.is_slide_screen = true;
+        let mut mid_box = mk_box("OfficePC", (lw, 0.0), (lw, lh), true);
+        mid_box.is_offline = true;
+        let mut far_box = mk_box("HomePC", (lw * 2.0, 0.0), (lw, lh), true);
+        far_box.is_bridged = true;
+        far_box.seam_edge = Some(Edge::Right);
 
-        let boxes = vec![local_box.clone(), box_a.clone(), box_b.clone(), box_c];
+        let boxes = vec![local_box, mid_box, far_box];
+        let reach = compute_reachable_screens(&boxes);
+        // Offline middle screen is non-live (no glowing seam), while bridged far peer stays reachable!
+        assert_eq!(reach, vec![true, false, true]);
+        assert_eq!(screen_badge_kind(&boxes[1]), ScreenBadgeKind::Offline);
 
-        // 1. Dragging 3rd SlideScreen peer `PeerC` onto already-slotted Right edge triggers split_even(3)!
-        let StageDragOutcome::Commit(split_cmds) =
-            plan_stage_drag_drop(&snap, &boxes, "PeerC", 1, (lw, 0.0))
-        else {
-            panic!("dragging 3rd SlideScreen peer onto slotted edge must commit split_even(3)");
+        // Offline screen remains draggable in global 2D coordinates (generation 0) with pinned
+        // fingerprint and admission captured at drag start.
+        let StageDragOutcome::Commit(cmds) = plan_stage_drag_drop(
+            &snap,
+            &boxes,
+            "OfficePC",
+            0,
+            Some("fp-officepc".into()),
+            Some("adm-office-1".into()),
+            (-lw, 0.0),
+        ) else {
+            panic!("dragging offline screen to free Left edge must commit");
         };
-        assert_eq!(split_cmds.len(), 3);
-        let mut assigned_ids: Vec<String> = Vec::new();
-        for cmd in &split_cmds {
-            match cmd {
-                UiCommand::SetPeerPortalSlot {
-                    device_id,
-                    slot: Some(slot),
-                } => {
-                    assert_eq!(slot.edge, Edge::Right);
-                    assert!((slot.span() - (1.0 / 3.0)).abs() < 0.01);
-                    assigned_ids.push(device_id.clone());
-                }
-                other => panic!("expected SetPeerPortalSlot(Some), got {other:?}"),
-            }
-        }
-        assert!(assigned_ids.contains(&"PeerA".to_owned()));
-        assert!(assigned_ids.contains(&"PeerB".to_owned()));
-        assert!(assigned_ids.contains(&"PeerC".to_owned()));
-
-        // 2. Dragging portal-slotted `PeerA` off Right edge to free Left edge clears its portal_slot
-        //    so it never snaps back, rebalances remaining `PeerB`, and updates `PeerA`'s position.
-        let mut moving_a_boxes = vec![local_box, box_a, box_b];
-        moving_a_boxes[1].size_mm = (pw, ph);
-        let snap_two = AppSnapshot {
-            local_device: snap.local_device.clone(),
-            connected_peers: snap.connected_peers[..2].to_vec(),
-            ..AppSnapshot::default()
-        };
-        let StageDragOutcome::Commit(leave_cmds) =
-            plan_stage_drag_drop(&snap_two, &moving_a_boxes, "PeerA", 7, (-pw, 0.0))
-        else {
-            panic!("dragging portal-slotted peer to free edge must commit");
-        };
-        assert!(leave_cmds.iter().any(|c| matches!(
-            c,
-            UiCommand::SetPeerPortalSlot { device_id, slot: None } if device_id == "PeerA"
-        )));
-        assert!(leave_cmds.iter().any(|c| matches!(
-            c,
-            UiCommand::SetPeerPortalSlot {
+        assert!(matches!(
+            cmds.as_slice(),
+            [UiCommand::UpdateDevicePosition {
                 device_id,
-                slot: Some(s),
-            } if device_id == "PeerB" && s.edge == Edge::Right && (s.span() - 1.0).abs() < 0.01
-        )));
-        assert!(leave_cmds.iter().any(|c| matches!(
-            c,
-            UiCommand::UpdateDevicePosition {
-                device_id,
-                generation: 7,
+                generation: 0,
+                fingerprint: Some(fp),
+                admission: Some(adm),
                 origin_x_mm,
                 ..
-            } if device_id == "PeerA" && (*origin_x_mm - (-pw)).abs() < 0.01
-        )));
+            }] if device_id == "OfficePC"
+                && fp == "fp-officepc"
+                && adm == "adm-office-1"
+                && (*origin_x_mm - (-lw)).abs() < 0.01
+        ));
+
+        // Replacing an offline member with a same-name peer (different admission/fingerprint) while
+        // a generation-0 drag is active MUST cancel the drag immediately.
+        let mut drag = StageDragState {
+            active: Some(ScreenDrag {
+                id: "OfficePC".into(),
+                generation: 0,
+                fingerprint: Some("fp-officepc".into()),
+                admission: Some("adm-office-1".into()),
+                start_px: (0.0, 0.0),
+                start_mm: (lw, 0.0),
+                live_mm: (-lw, 0.0),
+                guides: Vec::new(),
+                moved: true,
+            }),
+            ..StageDragState::default()
+        };
+        let mut replaced_snap = snap;
+        replaced_snap.connected_peers[0].admission = Some("adm-office-2".into());
+        drag.retain_connected(&replaced_snap);
+        assert!(
+            drag.active.is_none(),
+            "generation-0 drag must be cancelled when offline member admission changes"
+        );
     }
 }

@@ -6,12 +6,17 @@ mod roster;
 pub mod table;
 pub mod updates;
 
+pub use layout::default_display_for_platform;
+
 use roster::{Ids, Records, Roster, encode, sign};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use tokio::sync::watch;
 use unbezel_core::{LockRank, OrderedMutex};
@@ -20,6 +25,14 @@ use unbezel_transport::{NodeIdentity, PeerFingerprint, storage::write_atomic};
 
 type Result<T> = std::result::Result<T, String>;
 type Receipts = BTreeMap<String, BTreeMap<String, Receipt>>;
+
+#[derive(Debug, Clone, Copy)]
+struct PeerSyncProgress {
+    link_id: u64,
+    acked_rev: Option<(u64, u64, u64)>,
+}
+
+type PeerPublishedMap = HashMap<String, PeerSyncProgress>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Receipt {
@@ -35,6 +48,8 @@ struct State {
     report_revision: u64,
     layout: layout::Layout,
     layout_revision: u64,
+    geometries: layout::Geometries,
+    geometry_revision: u64,
     paused: BTreeMap<String, String>,
     receipts: Receipts,
     failed: bool,
@@ -51,8 +66,8 @@ struct Stored {
     positions: Vec<layout::Position>,
     #[serde(default)]
     layout_clock: u64,
-    #[serde(default)]
-    portal_slots: Vec<layout::PortalSlotRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    geometries: Vec<layout::Geometry>,
     records: Records,
     paused: BTreeMap<String, String>,
     receipts: Receipts,
@@ -75,6 +90,10 @@ pub struct PersonalSpace {
     path: PathBuf,
     writer: Arc<OrderedMutex<()>>,
     state: watch::Sender<Arc<State>>,
+    next_link_id: Arc<AtomicU64>,
+    /// Tracks `(link_id, (roster_rev, layout_rev, geometry_rev))` confirmed sent over each live
+    /// peer's active `follow` stream so WAN metadata sync never marks unconfirmed edits as synced.
+    peer_published_revs: Arc<OrderedMutex<PeerPublishedMap>>,
 }
 
 impl std::fmt::Debug for PersonalSpace {
@@ -130,6 +149,7 @@ impl State {
     fn reconcile(&mut self, owner: &str, identity: &NodeIdentity) -> Result<()> {
         self.reconcile_reports(owner);
         self.layout.reconcile(&self.roster, owner, identity)?;
+        layout::reconcile_geometries(&mut self.geometries, &self.roster, owner);
         let members = &self.roster.members;
         self.paused
             .retain(|fp, id| members.get(fp).is_some_and(|m| m.admission == *id));
@@ -166,7 +186,7 @@ impl State {
             reports: self.reports.values().cloned().collect(),
             positions: self.layout.positions.values().cloned().collect(),
             layout_clock: self.layout.clock,
-            portal_slots: self.layout.portal_slots.values().cloned().collect(),
+            geometries: self.geometries.values().cloned().collect(),
             records: self.roster.records.clone(),
             paused: self.paused.clone(),
             receipts: self.receipts.clone(),
@@ -178,7 +198,34 @@ impl State {
     }
 }
 
+/// Lightweight async watcher notified whenever the `PersonalSpace` roster, layout positions,
+/// display geometries, or update reports change.
+pub struct PersonalSpaceWatcher {
+    rx: watch::Receiver<Arc<State>>,
+}
+
+impl std::fmt::Debug for PersonalSpaceWatcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersonalSpaceWatcher")
+            .finish_non_exhaustive()
+    }
+}
+
+impl PersonalSpaceWatcher {
+    /// Waits until the next state mutation in the watched [`PersonalSpace`].
+    /// Returns `false` if the space has been dropped.
+    pub async fn changed(&mut self) -> bool {
+        self.rx.changed().await.is_ok()
+    }
+}
+
 impl PersonalSpace {
+    pub fn watch(&self) -> PersonalSpaceWatcher {
+        PersonalSpaceWatcher {
+            rx: self.state.subscribe(),
+        }
+    }
+
     pub fn open(path: PathBuf, identity: NodeIdentity) -> Result<Self> {
         let owner = identity.fingerprint().full_hex();
         let mut state = State::default();
@@ -195,7 +242,7 @@ impl PersonalSpace {
             state.apply_reports(stored.reports)?;
             state.layout.clock = stored.layout_clock;
             state.apply_positions(stored.positions)?;
-            state.apply_portal_slots(stored.portal_slots)?;
+            state.apply_geometries(stored.geometries)?;
             state.paused = stored.paused;
             state.apply_receipts(stored.receipts)?;
             state.reconcile(&owner, &identity)?;
@@ -210,6 +257,12 @@ impl PersonalSpace {
                 "PersonalSpace::writer",
             )),
             state: watch::channel(Arc::new(state)).0,
+            next_link_id: Arc::new(AtomicU64::new(0)),
+            peer_published_revs: Arc::new(OrderedMutex::new(
+                HashMap::new(),
+                LockRank::LEAF,
+                "PersonalSpace::peer_published_revs",
+            )),
         })
     }
 
@@ -244,6 +297,69 @@ impl PersonalSpace {
     pub fn allows(&self, fp: &str) -> bool {
         let s = self.state.borrow();
         s.active(&self.owner) && s.allows(fp)
+    }
+
+    /// Returns the unique active admission record ID for an allowed member `fp`.
+    /// Re-admitting or replacing a member always yields a distinct admission ID.
+    pub fn member_admission(&self, fp: &str) -> Option<String> {
+        let s = self.state.borrow();
+        if !s.active(&self.owner) {
+            return None;
+        }
+        let fp_lower = fp.trim().to_ascii_lowercase();
+        if !s.allows(&fp_lower) {
+            return None;
+        }
+        s.roster.members.get(&fp_lower).map(|m| m.admission.clone())
+    }
+
+    /// Returns the workspace revision `(roster, layout, geometry)` last confirmed acknowledged
+    /// (or published to legacy peers without ACK support) on the live personal-space sync stream
+    /// to `fp`. Never returns `Some` when layout synchronization was not negotiated.
+    pub fn peer_published_revision(&self, fp: &str) -> Option<(u64, u64, u64)> {
+        let fp_lower = fp.trim().to_ascii_lowercase();
+        self.peer_published_revs
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&fp_lower).and_then(|p| p.acked_rev))
+    }
+
+    /// Allocates and immediately reserves a monotonic `link_id` for `fp` so an exiting older
+    /// `follow` task can never repopulate the entry after a replacement session starts.
+    pub(super) fn alloc_link_id(&self, fp: &str) -> u64 {
+        let id = self.next_link_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let fp_lower = fp.trim().to_ascii_lowercase();
+        if let Ok(mut map) = self.peer_published_revs.lock()
+            && map.get(&fp_lower).is_none_or(|old| old.link_id < id)
+        {
+            map.insert(
+                fp_lower,
+                PeerSyncProgress {
+                    link_id: id,
+                    acked_rev: None,
+                },
+            );
+        }
+        id
+    }
+
+    pub(super) fn record_peer_published(&self, fp: &str, link_id: u64, rev: (u64, u64, u64)) {
+        let fp_lower = fp.trim().to_ascii_lowercase();
+        if let Ok(mut map) = self.peer_published_revs.lock()
+            && let Some(entry) = map.get_mut(&fp_lower)
+            && entry.link_id == link_id
+        {
+            entry.acked_rev = Some(rev);
+        }
+    }
+
+    pub(super) fn clear_peer_published_if(&self, fp: &str, link_id: u64) {
+        let fp_lower = fp.trim().to_ascii_lowercase();
+        if let Ok(mut map) = self.peer_published_revs.lock()
+            && map.get(&fp_lower).is_some_and(|cur| cur.link_id == link_id)
+        {
+            map.remove(&fp_lower);
+        }
     }
 
     /// Exclude personal identities from table invitations. A short code
@@ -339,6 +455,7 @@ impl PersonalSpace {
             saved.failed = false;
             saved.revision += 1;
             saved.layout_revision += 1;
+            saved.geometry_revision += 1;
             self.state.send_replace(Arc::new(saved));
         }
         Ok(())
@@ -358,11 +475,14 @@ impl PersonalSpace {
             || next.receipts != current.receipts
             || next.roster.space != current.roster.space;
         let moved = next.layout != current.layout;
+        let geometry_changed = next.geometries != current.geometries;
         let reported = next.reports != current.reports;
-        if !roster_changed && !moved && !reported {
+        if !roster_changed && !moved && !geometry_changed && !reported {
             return Ok(());
         }
         next.layout_revision = current.layout_revision + u64::from(moved || roster_changed);
+        next.geometry_revision =
+            current.geometry_revision + u64::from(geometry_changed || roster_changed);
         next.revision = current.revision + u64::from(roster_changed);
         next.report_revision = current.report_revision + u64::from(reported);
         if let Err(e) = next.persist(&self.path, &self.owner) {

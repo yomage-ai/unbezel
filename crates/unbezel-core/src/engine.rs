@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use unbezel_proto::{
-    ButtonState, ControlMessage, DatagramFrame, DeviceId, DeviceInfo, DisplaySpec, Edge,
-    EdgePortalSlot, FileEntry, FocusReason, FocusState, KeyCode, KeyState, MouseButton, PayloadId,
-    PayloadOffer, Platform, StreamRoute, WakeDisplay, WakeDisplayResult, modifier_mask_from_keys,
+    ButtonState, ControlMessage, DatagramFrame, DeviceId, DeviceInfo, DisplaySpec, Edge, FileEntry,
+    FocusReason, FocusState, KeyCode, KeyState, MouseButton, PayloadId, PayloadOffer, Platform,
+    StreamRoute, WakeDisplay, WakeDisplayResult, modifier_mask_from_keys,
 };
 
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     error::CoreError,
     keymap::{KeyTranslator, KeymapConfig},
     layout::{
-        Alignment, MonitorEdgeKind, PlacedDevice, PortalSlot, SpaceLayout, classify_monitor_edge,
+        Alignment, MonitorEdgeKind, PlacedDevice, SpaceLayout, classify_monitor_edge,
         monitor_edge_has_adjacent, monitor_edge_to_desktop_px, select_entry_monitor_index,
     },
     resistance::{EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker},
@@ -241,12 +241,6 @@ pub enum EngineInput {
     /// from OS pointer modifier flags in addition to `EdgeResistanceConfig::slide_override_modifier`).
     SetSlideOverrideActive {
         active: bool,
-    },
-    /// Binds or clears a proportional edge portal slot (`[start_ratio, end_ratio]`) for `device`
-    /// on one of the local host's four edges.
-    SetPeerPortalSlot {
-        device: DeviceId,
-        slot: Option<EdgePortalSlot>,
     },
     /// Updates whether `device` is reachable on demand (e.g. WAN relay/P2P presence) even before
     /// an active session is established.
@@ -782,44 +776,32 @@ impl DeskEngine {
             .unwrap_or(CrossingMode::Physical)
     }
 
-    /// Binds `device` to a proportional edge portal slot on one of the local host's four edges.
-    pub fn set_peer_portal_slot(
-        &mut self,
-        device: &DeviceId,
-        slot: PortalSlot,
-    ) -> Result<PortalSlot, CoreError> {
-        self.layout.set_portal_slot(&self.local_device, device, slot)
-    }
-
-    /// Removes any proportional edge portal slot for `device` on the local host.
-    pub fn remove_peer_portal_slot(&mut self, device: &DeviceId) -> Option<PortalSlot> {
-        self.layout.remove_portal_slot(&self.local_device, device)
-    }
-
-    /// Returns the proportional edge portal slot bound to `device` on the local host, if any.
-    pub fn peer_portal_slot(&self, device: &DeviceId) -> Option<PortalSlot> {
-        self.layout.portal_slot(&self.local_device, device)
-    }
-
     /// Registers or updates a reachable-but-not-yet-connected (e.g. WAN on-demand) peer with its
-    /// last-known geometry and optional proportional edge portal slot so edge pushes pre-warm and
-    /// slide in with `needs_connect: true`.
-    pub fn upsert_reachable_peer(
-        &mut self,
-        placed: PlacedDevice,
-        slot: Option<PortalSlot>,
-    ) -> Result<(), CoreError> {
+    /// last-known 2D geometry so edge pushes pre-warm and slide in with `needs_connect: true`.
+    pub fn upsert_reachable_peer(&mut self, placed: PlacedDevice) -> Result<(), CoreError> {
         let id = placed.info.id.clone();
         self.layout.upsert_device(placed)?;
-        if let Some(portal_slot) = slot {
-            self.layout
-                .set_portal_slot(&self.local_device, &id, portal_slot)?;
-        }
         let is_new = !self.peers.contains_key(&id);
         let entry = self.peers.entry(id).or_default();
         entry.reachable = true;
         if is_new {
             entry.connected = false;
+            entry.physical_capable = false;
+        }
+        Ok(())
+    }
+
+    /// Registers or updates an offline Personal Space peer in the 2D layout so it keeps its
+    /// saved position and physical dimensions without accepting focus or edge crossings.
+    pub fn upsert_offline_peer(&mut self, placed: PlacedDevice) -> Result<(), CoreError> {
+        let id = placed.info.id.clone();
+        if id == self.local_device {
+            return Ok(());
+        }
+        self.layout.upsert_device(placed)?;
+        let entry = self.peers.entry(id).or_default();
+        if !entry.connected {
+            entry.reachable = false;
             entry.physical_capable = false;
         }
         Ok(())
@@ -1487,9 +1469,6 @@ impl DeskEngine {
             EngineInput::SetSlideOverrideActive { active } => {
                 self.handle_set_slide_override_active(active, effects);
             }
-            EngineInput::SetPeerPortalSlot { device, slot } => {
-                self.handle_set_peer_portal_slot(&device, slot, effects);
-            }
             EngineInput::SetPeerReachable { device, reachable } => {
                 self.handle_set_peer_reachable(&device, reachable, effects);
             }
@@ -2120,61 +2099,76 @@ impl DeskEngine {
         cy: f32,
     ) -> Option<(crate::layout::CrossingMatch, (f32, f32), bool)> {
         let local_id = &self.local_device;
-
-        // Pass 1a: Awake peers bound to a proportional edge portal slot on `local_device`.
-        if let Some((crossing, slot)) = self
-            .layout
-            .find_portal_crossing(local_id, edge, cx, cy, |id| self.is_peer_slide_eligible(id))
-        {
-            return Some((crossing, (slot.start_ratio, slot.end_ratio), false));
-        }
-
-        // Pass 1b: Awake exact or chain-bridged neighbors (excluding peers explicitly bound to a portal slot).
-        if let Some(crossing) =
-            self.layout.find_crossing_with_bridge(local_id, edge, cx, cy, |id| {
-                !self.layout.has_portal_slot(local_id, id) && self.is_peer_slide_eligible(id)
-            })
-        {
-            return Some((crossing, (0.0, 1.0), false));
-        }
-
-        // Pass 1c: Awake full-edge `SlideScreen` fallback (including bridged & dormant WAN peers).
-        if let Some(crossing) = self.layout.find_slide_edge_fallback(local_id, edge, cx, cy, |id| {
-            !self.layout.has_portal_slot(local_id, id)
-                && self.is_peer_slide_eligible(id)
+        let is_wakeable_slide = |id: &DeviceId| {
+            self.layout.is_asleep(id)
+                && self.is_peer_wakeable(id)
                 && self.effective_crossing_mode(id, true) == CrossingMode::SlideScreen
-        }) {
-            return Some((crossing, (0.0, 1.0), false));
+        };
+        let is_any_edge_candidate =
+            |id: &DeviceId| self.is_peer_slide_eligible(id) || is_wakeable_slide(id);
+
+        let shared_neighbors =
+            self.layout
+                .same_edge_neighbor_count(local_id, edge, true, is_any_edge_candidate);
+        let strict_perp = shared_neighbors > 1;
+
+        // Pass 1a: Awake exact or chain-bridged neighbors in global 2D coordinates.
+        if let Some(crossing) =
+            self.layout
+                .find_crossing_strict(local_id, edge, cx, cy, false, strict_perp, |id| {
+                    self.is_peer_slide_eligible(id)
+                })
+        {
+            let segment = self.layout.edge_approach_segment(
+                local_id,
+                &crossing.target_device,
+                edge,
+                cx,
+                cy,
+                true,
+                is_any_edge_candidate,
+            );
+            return Some((crossing, segment, false));
         }
 
-        // Pass 2: Asleep-but-wakeable `SlideScreen` peers ONLY (never passive physical wander!).
-        if let Some((crossing, slot)) =
-            self.layout
-                .find_portal_crossing_including_asleep(local_id, edge, cx, cy, |id| {
-                    self.layout.is_asleep(id) && self.is_peer_wakeable(id)
-                })
-        {
-            return Some((crossing, (slot.start_ratio, slot.end_ratio), true));
+        // Pass 1b: Exact asleep-but-wakeable `SlideScreen` neighbors BEFORE any full-edge
+        // fallback, so an awake neighbor on another part of the same edge can never steal pushes
+        // aimed directly at an asleep wakeable neighbor.
+        if let Some(crossing) = self.layout.find_crossing_strict(
+            local_id,
+            edge,
+            cx,
+            cy,
+            true,
+            strict_perp,
+            is_wakeable_slide,
+        ) {
+            let segment = self.layout.edge_approach_segment(
+                local_id,
+                &crossing.target_device,
+                edge,
+                cx,
+                cy,
+                true,
+                is_any_edge_candidate,
+            );
+            return Some((crossing, segment, true));
         }
-        if let Some(crossing) =
-            self.layout
-                .find_crossing_including_asleep(local_id, edge, cx, cy, |id| {
-                    !self.layout.has_portal_slot(local_id, id)
-                        && self.layout.is_asleep(id)
-                        && self.is_peer_wakeable(id)
-                        && self.effective_crossing_mode(id, true) == CrossingMode::SlideScreen
-                })
-        {
-            return Some((crossing, (0.0, 1.0), true));
+
+        // Pass 2: Full-edge `SlideScreen` fallback ONLY when at most 1 eligible neighbor shares
+        // `edge` (preserving full-edge accessibility for a single smaller phone/laptop while
+        // ensuring uncovered gaps between multiple stacked peers stay empty and never trigger
+        // misleading full-edge highlights or wrong-neighbor captures).
+        if strict_perp {
+            return None;
         }
-        if let Some(crossing) =
-            self.layout
-                .find_slide_edge_fallback_including_asleep(local_id, edge, cx, cy, |id| {
-                    !self.layout.has_portal_slot(local_id, id)
-                        && self.layout.is_asleep(id)
-                        && self.is_peer_wakeable(id)
-                        && self.effective_crossing_mode(id, true) == CrossingMode::SlideScreen
-                })
+
+        if let Some(crossing) = self
+            .layout
+            .find_slide_edge_fallback(local_id, edge, cx, cy, |id| {
+                self.is_peer_slide_eligible(id)
+                    && self.effective_crossing_mode(id, true) == CrossingMode::SlideScreen
+            })
         {
             return Some((crossing, (0.0, 1.0), true));
         }
@@ -3203,11 +3197,7 @@ impl DeskEngine {
                 )
         };
         self.layout
-            .find_crossing_with_bridge(from_peer, push_edge, px, py, eligible)
-            .or_else(|| {
-                self.layout
-                    .find_slide_edge_fallback(from_peer, push_edge, px, py, eligible)
-            })
+            .resolve_slide_edge_crossing(from_peer, push_edge, px, py, false, true, eligible)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3687,52 +3677,6 @@ impl DeskEngine {
             self.pending_edge_crossing = None;
             self.resistance.reset_push();
             self.clear_edge_approach(effects);
-        }
-    }
-
-    fn handle_set_peer_portal_slot(
-        &mut self,
-        device: &DeviceId,
-        slot: Option<EdgePortalSlot>,
-        effects: &mut Vec<EngineEffect>,
-    ) {
-        if *device == self.local_device {
-            return;
-        }
-        match slot {
-            Some(s) => {
-                if let Err(err) = self.layout.set_portal_slot(&self.local_device, device, s) {
-                    effects.push(EngineEffect::DiagnosticWarning(err.to_string()));
-                    return;
-                }
-            }
-            None => {
-                let _ = self.layout.remove_portal_slot(&self.local_device, device);
-            }
-        }
-        let push_state = self.resistance.pending_push_state();
-        if self
-            .pending_edge_crossing
-            .as_ref()
-            .is_some_and(|p| p.crossing.target_device == *device)
-        {
-            self.pending_edge_crossing = None;
-            self.resistance.reset_push();
-        }
-        if self
-            .active_approach
-            .as_ref()
-            .is_some_and(|(id, _, _, _, _)| id == device)
-        {
-            self.clear_edge_approach_with_diag(
-                EdgeApproachClearReason::ModeOrLayoutChanged,
-                0.0,
-                0.0,
-                0,
-                push_state,
-                false,
-                effects,
-            );
         }
     }
 
@@ -4940,7 +4884,6 @@ impl DeskEngine {
             || (allow_modifier_override && self.is_slide_override_active())
             || self.is_peer_dormant(id)
             || self.peers.get(id).is_some_and(|p| !p.physical_capable)
-            || self.layout.has_portal_slot(&self.local_device, id)
         {
             return CrossingMode::SlideScreen;
         }
@@ -6504,15 +6447,24 @@ mod clamped_edge_tests {
     }
 
     #[test]
-    fn proportional_edge_portal_slots_emit_segment_bounds_and_switch_cleanly() {
+    fn shared_edge_2d_devices_emit_segment_bounds_and_switch_cleanly() {
         let local = make_desktop_dev("laptop", Platform::MacOs);
         let peer_b = make_desktop_dev("home-pc", Platform::Windows);
         let peer_c = make_desktop_dev("mac-mini", Platform::MacOs);
+        let lh = local.display.physical_height_mm;
+        let bw = peer_b.display.physical_width_mm;
+        let bh = peer_b.display.physical_height_mm;
+        let cw = peer_c.display.physical_width_mm;
 
         let mut layout = SpaceLayout::new();
         layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
-        layout.add_device(PlacedDevice::new(peer_b.clone(), -600.0, 0.0)).unwrap();
-        layout.add_device(PlacedDevice::new(peer_c.clone(), -600.0, 0.0)).unwrap();
+        // Stack peer_b (top half [0, lh/2]) and peer_c (bottom half [lh/2, lh]) along local's Left edge.
+        layout
+            .add_device(PlacedDevice::new(peer_b.clone(), -bw, lh * 0.5 - bh))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(peer_c.clone(), -cw, lh * 0.5))
+            .unwrap();
 
         let mut engine = DeskEngine::new(
             local.id.clone(),
@@ -6528,27 +6480,11 @@ mod clamped_edge_tests {
                 device: peer.clone(),
                 now_ms: 0,
             });
+            let _ = engine.handle(EngineInput::SetPeerCrossingMode {
+                device: peer.clone(),
+                mode: CrossingMode::SlideScreen,
+            });
         }
-        engine
-            .set_peer_portal_slot(
-                &peer_b.id,
-                PortalSlot {
-                    edge: Edge::Left,
-                    start_ratio: 0.0,
-                    end_ratio: 0.5,
-                },
-            )
-            .unwrap();
-        engine
-            .set_peer_portal_slot(
-                &peer_c.id,
-                PortalSlot {
-                    edge: Edge::Left,
-                    start_ratio: 0.5,
-                    end_ratio: 1.0,
-                },
-            )
-            .unwrap();
 
         // Push upper-left segment (y=25% = 270px) -> approaches peer_b with [0.0, 0.5].
         let app_b = engine.handle(EngineInput::LocalPointerMove {
@@ -6563,8 +6499,8 @@ mod clamped_edge_tests {
             EngineEffect::EdgeApproach { target, edge: Edge::Left, progress, start_ratio, end_ratio, monitor_index: 0 }
                 if *target == peer_b.id
                     && *progress > 0.0
-                    && (*start_ratio - 0.0).abs() < f32::EPSILON
-                    && (*end_ratio - 0.5).abs() < f32::EPSILON
+                    && (*start_ratio - 0.0).abs() < 0.01
+                    && (*end_ratio - 0.5).abs() < 0.01
         )));
 
         // Slide down into lower-left segment (y=75% = 810px) at t=260ms:
@@ -6577,22 +6513,22 @@ mod clamped_edge_tests {
             dy_px: 0.0,
             now_ms: 260,
         });
-        assert!(switch_c.contains(&EngineEffect::EdgeApproach {
-            target: peer_b.id.clone(),
-            edge: Edge::Left,
-            progress: 0.0,
-            start_ratio: 0.0,
-            end_ratio: 0.5,
-            monitor_index: 0,
-        }));
+        assert!(switch_c.iter().any(|e| matches!(
+            e,
+            EngineEffect::EdgeApproach { target, edge: Edge::Left, progress, start_ratio, end_ratio, monitor_index: 0 }
+                if *target == peer_b.id
+                    && *progress == 0.0
+                    && (*start_ratio - 0.0).abs() < 0.01
+                    && (*end_ratio - 0.5).abs() < 0.01
+        )));
         assert!(switch_c.iter().any(|e| matches!(
             e,
             EngineEffect::EdgeApproach { target, edge: Edge::Left, progress, start_ratio, end_ratio, monitor_index: 0 }
                 if *target == peer_c.id
                     && *progress > 0.0
                     && *progress < 1.0
-                    && (*start_ratio - 0.5).abs() < f32::EPSILON
-                    && (*end_ratio - 1.0).abs() < f32::EPSILON
+                    && (*start_ratio - 0.5).abs() < 0.01
+                    && (*end_ratio - 1.0).abs() < 0.01
         )));
         assert!(engine.active_slide().is_none());
 
@@ -6617,25 +6553,19 @@ mod clamped_edge_tests {
     fn dormant_wan_peer_approaches_slides_with_needs_connect_and_connects_cleanly() {
         let local = make_desktop_dev("laptop", Platform::MacOs);
         let wan_pc = make_desktop_dev("home-wan", Platform::Windows);
+        let lw = local.display.physical_width_mm;
 
         let mut layout = SpaceLayout::new();
         layout.add_device(PlacedDevice::new(local.clone(), 0.0, 0.0)).unwrap();
         let mut engine = DeskEngine::new(local.id.clone(), layout, EngineConfig::default()).unwrap();
 
         engine
-            .upsert_reachable_peer(
-                PlacedDevice::new(wan_pc.clone(), 600.0, 0.0),
-                Some(PortalSlot {
-                    edge: Edge::Right,
-                    start_ratio: 0.0,
-                    end_ratio: 0.5,
-                }),
-            )
+            .upsert_reachable_peer(PlacedDevice::new(wan_pc.clone(), lw, 0.0))
             .unwrap();
         assert_eq!(engine.peer_availability(&wan_pc.id), PeerAvailability::Dormant);
         assert!(engine.is_peer_dormant(&wan_pc.id));
 
-        // Edge push on [0.0, 0.5] emits EdgeApproach, then SlideFocusEntered with needs_connect = true!
+        // Edge push on Right emits EdgeApproach [0.0, 1.0], then SlideFocusEntered with needs_connect = true!
         let app = engine.handle(EngineInput::LocalPointerMove {
             x_px: 1919.0,
             y_px: 270.0,
@@ -6649,7 +6579,7 @@ mod clamped_edge_tests {
                 if *target == wan_pc.id
                     && *progress > 0.0
                     && (*start_ratio - 0.0).abs() < f32::EPSILON
-                    && (*end_ratio - 0.5).abs() < f32::EPSILON
+                    && (*end_ratio - 1.0).abs() < f32::EPSILON
         )));
         let entered = engine.handle(EngineInput::Tick { now_ms: 310 });
         assert!(entered.contains(&EngineEffect::SlideFocusEntered {
@@ -8150,6 +8080,341 @@ mod clamped_edge_tests {
                 needs_connect: false,
             }),
             "pushing Top on disconnected Win Monitor 1 should chain into peer above Monitor 1: {chained:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shared_edge_gap_stays_empty_and_asleep_wakeable_beats_awake_fallback() {
+        let local_display = DisplaySpec {
+            pixel_width: 1000,
+            pixel_height: 1000,
+            physical_width_mm: 500.0,
+            physical_height_mm: 300.0,
+            scale_factor: 1.0,
+        };
+        let peer_display = DisplaySpec {
+            pixel_width: 400,
+            pixel_height: 300,
+            physical_width_mm: 200.0,
+            physical_height_mm: 100.0,
+            scale_factor: 1.0,
+        };
+        let local = DeviceInfo::new(
+            DeviceId::new("local"),
+            "Local",
+            Platform::MacOs,
+            DeviceRole::Control,
+            local_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let upper = DeviceInfo::new(
+            DeviceId::new("upper"),
+            "Upper",
+            Platform::Windows,
+            DeviceRole::Control,
+            peer_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let lower = DeviceInfo::new(
+            DeviceId::new("lower"),
+            "Lower",
+            Platform::MacOs,
+            DeviceRole::Control,
+            peer_display,
+            DeviceCapabilities::desktop_full(),
+        );
+
+        let mut layout = SpaceLayout::new();
+        layout
+            .add_device(PlacedDevice::new(local.clone(), 0.0, 0.0))
+            .unwrap();
+        // Upper occupies [0..100mm], lower occupies [200..300mm], leaving [100..200mm] uncovered.
+        layout
+            .add_device(PlacedDevice::new(upper.clone(), 500.0, 0.0))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(lower.clone(), 500.0, 200.0))
+            .unwrap();
+
+        let mut engine = DeskEngine::new(
+            local.id.clone(),
+            layout,
+            EngineConfig {
+                heartbeat_timeout_ms: 10_000,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        for peer in [&upper.id, &lower.id] {
+            engine.handle(EngineInput::PeerConnected {
+                device: peer.clone(),
+                now_ms: 100,
+            });
+            engine.handle(EngineInput::SetPeerCrossingMode {
+                device: peer.clone(),
+                mode: CrossingMode::SlideScreen,
+            });
+        }
+
+        // 1. Pushing through the uncovered middle gap (y=500px => 150mm) must NOT invoke
+        //    full-edge fallback or emit any EdgeApproach highlight.
+        let gap_effects = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 999.0,
+            y_px: 500.0,
+            dx_px: 8.0,
+            dy_px: 0.0,
+            now_ms: 1_000,
+        });
+        assert!(
+            !gap_effects
+                .iter()
+                .any(|e| matches!(e, EngineEffect::EdgeApproach { .. })),
+            "uncovered gap between stacked peers must not capture or glow: {gap_effects:?}"
+        );
+
+        // 2. Make lower peer asleep & wakeable. Pushing lower segment (y=850px => 255mm) must
+        //    target `lower` with `target_asleep: true`, NEVER letting awake `upper` steal it!
+        engine.set_screen_asleep(&lower.id, true);
+        engine.set_peer_wakeable(&lower.id, true);
+        let lower_effects = engine.handle(EngineInput::LocalPointerMove {
+            x_px: 999.0,
+            y_px: 850.0,
+            dx_px: 8.0,
+            dy_px: 0.0,
+            now_ms: 1_100,
+        });
+        assert!(
+            lower_effects.iter().any(|e| matches!(
+                e,
+                EngineEffect::EdgeApproach {
+                    target,
+                    edge: Edge::Right,
+                    start_ratio,
+                    end_ratio,
+                    ..
+                } if *target == lower.id && *start_ratio > 0.6 && *end_ratio >= 0.99
+            )),
+            "pushing asleep wakeable lower segment must hit lower (not awake upper): {lower_effects:?}"
+        );
+        let wake_effects = engine.handle(EngineInput::Tick { now_ms: 1_400 });
+        assert!(
+            wake_effects.iter().any(|e| matches!(
+                e,
+                EngineEffect::RequestDisplayWake {
+                    target,
+                    slide_in: true,
+                    ..
+                } if *target == lower.id
+            )),
+            "dwelling on asleep wakeable lower segment must emit RequestDisplayWake for lower: {wake_effects:?}"
+        );
+    }
+
+    #[test]
+    fn shared_edge_preserves_narrow_segment_and_half_open_boundary_is_deterministic() {
+        let local_display = DisplaySpec {
+            pixel_width: 1000,
+            pixel_height: 1000,
+            physical_width_mm: 500.0,
+            physical_height_mm: 1000.0,
+            scale_factor: 1.0,
+        };
+        // Narrow 30mm tall peer (3% of 1000mm height -> < 5% overlap).
+        let narrow_display = DisplaySpec {
+            pixel_width: 200,
+            pixel_height: 60,
+            physical_width_mm: 150.0,
+            physical_height_mm: 30.0,
+            scale_factor: 1.0,
+        };
+        let half_display = DisplaySpec {
+            pixel_width: 400,
+            pixel_height: 500,
+            physical_width_mm: 200.0,
+            physical_height_mm: 500.0,
+            scale_factor: 1.0,
+        };
+        let local = DeviceInfo::new(
+            DeviceId::new("local"),
+            "Local",
+            Platform::MacOs,
+            DeviceRole::Control,
+            local_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let narrow = DeviceInfo::new(
+            DeviceId::new("narrow"),
+            "Narrow",
+            Platform::Android,
+            DeviceRole::Control,
+            narrow_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let top_half = DeviceInfo::new(
+            DeviceId::new("z-top"),
+            "Top",
+            Platform::Windows,
+            DeviceRole::Control,
+            half_display,
+            DeviceCapabilities::desktop_full(),
+        );
+        let bottom_half = DeviceInfo::new(
+            DeviceId::new("a-bottom"),
+            "Bottom",
+            Platform::MacOs,
+            DeviceRole::Control,
+            half_display,
+            DeviceCapabilities::desktop_full(),
+        );
+
+        let mut layout = SpaceLayout::new();
+        layout
+            .add_device(PlacedDevice::new(local.clone(), 0.0, 0.0))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(narrow.clone(), 500.0, 0.0))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(top_half.clone(), 500.0, 50.0))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(bottom_half.clone(), 500.0, 550.0))
+            .unwrap();
+
+        let seg = layout.edge_approach_segment(
+            &local.id,
+            &narrow.id,
+            Edge::Right,
+            999.0,
+            10.0,
+            true,
+            |_| true,
+        );
+        assert!(
+            seg.0.abs() < 1e-4 && (seg.1 - 0.03).abs() < 1e-4,
+            "narrow 3% overlap must stay (0.0, 0.03) instead of expanding to full edge: {seg:?}"
+        );
+
+        // Exact shared seam y=550mm between top_half [50..550] and bottom_half [550..1050]:
+        // half-open [start, end) ownership deterministically picks bottom_half.
+        let seam = layout
+            .find_crossing_with_bridge(&local.id, Edge::Right, 999.0, 550.0, |_| true)
+            .expect("crossing at shared boundary");
+        assert_eq!(seam.target_device, bottom_half.id);
+
+        // Even 1 mm inside an uncovered gap [30..50] between `narrow` [0..30] and `top_half`
+        // [50..550] must return None (no ±2 mm bleed into shared-edge gaps).
+        let gap_edge =
+            layout.find_crossing_with_bridge(&local.id, Edge::Right, 999.0, 31.0, |_| true);
+        assert!(
+            gap_edge.is_none(),
+            "1 mm inside shared-edge gap must stay empty without ±2 mm overshoot: {gap_edge:?}"
+        );
+    }
+
+    #[test]
+    fn chained_slide_traversal_leaves_uncovered_shared_edge_gap_empty() {
+        let local_display = DisplaySpec {
+            pixel_width: 1000,
+            pixel_height: 1000,
+            physical_width_mm: 400.0,
+            physical_height_mm: 300.0,
+            scale_factor: 1.0,
+        };
+        let peer_a_display = DisplaySpec {
+            pixel_width: 1000,
+            pixel_height: 1000,
+            physical_width_mm: 400.0,
+            physical_height_mm: 300.0,
+            scale_factor: 1.0,
+        };
+        let small_display = DisplaySpec {
+            pixel_width: 400,
+            pixel_height: 300,
+            physical_width_mm: 200.0,
+            physical_height_mm: 100.0,
+            scale_factor: 1.0,
+        };
+        let mk = |id: &str, d: DisplaySpec| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                id,
+                Platform::MacOs,
+                DeviceRole::Control,
+                d,
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let local = mk("local", local_display);
+        let peer_a = mk("peer-a", peer_a_display);
+        let upper_b = mk("upper-b", small_display);
+        let lower_c = mk("lower-c", small_display);
+
+        let mut layout = SpaceLayout::new();
+        layout
+            .add_device(PlacedDevice::new(local.clone(), 0.0, 0.0))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(peer_a.clone(), 400.0, 0.0))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(upper_b.clone(), 800.0, 0.0))
+            .unwrap();
+        layout
+            .add_device(PlacedDevice::new(lower_c.clone(), 800.0, 200.0))
+            .unwrap();
+
+        let mut engine = DeskEngine::new(
+            local.id.clone(),
+            layout,
+            EngineConfig {
+                heartbeat_timeout_ms: 10_000,
+                ..EngineConfig::default()
+            },
+        )
+        .unwrap();
+        for id in [&peer_a.id, &upper_b.id, &lower_c.id] {
+            engine.handle(EngineInput::PeerConnected {
+                device: id.clone(),
+                now_ms: 100,
+            });
+            engine.handle(EngineInput::SetPeerCrossingMode {
+                device: id.clone(),
+                mode: CrossingMode::SlideScreen,
+            });
+        }
+        engine.enter_slide_screen(peer_a.id.clone(), Edge::Right, 0, 200, &mut Vec::new());
+
+        // Pushing through uncovered middle gap [100..200mm] on peer_a's Right edge (frac=0.5)
+        // must NOT chain into upper_b or lower_c via full-edge fallback!
+        let gap_res = engine.handle(EngineInput::SlideCrossOuterEdge {
+            monitor_index: 0,
+            edge: Edge::Right,
+            display_index: 0,
+            cursor_frac: 0.5,
+            now_ms: 300,
+        });
+        assert!(
+            gap_res.is_empty(),
+            "chained slide push through uncovered gap must not capture a neighbor: {gap_res:?}"
+        );
+        assert_eq!(engine.active_slide_on(0), Some((&peer_a.id, Edge::Right)));
+
+        // Pushing through lower_c's segment (frac=0.85 => 255mm) chains directly into lower_c.
+        let hit_res = engine.handle(EngineInput::SlideCrossOuterEdge {
+            monitor_index: 0,
+            edge: Edge::Right,
+            display_index: 0,
+            cursor_frac: 0.85,
+            now_ms: 400,
+        });
+        assert!(
+            hit_res.iter().any(|e| matches!(
+                e,
+                EngineEffect::SlideFocusEntered { target, .. } if *target == lower_c.id
+            )),
+            "chained slide push through lower_c's segment must enter lower_c: {hit_res:?}"
         );
     }
 }

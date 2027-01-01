@@ -16,11 +16,13 @@ use tokio::io::Interest;
 use unbezel_relay_proto::{ControlPacket, MAX_PACKET, MTU, Ticket};
 
 use super::{
-    Arc, ConnectionPath, ControlMessage, Endpoint, EndpointConfig, InitialHandshakePayload,
-    Ordering, PROTOCOL_VERSION, PeerFingerprint, PeerSession, PersonalLink, QuicNode, RESUME,
-    SocketAddr, TransportConfig, TransportError, TrustStore, UDP_SOCKET_BUFFER_TARGETS,
-    build_interactive_client_config, build_server_config, extract_peer_fingerprint,
-    read_control_frame, validate_hello, write_control_frame,
+    Arc, ConnectionPath, ControlCapabilities, ControlHandshakeV4, ControlMessage, Endpoint,
+    EndpointConfig, HandshakeMode, HandshakeRole, InitialHandshakePayload, NegotiatedProtocol,
+    Ordering, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PeerFingerprint, PeerSession, PersonalLink,
+    QuicNode, RESUME, SocketAddr, TransportConfig, TransportError, TrustStore,
+    UDP_SOCKET_BUFFER_TARGETS, build_interactive_client_config, build_server_config,
+    extract_peer_fingerprint, is_v4_alpn, read_control_frame, read_v4_handshake_frame,
+    validate_hello, write_control_frame, write_v4_handshake_frame,
 };
 
 /// Maximum QUIC datagrams Quinn may pack into a single `Transmit` for `RelaySocket::try_send`.
@@ -318,28 +320,79 @@ impl QuicNode {
         }
         let (mut tx, mut rx) = connection.accept_bi().await?;
         let _ = tx.set_priority(cfg.control_stream_priority);
-        let mut tag = [0];
-        rx.read_exact(&mut tag).await?;
-        if tag != [RESUME] {
-            return Err(TransportError::Handshake(
-                "only personal resume is allowed".into(),
-            ));
-        }
-        let peer = validate_hello(
-            read_control_frame(&mut rx)
+        let (peer, protocol) = if is_v4_alpn(&connection) {
+            let client_hs = read_v4_handshake_frame(&mut rx, true)
                 .await?
-                .ok_or(TransportError::Disconnected)?,
-        )?;
-        write_control_frame(
-            &mut tx,
-            &ControlMessage::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                device: self.local_device().clone(),
-            },
-        )
-        .await?;
+                .ok_or(TransportError::Disconnected)?;
+            if client_hs.role != HandshakeRole::Client {
+                return Err(TransportError::Handshake(
+                    "expected Client role in relay v4 handshake".into(),
+                ));
+            }
+            if client_hs.protocol_version != PROTOCOL_VERSION_V4 {
+                let reply = ControlHandshakeV4::new(
+                    HandshakeRole::Server,
+                    HandshakeMode::Standard,
+                    self.local_device().clone(),
+                    ControlCapabilities::NONE,
+                );
+                let _ = write_v4_handshake_frame(&mut tx, false, &reply).await;
+                let _ = tx.finish();
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_millis(250), tx.stopped()).await;
+                return Err(TransportError::VersionMismatch {
+                    peer_id: client_hs.device.id.as_str().to_owned(),
+                    local_version: PROTOCOL_VERSION_V4,
+                    remote_version: client_hs.protocol_version,
+                });
+            }
+            if client_hs.mode != HandshakeMode::PersonalResume
+                || client_hs.bulk_pair_token.is_some()
+            {
+                return Err(TransportError::Handshake(
+                    "only personal resume is allowed".into(),
+                ));
+            }
+            let local_caps = cfg.effective_capabilities_for(
+                self.local_device().platform,
+                HandshakeMode::PersonalResume,
+            );
+            let server_hs = ControlHandshakeV4::new(
+                HandshakeRole::Server,
+                HandshakeMode::PersonalResume,
+                self.local_device().clone(),
+                local_caps,
+            );
+            write_v4_handshake_frame(&mut tx, false, &server_hs).await?;
+            (
+                client_hs.device,
+                NegotiatedProtocol::v4(local_caps, client_hs.capabilities, client_hs.tlvs),
+            )
+        } else {
+            let mut tag = [0];
+            rx.read_exact(&mut tag).await?;
+            if tag != [RESUME] {
+                return Err(TransportError::Handshake(
+                    "only personal resume is allowed".into(),
+                ));
+            }
+            let peer = validate_hello(
+                read_control_frame(&mut rx)
+                    .await?
+                    .ok_or(TransportError::Disconnected)?,
+            )?;
+            write_control_frame(
+                &mut tx,
+                &ControlMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    device: self.local_device().clone(),
+                },
+            )
+            .await?;
+            (peer, NegotiatedProtocol::legacy_v3())
+        };
         let mut session = PeerSession::new(
-            connection, None, peer, fp, tx, rx, cfg, false, false, None, None,
+            connection, None, peer, fp, tx, rx, cfg, false, false, None, None, protocol,
         );
         session.personal_link = Some(PersonalLink::Resume);
         Ok(session)

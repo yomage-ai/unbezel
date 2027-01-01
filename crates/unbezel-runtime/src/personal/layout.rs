@@ -4,7 +4,7 @@ use super::{PersonalSpace, Result, Roster, State, encode, sign};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use unbezel_core::SEAM_EPSILON_MM;
-use unbezel_proto::{DeviceInfo, Edge, EdgePortalSlot, Platform};
+use unbezel_proto::{DeviceInfo, DisplaySpec, MonitorRect, Platform};
 use unbezel_transport::NodeIdentity;
 
 pub(crate) type Point = (f32, f32);
@@ -71,104 +71,246 @@ fn signing_bytes(body: &Body) -> Result<Vec<u8>> {
     encode(&("unbezel/screen-position/v1", body))
 }
 
-/// Persisted state of a proportional edge portal slot in `PersonalSpace`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum PortalSlotRecordState {
-    Missing,
-    Cleared,
-    Bound(EdgePortalSlot),
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StoredMonitorRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub(crate) struct PortalSlotKey {
-    pub host: String,
-    pub target: String,
-}
-
-/// Deterministic integer-scaled proportional portal slot (`0..=10_000` => `0.0..=1.0`)
-/// persisted in `personal-space-v1.json` with `#[serde(default)]` for backward compatibility.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct StoredPortalSlot {
-    pub edge: Edge,
-    pub start_ten_thousandths: u16,
-    pub end_ten_thousandths: u16,
-}
-
-impl Default for StoredPortalSlot {
-    fn default() -> Self {
+impl From<&MonitorRect> for StoredMonitorRect {
+    fn from(m: &MonitorRect) -> Self {
         Self {
-            edge: Edge::Right,
-            start_ten_thousandths: 0,
-            end_ten_thousandths: 10_000,
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
         }
     }
 }
 
-impl StoredPortalSlot {
-    pub(crate) fn from_slot(slot: EdgePortalSlot) -> Option<Self> {
-        let norm = slot.normalized()?;
-        let start = (norm.start_ratio * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
-        let end = (norm.end_ratio * 10_000.0).round().clamp(0.0, 10_000.0) as u16;
-        if end <= start || end > 10_000 {
-            return None;
+impl From<&StoredMonitorRect> for MonitorRect {
+    fn from(m: &StoredMonitorRect) -> Self {
+        Self {
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
         }
-        Some(Self {
-            edge: norm.edge,
-            start_ten_thousandths: start,
-            end_ten_thousandths: end,
-        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct GeometryBody {
+    space: String,
+    screen: ScreenId,
+    admission: String,
+    counter: u64,
+    pixel_width: u32,
+    pixel_height: u32,
+    width_um: u32,
+    height_um: u32,
+    scale_milli: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    monitors: Vec<StoredMonitorRect>,
+}
+
+/// Signed last-known display metrics and monitor arrangement published by each member
+/// for itself, gossiped across the Personal Space so offline and WAN-dormant peers
+/// preserve their true physical size without requiring an active session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Geometry {
+    body: GeometryBody,
+    signature: String,
+}
+
+fn geometry_signing_bytes(body: &GeometryBody) -> Result<Vec<u8>> {
+    encode(&("unbezel/screen-geometry/v1", body))
+}
+
+impl Geometry {
+    fn current(&self, roster: &Roster) -> bool {
+        let b = &self.body;
+        roster.space.as_ref() == Some(&b.space)
+            && roster
+                .members
+                .get(&b.screen.member)
+                .is_some_and(|m| m.admission == b.admission)
     }
 
-    pub(crate) fn to_slot(self) -> Option<EdgePortalSlot> {
-        if self.end_ten_thousandths <= self.start_ten_thousandths
-            || self.end_ten_thousandths > 10_000
-        {
-            return None;
-        }
-        EdgePortalSlot::new(
-            self.edge,
-            f32::from(self.start_ten_thousandths) / 10_000.0,
-            f32::from(self.end_ten_thousandths) / 10_000.0,
-        )
-    }
-
-    fn cmp_key(self) -> (u8, u16, u16) {
-        let edge_ord = match self.edge {
-            Edge::Left => 0,
-            Edge::Right => 1,
-            Edge::Top => 2,
-            Edge::Bottom => 3,
+    pub(super) fn to_display_and_monitors(&self) -> Option<(DisplaySpec, Vec<MonitorRect>)> {
+        let b = &self.body;
+        let display = DisplaySpec {
+            pixel_width: b.pixel_width,
+            pixel_height: b.pixel_height,
+            physical_width_mm: b.width_um as f32 / 1000.0,
+            physical_height_mm: b.height_um as f32 / 1000.0,
+            scale_factor: b.scale_milli as f32 / 1000.0,
         };
-        (edge_ord, self.start_ten_thousandths, self.end_ten_thousandths)
+        if !display.is_valid() {
+            return None;
+        }
+        let monitors: Vec<MonitorRect> = b.monitors.iter().map(MonitorRect::from).collect();
+        if !MonitorRect::valid_layout(&monitors, display) {
+            return None;
+        }
+        Some((display, monitors))
+    }
+
+    fn matches_metrics(
+        &self,
+        pixel_width: u32,
+        pixel_height: u32,
+        width_um: u32,
+        height_um: u32,
+        scale_milli: u32,
+        monitors: &[StoredMonitorRect],
+    ) -> bool {
+        let b = &self.body;
+        b.pixel_width == pixel_width
+            && b.pixel_height == pixel_height
+            && b.width_um == width_um
+            && b.height_um == height_um
+            && b.scale_milli == scale_milli
+            && b.monitors == monitors
     }
 }
 
-/// Last-writer-wins persisted proportional edge portal slot binding (with `None` tombstone
-/// for deletions) replicated across Personal Space devices.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct PortalSlotRecord {
-    pub host: String,
-    pub target: String,
-    pub updated_at_ms: u64,
-    pub slot: Option<StoredPortalSlot>,
-}
+pub(super) type Geometries = BTreeMap<ScreenId, Geometry>;
 
-impl PortalSlotRecord {
-    fn key(&self) -> PortalSlotKey {
-        PortalSlotKey {
-            host: self.host.clone(),
-            target: self.target.clone(),
+pub(super) fn merge_geometries(
+    geometries: &mut Geometries,
+    roster: &Roster,
+    incoming: Vec<Geometry>,
+) -> Result<()> {
+    for geo in incoming {
+        let b = &geo.body;
+        if !geo.current(roster) || geometries.get(&b.screen) == Some(&geo) {
+            continue;
+        }
+        if b.counter == 0
+            || b.counter == u64::MAX
+            || b.screen.display >= 32
+            || b.monitors.len() > 16
+            || b.width_um == 0
+            || b.height_um == 0
+            || b.width_um > 20_000_000
+            || b.height_um > 20_000_000
+            || b.scale_milli == 0
+            || b.scale_milli > 16_000
+            || geo.to_display_and_monitors().is_none()
+        {
+            return Err("屏幕几何参数无效".into());
+        }
+        roster.members[&b.screen.member]
+            .device
+            .verify(&geometry_signing_bytes(b)?, &geo.signature)?;
+        if geometries
+            .get(&b.screen)
+            .is_none_or(|old| b.counter > old.body.counter)
+        {
+            geometries.insert(b.screen.clone(), geo);
         }
     }
+    Ok(())
+}
 
-    fn version(&self) -> (u64, bool, Option<(u8, u16, u16)>) {
-        (
-            self.updated_at_ms,
-            self.slot.is_some(),
-            self.slot.map(StoredPortalSlot::cmp_key),
+pub(super) fn reconcile_geometries(geometries: &mut Geometries, roster: &Roster, owner: &str) {
+    if !roster.members.contains_key(owner) {
+        geometries.clear();
+        return;
+    }
+    geometries.retain(|_, g| g.current(roster));
+}
+
+pub(super) fn write_local_geometry(
+    geometries: &mut Geometries,
+    roster: &Roster,
+    key: &NodeIdentity,
+    display: DisplaySpec,
+    monitors: &[MonitorRect],
+) -> Result<()> {
+    if !display.is_valid() || !MonitorRect::valid_layout(monitors, display) || monitors.len() > 16 {
+        return Err("显示器几何参数无效".into());
+    }
+    let width_um = (display.physical_width_mm * 1000.0).round();
+    let height_um = (display.physical_height_mm * 1000.0).round();
+    let scale_milli = (display.scale_factor * 1000.0).round();
+    if !width_um.is_finite()
+        || !height_um.is_finite()
+        || !scale_milli.is_finite()
+        || width_um < 1.0
+        || height_um < 1.0
+        || width_um > 20_000_000.0
+        || height_um > 20_000_000.0
+        || scale_milli < 1.0
+        || scale_milli > 16_000.0
+    {
+        return Err("显示器几何参数超出范围".into());
+    }
+    let width_um = width_um as u32;
+    let height_um = height_um as u32;
+    let scale_milli = scale_milli as u32;
+    let stored_monitors: Vec<StoredMonitorRect> =
+        monitors.iter().map(StoredMonitorRect::from).collect();
+    let owner = key.fingerprint().full_hex();
+    let screen = ScreenId::desktop(owner.clone());
+    let space = roster.space.clone().ok_or("尚未加入个人空间")?;
+    let admission = roster
+        .members
+        .get(&owner)
+        .ok_or("本机已退出")?
+        .admission
+        .clone();
+    if let Some(existing) = geometries.get(&screen)
+        && existing.body.space == space
+        && existing.body.admission == admission
+        && existing.matches_metrics(
+            display.pixel_width,
+            display.pixel_height,
+            width_um,
+            height_um,
+            scale_milli,
+            &stored_monitors,
         )
+    {
+        return Ok(());
+    }
+    let counter = geometries
+        .get(&screen)
+        .map_or(1, |g| g.body.counter.saturating_add(1));
+    if counter == u64::MAX {
+        return Err("几何版本计数已满".into());
+    }
+    let body = GeometryBody {
+        space,
+        screen: screen.clone(),
+        admission,
+        counter,
+        pixel_width: display.pixel_width,
+        pixel_height: display.pixel_height,
+        width_um,
+        height_um,
+        scale_milli,
+        monitors: stored_monitors,
+    };
+    let signature = sign(key, &geometry_signing_bytes(&body)?)?;
+    geometries.insert(screen, Geometry { body, signature });
+    Ok(())
+}
+
+/// Fallback physical display spec used only for a personal member whose real geometry has not
+/// been gossiped yet (e.g. legacy peer before geometry replication).
+pub fn default_display_for_platform(platform: Platform) -> DisplaySpec {
+    match platform {
+        Platform::Android | Platform::Ios => {
+            DisplaySpec::from_diagonal_inches(1170, 2532, 6.1, 3.0)
+        }
+        Platform::MacOs => DisplaySpec::from_diagonal_inches(2880, 1800, 14.2, 2.0),
+        Platform::Windows | Platform::Linux => {
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0)
+        }
     }
 }
 
@@ -176,7 +318,6 @@ impl PortalSlotRecord {
 pub(super) struct Layout {
     pub clock: u64,
     pub positions: BTreeMap<ScreenId, Position>,
-    pub portal_slots: BTreeMap<PortalSlotKey, PortalSlotRecord>,
 }
 
 impl Layout {
@@ -205,38 +346,6 @@ impl Layout {
                 .is_none_or(|old| (pos.version(), b.origin) > (old.version(), old.body.origin))
             {
                 self.positions.insert(b.screen.clone(), pos);
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn merge_portal_slots(
-        &mut self,
-        roster: &Roster,
-        incoming: Vec<PortalSlotRecord>,
-    ) -> Result<()> {
-        for rec in incoming {
-            if rec.host.is_empty()
-                || rec.target.is_empty()
-                || rec.host == rec.target
-                || rec.updated_at_ms == 0
-                || !roster.members.contains_key(&rec.host)
-                || !roster.members.contains_key(&rec.target)
-            {
-                continue;
-            }
-            if let Some(slot) = rec.slot
-                && slot.to_slot().is_none()
-            {
-                return Err("门户边段比例无效".into());
-            }
-            let key = rec.key();
-            if self
-                .portal_slots
-                .get(&key)
-                .is_none_or(|old| rec.version() > old.version())
-            {
-                self.portal_slots.insert(key, rec);
             }
         }
         Ok(())
@@ -272,9 +381,6 @@ impl Layout {
         for (id, xy, manual) in retained {
             self.write(roster, key, id, xy, manual)?;
         }
-        self.portal_slots.retain(|k, _| {
-            roster.members.contains_key(&k.host) && roster.members.contains_key(&k.target)
-        });
         Ok(())
     }
 
@@ -497,8 +603,56 @@ impl Layout {
 }
 
 impl PersonalSpace {
-    pub(crate) fn layout_revision(&self) -> u64 {
+    pub fn layout_revision(&self) -> u64 {
         self.state.borrow().layout_revision
+    }
+
+    pub fn geometry_revision(&self) -> u64 {
+        self.state.borrow().geometry_revision
+    }
+
+    /// Monotonic tuple tracking roster, layout position, and display geometry revisions.
+    pub fn workspace_revision(&self) -> (u64, u64, u64) {
+        let s = self.state.borrow();
+        (s.revision, s.layout_revision, s.geometry_revision)
+    }
+
+    /// Persists and signs this device's current display metrics & multi-monitor layout
+    /// so other Personal Space members (including offline or non-relay LAN peers via gossip)
+    /// render its true physical dimensions.
+    pub fn update_local_geometry(
+        &self,
+        display: DisplaySpec,
+        monitors: &[MonitorRect],
+    ) -> Result<()> {
+        self.commit(|state| {
+            if !state.active(&self.owner) {
+                return Ok(());
+            }
+            write_local_geometry(
+                &mut state.geometries,
+                &state.roster,
+                &self.identity,
+                display,
+                monitors,
+            )
+        })
+    }
+
+    /// Returns the last signed `(DisplaySpec, Vec<MonitorRect>)` gossiped for `member_fp`, if any.
+    pub fn member_geometry(&self, member_fp: &str) -> Option<(DisplaySpec, Vec<MonitorRect>)> {
+        let fp = member_fp.trim().to_ascii_lowercase();
+        if fp.is_empty() {
+            return None;
+        }
+        let state = self.state.borrow();
+        if !state.active(&self.owner) {
+            return None;
+        }
+        state
+            .geometries
+            .get(&ScreenId::desktop(fp))
+            .and_then(Geometry::to_display_and_monitors)
     }
 
     pub(crate) fn project(&self, screens: &[Screen]) -> Projection {
@@ -513,6 +667,10 @@ impl PersonalSpace {
 
     pub(crate) fn local_screen(&self) -> ScreenId {
         ScreenId::desktop(self.owner.clone())
+    }
+
+    pub(crate) fn has_position(&self, id: &ScreenId) -> bool {
+        self.state.borrow().layout.positions.contains_key(id)
     }
 
     /// Returns the persisted relative `(x_mm, y_mm)` placement of `target_fp` relative to `local`
@@ -535,173 +693,6 @@ impl PersonalSpace {
         proj.get(&ScreenId::desktop(fp)).map(|p| p.origin)
     }
 
-    /// Persisted state of a proportional edge portal slot record in `PersonalSpace`.
-    pub(crate) fn portal_slot_record(
-        &self,
-        host_fp: &str,
-        target_fp: &str,
-    ) -> PortalSlotRecordState {
-        let state = self.state.borrow();
-        if !state.active(&self.owner) {
-            return PortalSlotRecordState::Missing;
-        }
-        let key = PortalSlotKey {
-            host: host_fp.trim().to_ascii_lowercase(),
-            target: target_fp.trim().to_ascii_lowercase(),
-        };
-        match state.layout.portal_slots.get(&key) {
-            None => PortalSlotRecordState::Missing,
-            Some(rec) => match rec.slot.and_then(StoredPortalSlot::to_slot) {
-                Some(slot) => PortalSlotRecordState::Bound(slot),
-                None => PortalSlotRecordState::Cleared,
-            },
-        }
-    }
-
-    /// Returns the persisted proportional edge portal slot for `(host_fp, target_fp)`, if any.
-    pub fn portal_slot(&self, host_fp: &str, target_fp: &str) -> Option<EdgePortalSlot> {
-        let state = self.state.borrow();
-        if !state.active(&self.owner) {
-            return None;
-        }
-        let key = PortalSlotKey {
-            host: host_fp.trim().to_ascii_lowercase(),
-            target: target_fp.trim().to_ascii_lowercase(),
-        };
-        state
-            .layout
-            .portal_slots
-            .get(&key)
-            .and_then(|rec| rec.slot)
-            .and_then(StoredPortalSlot::to_slot)
-    }
-
-    /// Returns all active proportional edge portal slots persisted for `host_fp`.
-    pub fn portal_slots_for_host(&self, host_fp: &str) -> Vec<(String, EdgePortalSlot)> {
-        let state = self.state.borrow();
-        if !state.active(&self.owner) {
-            return Vec::new();
-        }
-        let host = host_fp.trim().to_ascii_lowercase();
-        state
-            .layout
-            .portal_slots
-            .iter()
-            .filter_map(|(k, rec)| {
-                if k.host != host {
-                    return None;
-                }
-                let slot = rec.slot.and_then(StoredPortalSlot::to_slot)?;
-                Some((k.target.clone(), slot))
-            })
-            .collect()
-    }
-
-    /// Returns all active persisted `(host_fp, target_fp, EdgePortalSlot)` bindings.
-    pub fn all_portal_slots(&self) -> Vec<(String, String, EdgePortalSlot)> {
-        let state = self.state.borrow();
-        if !state.active(&self.owner) {
-            return Vec::new();
-        }
-        state
-            .layout
-            .portal_slots
-            .iter()
-            .filter_map(|(k, rec)| {
-                let slot = rec.slot.and_then(StoredPortalSlot::to_slot)?;
-                Some((k.host.clone(), k.target.clone(), slot))
-            })
-            .collect()
-    }
-
-    /// Returns the highest timestamp across all persisted portal slot records (`0` if none).
-    pub fn portal_layout_updated_at_ms(&self) -> u64 {
-        self.state
-            .borrow()
-            .layout
-            .portal_slots
-            .values()
-            .map(|r| r.updated_at_ms)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Atomically persists (via `storage::write_atomic`) a portal slot binding or tombstone.
-    pub fn set_portal_slot(
-        &self,
-        host_fp: &str,
-        target_fp: &str,
-        slot: Option<EdgePortalSlot>,
-        updated_at_ms: u64,
-    ) -> Result<()> {
-        let host = host_fp.trim().to_ascii_lowercase();
-        let target = target_fp.trim().to_ascii_lowercase();
-        if host.is_empty() || target.is_empty() || host == target {
-            return Err("门户边段的目标设备无效".into());
-        }
-        let stored = match slot {
-            Some(s) => Some(StoredPortalSlot::from_slot(s).ok_or("门户边段比例无效")?),
-            None => None,
-        };
-        let ts = updated_at_ms.max(1);
-        self.commit(|state| {
-            if !state.active(&self.owner) {
-                return Err("尚未加入个人空间".into());
-            }
-            if !state.roster.members.contains_key(&host)
-                || !state.roster.members.contains_key(&target)
-            {
-                return Err("目标设备不在个人空间中".into());
-            }
-            let key = PortalSlotKey {
-                host: host.clone(),
-                target: target.clone(),
-            };
-            let next_ts = state
-                .layout
-                .portal_slots
-                .get(&key)
-                .map_or(ts, |old| ts.max(old.updated_at_ms.saturating_add(1)));
-            state.layout.portal_slots.insert(
-                key,
-                PortalSlotRecord {
-                    host,
-                    target,
-                    updated_at_ms: next_ts,
-                    slot: stored,
-                },
-            );
-            Ok(())
-        })
-    }
-
-    /// Merges remote portal slot bindings `(host_fp, target_fp, Option<EdgePortalSlot>)` using
-    /// last-writer-wins timestamps and persists atomically via `storage::write_atomic`.
-    pub fn apply_portal_slot_updates(
-        &self,
-        updates: Vec<(String, String, Option<EdgePortalSlot>)>,
-        updated_at_ms: u64,
-    ) -> Result<()> {
-        let ts = updated_at_ms.max(1);
-        let mut records = Vec::with_capacity(updates.len());
-        for (host, target, slot) in updates {
-            let stored = match slot {
-                Some(s) => Some(StoredPortalSlot::from_slot(s).ok_or("门户边段比例无效")?),
-                None => None,
-            };
-            records.push(PortalSlotRecord {
-                host: host.trim().to_ascii_lowercase(),
-                target: target.trim().to_ascii_lowercase(),
-                updated_at_ms: ts,
-                slot: stored,
-            });
-        }
-        if records.is_empty() {
-            return Ok(());
-        }
-        self.commit(|state| state.apply_portal_slots(records))
-    }
-
     pub(crate) fn place_screens(
         &self,
         mut screens: Vec<Screen>,
@@ -719,7 +710,24 @@ impl PersonalSpace {
                 let target = screens
                     .iter()
                     .find(|s| s.id == id)
-                    .ok_or("目标屏幕已离线")?;
+                    .ok_or("目标屏幕不在个人空间中")?;
+                // Ensure the local screen has a deterministic anchor before applying a manual
+                // edit (e.g. moving an offline/WAN peer before any live session has run
+                // auto-placement), without auto-signing unrelated unplaced peers that may still
+                // have guessed fallback dimensions.
+                if !layout.positions.contains_key(&local)
+                    && let Some(local_screen) = screens.iter().find(|s| s.id == local)
+                {
+                    let xy = layout.vacant(local_screen, &screens);
+                    let xy = layout.upright(local_screen, xy, &screens);
+                    layout.write(
+                        &state.roster,
+                        &self.identity,
+                        local_screen.id.clone(),
+                        xy,
+                        false,
+                    )?;
+                }
                 let anchor = screens
                     .iter()
                     .find(|s| s.id == local)
@@ -760,10 +768,7 @@ impl State {
         self.layout.merge(&self.roster, positions)
     }
 
-    pub(super) fn apply_portal_slots(
-        &mut self,
-        portal_slots: Vec<PortalSlotRecord>,
-    ) -> Result<()> {
-        self.layout.merge_portal_slots(&self.roster, portal_slots)
+    pub(super) fn apply_geometries(&mut self, geometries: Vec<Geometry>) -> Result<()> {
+        merge_geometries(&mut self.geometries, &self.roster, geometries)
     }
 }

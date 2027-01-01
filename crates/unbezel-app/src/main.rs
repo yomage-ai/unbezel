@@ -768,9 +768,6 @@ impl UnbezelApp {
         let Some(peer) = self.snap.peer_by_id(id) else {
             return Edge::Right;
         };
-        if let Some(slot) = peer.portal_slot {
-            return slot.edge;
-        }
         if let Some(edge) = peer.seam_edge {
             return edge;
         }
@@ -3792,14 +3789,19 @@ impl UnbezelApp {
             .response();
         let is_screen_peer = self.snap.screen_peers().any(|p| p.device.id.as_str() == id);
         let is_slide_peer = self.snap.is_configured_slide_screen(id);
-        let peer_info = self
-            .snap
-            .peer_by_id(id)
-            .map(|p| (p.connected, p.device.platform, p.fingerprint.clone()));
-        let is_connected = peer_info.as_ref().is_some_and(|(c, _, _)| *c);
+        let peer_info = self.snap.peer_by_id(id).map(|p| {
+            (
+                p.connected,
+                p.reachable,
+                p.device.platform,
+                p.fingerprint.clone(),
+            )
+        });
+        let is_connected = peer_info.as_ref().is_some_and(|(c, _, _, _)| *c);
+        let is_reachable = peer_info.as_ref().is_some_and(|(c, r, _, _)| *c || *r);
         let is_phone_peer = peer_info
             .as_ref()
-            .is_some_and(|(_, plat, _)| is_phone_platform(*plat));
+            .is_some_and(|(_, _, plat, _)| is_phone_platform(*plat));
         let personal_fp = self.snap.personal_fingerprint(id).map(str::to_owned);
         let remote_label = if self.active_remote_screen_id() == Some(id) {
             if is_phone_peer {
@@ -3815,7 +3817,7 @@ impl UnbezelApp {
         let open = ui
             .dropdown_menu(&more)
             .children(|ui| {
-                if ui.menu_item(remote_label).clicked() {
+                if is_reachable && ui.menu_item(remote_label).clicked() {
                     self.enter_remote_workspace(id, personal_fp.clone(), true);
                 }
                 if let Some(recipient) = self.snap.file_recipient(id)
@@ -3832,23 +3834,25 @@ impl UnbezelApp {
                     self.active_tab = NavTab::Terminal;
                 }
                 if is_screen_peer {
-                    if ui.menu_item("切换键鼠焦点").clicked() {
-                        self.focus_screen(ui, id);
+                    if is_reachable {
+                        if ui.menu_item("切换键鼠焦点").clicked() {
+                            self.focus_screen(ui, id);
+                        }
+                        let slide_toggle_label = if is_slide_peer {
+                            "切换为实体邻屏"
+                        } else if is_phone_peer {
+                            "滑出小窗"
+                        } else {
+                            "滑入本屏"
+                        };
+                        if ui.menu_item(slide_toggle_label).clicked() {
+                            self.send(UiCommand::SetPeerSlideMode {
+                                device_id: id.to_owned(),
+                                enabled: !is_slide_peer,
+                            });
+                        }
+                        ui.menu_separator();
                     }
-                    let slide_toggle_label = if is_slide_peer {
-                        "切换为实体邻屏"
-                    } else if is_phone_peer {
-                        "滑出小窗"
-                    } else {
-                        "滑入本屏"
-                    };
-                    if ui.menu_item(slide_toggle_label).clicked() {
-                        self.send(UiCommand::SetPeerSlideMode {
-                            device_id: id.to_owned(),
-                            enabled: !is_slide_peer,
-                        });
-                    }
-                    ui.menu_separator();
                     for (edge, label) in [
                         ("left", "左侧"),
                         ("right", "右侧"),
@@ -3856,10 +3860,13 @@ impl UnbezelApp {
                         ("bottom", "下方"),
                     ] {
                         if ui.menu_item(format!("移至本机{label}")).clicked()
-                            && let Some(generation) = self.snap.screen_generation(id)
+                            && let Some((generation, fingerprint, admission)) =
+                                self.snap.screen_edit_identity(id)
                         {
                             self.send(UiCommand::PlacePeerRelative {
                                 generation,
+                                fingerprint,
+                                admission,
                                 device_id: id.to_owned(),
                                 edge: edge.to_owned(),
                             });
@@ -4118,11 +4125,13 @@ impl UnbezelApp {
                         }
                     });
                     ui.row().gap(6).items_center().children(|ui| {
+                        let has_connected_peer =
+                            self.snap.connected_peers.iter().any(|p| p.connected);
                         if ui
                             .button("手动拉取远端剪贴板")
                             .outline()
                             .small()
-                            .disabled(has_files || (self.snap.connected_peers.is_empty() && !has_retained_inline))
+                            .disabled(has_files || (!has_connected_peer && !has_retained_inline))
                             .clicked()
                         {
                             self.send(UiCommand::PasteRemoteClipboard);
@@ -4131,7 +4140,7 @@ impl UnbezelApp {
                             .button("立即推送本机剪贴板")
                             .outline()
                             .small()
-                            .disabled(self.snap.connected_peers.is_empty())
+                            .disabled(!has_connected_peer)
                             .clicked()
                         {
                             self.send(UiCommand::PublishLocalClipboard);
@@ -10121,7 +10130,7 @@ fn main() {
             }
         };
     let launch_opts = parse_launch_options();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     unbezel_runtime::set_usp_prefer_gpu_surface(true);
     let (event_sink, event_rx) = UiEventSink::new();
     let backend_tx = spawn_backend(event_sink.clone(), launch_opts);

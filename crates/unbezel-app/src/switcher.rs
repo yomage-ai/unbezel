@@ -233,6 +233,9 @@ pub(crate) fn build_switcher_entries_for_active(
     // 2. Reachable (LAN online + WAN reachable) personal workspace peers.
     let mut seen_fps: Vec<String> = Vec::new();
     for peer in snap.screen_peers() {
+        if !peer.connected && !peer.reachable {
+            continue;
+        }
         let id = peer.device.id.as_str().to_owned();
         let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
         seen_fps.push(fp_lower);

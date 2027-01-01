@@ -38,18 +38,18 @@ use unbezel_platform::{
 };
 use unbezel_proto::{
     AgentAction, AgentActionResponse, AgentStateSnapshot, ButtonState, CapturedScreen,
-    CircleInviteOffer, CircleInviteReply, CommandOutcome, ControlLeaseInfo, ControlMessage,
-    DatagramFrame, DenialReason, DeskLayoutSync, DeviceCapabilityReport, DeviceId, DeviceInfo,
-    DeviceMode, DeviceNotification, DeviceNotificationDismiss, DeviceRole, DeviceUpdateStatus,
-    DisplayProfileAck, DisplaySpec, Edge, EdgePortalSlot, FileEntry, FileOpResponse,
+    CircleInviteOffer, CircleInviteReply, CommandOutcome, ControlCapabilities, ControlLeaseInfo,
+    ControlMessage, DatagramFrame, DenialReason, DeskLayoutSync, DeviceCapabilityReport, DeviceId,
+    DeviceInfo, DeviceMode, DeviceNotification, DeviceNotificationDismiss, DeviceRole,
+    DeviceUpdateStatus, DisplayProfileAck, DisplaySpec, Edge, FileEntry, FileOpResponse,
     FileReadRequest, FileWritePrepareRequest, FocusState, InlineClipboard, KeyCode, KeyState,
     MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT, MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT,
     MODIFIER_META_LEFT, MODIFIER_META_RIGHT, MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT,
     MouseButton, OverwritePolicy, PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy,
-    PermissionPolicy, Platform, PortalLayoutSync, PrivacyCurtainConfig, PrivacyCurtainState,
-    RemoteCommandRequest, RemoteCommandResult, RemoteDiagnosticsResponse, ScreenCaptureRequest,
-    SharedTableItem, SharedTableKind, ShelfItem, SpaceSyncMessage, UiTreeRequest, UiTreeResponse,
-    UnbezelLogEntry, UpdateTriggerRequest, WakeDisplayResult, WanP2pSignal, is_modifier_in_mask,
+    PermissionPolicy, Platform, PrivacyCurtainConfig, PrivacyCurtainState, RemoteCommandRequest,
+    RemoteCommandResult, RemoteDiagnosticsResponse, ScreenCaptureRequest, SharedTableItem,
+    SharedTableKind, ShelfItem, SpaceSyncMessage, UiTreeRequest, UiTreeResponse, UnbezelLogEntry,
+    UpdateTriggerRequest, WakeDisplayResult, WanP2pSignal, is_modifier_in_mask,
 };
 use unbezel_stream_transport::{USP_HEADER_LEN, USP_VERSION};
 use unbezel_transport::{
@@ -289,6 +289,10 @@ pub struct HubPeerSnapshot {
     pub monitors: Vec<unbezel_proto::MonitorRect>,
     pub device: DeviceInfo,
     pub fingerprint: String,
+    /// Active Personal Space admission record ID for this member (used to pin offline/dormant
+    /// layout edits to the exact member identity across removal/re-admission).
+    #[serde(default)]
+    pub admission: Option<String>,
     pub origin_x_mm: f32,
     pub origin_y_mm: f32,
     pub rtt_ms: f64,
@@ -319,10 +323,7 @@ pub struct HubPeerSnapshot {
     /// `Physical` ("放回原屏").
     #[serde(default)]
     pub can_demote_to_physical: bool,
-    /// Proportional edge portal slot bound to this peer on one of the local host's four edges.
-    #[serde(default)]
-    pub portal_slot: Option<EdgePortalSlot>,
-    /// Effective seam edge from the local host to this peer (direct, portal-bound, or bridged).
+    /// Effective seam edge from the local host to this peer (direct or bridged).
     #[serde(default)]
     pub seam_edge: Option<Edge>,
     /// `true` when `seam_edge` is currently established through chain offline bridge-collapse.
@@ -361,8 +362,6 @@ pub struct HubSnapshot {
     pub slide_stacks: BTreeMap<usize, Vec<DeviceId>>,
     #[serde(default)]
     pub peers: Vec<HubPeerSnapshot>,
-    #[serde(default)]
-    pub portal_slots: Vec<(DeviceId, EdgePortalSlot)>,
 }
 
 /// Summary of a remote peer actively streaming or controlling this host device.
@@ -373,6 +372,10 @@ pub struct HostControlStatus {
     pub streaming: bool,
     pub input_active: bool,
     pub audio_streaming: bool,
+    /// All peer IDs currently viewing or controlling this host (sorted & deduplicated) so
+    /// multi-viewer sessions always promote and protect every active viewer from idle sleep.
+    #[serde(default)]
+    pub all_viewer_ids: Vec<String>,
 }
 
 /// Configuration for [`DeskHubRuntime`].
@@ -463,6 +466,14 @@ pub enum HubCommand {
     IfCurrent {
         device: DeviceId,
         generation: u64,
+        command: Box<HubCommand>,
+    },
+    /// Drop a queued layout edit for a dormant/offline Personal Space member if it has connected,
+    /// been removed, or been replaced by a different fingerprint or admission.
+    IfCurrentUnconnected {
+        device: DeviceId,
+        fingerprint: String,
+        admission: String,
         command: Box<HubCommand>,
     },
     PasteOffer {
@@ -907,7 +918,6 @@ pub enum HubCommand {
         fingerprint: String,
         origin_mm: Option<(f32, f32)>,
         preferred_edge: Option<Edge>,
-        portal_slot: Option<EdgePortalSlot>,
     },
     /// Removes a dormant WAN-reachable peer from the 2D spatial map (if currently connected,
     /// clears only its dormant reachability flag without dropping the live session).
@@ -934,12 +944,6 @@ pub enum HubCommand {
         device_id: DeviceId,
         monitor_index: usize,
         edge: Option<Edge>,
-    },
-    /// Binds or clears a proportional edge portal slot (`[start_ratio, end_ratio]`) for `device_id`,
-    /// persisting atomically in `PersonalSpace` and synchronizing via `ControlMessage::PortalLayoutSync`.
-    SetPeerPortalSlot {
-        device_id: DeviceId,
-        slot: Option<EdgePortalSlot>,
     },
     /// Requests a remote peer (connected or dormant WAN) to wake its sleeping display.
     WakeRemoteDisplay {
@@ -1106,11 +1110,6 @@ pub enum HubNotification {
         device_id: DeviceId,
         is_local: bool,
         state: PrivacyCurtainState,
-    },
-    /// Emitted when a peer delivers an updated `PortalLayoutSync` binding set.
-    PortalLayoutSynced {
-        from: DeviceId,
-        payload: Box<PortalLayoutSync>,
     },
     ClipboardOfferReceived(PayloadOffer),
     ClipboardMaterialized {
@@ -2074,14 +2073,12 @@ impl DeskHubClient {
         fingerprint: String,
         origin_mm: Option<(f32, f32)>,
         preferred_edge: Option<Edge>,
-        portal_slot: Option<EdgePortalSlot>,
     ) -> Result<(), String> {
         self.send(HubCommand::UpsertReachablePeer {
             device,
             fingerprint,
             origin_mm,
             preferred_edge,
-            portal_slot,
         })
     }
 
@@ -2112,14 +2109,6 @@ impl DeskHubClient {
             monitor_index,
             edge,
         })
-    }
-
-    pub fn set_peer_portal_slot(
-        &self,
-        device_id: DeviceId,
-        slot: Option<EdgePortalSlot>,
-    ) -> Result<(), String> {
-        self.send(HubCommand::SetPeerPortalSlot { device_id, slot })
     }
 
     pub fn wake_remote_display(&self, device_id: DeviceId, slide_in: bool) -> Result<(), String> {
@@ -2393,6 +2382,7 @@ struct ConnectedPeer {
     supports_wan_p2p: bool,
     supports_workspace_v1: bool,
     supports_device_notify: bool,
+    echoed_inline_cap_probe: bool,
     notify_gate: notify::PeerNotifyGate,
     table_drops: TableDrops,
     conn_gen: u64,
@@ -2709,9 +2699,10 @@ pub struct DeskHubRuntime {
     last_pointer_clock_skew_ms: Option<i64>,
     last_host_control_status: Option<HostControlStatus>,
     dormant_peers: HashMap<DeviceId, workspace::DormantPeer>,
-    remembered_portal_slots: HashMap<DeviceId, EdgePortalSlot>,
-    remote_portal_slots: HashMap<(DeviceId, DeviceId), EdgePortalSlot>,
-    portal_sync_updated_at_ms: u64,
+    /// Collision-safe spatial `DeviceId` -> lowercase 64-hex fingerprint map for offline Personal
+    /// Space placeholders currently projected into `self.engine`.
+    offline_peer_fingerprints: HashMap<DeviceId, String>,
+    last_seen_geometries: HashMap<String, (DisplaySpec, Vec<unbezel_proto::MonitorRect>)>,
     explicit_slide_override_active: bool,
     auto_alt_slide_override: bool,
     next_wake_req_id: u64,
@@ -2979,9 +2970,8 @@ impl DeskHubRuntime {
             last_pointer_clock_skew_ms: None,
             last_host_control_status: None,
             dormant_peers: HashMap::new(),
-            remembered_portal_slots: HashMap::new(),
-            remote_portal_slots: HashMap::new(),
-            portal_sync_updated_at_ms: 0,
+            offline_peer_fingerprints: HashMap::new(),
+            last_seen_geometries: HashMap::new(),
             explicit_slide_override_active: false,
             auto_alt_slide_override: false,
             next_wake_req_id: 1_u64 << 32,
@@ -3044,6 +3034,18 @@ impl DeskHubRuntime {
             .take()
             .expect("DeskHubRuntime::run called at most once");
         let cb_inflight = Arc::new(AtomicBool::new(false));
+
+        // Project persisted Personal Space members (including offline placeholders) immediately on
+        // startup so the 2D canvas opens with stable coordinates and real last-known geometry.
+        self.project_screens(false);
+        let initial_peers = self.build_peer_snapshots();
+        if !initial_peers.is_empty() {
+            let _ = self
+                .notify_tx
+                .send(HubNotification::LayoutChanged(initial_peers));
+        }
+
+        let mut space_watcher = self.personal_desk.as_ref().map(|d| d.space().watch());
 
         loop {
             tokio::select! {
@@ -3143,6 +3145,13 @@ impl DeskHubRuntime {
                             }
                         });
                     }
+                }
+                () = async {
+                    if let Some(ref mut watcher) = space_watcher {
+                        let _ = watcher.changed().await;
+                    }
+                }, if space_watcher.is_some() => {
+                    self.poll_screens();
                 }
                 _ = hb_tick.tick(), if !self.peers.is_empty() => {
                     self.poll_screens();
@@ -3309,8 +3318,15 @@ impl DeskHubRuntime {
         let used_0rtt = session.used_zero_rtt();
         let connection_path = session.connection_path();
         let is_wan = connection_path.is_wan();
-        let peer_fp_lower = session.peer_key().to_ascii_lowercase();
         let was_dormant = self.dormant_peers.contains_key(&peer_id);
+        let peer_fp_lower = session.peer_key().to_ascii_lowercase();
+        let initial_monitors = self
+            .engine
+            .layout()
+            .get(&peer_id)
+            .map_or_default(|p| p.monitors().to_vec());
+        self.last_seen_geometries
+            .insert(peer_fp_lower, (remote_device.display, initial_monitors));
         let physical_capable =
             !is_wan && policy.input_control && remote_device.role.accepts_edge_crossing();
 
@@ -3351,28 +3367,67 @@ impl DeskHubRuntime {
         for recipients in self.clipboard_offer_recipients.values_mut() {
             recipients.remove(&peer_id);
         }
+        let is_v4 = session.is_protocol_v4();
+        let is_personal_link = session.personal_link().is_some();
+        let remote_caps = if is_v4 {
+            session.remote_capabilities()
+        } else {
+            ControlCapabilities::NONE
+        };
+        let negotiated_caps = if is_v4 {
+            session.negotiated_capabilities()
+        } else {
+            ControlCapabilities::NONE
+        };
+        let mut peer_heartbeat = heartbeat::Heartbeat::new(now);
+        peer_heartbeat.negotiated =
+            is_v4 && negotiated_caps.contains(ControlCapabilities::IDLE_HEARTBEAT);
+        let v4_idle_heartbeat = peer_heartbeat.negotiated;
+        let v4_supports_monitors =
+            is_v4 && is_personal_link && remote_caps.contains(ControlCapabilities::MULTI_MONITOR);
+        let v4_supports_wan_p2p =
+            is_v4 && is_personal_link && remote_caps.contains(ControlCapabilities::WAN_P2P);
+        let v4_supports_space_sync =
+            is_v4 && !is_personal_link && remote_caps.contains(ControlCapabilities::SPACE_SYNC);
+        let v4_supports_layout_sync =
+            is_v4 && remote_caps.contains(ControlCapabilities::LAYOUT_SYNC);
+        let v4_supports_screen_state =
+            is_v4 && remote_caps.contains(ControlCapabilities::SCREEN_STATE);
+        let v4_supports_usp_stream = is_v4 && remote_caps.contains(ControlCapabilities::USP_STREAM);
+        let v4_supports_workspace_v1 =
+            is_v4 && remote_caps.contains(ControlCapabilities::WORKSPACE_V1);
+        let v4_full_fp_hex = v4_supports_wan_p2p.then(|| session.remote_fingerprint().full_hex());
+
         self.peers.insert(
             peer_id.clone(),
             ConnectedPeer {
-                heartbeat: heartbeat::Heartbeat::new(now),
-                mobile: None,
-                table_metadata: false,
-                supports_tasks: false,
-                supports_diagnostics: false,
-                supports_gen_entry_warp: false,
-                supports_mouse_button_at: false,
-                supports_space_sync: false,
-                supports_layout_sync: false,
-                supports_clipboard_inline: false,
-                supports_drag: false,
-                supports_file_clipboard: false,
+                heartbeat: peer_heartbeat,
+                mobile: (is_v4 && remote_caps.contains(ControlCapabilities::MOBILE_TABLE))
+                    .then(mobile::Subscription::default),
+                table_metadata: is_v4 && remote_caps.contains(ControlCapabilities::TABLE_METADATA),
+                supports_tasks: is_v4 && remote_caps.contains(ControlCapabilities::TASKS),
+                supports_diagnostics: is_v4
+                    && remote_caps.contains(ControlCapabilities::DIAGNOSTICS),
+                supports_gen_entry_warp: is_v4
+                    && remote_caps.contains(ControlCapabilities::ENTRY_WARP),
+                supports_mouse_button_at: is_v4
+                    && remote_caps.contains(ControlCapabilities::MOUSE_BUTTON_AT),
+                supports_space_sync: v4_supports_space_sync,
+                supports_layout_sync: v4_supports_layout_sync,
+                supports_clipboard_inline: is_v4
+                    && remote_caps.contains(ControlCapabilities::CLIPBOARD_INLINE),
+                supports_drag: is_v4 && remote_caps.contains(ControlCapabilities::FILE_DRAG),
+                supports_file_clipboard: is_v4
+                    && remote_caps.contains(ControlCapabilities::FILE_CLIPBOARD),
                 empty_folders: BTreeMap::new(),
-                supports_screen_state: false,
+                supports_screen_state: v4_supports_screen_state,
                 supports_monitors: false,
-                supports_usp_stream: false,
-                supports_wan_p2p: false,
-                supports_workspace_v1: false,
-                supports_device_notify: false,
+                supports_usp_stream: v4_supports_usp_stream,
+                supports_wan_p2p: v4_supports_wan_p2p,
+                supports_workspace_v1: v4_supports_workspace_v1,
+                supports_device_notify: is_v4
+                    && remote_caps.contains(ControlCapabilities::DEVICE_NOTIFY),
+                echoed_inline_cap_probe: false,
                 notify_gate: notify::PeerNotifyGate::new(now),
                 table_drops,
                 conn_gen,
@@ -3390,6 +3445,10 @@ impl DeskHubRuntime {
                 tasks: [dg_task, ctrl_task, bulk_task, writer_task],
             },
         );
+        if v4_idle_heartbeat {
+            self.engine
+                .set_idle_timeout(&peer_id, Some(heartbeat::IDLE_TIMEOUT_MS));
+        }
 
         // The new connection reports a dark screen again if it still is.
         self.engine.set_screen_asleep(&peer_id, false);
@@ -3399,15 +3458,6 @@ impl DeskHubRuntime {
                 device: peer_id.clone(),
                 reachable: true,
             });
-        }
-        if let Some(slot) = self
-            .remembered_portal_slots
-            .get(&peer_id)
-            .copied()
-            .or_else(|| self.personal_portal_slot_for(&peer_fp_lower))
-            && self.engine.set_peer_portal_slot(&peer_id, slot).is_ok()
-        {
-            self.remembered_portal_slots.insert(peer_id.clone(), slot);
         }
         self.engine.set_active_timeout(
             &peer_id,
@@ -3434,113 +3484,127 @@ impl DeskHubRuntime {
             .build_single_peer_snapshot(&peer_id)
             .expect("newly inserted peer must produce snapshot");
 
-        // Existing v3 peers ignore unknown capability probes.
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: workspace::WORKSPACE_CAP_PROBE.to_owned(),
-            },
-        );
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: notify::NOTIFY_CAP_PROBE.to_owned(),
-            },
-        );
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: heartbeat::PROBE.to_owned(),
-            },
-        );
-        if !matches!(
-            self.local_device.platform,
-            Platform::Ios | Platform::Android
-        ) {
+        if is_v4 {
+            // Control Protocol v4 (`unbezel/2`) exchanged `ControlCapabilities` during the
+            // handshake: emit zero fake `TableSyncRequest` probes and immediately apply wire state.
+            if v4_supports_monitors {
+                self.negotiate_monitors(&peer_id);
+            }
+            if v4_supports_screen_state && !self.screen_active {
+                let _ = self.enqueue_control(&peer_id, ControlMessage::ScreenActive(false));
+            }
+        } else {
+            // Existing v3 peers ignore unknown capability probes.
             let _ = self.enqueue_control(
                 &peer_id,
                 ControlMessage::TableSyncRequest {
-                    circle_id: TASK_PROBE.to_owned(),
-                },
-            );
-        }
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: DIAG_CAP_PROBE.to_owned(),
-            },
-        );
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: ENTRY_WARP_CAP_PROBE.to_owned(),
-            },
-        );
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: MOUSE_BUTTON_AT_CAP_PROBE.to_owned(),
-            },
-        );
-        if self.peers[&peer_id].session.personal_link().is_none() {
-            let _ = self.enqueue_control(
-                &peer_id,
-                ControlMessage::TableSyncRequest {
-                    circle_id: SPACE_SYNC_CAP_PROBE.to_owned(),
-                },
-            );
-        }
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: LAYOUT_SYNC_CAP_PROBE.to_owned(),
-            },
-        );
-        if matches!(
-            self.local_device.platform,
-            Platform::MacOs | Platform::Windows
-        ) {
-            let _ = self.enqueue_control(
-                &peer_id,
-                ControlMessage::TableSyncRequest {
-                    circle_id: file_drag::PROBE.to_owned(),
+                    circle_id: workspace::WORKSPACE_CAP_PROBE.to_owned(),
                 },
             );
             let _ = self.enqueue_control(
                 &peer_id,
                 ControlMessage::TableSyncRequest {
-                    circle_id: file_clipboard::PROBE.to_owned(),
+                    circle_id: notify::NOTIFY_CAP_PROBE.to_owned(),
                 },
             );
-        }
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: CLIPBOARD_INLINE_CAP_PROBE.to_owned(),
-            },
-        );
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: SCREEN_STATE_CAP_PROBE.to_owned(),
-            },
-        );
-        let _ = self.enqueue_control(
-            &peer_id,
-            ControlMessage::TableSyncRequest {
-                circle_id: USP_STREAM_CAP_PROBE.to_owned(),
-            },
-        );
-        if self.peers[&peer_id].session.personal_link().is_some() {
-            let _ = self.enqueue_control(&peer_id, ControlMessage::TableSyncRequest {
-                circle_id: screens::MONITOR_PROBE.to_owned(),
-            });
             let _ = self.enqueue_control(
                 &peer_id,
                 ControlMessage::TableSyncRequest {
-                    circle_id: WAN_P2P_CAP_PROBE.to_owned(),
+                    circle_id: heartbeat::PROBE.to_owned(),
                 },
             );
+            if !matches!(
+                self.local_device.platform,
+                Platform::Ios | Platform::Android
+            ) {
+                let _ = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::TableSyncRequest {
+                        circle_id: TASK_PROBE.to_owned(),
+                    },
+                );
+            }
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: DIAG_CAP_PROBE.to_owned(),
+                },
+            );
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: ENTRY_WARP_CAP_PROBE.to_owned(),
+                },
+            );
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: MOUSE_BUTTON_AT_CAP_PROBE.to_owned(),
+                },
+            );
+            if self.peers[&peer_id].session.personal_link().is_none() {
+                let _ = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::TableSyncRequest {
+                        circle_id: SPACE_SYNC_CAP_PROBE.to_owned(),
+                    },
+                );
+            }
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: LAYOUT_SYNC_CAP_PROBE.to_owned(),
+                },
+            );
+            if matches!(
+                self.local_device.platform,
+                Platform::MacOs | Platform::Windows
+            ) {
+                let _ = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::TableSyncRequest {
+                        circle_id: file_drag::PROBE.to_owned(),
+                    },
+                );
+                let _ = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::TableSyncRequest {
+                        circle_id: file_clipboard::PROBE.to_owned(),
+                    },
+                );
+            }
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: CLIPBOARD_INLINE_CAP_PROBE.to_owned(),
+                },
+            );
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: SCREEN_STATE_CAP_PROBE.to_owned(),
+                },
+            );
+            let _ = self.enqueue_control(
+                &peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: USP_STREAM_CAP_PROBE.to_owned(),
+                },
+            );
+            if self.peers[&peer_id].session.personal_link().is_some() {
+                let _ = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::TableSyncRequest {
+                        circle_id: screens::MONITOR_PROBE.to_owned(),
+                    },
+                );
+                let _ = self.enqueue_control(
+                    &peer_id,
+                    ControlMessage::TableSyncRequest {
+                        circle_id: WAN_P2P_CAP_PROBE.to_owned(),
+                    },
+                );
+            }
         }
         // The handshake repeats the metrics the endpoint was opened with.
         if self.local_device.display != self.hello_display {
@@ -3568,6 +3632,66 @@ impl DeskHubRuntime {
                 &peer_id,
                 ControlMessage::ControlLeaseChanged(self.current_lease_info()),
             );
+        }
+
+        if is_v4 {
+            if v4_supports_workspace_v1 {
+                self.flush_pending_dormant_wake(&peer_id);
+            } else {
+                self.fail_pending_wake_for_peer(
+                    &peer_id,
+                    "platform_unsupported: 对端版本过旧，不支持远程唤醒屏幕",
+                );
+            }
+            if v4_supports_usp_stream {
+                if self
+                    .pending_usp_cap_starts
+                    .get(&peer_id)
+                    .is_some_and(|p| p.conn_gen == conn_gen)
+                {
+                    let pending = self
+                        .pending_usp_cap_starts
+                        .remove(&peer_id)
+                        .expect("checked pending");
+                    self.handle_start_usp_stream(
+                        Some(pending.peer_id),
+                        pending.request,
+                        pending.reply,
+                    );
+                } else if self.is_peer_in_active_slide(&peer_id)
+                    && let Some(display_idx) = self.pending_dormant_slide_display.remove(&peer_id)
+                {
+                    self.maybe_prewarm_usp_stream(&peer_id, false, display_idx);
+                }
+            } else if let Some(pending) = self.pending_usp_cap_starts.remove(&peer_id) {
+                let err = format!(
+                    "platform_unsupported: peer `{peer_id}` does not support USP live streaming"
+                );
+                let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
+                    request_id: pending.request.request_id,
+                    session_id: 0,
+                    target: Some(pending.peer_id),
+                    reason: err.clone(),
+                    is_error: true,
+                });
+                let _ = pending.reply.send(Err(err));
+            }
+            if let Some(full_fingerprint_hex) = v4_full_fp_hex {
+                let _ = self.notify_tx.send(HubNotification::WanP2pReady {
+                    peer_id: peer_id.clone(),
+                    full_fingerprint_hex,
+                });
+            }
+            if v4_supports_space_sync {
+                let _ = self.notify_tx.send(HubNotification::SpaceSyncReady {
+                    peer_id: peer_id.clone(),
+                });
+            }
+            if v4_supports_layout_sync {
+                let _ = self.notify_tx.send(HubNotification::LayoutSyncReady {
+                    peer_id: peer_id.clone(),
+                });
+            }
         }
     }
 
@@ -3882,6 +4006,11 @@ impl DeskHubRuntime {
         self.revoke_drag(peer_id);
         self.revoke_file_clipboard(Some(peer_id));
         if let Some(entry) = self.peers.remove(peer_id) {
+            if let Some(placed) = self.engine.layout().get(peer_id) {
+                let fp = entry.session.peer_key().to_ascii_lowercase();
+                self.last_seen_geometries
+                    .insert(fp, (placed.info.display, placed.monitors().to_vec()));
+            }
             entry.quic_media_inbox.close_permanently();
             entry.abort_all();
             if close_quic {
@@ -4625,25 +4754,56 @@ impl DeskHubRuntime {
     #[allow(clippy::too_many_lines)]
     async fn handle_command(&mut self, cmd: HubCommand) -> bool {
         let now_ms = self.now_ms();
-        let cmd = if let HubCommand::IfCurrent {
-            device,
-            generation,
-            command,
-        } = cmd
-        {
-            if self
-                .peers
-                .get(&device)
-                .is_none_or(|peer| peer.conn_gen != generation || peer.session.is_closed())
-            {
-                return false;
+        let mut expected_admission: Option<(String, String)> = None;
+        let cmd = match cmd {
+            HubCommand::IfCurrent {
+                device,
+                generation,
+                command,
+            } => {
+                if generation == 0
+                    || self
+                        .peers
+                        .get(&device)
+                        .is_none_or(|peer| peer.conn_gen != generation || peer.session.is_closed())
+                {
+                    return false;
+                }
+                *command
             }
-            *command
-        } else {
-            cmd
+            HubCommand::IfCurrentUnconnected {
+                device,
+                fingerprint,
+                admission,
+                command,
+            } => {
+                let target_matches = match &*command {
+                    HubCommand::UpdateDevicePosition { device_id, .. }
+                    | HubCommand::PlacePeerRelative { device_id, .. } => *device_id == device,
+                    _ => false,
+                };
+                let fp_expected = fingerprint.trim().to_ascii_lowercase();
+                let identity_matches = !self.peers.contains_key(&device)
+                    && !fp_expected.is_empty()
+                    && !admission.is_empty()
+                    && self
+                        .personal_fingerprint_for_device(&device)
+                        .is_some_and(|fp| fp.eq_ignore_ascii_case(&fp_expected))
+                    && self
+                        .personal_desk
+                        .as_ref()
+                        .and_then(|d| d.space().member_admission(&fp_expected))
+                        .is_some_and(|cur| cur == admission);
+                if !target_matches || !identity_matches {
+                    return false;
+                }
+                expected_admission = Some((fp_expected, admission));
+                *command
+            }
+            other => other,
         };
         match cmd {
-            HubCommand::IfCurrent { .. } => return false,
+            HubCommand::IfCurrent { .. } | HubCommand::IfCurrentUnconnected { .. } => return false,
             HubCommand::PasteOffer { source, id } => {
                 if self.try_materialize_pending_inline(Some((&source, id)), "text/plain") {
                     return false;
@@ -4685,7 +4845,11 @@ impl DeskHubRuntime {
                 origin_x_mm,
                 origin_y_mm,
             } => {
-                if self.move_personal_screen(&device_id, (origin_x_mm, origin_y_mm)) {
+                if self.move_personal_screen_checked(
+                    &device_id,
+                    (origin_x_mm, origin_y_mm),
+                    expected_admission,
+                ) {
                     return false;
                 }
                 self.remembered_positions
@@ -4708,16 +4872,31 @@ impl DeskHubRuntime {
                 edge,
                 alignment,
             } => {
-                if let Some(peer) = self.peers.get(&device_id) {
-                    let dev = self
-                        .engine
-                        .layout()
-                        .get(&device_id)
-                        .map_or_else(|| peer.session.remote_device().clone(), |p| p.info.clone());
-                    if peer.session.personal_link().is_some() && self.personal_desk.is_some() {
-                        let mut preview = self.engine.layout().clone();
-                        if let Ok(p) = preview.place_or_move_relative(dev, &self.local_device.id, edge, alignment) {
-                            self.move_personal_screen(&device_id, (p.origin_x_mm, p.origin_y_mm));
+                let dev_opt = self
+                    .engine
+                    .layout()
+                    .get(&device_id)
+                    .map(|p| p.info.clone())
+                    .or_else(|| {
+                        self.peers
+                            .get(&device_id)
+                            .map(|p| p.session.remote_device().clone())
+                    })
+                    .or_else(|| self.dormant_peers.get(&device_id).map(|d| d.device.clone()));
+                if let Some(dev) = dev_opt {
+                    if self.personal_fingerprint_for_device(&device_id).is_some() {
+                        if let Some((ox, oy)) = screens::non_overlapping_relative_origin(
+                            self.engine.layout(),
+                            &self.local_device.id,
+                            &dev,
+                            edge,
+                            alignment,
+                        ) {
+                            self.move_personal_screen_checked(
+                                &device_id,
+                                (ox, oy),
+                                expected_admission,
+                            );
                         }
                         return false;
                     }
@@ -5795,7 +5974,9 @@ impl DeskHubRuntime {
                     return false;
                 };
                 if !peer.supports_diagnostics {
-                    if peer.connected_at.elapsed() < DIAG_NEGOTIATION_GRACE {
+                    if !peer.session.is_protocol_v4()
+                        && peer.connected_at.elapsed() < DIAG_NEGOTIATION_GRACE
+                    {
                         let _ = reply.send(Err(format!(
                             "{DIAG_NEGOTIATING_PREFIX} awaiting capability advertisement from `{target}`"
                         )));
@@ -6137,15 +6318,8 @@ impl DeskHubRuntime {
                 fingerprint,
                 origin_mm,
                 preferred_edge,
-                portal_slot,
             } => {
-                self.upsert_reachable_peer(
-                    device,
-                    &fingerprint,
-                    origin_mm,
-                    preferred_edge,
-                    portal_slot,
-                );
+                self.upsert_reachable_peer(device, &fingerprint, origin_mm, preferred_edge);
             }
             HubCommand::RemoveReachablePeer { device_id } => {
                 self.remove_reachable_peer(&device_id);
@@ -6179,9 +6353,6 @@ impl DeskHubRuntime {
                     edge,
                     now_ms,
                 });
-            }
-            HubCommand::SetPeerPortalSlot { device_id, slot } => {
-                self.set_peer_portal_slot(&device_id, slot);
             }
             HubCommand::WakeRemoteDisplay {
                 device_id,
@@ -6950,7 +7121,6 @@ impl DeskHubRuntime {
                     });
                     if first {
                         self.flush_pending_dormant_wake(peer_id);
-                        self.send_portal_layout_sync_to(peer_id);
                     }
                     return;
                 }
@@ -7052,8 +7222,18 @@ impl DeskHubRuntime {
                     return;
                 }
                 if circle_id == CLIPBOARD_INLINE_CAP_PROBE {
-                    if let Some(peer) = self.peers.get_mut(peer_id) {
+                    let should_echo = self.peers.get_mut(peer_id).is_some_and(|peer| {
                         peer.supports_clipboard_inline = true;
+                        peer.session.is_protocol_v4()
+                            && !std::mem::replace(&mut peer.echoed_inline_cap_probe, true)
+                    });
+                    if should_echo {
+                        let _ = self.enqueue_control(
+                            peer_id,
+                            ControlMessage::TableSyncRequest {
+                                circle_id: CLIPBOARD_INLINE_CAP_PROBE.to_owned(),
+                            },
+                        );
                     }
                     return;
                 }
@@ -7269,16 +7449,16 @@ impl DeskHubRuntime {
             ControlMessage::PrivacyCurtainState(state) => {
                 self.handle_incoming_privacy_curtain_state(peer_id, *state);
             }
-            ControlMessage::PortalLayoutSync(payload) => {
-                self.handle_incoming_portal_layout_sync(peer_id, *payload);
-            }
             ControlMessage::DeviceNotification(notification) => {
                 self.handle_incoming_device_notification(peer_id, *notification);
             }
             ControlMessage::DeviceNotificationDismiss(dismiss) => {
                 self.handle_incoming_device_notification_dismiss(peer_id, *dismiss);
             }
-            ControlMessage::Hello { .. }
+            // Legacy v0.3.x clients may still send `PortalLayoutSync`; global 2D coordinates are
+            // the single source of truth so ignore wire portal slots gracefully.
+            ControlMessage::PortalLayoutSync(_)
+            | ControlMessage::Hello { .. }
             | ControlMessage::ShelfClear
             | ControlMessage::StreamRouteUpdate(_)
             | ControlMessage::RemoteCommandOutput { .. } => {}
@@ -7537,6 +7717,11 @@ impl DeskHubRuntime {
             |p| (p.info.clone(), p.origin_x_mm, p.origin_y_mm),
         );
         let (seam_edge, is_bridged) = self.peer_seam_info(id);
+        let fp = entry.session.peer_key();
+        let admission = self
+            .personal_desk
+            .as_ref()
+            .and_then(|d| d.space().member_admission(&fp));
         Some(HubPeerSnapshot {
             native_file_drag: self.drag_allowed(id),
             generation: entry.conn_gen,
@@ -7548,7 +7733,8 @@ impl DeskHubRuntime {
                 .get(id)
                 .map_or_default(|p| p.monitors().to_vec()),
             device,
-            fingerprint: entry.session.peer_key(),
+            fingerprint: fp,
+            admission,
             origin_x_mm: ox,
             origin_y_mm: oy,
             rtt_ms: entry.session.rtt().as_secs_f64() * 1000.0,
@@ -7561,27 +7747,41 @@ impl DeskHubRuntime {
             configured_crossing_mode: self.engine.configured_peer_crossing_mode(id),
             physical_capable: self.engine.peer_state(id).is_some_and(|p| p.physical_capable),
             can_demote_to_physical: self.engine.can_demote_slide_to_physical(id),
-            portal_slot: self.engine.peer_portal_slot(id),
             seam_edge,
             is_bridged,
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn build_peer_snapshots(&self) -> Vec<HubPeerSnapshot> {
         let mut out = Vec::with_capacity(self.peers.len() + self.dormant_peers.len());
+        let mut seen_fps: HashSet<String> = HashSet::new();
         for id in self.peers.keys() {
             if let Some(snap) = self.build_single_peer_snapshot(id) {
+                let fp = snap.fingerprint.trim().to_ascii_lowercase();
+                if !fp.is_empty() {
+                    seen_fps.insert(fp);
+                }
                 out.push(snap);
             }
         }
         for (id, dormant) in &self.dormant_peers {
-            if self.peers.contains_key(id) {
+            let fp_lower = dormant.fingerprint.trim().to_ascii_lowercase();
+            if self.peers.contains_key(id) || (!fp_lower.is_empty() && seen_fps.contains(&fp_lower))
+            {
                 continue;
+            }
+            if !fp_lower.is_empty() {
+                seen_fps.insert(fp_lower);
             }
             let (device, ox, oy) = self.engine.layout().get(id).map_or_else(
                 || (dormant.device.clone(), 0.0, 0.0),
                 |p| (p.info.clone(), p.origin_x_mm, p.origin_y_mm),
             );
+            let admission = self
+                .personal_desk
+                .as_ref()
+                .and_then(|d| d.space().member_admission(&dormant.fingerprint));
             let (seam_edge, is_bridged) = self.peer_seam_info(id);
             out.push(HubPeerSnapshot {
                 native_file_drag: false,
@@ -7595,6 +7795,7 @@ impl DeskHubRuntime {
                     .map_or_default(|p| p.monitors().to_vec()),
                 device,
                 fingerprint: dormant.fingerprint.clone(),
+                admission,
                 origin_x_mm: ox,
                 origin_y_mm: oy,
                 rtt_ms: 0.0,
@@ -7607,7 +7808,51 @@ impl DeskHubRuntime {
                 configured_crossing_mode: self.engine.configured_peer_crossing_mode(id),
                 physical_capable: false,
                 can_demote_to_physical: false,
-                portal_slot: self.engine.peer_portal_slot(id),
+                seam_edge,
+                is_bridged,
+            });
+        }
+        // Include non-paused offline Personal Space members using their collision-safe spatial
+        // `DeviceId`s so same-name offline members never overwrite each other on the canvas.
+        for (dev_id, fp_lower) in &self.offline_peer_fingerprints {
+            if fp_lower.is_empty()
+                || seen_fps.contains(fp_lower)
+                || *dev_id == self.local_device.id
+                || self.peers.contains_key(dev_id)
+                || self.dormant_peers.contains_key(dev_id)
+            {
+                continue;
+            }
+            let Some(placed) = self.engine.layout().get(dev_id) else {
+                continue;
+            };
+            let admission = self
+                .personal_desk
+                .as_ref()
+                .and_then(|d| d.space().member_admission(fp_lower));
+            seen_fps.insert(fp_lower.clone());
+            let (seam_edge, is_bridged) = self.peer_seam_info(dev_id);
+            out.push(HubPeerSnapshot {
+                native_file_drag: false,
+                generation: 0,
+                layout_conflict: self.screen_conflict(dev_id),
+                screen_off: false,
+                monitors: placed.monitors().to_vec(),
+                device: placed.info.clone(),
+                fingerprint: fp_lower.clone(),
+                admission,
+                origin_x_mm: placed.origin_x_mm,
+                origin_y_mm: placed.origin_y_mm,
+                rtt_ms: 0.0,
+                remote_addr: String::new(),
+                connected: false,
+                connection_path: ConnectionPath::default(),
+                reachable: false,
+                availability: PeerAvailability::Offline,
+                crossing_mode: self.effective_peer_crossing_mode(dev_id),
+                configured_crossing_mode: self.engine.configured_peer_crossing_mode(dev_id),
+                physical_capable: false,
+                can_demote_to_physical: false,
                 seam_edge,
                 is_bridged,
             });
@@ -7757,19 +8002,22 @@ impl DeskHubRuntime {
             return;
         };
         if !peer.supports_usp_stream {
-            let remaining = USP_CAP_PROBE_WAIT_TIMEOUT.saturating_sub(peer.connected_at.elapsed());
-            if !remaining.is_zero() {
-                self.pending_usp_cap_starts.insert(
-                    peer_id.clone(),
-                    PendingUspCapStart {
-                        peer_id,
-                        conn_gen: peer.conn_gen,
-                        request,
-                        reply,
-                        deadline: Instant::now() + remaining,
-                    },
-                );
-                return;
+            if !peer.session.is_protocol_v4() {
+                let remaining =
+                    USP_CAP_PROBE_WAIT_TIMEOUT.saturating_sub(peer.connected_at.elapsed());
+                if !remaining.is_zero() {
+                    self.pending_usp_cap_starts.insert(
+                        peer_id.clone(),
+                        PendingUspCapStart {
+                            peer_id,
+                            conn_gen: peer.conn_gen,
+                            request,
+                            reply,
+                            deadline: Instant::now() + remaining,
+                        },
+                    );
+                    return;
+                }
             }
             let err = format!(
                 "platform_unsupported: peer `{peer_id}` does not support USP live streaming"
@@ -8316,6 +8564,16 @@ impl DeskHubRuntime {
         for (viewer_id, _) in &outgoing {
             self.had_remote_control_peers.insert(viewer_id.clone());
         }
+        let mut all_viewer_ids: Vec<String> =
+            outgoing.iter().map(|(id, _)| id.to_string()).collect();
+        if let Some(ref ctrl) = self.controlling_peer {
+            let ctrl_str = ctrl.to_string();
+            if !all_viewer_ids.contains(&ctrl_str) {
+                all_viewer_ids.push(ctrl_str);
+            }
+        }
+        all_viewer_ids.sort();
+        all_viewer_ids.dedup();
         let next = outgoing.first().map(|(viewer_id, audio_streaming)| {
             let peer_name = self
                 .peers
@@ -8331,6 +8589,7 @@ impl DeskHubRuntime {
                 streaming: true,
                 input_active,
                 audio_streaming: *audio_streaming,
+                all_viewer_ids,
             }
         });
         if next != self.last_host_control_status {
@@ -10199,9 +10458,18 @@ impl DeskHubRuntime {
         if !policy.shared_table || policy.circle_ids.is_empty() {
             return;
         }
-        let _ = self.enqueue_control(peer_id, ControlMessage::TableSyncRequest {
-            circle_id: table_metadata::PROBE.to_owned(),
-        });
+        if !self
+            .peers
+            .get(peer_id)
+            .is_some_and(|p| p.session.is_protocol_v4())
+        {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: table_metadata::PROBE.to_owned(),
+                },
+            );
+        }
         let now = now_epoch_ms();
         for circle_id in &policy.circle_ids {
             if !self.config.circle_ids.iter().any(|c| c == circle_id) {
@@ -11413,7 +11681,10 @@ impl DeskHubRuntime {
         let Some(peer) = self.peers.get(target) else {
             return;
         };
-        if !peer.supports_usp_stream && peer.connected_at.elapsed() >= USP_CAP_PROBE_WAIT_TIMEOUT {
+        if !peer.supports_usp_stream
+            && (peer.session.is_protocol_v4()
+                || peer.connected_at.elapsed() >= USP_CAP_PROBE_WAIT_TIMEOUT)
+        {
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                 request_id: prewarm_request_id,
                 session_id: 0,
@@ -15866,7 +16137,7 @@ mod tests {
             DeskHubRuntime::build(dev_a.clone(), services, cfg).unwrap();
 
         // 1. Register dormant WAN peer and request remote display wake.
-        rt.upsert_reachable_peer(dev_legacy.clone(), &"b".repeat(64), None, Some(Edge::Right), None);
+        rt.upsert_reachable_peer(dev_legacy.clone(), &"b".repeat(64), None, Some(Edge::Right));
         rt.wake_remote_display(dev_legacy.id.clone(), true);
         assert!(rt.pending_wakes.contains_key(&dev_legacy.id));
 
@@ -16743,7 +17014,6 @@ mod tests {
                 fingerprint: "aa".repeat(32),
                 origin_mm: None,
                 preferred_edge: Some(Edge::Right),
-                portal_slot: None,
             })
             .await;
         hub.dispatch_engine(EngineInput::SetPeerCrossingMode {
@@ -17203,5 +17473,374 @@ mod tests {
             hub.build_hub_snapshot().slide_stacks.get(&0),
             Some(&vec![dev_b.id.clone()])
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn v4_peer_populates_capabilities_immediately_sends_zero_probes_and_bypasses_usp_wait() {
+        let dev_a = make_device("v4-hub-mac", Platform::MacOs, 2560, 1440, 27.0);
+        let dev_b = make_device("v4-peer-win", Platform::Windows, 1920, 1080, 24.0);
+        let dev_no_usp = make_device("v4-peer-no-usp", Platform::Linux, 1920, 1080, 24.0);
+
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_a.clone(),
+            NodeIdentity::generate("v4-hub-mac").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let addr_a = node_a.local_addr().unwrap();
+
+        let node_b = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_b.clone(),
+            NodeIdentity::generate("v4-peer-win").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+
+        let mut no_usp_cfg = QuicConfig::v4();
+        no_usp_cfg.local_capabilities = Some(
+            ControlCapabilities::for_platform(Platform::Linux)
+                .without(ControlCapabilities::USP_STREAM),
+        );
+        let node_no_usp = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_no_usp.clone(),
+            NodeIdentity::generate("v4-peer-no-usp").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            no_usp_cfg,
+        )
+        .unwrap();
+
+        let (sa_b, sb) = tokio::join!(node_a.accept(), node_b.connect(addr_a));
+        let sa_b = sa_b.unwrap().unwrap();
+        let sb = sb.unwrap();
+        assert!(sa_b.is_protocol_v4() && sb.is_protocol_v4());
+
+        let (sa_no_usp, sb_no_usp) = tokio::join!(node_a.accept(), node_no_usp.connect(addr_a));
+        let sa_no_usp = sa_no_usp.unwrap().unwrap();
+        let sb_no_usp = sb_no_usp.unwrap();
+        assert!(sa_no_usp.is_protocol_v4());
+
+        // 1. Inspect `ConnectedPeer` state synchronously right after `add_peer` (0ms wait).
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let (mut rt, _client, _cmd_rx, _wire_rx, mut notify_rx) =
+            DeskHubRuntime::build(dev_a.clone(), services, cfg).unwrap();
+
+        rt.add_peer(sa_b, Some(Edge::Right), None);
+        let peer_b = &rt.peers[&dev_b.id];
+        assert!(peer_b.heartbeat.negotiated);
+        assert!(peer_b.table_metadata);
+        assert!(peer_b.supports_tasks);
+        assert!(peer_b.supports_diagnostics);
+        assert!(peer_b.supports_gen_entry_warp);
+        assert!(peer_b.supports_mouse_button_at);
+        assert!(peer_b.supports_space_sync);
+        assert!(peer_b.supports_layout_sync);
+        assert!(peer_b.supports_clipboard_inline);
+        assert!(peer_b.supports_drag);
+        assert!(peer_b.supports_file_clipboard);
+        assert!(peer_b.supports_screen_state);
+        assert!(peer_b.supports_usp_stream);
+        assert!(peer_b.supports_workspace_v1);
+        assert!(peer_b.supports_device_notify);
+        assert!(
+            !peer_b.supports_monitors,
+            "Standard link must not set monitors"
+        );
+        assert!(
+            !peer_b.supports_wan_p2p,
+            "Standard link must not set wan_p2p"
+        );
+
+        let mut saw_space_ready = false;
+        let mut saw_layout_ready = false;
+        while let Ok(note) = notify_rx.try_recv() {
+            match note {
+                HubNotification::SpaceSyncReady { peer_id } if peer_id == dev_b.id => {
+                    saw_space_ready = true;
+                }
+                HubNotification::LayoutSyncReady { peer_id } if peer_id == dev_b.id => {
+                    saw_layout_ready = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_space_ready,
+            "v4 Standard peer must emit SpaceSyncReady immediately"
+        );
+        assert!(
+            saw_layout_ready,
+            "v4 peer must emit LayoutSyncReady immediately"
+        );
+
+        // 2. Verify ZERO fake `TableSyncRequest` capability probes were sent over the wire by
+        //    enqueueing a sentinel Heartbeat right after `add_peer` and draining everything before it.
+        rt.enqueue_control(&dev_b.id, ControlMessage::Heartbeat { sent_at_ms: 4242 })
+            .unwrap();
+        let mut cap_probes_seen = 0usize;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match sb.recv_control().await.unwrap().unwrap() {
+                    ControlMessage::TableSyncRequest { circle_id }
+                        if circle_id.starts_with("__unbezel_") || circle_id.starts_with('\0') =>
+                    {
+                        cap_probes_seen += 1;
+                    }
+                    ControlMessage::Heartbeat { sent_at_ms: 4242 } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("heartbeat barrier on v4 peer");
+        assert_eq!(
+            cap_probes_seen, 0,
+            "v4 <-> v4 connection must send ZERO fake TableSyncRequest capability probes"
+        );
+
+        // 3. Immediate USP readiness on v4 peer WITH USP_STREAM (0ms probe wait) -> StreamOffer sent!
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        rt.handle_start_usp_stream(
+            Some(dev_b.id.clone()),
+            UspStreamRequest {
+                request_id: 777,
+                mode: unbezel_stream::StreamMode::SharpDesktop,
+                max_width: 640,
+                target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
+            },
+            reply_tx,
+        );
+        assert!(
+            rt.pending_usp_cap_starts.is_empty(),
+            "v4 peer with USP_STREAM must never enqueue into pending_usp_cap_starts"
+        );
+        let saw_offer = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(Some(ControlMessage::StreamOffer { .. })) = sb.recv_control().await {
+                    return true;
+                }
+            }
+        })
+        .await
+        .expect("v4 peer must receive StreamOffer immediately without cap-probe wait");
+        assert!(saw_offer);
+
+        // 4. V4 peer WITHOUT USP_STREAM bypasses `USP_CAP_PROBE_WAIT_TIMEOUT` (2,000 ms) and fails
+        //    synchronously with `platform_unsupported`!
+        rt.add_peer(sa_no_usp, Some(Edge::Left), None);
+        assert!(!rt.peers[&dev_no_usp.id].supports_usp_stream);
+        let started = Instant::now();
+        let (no_usp_tx, no_usp_rx) = oneshot::channel();
+        rt.handle_start_usp_stream(
+            Some(dev_no_usp.id.clone()),
+            UspStreamRequest {
+                request_id: 778,
+                mode: unbezel_stream::StreamMode::SharpDesktop,
+                max_width: 640,
+                target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
+            },
+            no_usp_tx,
+        );
+        let err = no_usp_rx
+            .await
+            .expect("immediate reply")
+            .expect_err("v4 peer without USP_STREAM must be rejected immediately");
+        assert!(err.contains("platform_unsupported"), "got: {err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "v4 peer without USP_STREAM must bypass 2000ms USP_CAP_PROBE_WAIT_TIMEOUT, took {:?}",
+            started.elapsed()
+        );
+        assert!(rt.pending_usp_cap_starts.is_empty());
+
+        rt.shutdown_all_peers();
+        sb.close("done");
+        sb_no_usp.close("done");
+        node_a.close("done");
+        node_b.close("done");
+        node_no_usp.close("done");
+    }
+
+    #[tokio::test]
+    async fn v4_personal_link_populates_monitors_and_wan_p2p_with_zero_probes() {
+        let dev_a = make_device("v4-pers-a", Platform::MacOs, 2560, 1440, 27.0);
+        let dev_b = make_device("v4-pers-b", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_a.clone(),
+            NodeIdentity::generate("v4-pers-a").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::app_listener(),
+        )
+        .unwrap();
+        let node_b = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_b.clone(),
+            NodeIdentity::generate("v4-pers-b").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::app_listener(),
+        )
+        .unwrap();
+
+        let (sa, sb) = tokio::join!(
+            node_a.accept(),
+            node_b.connect_personal(
+                node_a.local_addr().unwrap(),
+                unbezel_transport::PersonalLink::Resume
+            )
+        );
+        let sa = sa.unwrap().unwrap();
+        let sb = sb.unwrap();
+        assert!(sa.is_protocol_v4() && sb.is_protocol_v4());
+
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let (mut rt, _client, _cmd_rx, _wire_rx, mut notify_rx) =
+            DeskHubRuntime::build(dev_a.clone(), services, cfg).unwrap();
+
+        rt.add_peer(sa, Some(Edge::Right), None);
+        let peer_b = &rt.peers[&dev_b.id];
+        assert!(peer_b.supports_monitors);
+        assert!(peer_b.supports_wan_p2p);
+        assert!(
+            !peer_b.supports_space_sync,
+            "PersonalLink must not set legacy space_sync"
+        );
+
+        let mut events: Vec<&'static str> = Vec::new();
+        while let Ok(note) = notify_rx.try_recv() {
+            match note {
+                HubNotification::PersonalConnected { .. } => events.push("personal_connected"),
+                HubNotification::PeerConnected(_) => events.push("peer_connected"),
+                HubNotification::WanP2pReady { peer_id, .. } if peer_id == dev_b.id => {
+                    events.push("wan_p2p_ready");
+                }
+                HubNotification::LayoutSyncReady { peer_id } if peer_id == dev_b.id => {
+                    events.push("layout_sync_ready");
+                }
+                _ => {}
+            }
+        }
+        assert!(events.contains(&"wan_p2p_ready"));
+        assert!(events.contains(&"layout_sync_ready"));
+        let conn_pos = events.iter().position(|&e| e == "peer_connected").unwrap();
+        let p2p_pos = events.iter().position(|&e| e == "wan_p2p_ready").unwrap();
+        assert!(
+            conn_pos < p2p_pos,
+            "PeerConnected must precede WanP2pReady: {events:?}"
+        );
+
+        rt.enqueue_control(&dev_b.id, ControlMessage::Heartbeat { sent_at_ms: 9191 })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match sb.recv_control().await.unwrap().unwrap() {
+                    ControlMessage::TableSyncRequest { circle_id }
+                        if circle_id.starts_with("__unbezel_") || circle_id.starts_with('\0') =>
+                    {
+                        panic!("v4 personal peer must not receive legacy cap probe `{circle_id}`");
+                    }
+                    ControlMessage::Heartbeat { sent_at_ms: 9191 } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("heartbeat barrier on v4 personal peer");
+
+        rt.shutdown_all_peers();
+        sb.close("done");
+        node_a.close("done");
+        node_b.close("done");
+    }
+
+    #[tokio::test]
+    async fn v4_hub_falls_back_to_v3_capability_probes_when_peer_is_legacy_v3() {
+        let dev_v4 = make_device("v4-modern", Platform::MacOs, 2560, 1440, 27.0);
+        let dev_v3 = make_device("v3-legacy", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_v4 = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_v4.clone(),
+            NodeIdentity::generate("v4-modern").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let node_v3 = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_v3.clone(),
+            NodeIdentity::generate("v3-legacy").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::legacy_v3(),
+        )
+        .unwrap();
+
+        let (s_v4, s_v3) = tokio::join!(
+            node_v4.connect(node_v3.local_addr().unwrap()),
+            node_v3.accept()
+        );
+        let s_v4 = s_v4.unwrap();
+        let s_v3 = s_v3.unwrap().unwrap();
+        assert!(!s_v4.is_protocol_v4() && !s_v3.is_protocol_v4());
+
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let (mut rt, _client, _cmd_rx, _wire_rx, _notify_rx) =
+            DeskHubRuntime::build(dev_v4.clone(), services, cfg).unwrap();
+
+        rt.add_peer(s_v4, Some(Edge::Right), None);
+        // Legacy v3 peer starts with all flags false until probes arrive.
+        assert!(!rt.peers[&dev_v3.id].supports_usp_stream);
+        assert!(!rt.peers[&dev_v3.id].supports_workspace_v1);
+
+        // Modern v4 hub MUST still send legacy `TableSyncRequest` probes to a v3 peer.
+        let mut saw_usp_probe = false;
+        let mut saw_workspace_probe = false;
+        rt.enqueue_control(&dev_v3.id, ControlMessage::Heartbeat { sent_at_ms: 5555 })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match s_v3.recv_control().await.unwrap().unwrap() {
+                    ControlMessage::TableSyncRequest { circle_id }
+                        if circle_id == USP_STREAM_CAP_PROBE =>
+                    {
+                        saw_usp_probe = true;
+                    }
+                    ControlMessage::TableSyncRequest { circle_id }
+                        if circle_id == workspace::WORKSPACE_CAP_PROBE =>
+                    {
+                        saw_workspace_probe = true;
+                    }
+                    ControlMessage::Heartbeat { sent_at_ms: 5555 } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("v3 legacy peer must receive legacy capability probes before heartbeat barrier");
+        assert!(saw_usp_probe && saw_workspace_probe);
+
+        rt.shutdown_all_peers();
+        s_v3.close("done");
+        node_v4.close("done");
+        node_v3.close("done");
     }
 }

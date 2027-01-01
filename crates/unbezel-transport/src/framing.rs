@@ -2,15 +2,21 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use quinn::{RecvStream, SendStream};
-use unbezel_proto::{ControlMessage, DatagramFrame, decode_frame, encode_frame, encode_frame_into};
+use unbezel_proto::{
+    ControlHandshakeV4, ControlMessage, DatagramFrame, MAX_V4_HANDSHAKE_BYTES, decode_frame,
+    decode_v4_handshake, encode_frame, encode_frame_into, encode_v4_handshake,
+};
 
 use crate::error::TransportError;
 
-/// Stream header byte identifying the high-priority reliable control lane.
+/// Stream header byte identifying the legacy v3 high-priority reliable control lane.
 pub const STREAM_TAG_CONTROL: u8 = 0x01;
 
 /// Stream header byte identifying a low-priority bulk transfer stream.
 pub const STREAM_TAG_BULK: u8 = 0x02;
+
+/// Stream header byte identifying the unified Control Protocol v4 (`unbezel/2`) control lane.
+pub const STREAM_TAG_CONTROL_V4: u8 = 0x04;
 
 /// Maximum single control message payload length (1 MiB).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
@@ -80,6 +86,68 @@ pub async fn write_control_frame(
     frame.extend_from_slice(&payload);
     send.write_all(&frame).await?;
     Ok(())
+}
+
+/// Writes a validated, length-prefixed Control Protocol v4 handshake envelope onto the control
+/// stream, optionally prefixed by [`STREAM_TAG_CONTROL_V4`] (used on the client's opening write).
+pub async fn write_v4_handshake_frame(
+    send: &mut SendStream,
+    include_stream_tag: bool,
+    handshake: &ControlHandshakeV4,
+) -> Result<(), TransportError> {
+    let payload = encode_v4_handshake(handshake)?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| TransportError::Handshake("v4 handshake exceeds u32 length".to_owned()))?;
+    let prefix_len = usize::from(include_stream_tag);
+    let mut frame = Vec::with_capacity(prefix_len + 4 + payload.len());
+    if include_stream_tag {
+        frame.push(STREAM_TAG_CONTROL_V4);
+    }
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(&payload);
+    send.write_all(&frame).await?;
+    Ok(())
+}
+
+/// Reads and strictly validates a length-prefixed Control Protocol v4 handshake envelope.
+///
+/// Enforces [`MAX_V4_HANDSHAKE_BYTES`] before allocating the payload buffer so oversized or
+/// malicious frames cannot trigger unbounded memory growth.
+pub async fn read_v4_handshake_frame(
+    recv: &mut RecvStream,
+    expect_stream_tag: bool,
+) -> Result<Option<ControlHandshakeV4>, TransportError> {
+    if expect_stream_tag {
+        let mut tag = [0u8; 1];
+        match recv.read_exact(&mut tag).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+            Err(e) => return Err(TransportError::ReadExact(e)),
+        }
+        if tag[0] != STREAM_TAG_CONTROL_V4 {
+            return Err(TransportError::Handshake(format!(
+                "expected v4 control stream tag {STREAM_TAG_CONTROL_V4:#x}, got {:#x}",
+                tag[0]
+            )));
+        }
+    }
+
+    let mut len_buf = [0u8; 4];
+    match recv.read_exact(&mut len_buf).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(e) => return Err(TransportError::ReadExact(e)),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_V4_HANDSHAKE_BYTES {
+        return Err(TransportError::Handshake(format!(
+            "incoming v4 handshake size {len} exceeds limit {MAX_V4_HANDSHAKE_BYTES}"
+        )));
+    }
+    let mut payload = vec![0u8; len];
+    recv.read_exact(&mut payload).await?;
+    let handshake = decode_v4_handshake(&payload)?;
+    Ok(Some(handshake))
 }
 
 /// Reads the next length-prefixed [`ControlMessage`]. Returns `Ok(None)` on clean EOF.

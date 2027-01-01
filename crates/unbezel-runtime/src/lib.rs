@@ -89,14 +89,14 @@ pub use unbezel_core::{
 };
 pub use unbezel_proto::{
     DEVICE_NOTIFY_CAP_PROBE, DeviceNotification, DeviceNotificationDismiss, DisplayProfileAck,
-    DisplayProfileRequest, EdgePortalSlot, NotificationKind, NotificationValidationError,
-    PortalLayoutSync, PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
+    DisplayProfileRequest, NotificationKind, NotificationValidationError, PrivacyCurtainConfig,
+    PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
 };
 #[cfg(target_os = "macos")]
 pub use unbezel_stream_hw::MacVideoLayerHost;
 pub use unbezel_stream_hw::{
-    CpuFrameSurface, FrameSurface, HwResult, NativeSurfaceHandle, PixelFormat,
-    local_display_refresh_hz,
+    CpuFrameSurface, FrameSurface, HwResult, HybridOverlayInput, NativeSurfaceHandle,
+    NativeVideoSurfaceCapabilities, NativeVideoSurfaceHost, PixelFormat, local_display_refresh_hz,
 };
 pub use unbezel_stream_transport::{
     RelayServerConfig, RelayServerStats, StunResponder, UdpRelayServer, discover_reflexive_addr,

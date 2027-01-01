@@ -363,6 +363,7 @@ mod tests {
             streaming: true,
             input_active: true,
             audio_streaming: true,
+            all_viewer_ids: vec!["mac-ctrl".to_owned()],
         };
         assert_eq!(
             format_host_control_summary(&status),
@@ -475,6 +476,7 @@ mod tests {
                 streaming: true,
                 input_active: true,
                 audio_streaming: false,
+                all_viewer_ids: vec!["mac-ctrl".to_owned()],
             }),
             ..AppSnapshot::default()
         };
