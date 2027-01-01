@@ -1449,6 +1449,385 @@ fn macos_objc_ffi_exception_memory_and_main_thread_boundaries() {
     );
 }
 
+fn check_mac_fg_callbacks(
+    fg_rel: &str,
+    fg_prod: &str,
+    fg_no_str: &str,
+    violations: &mut Vec<String>,
+) {
+    // Search in `fg_prod` (string literals intact so `"C"` is preserved) and match braces in
+    // `fg_no_str` (same byte offsets, string braces stripped).
+    let mut checked_callbacks = 0usize;
+    let mut search_pos = 0usize;
+    while let Some(rel_idx) = fg_prod[search_pos..].find("extern \"C\" fn ") {
+        let abs_idx = search_pos + rel_idx;
+        search_pos = abs_idx + "extern \"C\" fn ".len();
+        let Some(delim_rel) = fg_no_str[abs_idx..].find(['{', ';']) else {
+            continue;
+        };
+        let delim_abs = abs_idx + delim_rel;
+        if fg_no_str.as_bytes()[delim_abs] != b'{' {
+            continue;
+        }
+        checked_callbacks += 1;
+        if let Some(close) = find_matching_brace(fg_no_str, delim_abs) {
+            let body = &fg_prod[delim_abs..=close];
+            if !body.contains("catch_unwind") {
+                violations.push(format!(
+                    "{fg_rel}:{}: `extern \"C\" fn` callback missing `catch_unwind`",
+                    line_number_at(fg_no_str, abs_idx)
+                ));
+            }
+        }
+    }
+    if checked_callbacks == 0 {
+        violations.push(format!(
+            "{fg_rel}: expected at least one `extern \"C\" fn` observer callback protected by `catch_unwind`"
+        ));
+    }
+}
+
+fn is_fn_declaration_at(src: &str, name_start: usize) -> bool {
+    let before = src[..name_start].trim_end();
+    before
+        .strip_suffix("fn")
+        .is_some_and(|prefix| prefix.bytes().last().is_none_or(|b| !is_ident_continue(b)))
+}
+
+fn check_mac_fg_copy_attr_calls(
+    fg_rel: &str,
+    fg_no_str: &str,
+    mod_range: Option<(usize, usize)>,
+    external_impl_range: Option<(usize, usize)>,
+    violations: &mut Vec<String>,
+) {
+    // `copy_attr_raw_ptr` must remain private inside `mod external_ax` (never `pub` / `pub(...)`)
+    // so no caller outside `mod external_ax` can pass an unvalidated raw `AXUIElementRef`.
+    if let Some(pos) = fg_no_str.find("fn copy_attr_raw_ptr(") {
+        let line_start = fg_no_str[..pos].rfind('\n').map_or(0, |n| n + 1);
+        let prefix = fg_no_str[line_start..pos].trim();
+        if prefix.contains("pub") {
+            violations.push(format!(
+                "{fg_rel}:{}: `copy_attr_raw_ptr` must stay private inside `mod external_ax` (found `{prefix}`)",
+                line_number_at(fg_no_str, pos)
+            ));
+        }
+    }
+
+    // `AXUIElementCopyAttributeValue(` calls (excluding `extern "C"` declarations) must occur
+    // exclusively inside `mod external_ax` -> `impl ExternalAxElement`.
+    let mut copy_attr_calls = 0usize;
+    let mut copy_pos = 0usize;
+    while let Some(rel_idx) = fg_no_str[copy_pos..].find("AXUIElementCopyAttributeValue(") {
+        let abs_idx = copy_pos + rel_idx;
+        copy_pos = abs_idx + "AXUIElementCopyAttributeValue(".len();
+        if is_fn_declaration_at(fg_no_str, abs_idx) {
+            continue;
+        }
+        copy_attr_calls += 1;
+        let inside_external_ax = mod_range
+            .is_some_and(|(m_open, m_close)| abs_idx > m_open && abs_idx < m_close)
+            && external_impl_range
+                .is_some_and(|(i_open, i_close)| abs_idx > i_open && abs_idx < i_close);
+        if !inside_external_ax {
+            violations.push(format!(
+                "{fg_rel}:{}: `AXUIElementCopyAttributeValue` must only be called inside `mod external_ax` -> `impl ExternalAxElement`",
+                line_number_at(fg_no_str, abs_idx)
+            ));
+        }
+    }
+    if copy_attr_calls != 1 {
+        violations.push(format!(
+            "{fg_rel}: expected exactly 1 `AXUIElementCopyAttributeValue` call inside `impl ExternalAxElement`, found {copy_attr_calls}"
+        ));
+    }
+}
+
+fn check_mac_fg_external_ax_encapsulation(
+    fg_rel: &str,
+    fg_prod: &str,
+    fg_no_str: &str,
+    violations: &mut Vec<String>,
+) {
+    let mod_range = fg_no_str.find("mod external_ax").and_then(|pos| {
+        let open = pos + fg_no_str[pos..].find('{')?;
+        let close = find_matching_brace(fg_no_str, open)?;
+        Some((open, close))
+    });
+    if mod_range.is_none() {
+        violations.push(format!(
+            "{fg_rel}: missing private `mod external_ax` submodule encapsulating AX handle FFI"
+        ));
+    }
+
+    let external_impl_range = fg_no_str.find("impl ExternalAxElement").and_then(|pos| {
+        let open = pos + fg_no_str[pos..].find('{')?;
+        let close = find_matching_brace(fg_no_str, open)?;
+        Some((open, close))
+    });
+    if external_impl_range.is_none() {
+        violations.push(format!(
+            "{fg_rel}: missing `impl ExternalAxElement` encapsulation for external-PID Accessibility queries"
+        ));
+    }
+
+    let ctor_body_range = fg_no_str.find("fn for_external_app(").and_then(|pos| {
+        let open = pos + fg_no_str[pos..].find('{')?;
+        let close = find_matching_brace(fg_no_str, open)?;
+        Some((open, close))
+    });
+
+    // `AXUIElementCreateApplication(<arg>)` calls (excluding `extern "C"` declarations) must occur
+    // exclusively inside `mod external_ax` -> `ExternalAxElement::for_external_app`, and the exact
+    // argument `<arg>` passed to `AXUIElementCreateApplication` must NOT be `self_pid` and must be
+    // compared against `self_pid` (alongside `std::process::id()`) inside the function body prior
+    // to the call.
+    let mut create_calls = 0usize;
+    let mut create_pos = 0usize;
+    while let Some(rel_idx) = fg_no_str[create_pos..].find("AXUIElementCreateApplication(") {
+        let abs_idx = create_pos + rel_idx;
+        let arg_start = abs_idx + "AXUIElementCreateApplication(".len();
+        create_pos = arg_start;
+        if is_fn_declaration_at(fg_no_str, abs_idx) {
+            continue;
+        }
+        create_calls += 1;
+        let arg_expr = fg_no_str[arg_start..]
+            .find(')')
+            .map_or("", |end| fg_no_str[arg_start..arg_start + end].trim());
+        match (mod_range, external_impl_range, ctor_body_range) {
+            (
+                Some((mod_open, mod_close)),
+                Some((impl_open, impl_close)),
+                Some((ctor_open, ctor_close)),
+            ) if abs_idx > mod_open
+                && abs_idx < mod_close
+                && abs_idx > impl_open
+                && abs_idx < impl_close
+                && abs_idx > ctor_open
+                && abs_idx < ctor_close =>
+            {
+                let compact: String = fg_prod[ctor_open..abs_idx]
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect();
+                let arg_is_safe_ident = !arg_expr.is_empty()
+                    && arg_expr != "self_pid"
+                    && arg_expr
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                let compares_exact_arg_to_self = arg_is_safe_ident
+                    && (compact.contains(&format!("{arg_expr}==self_pid"))
+                        || compact.contains(&format!("{arg_expr}!=self_pid"))
+                        || compact.contains(&format!("self_pid=={arg_expr}"))
+                        || compact.contains(&format!("self_pid!={arg_expr}")));
+                let checks_process_id = compact.contains("std::process::id()");
+                if !compares_exact_arg_to_self || !checks_process_id {
+                    violations.push(format!(
+                        "{fg_rel}:{}: `AXUIElementCreateApplication({arg_expr})` inside `for_external_app` missing explicit `{arg_expr}` vs `self_pid` and `std::process::id()` body guard before call",
+                        line_number_at(fg_no_str, abs_idx)
+                    ));
+                }
+            }
+            _ => {
+                violations.push(format!(
+                    "{fg_rel}:{}: `AXUIElementCreateApplication` may only be called inside `mod external_ax` -> `ExternalAxElement::for_external_app`",
+                    line_number_at(fg_no_str, abs_idx)
+                ));
+            }
+        }
+    }
+    if create_calls != 1 {
+        violations.push(format!(
+            "{fg_rel}: expected exactly 1 `AXUIElementCreateApplication` call inside `ExternalAxElement::for_external_app`, found {create_calls}"
+        ));
+    }
+
+    check_mac_fg_copy_attr_calls(
+        fg_rel,
+        fg_no_str,
+        mod_range,
+        external_impl_range,
+        violations,
+    );
+}
+
+fn scan_macos_ax_poller_invariants(
+    prod_files: &[(&str, &str)],
+    fg_rel: &str,
+    fg_raw: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    for &(rel, raw) in prod_files {
+        let prod = if Path::new(rel)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        {
+            mask_cfg_test_items(&sanitize_rust(raw, false))
+        } else {
+            sanitize_c(raw, false)
+        };
+
+        // Calling `AXUIElementCopyAttributeValue` on `AXUIElementCreateSystemWide()` from a
+        // non-main thread (e.g. `AXFocusedApplication`) short-circuits in-process inside
+        // HIServices when Unbezel itself is frontmost, synchronously invoking AppKit's
+        // `-[NSWindow accessibilityFocusedUIElement]` -> `accesskit_macos::subclass::focus()`
+        // on the worker thread. That races with the main thread's non-Sync `RefCell` and aborts
+        // across `extern "C"` with `SIGABRT` ("RefCell already borrowed").
+        for (idx, line) in prod.lines().enumerate() {
+            if line.contains("AXUIElementCreateSystemWide") {
+                violations.push(format!(
+                    "{rel}:{}: forbids `AXUIElementCreateSystemWide` (short-circuits into local AppKit/AccessKit off main thread when self is frontmost; resolve frontmost PID without AX and use `AXUIElementCreateApplication(pid)` only for `pid != self_pid`)",
+                    idx + 1
+                ));
+            }
+        }
+    }
+
+    let fg_prod = mask_cfg_test_items(&sanitize_rust(fg_raw, false));
+    let fg_no_str = mask_cfg_test_items(&sanitize_rust(fg_raw, true));
+    check_mac_fg_callbacks(fg_rel, &fg_prod, &fg_no_str, &mut violations);
+    check_mac_fg_external_ax_encapsulation(fg_rel, &fg_prod, &fg_no_str, &mut violations);
+    violations
+}
+
+#[test]
+fn macos_ax_background_pollers_forbid_system_wide_and_self_pid_queries() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_files_with_ext(&root.join("crates"), &["rs", "m", "mm"], &mut files);
+
+    let mut owned_files = Vec::new();
+    for path in files {
+        let rel = rel_path_unix(&root, &path);
+        if rel.contains("/tests/") || rel.contains("/benches/") {
+            continue;
+        }
+        owned_files.push((rel, read_utf8(&path)));
+    }
+    let refs: Vec<(&str, &str)> = owned_files
+        .iter()
+        .map(|(rel, content)| (rel.as_str(), content.as_str()))
+        .collect();
+
+    let fg_rel = "crates/unbezel-platform/src/mac_foreground.rs";
+    let fg_raw = read_utf8(&root.join(fg_rel));
+    let violations = scan_macos_ax_poller_invariants(&refs, fg_rel, &fg_raw);
+
+    assert!(
+        violations.is_empty(),
+        "macOS Accessibility background poller invariant violations:\n  - {}",
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn macos_ax_poller_detector_catches_synthetic_violations() {
+    let valid_fg = r#"
+        // Comments mentioning AXUIElementCreateSystemWide() must be ignored.
+        unsafe extern "C" fn on_change(_pid: i32) {
+            let _ = std::panic::catch_unwind(|| {});
+        }
+        mod external_ax {
+            unsafe extern "C" {
+                fn AXUIElementCreateApplication(pid: i32) -> *const core::ffi::c_void;
+                fn AXUIElementCopyAttributeValue(el: *const core::ffi::c_void, attr: *const core::ffi::c_void, out: *mut *const core::ffi::c_void) -> i32;
+            }
+            pub(super) struct ExternalAxElement(*const core::ffi::c_void);
+            impl ExternalAxElement {
+                pub(super) fn for_external_app(target_pid: i32, self_pid: i32) -> Option<Self> {
+                    let actual = i32::try_from(std::process::id()).unwrap_or(-1);
+                    if target_pid <= 0 || target_pid == self_pid || target_pid == actual {
+                        return None;
+                    }
+                    Some(Self(unsafe { AXUIElementCreateApplication(target_pid) }))
+                }
+                fn copy_attr_raw_ptr(el: *const core::ffi::c_void) -> i32 {
+                    let mut out = core::ptr::null();
+                    unsafe { AXUIElementCopyAttributeValue(el, core::ptr::null(), &raw mut out) }
+                }
+            }
+        }
+    "#;
+    assert!(
+        scan_macos_ax_poller_invariants(
+            &[("mac_foreground.rs", valid_fg)],
+            "mac_foreground.rs",
+            valid_fg,
+        )
+        .is_empty(),
+        "valid synthetic sample must pass cleanly"
+    );
+
+    let assert_violation = |src: &str, needle: &str, label: &str| {
+        let errs = scan_macos_ax_poller_invariants(
+            &[("mac_foreground.rs", src)],
+            "mac_foreground.rs",
+            src,
+        );
+        assert!(
+            errs.iter().any(|e| e.contains(needle)),
+            "expected {label} violation, got: {errs:?}"
+        );
+    };
+
+    // 1. System-wide AX call in production code must fail.
+    let with_system_wide =
+        format!("{valid_fg}\nfn bad() {{ unsafe {{ AXUIElementCreateSystemWide() }}; }}");
+    assert_violation(
+        &with_system_wide,
+        "AXUIElementCreateSystemWide",
+        "system-wide AX",
+    );
+
+    // 2. Removing `catch_unwind` from `extern "C" fn` callback must fail.
+    let missing_catch = valid_fg.replace("let _ = std::panic::catch_unwind(|| {});", "");
+    assert_violation(
+        &missing_catch,
+        "missing `catch_unwind`",
+        "missing catch_unwind",
+    );
+
+    // 3. Removing `== self_pid` body check while keeping `self_pid: i32` parameter must fail.
+    let missing_self_cmp = valid_fg.replace("|| target_pid == self_pid ", "");
+    assert_violation(
+        &missing_self_cmp,
+        "body guard before call",
+        "missing self_pid body check",
+    );
+
+    // 4. Passing `self_pid` directly to `AXUIElementCreateApplication(self_pid)` must fail.
+    let wrong_arg = valid_fg.replace(
+        "AXUIElementCreateApplication(target_pid)",
+        "AXUIElementCreateApplication(self_pid)",
+    );
+    assert_violation(
+        &wrong_arg,
+        "body guard before call",
+        "wrong-argument AXUIElementCreateApplication(self_pid)",
+    );
+
+    // 5. Exposing `copy_attr_raw_ptr` with `pub` visibility outside `mod external_ax` must fail.
+    let pub_raw_helper =
+        valid_fg.replace("fn copy_attr_raw_ptr(", "pub(super) fn copy_attr_raw_ptr(");
+    assert_violation(
+        &pub_raw_helper,
+        "copy_attr_raw_ptr` must stay private",
+        "public copy_attr_raw_ptr",
+    );
+
+    // 6. Direct `AXUIElementCopyAttributeValue` outside `mod external_ax` must fail.
+    let bypass_copy = format!(
+        "{valid_fg}\nfn leak(el: *const core::ffi::c_void) {{ let mut o = core::ptr::null(); unsafe {{ AXUIElementCopyAttributeValue(el, core::ptr::null(), &raw mut o); }} }}"
+    );
+    assert_violation(
+        &bypass_copy,
+        "must only be called inside `mod external_ax`",
+        "AXUIElementCopyAttributeValue bypass",
+    );
+}
+
 // ============================================================================
 // 4c. Workspace `reqwest` TLS Configuration Consistency
 // ============================================================================

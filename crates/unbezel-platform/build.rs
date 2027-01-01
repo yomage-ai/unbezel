@@ -12,7 +12,13 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
     let lib_path = out_dir.join("libunbezel_mac_sck.a");
     let mut objects = Vec::new();
-    for name in ["mac_sck", "mac_file_promise", "mac_curtain", "mac_virtual"] {
+    for name in [
+        "mac_sck",
+        "mac_file_promise",
+        "mac_curtain",
+        "mac_virtual",
+        "mac_foreground",
+    ] {
         println!("cargo:rerun-if-changed=src/{name}.m");
         let src_path = manifest_dir.join("src").join(format!("{name}.m"));
         let obj_path = out_dir.join(format!("{name}.o"));
