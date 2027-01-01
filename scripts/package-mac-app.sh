@@ -210,22 +210,20 @@ notarize_file() {
 if [[ "${MAKE_DMG}" == "1" ]]; then
   DMG_NAME="Unbezel-${APP_VERSION}-darwin-${PLATFORM_ARCH}.dmg"
   DMG_PATH="dist/${DMG_NAME}"
-  DMG_STAGE="dist/.dmg-stage-${PLATFORM_ARCH}"
-  rm -rf "${DMG_STAGE}" "${DMG_PATH}"
-  mkdir -p "${DMG_STAGE}"
-  cp -R "${APP_DIR}" "${DMG_STAGE}/Unbezel.app"
-  ln -s /Applications "${DMG_STAGE}/Applications"
-
   echo ""
   echo "[+] Creating drag-to-Applications installer ${DMG_PATH}..."
-  hdiutil create \
-    -volname "Unbezel ${APP_VERSION}" \
-    -srcfolder "${DMG_STAGE}" \
-    -ov \
-    -format UDZO \
-    -imagekey zlib-level=9 \
-    "${DMG_PATH}"
-  rm -rf "${DMG_STAGE}"
+  (
+    DMG_WORK="$(mktemp -d "${TMPDIR:-/tmp}/unbezel-dmg.XXXXXX")"
+    trap 'rm -rf "${DMG_WORK}"' EXIT
+    python3 -m venv "${DMG_WORK}/venv"
+    PYTHON="${DMG_WORK}/venv/bin/python"
+    "${PYTHON}" -m pip install --disable-pip-version-check --only-binary=:all: \
+      --require-hashes -r scripts/macos/dmg-requirements.txt
+    xcrun swift scripts/macos/dmg-background.swift "${DMG_WORK}"
+    "${PYTHON}" -m dmgbuild -s scripts/macos/dmg-settings.py \
+      -D "app=${APP_DIR}" -D "background=${DMG_WORK}/background.png" \
+      "Unbezel ${APP_VERSION}" "${DMG_PATH}"
+  )
 
   if [[ "${IS_DEVELOPER_ID}" == "1" ]]; then
     codesign --force --timestamp --sign "${SIGN_IDENTITY}" "${DMG_PATH}"
