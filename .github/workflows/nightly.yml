@@ -64,9 +64,37 @@ jobs:
           tsan() { cargo +nightly test --locked -Zbuild-std --target x86_64-unknown-linux-gnu "$@"; }
           tsan -p unbezel-core --lib -- lock_order
           tsan -p unbezel-relay --test router
-          tsan --lib -p unbezel-stream-transport -p unbezel-mobile
+          tsan --lib -p unbezel-stream-transport
           tsan -p unbezel-stream --test desktop_commit
           tsan -p unbezel-runtime --test usp_stream_e2e --test wan_relay_usp_e2e
+
+      - name: Isolate mobile engine teardown and run the full parallel suite
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: "-Zsanitizer=thread"
+          RUSTDOCFLAGS: "-Zsanitizer=thread"
+          TSAN_OPTIONS: "exitcode=66"
+        shell: bash
+        run: |
+          mkdir -p target/tsan-mobile
+          failed=0
+          for test in dropping_engine_releases_platform_bridge_without_arc_cycle ordered_snapshots_never_deadlock_on_reentrant_callback all; do
+            args=()
+            if [[ "$test" != all ]]; then
+              args=("engine::tests::$test" --exact --test-threads=1)
+            fi
+            log="target/tsan-mobile/$test.log"
+            cargo +nightly test --locked -Zbuild-std --target x86_64-unknown-linux-gnu \
+              -p unbezel-mobile --lib -- "${args[@]}" 2>&1 | tee "$log" || failed=1
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log" || failed=1
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tsan-mobile-${{ github.run_attempt }}
+          path: target/tsan-mobile/
+          retention-days: 30
 
   sanitizers-macos:
     runs-on: ${{ inputs.macos_runner || 'unbezel-macmini' }}
@@ -207,6 +235,9 @@ jobs:
           path: fuzz/artifacts/
 
   perf-baseline-and-soak:
+    concurrency:
+      group: unbezel-performance
+      cancel-in-progress: false
     runs-on: ${{ inputs.macos_runner || 'unbezel-macmini' }}
     timeout-minutes: 60
     steps:
@@ -239,7 +270,7 @@ jobs:
       - name: Run release performance gate and export JSON
         run: |
           mkdir -p target/perf-baseline
-          cargo run --release --locked -p unbezel-perf -- json > target/perf-baseline/current.json
+          python3 scripts/measure_perf.py target/perf-baseline
       - name: Dual-anchor regression check (rolling <= 20%, fixed release anchor <= 30%)
         run: |
           if [[ ! -f target/perf-baseline/anchor.json ]]; then

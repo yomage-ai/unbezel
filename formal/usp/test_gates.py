@@ -13,6 +13,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 sys.path.insert(0, str(ROOT / "scripts"))
+import ci_base
+import measure_perf
 import release_gate
 
 
@@ -102,6 +104,8 @@ class Gates(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/repo", "GITHUB_SHA": "abc"}), \
                 patch.object(release_gate, "output", return_value="abc"), \
                 patch.object(release_gate, "check_tag"), \
+                patch.object(release_gate, "require_nightly") as nightly, \
+                patch.object(release_gate, "check_release_format") as fmt, \
                 patch.object(release_gate, "green_ci", return_value=False) as green, \
                 patch.object(release_gate.subprocess, "run") as execute:
             with patch.object(sys, "argv", ["gate", "--push-tag", "v0.3.4"]), self.assertRaises(SystemExit):
@@ -114,9 +118,16 @@ class Gates(unittest.TestCase):
                 green.return_value = True
                 release_gate.main()
                 execute.assert_not_called()
+                nightly.assert_not_called()
             with patch.object(sys, "argv", ["gate", "--push-tag", "v0.3.4"]):
                 release_gate.main()
                 execute.assert_called_once_with(["git", "push", "origin", "abc:refs/tags/v0.3.4"], check=True)
+                fmt.assert_called_once_with("owner/repo", "v0.3.4", "abc")
+                execute.reset_mock()
+                nightly.side_effect = SystemExit("critical failure")
+                with self.assertRaises(SystemExit):
+                    release_gate.main()
+                execute.assert_not_called()
 
     def test_audit_and_nightly_arguments(self):
         steps = workflow("ci.yml")["jobs"]["audit"]["steps"]
@@ -130,14 +141,116 @@ class Gates(unittest.TestCase):
                     for command in step.get("run", "").replace("\\\n", " ").splitlines():
                         self.assertLessEqual(command.split().count("--lib"), 1, command)
 
-    def exercise_local_gate(self, shell, script):
+    def test_nightly_requires_all_critical_jobs_from_the_same_main_run(self):
+        run = dict(id=1, event="schedule", head_repository={"full_name": "owner/repo"},
+                   head_sha="abc", conclusion="failure", html_url="nightly")
+        jobs = [dict(name=n, head_sha="abc", conclusion="success")
+                for n in sorted(release_gate.CRITICAL_NIGHTLY)]
+        def check(results):
+            with patch.object(release_gate, "api", side_effect=[{"workflow_runs": [run]},
+                                                               {"jobs": results}]):
+                release_gate.require_nightly("owner/repo")
+        check(jobs)
+        for bad in ("failure", "skipped", "cancelled", None):
+            with self.assertRaises(SystemExit):
+                check([{**jobs[0], "conclusion": bad}, *jobs[1:]])
+        with self.assertRaises(SystemExit):
+            check(jobs[1:])
+        with self.assertRaises(SystemExit):
+            check([{**jobs[0], "head_sha": "other"}, *jobs[1:]])
+
+    def test_cancelled_nightly_does_not_hide_an_earlier_failure(self):
+        failed = dict(id=1, event="schedule", head_repository={"full_name": "owner/repo"},
+                      head_sha="abc", conclusion="failure", html_url="blocked-nightly")
+        cancelled = dict(failed, id=2, conclusion="cancelled", html_url="cancelled-nightly")
+        responses = [{"workflow_runs": [cancelled, failed]}, {"jobs": []},
+                     {"jobs": [dict(name="fuzz-nightly", head_sha="abc", conclusion="failure")]}]
+        with patch.object(release_gate, "api", side_effect=responses), \
+                self.assertRaisesRegex(SystemExit, "blocked-nightly"):
+            release_gate.require_nightly("owner/repo")
+
+    def test_ci_format_base_skips_reruns_and_non_main_history(self):
+        runs = [dict(head_sha=sha, event=event, head_repository={"full_name": "owner/repo"})
+                for sha, event in [("head", "push"), ("pr", "pull_request"),
+                                   ("unrelated", "push"), ("base", "workflow_dispatch")]]
+        with patch.object(ci_base, "api", return_value={"workflow_runs": runs}), \
+                patch.object(ci_base.subprocess, "run", side_effect=[
+                    subprocess.CompletedProcess([], 1), subprocess.CompletedProcess([], 0)]):
+            self.assertEqual(ci_base.base("owner/repo", "head"), "base")
+        with patch.object(ci_base, "api", return_value={"workflow_runs": []}):
+            self.assertEqual(ci_base.base("owner/repo", "head"), "--all")
+
+    def test_release_format_uses_published_stable_version(self):
+        releases = [dict(tag_name=tag, published_at=date, draft=False, prerelease=pre)
+                    for tag, date, pre in [("v0.3.6", "3", False), ("v0.3.5", "2", True),
+                                           ("v0.3.4", "1", False)]]
+        with patch.object(release_gate, "api", return_value=releases), \
+                patch.object(release_gate, "output", return_value="base") as output, \
+                patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            release_gate.check_release_format("owner/repo", "v0.3.6", "head")
+            output.assert_called_once_with("git", "merge-base", "head", "refs/tags/v0.3.4")
+            run.assert_called_with([sys.executable, "scripts/fmt_check.py", "base"], check=True)
+
+    def test_release_order_and_performance_exclusion(self):
+        jobs = workflow("release.yml")["jobs"]
+        nightly = workflow("nightly.yml")["jobs"]["perf-baseline-and-soak"]
+        mac = jobs["build-macos"]
+        self.assertEqual(mac["concurrency"], nightly["concurrency"])
+        self.assertEqual(mac["concurrency"]["cancel-in-progress"], "false")
+        for job in (mac, nightly):
+            self.assertTrue(any("measure_perf.py" in s.get("run", "") for s in job["steps"]))
+        self.assertIn("publish", jobs["testflight"]["needs"])
+        self.assertIn("needs.publish.result == 'success'", jobs["testflight"]["if"])
+        self.assertEqual([name for name, job in jobs.items() if any(
+            "--upload-testflight" in s.get("run", "") for s in job["steps"])], ["testflight"])
+        self.assertTrue(set(("checks-windows", "build-windows", "build-android", "build-macos"))
+                        <= set(jobs["publish"]["needs"]))
+
+    def test_performance_rechecks_only_known_timing_outliers(self):
+        metric = "usp.udp_encrypted_rtt_p99_us"
+        video = "usp.e2e_hw_videotoolbox_p50_ms"
+        for name, invalid in [(metric, 0), (metric, 999_999), (metric, 2**64 - 1), (video, 999.0)]:
+            self.assertFalse(measure_perf.retryable(
+                dict(checks=[dict(name=name, status="Fail", measured=invalid)]), {name}))
+
+        def measure(directory, attempt):
+            failure = failures[attempt - 1]
+            (directory / f"attempt-{attempt}.json").write_text(str(attempt))
+            return dict(budget={}, checks=[dict(name=metric, measured=600 if failure else 100, status="Fail" if failure else "PassTarget")]), failure
+        for failures, passes in [([set()], True), ([{metric}, set(), set()], True),
+                                 ([{metric}, set(), {metric}], False),
+                                 ([{"zero_alloc"}], False)]:
+            with tempfile.TemporaryDirectory() as tmp, patch.object(measure_perf, "measure", measure), \
+                    patch.object(measure_perf.time, "sleep"), patch.object(subprocess, "run"):
+                if passes:
+                    measure_perf.run(Path(tmp))
+                    self.assertEqual((Path(tmp) / "current.json").read_text(), str(len(failures)))
+                else:
+                    with self.assertRaises(SystemExit):
+                        measure_perf.run(Path(tmp))
+                    self.assertFalse((Path(tmp) / "current.json").exists())
+
+    def test_recheck_cannot_drop_a_metric_or_change_its_budget(self):
+        metric = "usp.e2e_hw_videotoolbox_p50_ms"
+        first = dict(budget={"limit": 10}, checks=[dict(name=metric, measured=10.1, status="Fail")])
+        for budget, status in [(10, "SkippedUnavailable"), (12, "PassTarget")]:
+            second = dict(budget={"limit": budget}, checks=[dict(name=metric, status=status)])
+            with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "run"), \
+                    patch.object(measure_perf.time, "sleep"), \
+                    patch.object(measure_perf, "measure", side_effect=[(first, {metric}), (second, set())]), \
+                    self.assertRaisesRegex(SystemExit, "Repeat run failed"):
+                measure_perf.run(Path(tmp))
+
+    def exercise_local_gate(self, shell, script, fail_format=False):
         # No real build in this test. A formal failure must propagate, and
         # the performance gate must not run after it.
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "commands"
             for name, code in (("cargo", 0), ("python3", 37), ("python", 37)):
                 exe = Path(tmp) / name
-                exe.write_text(f'#!/bin/sh\necho "$*" >> "$USP_GATE_LOG"\nexit {code}\n')
+                fmt_exit = 37 if fail_format else 0
+                exe.write_text(f'#!/bin/sh\necho "$*" >> "$USP_GATE_LOG"\n'
+                               f'case "$*" in *fmt_check.py*) exit {fmt_exit};; esac\nexit {code}\n')
                 exe.chmod(0o755)
             result = subprocess.run(
                 [*shell, str(ROOT / "scripts" / script)], cwd=ROOT, capture_output=True, text=True,
@@ -146,15 +259,18 @@ class Gates(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
             commands = log.read_text()
-            self.assertIn("verify-usp.py", commands)
+            self.assertIn("fmt_check.py", commands)
+            self.assertEqual("verify-usp.py" in commands, not fail_format)
             self.assertNotIn("perf-gate", commands)
 
     def test_shell_failure_propagates(self):
         self.exercise_local_gate(["bash"], "gate.sh")
+        self.exercise_local_gate(["bash"], "gate.sh", fail_format=True)
 
     @unittest.skipUnless(shutil.which("pwsh"), "PowerShell required for gate.ps1")
     def test_powershell_failure_propagates(self):
         self.exercise_local_gate(["pwsh", "-NoProfile", "-File"], "gate.ps1")
+        self.exercise_local_gate(["pwsh", "-NoProfile", "-File"], "gate.ps1", fail_format=True)
 
 
 if __name__ == "__main__":

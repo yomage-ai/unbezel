@@ -40,6 +40,11 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt
       - name: Require full main CI for this commit and check the tag
         if: "!inputs.testflight_only"
         env:
@@ -67,10 +72,11 @@ jobs:
       - name: Run Windows tests
         run: cargo test --locked --workspace
 
-  # Consolidate all macOS work (CI checks, darwin-aarch64, darwin-x86_64, and iOS TestFlight)
-  # onto a single macOS runner so a release only acquires one macOS runner instead of four.
   # Defaults to the self-hosted Mac mini runner; workflow_dispatch can fall back to GitHub-hosted.
   build-macos:
+    concurrency:
+      group: unbezel-performance
+      cancel-in-progress: false
     needs: release-ready
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'unbezel-macmini' }}
     timeout-minutes: 60
@@ -105,22 +111,14 @@ jobs:
       - name: Run release performance gate
         id: perf
         if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
-        shell: bash
-        run: |
-          echo "Performance gate · $RUNNER_OS / $RUNNER_ARCH" >> "$GITHUB_STEP_SUMMARY"
-          df -h /
-          # Pre-build the release gate binary and flush prior clippy/test/build dirty pages so
-          # entry-level SSD writeback buffers do not collide with bulk disk throughput timing.
-          cargo build --locked --release -p unbezel-perf
-          sync
-          cargo perf-gate | tee "$RUNNER_TEMP/perf-gate.log"
-      - name: Report failed performance checks
-        if: failure() && steps.perf.outcome == 'failure'
-        shell: bash
-        run: |
-          if [[ -s "$RUNNER_TEMP/perf-gate.log" ]]; then
-            grep ' FAIL ' "$RUNNER_TEMP/perf-gate.log" >> "$GITHUB_STEP_SUMMARY" || true
-          fi
+        run: python3 scripts/measure_perf.py "$RUNNER_TEMP/release-perf"
+      - name: Keep all performance attempts
+        if: always() && steps.perf.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-perf/
+          retention-days: 30
       - name: Import Developer ID Certificate (if configured)
         if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
         env:
@@ -188,30 +186,6 @@ jobs:
           path: |
             dist/Unbezel-*-darwin-*.dmg
             dist/Unbezel-*-darwin-*.tar.gz
-      - name: Build & Upload iOS to TestFlight (Cloud Signing)
-        continue-on-error: ${{ github.event_name != 'workflow_dispatch' || !inputs.testflight_only }}
-        env:
-          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
-          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-        run: |
-          if [[ -z "${APPLE_API_KEY_P8_BASE64:-}" || -z "${APPLE_API_KEY_ID:-}" || -z "${APPLE_API_ISSUER_ID:-}" ]]; then
-            echo "Skipping iOS TestFlight upload: Apple API Key secrets not configured."
-            exit 0
-          fi
-          # GitHub-hosted macos-15 defaults to Xcode 16.4; select the newest preinstalled Xcode 26.x
-          # so App Store Connect / TestFlight receives a build compiled with the iOS 26 SDK.
-          # Self-hosted Mac mini already uses Xcode 26.x by default and needs no sudo.
-          if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
-            LATEST_XCODE26="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' 2>/dev/null | sort -V | tail -n 1 || true)"
-            if [[ -n "${LATEST_XCODE26}" ]]; then
-              echo "Selecting Xcode for iOS TestFlight: ${LATEST_XCODE26}"
-              sudo xcode-select -s "${LATEST_XCODE26}/Contents/Developer"
-            fi
-          fi
-          xcodebuild -version
-          chmod +x scripts/package-ios-ipa.sh
-          ./scripts/package-ios-ipa.sh --upload-testflight
       - name: Detach persistent Cargo target symlink (self-hosted)
         if: always() && runner.environment == 'self-hosted'
         run: |
@@ -312,6 +286,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rustfmt
       - name: Recheck the remote tag and CI before publishing
         env:
           GH_TOKEN: ${{ github.token }}
@@ -372,3 +351,48 @@ jobs:
             release-artifacts/Unbezel-*
             release-artifacts/SHA256SUMS.txt
             release-artifacts/latest.json
+
+  testflight:
+    needs: [release-ready, build-macos, publish]
+    if: >-
+      !cancelled() && needs.release-ready.result == 'success' &&
+      needs.build-macos.result == 'success' &&
+      (needs.publish.result == 'success' ||
+       (github.event_name == 'workflow_dispatch' && inputs.testflight_only && needs.publish.result == 'skipped'))
+    runs-on: ${{ inputs.macos_runner || 'unbezel-macmini' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          targets: aarch64-apple-ios
+      - name: Reuse the Mac mini Cargo cache
+        if: runner.environment == 'self-hosted'
+        run: echo "CARGO_TARGET_DIR=$HOME/actions-runner-unbezel/cargo-target" >> "$GITHUB_ENV"
+      - name: Build & Upload iOS to TestFlight (Cloud Signing)
+        env:
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          if [[ -z "${APPLE_API_KEY_P8_BASE64:-}" || -z "${APPLE_API_KEY_ID:-}" || -z "${APPLE_API_ISSUER_ID:-}" ]]; then
+            echo "::warning::Apple API key missing. TestFlight was not uploaded."
+            if [[ "${{ inputs.testflight_only }}" == "true" ]]; then exit 1; fi
+            exit 0
+          fi
+          # GitHub-hosted macos-15 defaults to Xcode 16.4; select the newest preinstalled Xcode 26.x
+          # so App Store Connect / TestFlight receives a build compiled with the iOS 26 SDK.
+          # Self-hosted Mac mini already uses Xcode 26.x by default and needs no sudo.
+          if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
+            LATEST_XCODE26="$(find /Applications -maxdepth 1 -type d -name 'Xcode_26*.app' 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [[ -n "${LATEST_XCODE26}" ]]; then
+              echo "Selecting Xcode for iOS TestFlight: ${LATEST_XCODE26}"
+              sudo xcode-select -s "${LATEST_XCODE26}/Contents/Developer"
+            fi
+          fi
+          xcodebuild -version
+          chmod +x scripts/package-ios-ipa.sh
+          ./scripts/package-ios-ipa.sh --upload-testflight

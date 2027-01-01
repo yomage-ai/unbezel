@@ -475,7 +475,10 @@ mod tests {
             classify_ipv4_nat_behavior(
                 &[
                     (s1, SocketAddr::from((pub_ip, 50_000))),
-                    (s2, SocketAddr::from((Ipv4Addr::new(203, 0, 113, 11), 50_001))),
+                    (
+                        s2,
+                        SocketAddr::from((Ipv4Addr::new(203, 0, 113, 11), 50_001))
+                    ),
                 ],
                 false
             ),

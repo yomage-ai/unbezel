@@ -200,3 +200,18 @@ fn dns_a_response_parser_survives_malformed_packets_and_filters_private_ips() {
         }
     }
 }
+
+#[test]
+fn relay_uri_rejects_non_ascii_scheme_boundaries_without_echoing_secrets() {
+    use unbezel_transport::quic::RelayProfileUri;
+
+    for ch in ['é', '中', '🦀'] {
+        for offset in 1..ch.len_utf8() {
+            let prefix = "x".repeat("unbezel-relay://".len() - offset);
+            let input = format!("{prefix}{ch}host?token=private-value");
+            let error = RelayProfileUri::parse(&input).unwrap_err();
+            assert!(error.contains("scheme"));
+            assert!(!error.contains("private-value"));
+        }
+    }
+}

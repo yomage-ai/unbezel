@@ -107,6 +107,41 @@ fn bind_loopback_pair(
     (sender, receiver)
 }
 
+// Both endpoints share a test thread. A blocking receive can sleep through
+// the NACK window on Windows, leaving the sender unable to service feedback.
+fn poll_desktop(
+    sender: &mut UspSender,
+    receiver: &mut UspReceiver,
+    report: unbezel_stream::SendFrameReport,
+    batch: usize,
+) -> ReceivedFrame {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let frame = receiver.poll_frame(Duration::ZERO).expect("poll desktop");
+        sender.poll_feedback().expect("process feedback");
+        if let Some(frame) = frame {
+            assert!(
+                matches!(frame, ReceivedFrame::Desktop { frame_id, .. }
+                if Some(frame_id) == report.frame_id),
+                "unexpected frame {frame:?}, sent {report:?}"
+            );
+            return frame;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "batch={batch} sent={report:?} nacks={} retransmits={} tx_queue={} tx_pool={:?} rx_pool={:?} tx={:?} rx={:?}",
+            receiver.nack_requests_sent(),
+            sender.nack_retransmits_sent(),
+            sender.transport().tx_queue_len(),
+            sender.transport().pool().stats(),
+            receiver.transport().pool().stats(),
+            sender.stats(),
+            receiver.stats(),
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 #[test]
 fn e2e_desktop_hybrid_encrypted_loopback_udp() {
@@ -222,10 +257,7 @@ fn e2e_desktop_hybrid_encrypted_loopback_udp() {
             typing_idle_frames += 1;
             typing_e2e_us.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
         } else {
-            let rx = receiver
-                .poll_frame(Duration::from_secs(2))
-                .expect("poll typing frame")
-                .expect("typing frame must arrive");
+            let rx = poll_desktop(&mut sender, &mut receiver, rep, i);
             typing_e2e_us.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
             assert!(matches!(rx, ReceivedFrame::Desktop { .. }));
         }
@@ -2819,9 +2851,22 @@ impl HardwareVideoDecoder for FastGpuMockVideoDecoder {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 #[test]
 fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() {
+    run_ultrawide_settle(false);
+}
+
+#[test]
+fn ultrawide_settle_in_memory() {
+    run_ultrawide_settle(true);
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_ultrawide_settle(in_memory: bool) {
+    use unbezel_stream_transport::{
+        InMemoryQuicDatagramPair, QuicDatagramConfig, QuicDatagramFallback,
+    };
+
     let _guard = E2E_BENCH_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2861,8 +2906,25 @@ fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() 
     // not force spurious desync across 52 sequential settle batches.
     recv_cfg.cc.profile = LinkProfile::WanRelay;
 
-    let (mut sender, mut receiver) =
-        bind_loopback_pair(&sender_cfg, &recv_cfg, &creds, Some(enc), Some(dec));
+    let (mut sender, mut receiver) = if in_memory {
+        let (tx, rx) = InMemoryQuicDatagramPair::connected(2048, 1452);
+        let transport = |side| {
+            Arc::new(QuicDatagramFallback::new(
+                side,
+                QuicDatagramConfig {
+                    pool_capacity: 2048,
+                    pool_buf_size: 1500,
+                },
+                None,
+            )) as Arc<dyn MediaDatagramTransport>
+        };
+        (
+            UspSender::with_transport(sender_cfg, transport(tx), None, Some(enc)).unwrap(),
+            UspReceiver::with_transport(recv_cfg, transport(rx), Some(dec)).unwrap(),
+        )
+    } else {
+        bind_loopback_pair(&sender_cfg, &recv_cfg, &creds, Some(enc), Some(dec))
+    };
 
     // Synthesize a realistic 3440x1440 desktop frame with crisp text/window regions.
     let mut desktop_bgra = vec![0u8; (width as usize) * (height as usize) * 4];
@@ -2982,23 +3044,7 @@ fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() 
         max_blocks_per_tick = max_blocks_per_tick.max(rep.blocks_sent);
         settle_batches += 1;
 
-        let poll_deadline = Instant::now() + Duration::from_secs(2);
-        let rx = loop {
-            if let Some(frame) = receiver
-                .poll_frame(Duration::from_millis(5))
-                .expect("poll progressive settle chunk")
-            {
-                break frame;
-            }
-            // Pump sender feedback so any loopback packet loss or stall NACK retransmits promptly
-            // instead of deadlocking the single-threaded test loop.
-            let _ = sender.poll_feedback();
-            assert!(
-                Instant::now() < poll_deadline,
-                "settle chunk must arrive (batch {settle_batches})"
-            );
-        };
-        assert!(matches!(rx, ReceivedFrame::Desktop { .. }));
+        poll_desktop(&mut sender, &mut receiver, rep, settle_batches);
         assert!(settle_batches <= 80, "progressive settle failed to finish");
     }
 

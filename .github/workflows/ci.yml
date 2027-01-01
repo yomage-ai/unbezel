@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "Use an Intel runner when hosted ARM64 capacity is unavailable"
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-15-intel, macos-latest]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -36,6 +42,9 @@ jobs:
     uses: ./.github/workflows/usp.yml
 
   checks-linux:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -49,10 +58,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Check rustfmt on changed Rust files
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then BASE_SHA=HEAD^; fi
-          ./scripts/fmt-check.sh --base "$BASE_SHA"
+          base="${PR_BASE:-$(python3 scripts/ci_base.py)}"
+          if [[ "$base" == --all ]]; then
+            ./scripts/fmt-check.sh --all
+          else
+            ./scripts/fmt-check.sh --base "$base"
+          fi
       - name: Run Linux clippy (includes Linux unbezel-relay GRO/GSO/sendmmsg)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run Linux tests (wire/storage golden, fuzz regressions, lock-order, relay)
@@ -79,7 +93,7 @@ jobs:
         run: cargo test --locked --workspace
 
   checks-macos:
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

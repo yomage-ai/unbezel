@@ -40,8 +40,10 @@ const NAT_PMP_PCP_PORT: u16 = 5351;
 /// Standard SSDP UDP port for `UPnP` IGD discovery.
 const SSDP_PORT: u16 = 1900;
 /// Standard SSDP multicast destination for `UPnP` IGD discovery.
-const SSDP_MULTICAST_ADDR: SocketAddr =
-    SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), SSDP_PORT));
+const SSDP_MULTICAST_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
+    Ipv4Addr::new(239, 255, 255, 250),
+    SSDP_PORT,
+));
 /// Requested UDP port-mapping lease lifetime (30 minutes).
 pub const DEFAULT_PORT_MAP_LIFETIME_SECS: u32 = 1_800;
 /// Maximum HTTP header block size accepted from a LAN `UPnP` IGD gateway (8 KiB).
@@ -101,7 +103,8 @@ impl PortMappingLease {
     /// Returns `true` when more than half of the granted lease lifetime has elapsed and the lease
     /// is still active.
     pub fn needs_renewal(&self, now: Instant) -> bool {
-        !self.is_expired(now) && now.saturating_duration_since(self.acquired_at) >= self.lifetime / 2
+        !self.is_expired(now)
+            && now.saturating_duration_since(self.acquired_at) >= self.lifetime / 2
     }
 
     /// Attempts to renew this mapping on the originating gateway, reusing the original RFC 6887
@@ -109,10 +112,10 @@ impl PortMappingLease {
     ///
     /// Renewal never deletes the currently active mapping on a transient query failure.
     pub async fn renew(&self, op_timeout: Duration) -> Option<Self> {
-        let requested_secs = self
-            .lifetime
-            .as_secs()
-            .clamp(1, u64::from(DEFAULT_PORT_MAP_LIFETIME_SECS)) as u32;
+        let requested_secs =
+            self.lifetime
+                .as_secs()
+                .clamp(1, u64::from(DEFAULT_PORT_MAP_LIFETIME_SECS)) as u32;
         let suggested_ext_port = self.external_addr.port();
         let existing_ext_ip = match self.external_addr.ip() {
             IpAddr::V4(ip) if is_public_ipv4_addr(ip) => Some(ip),
@@ -187,12 +190,23 @@ impl PortMappingLease {
                 let Some(nonce) = self.pcp_nonce else {
                     return false;
                 };
-                pcp_delete_udp_mapping(self.local_ipv4, self.gateway, nonce, self.internal_port, budget)
-                    .await
+                pcp_delete_udp_mapping(
+                    self.local_ipv4,
+                    self.gateway,
+                    nonce,
+                    self.internal_port,
+                    budget,
+                )
+                .await
             }
             PortMapProtocol::NatPmp => {
-                nat_pmp_delete_udp_mapping(self.local_ipv4, self.gateway, self.internal_port, budget)
-                    .await
+                nat_pmp_delete_udp_mapping(
+                    self.local_ipv4,
+                    self.gateway,
+                    self.internal_port,
+                    budget,
+                )
+                .await
             }
             PortMapProtocol::UpnpIgd => {
                 let Some(ref target) = self.upnp_control else {
@@ -557,7 +571,8 @@ pub(crate) async fn try_map_udp_port_owned(
 
     let (route_local_ipv4, gateway_ip) =
         detect_verified_gateway_and_local_ip(explicit_bind_ipv4, budget).await?;
-    let lease = try_map_udp_port_on_gateway(route_local_ipv4, gateway_ip, local_port, deadline).await?;
+    let lease =
+        try_map_udp_port_on_gateway(route_local_ipv4, gateway_ip, local_port, deadline).await?;
     Some(OwnedPortMapping::new(lease))
 }
 
@@ -700,8 +715,14 @@ pub(crate) async fn try_pcp_map_udp(
     lifetime_secs: u32,
     op_timeout: Duration,
 ) -> Option<PortMappingLease> {
-    match try_pcp_map_udp_outcome(local_ipv4, gateway, internal_port, lifetime_secs, op_timeout)
-        .await
+    match try_pcp_map_udp_outcome(
+        local_ipv4,
+        gateway,
+        internal_port,
+        lifetime_secs,
+        op_timeout,
+    )
+    .await
     {
         ProtocolMapOutcome::Mapped(lease) => Some(lease),
         ProtocolMapOutcome::NonPublicWan | ProtocolMapOutcome::Failed => None,
@@ -1299,8 +1320,7 @@ fn parse_http_response_head(head_bytes: &[u8]) -> Option<(u16, HttpBodyFraming)>
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
-            if encodings.last() != Some(&"chunked")
-                || encodings.iter().any(|&enc| enc != "chunked")
+            if encodings.last() != Some(&"chunked") || encodings.iter().any(|&enc| enc != "chunked")
             {
                 return None;
             }
@@ -1500,7 +1520,8 @@ async fn upnp_add_and_query_mapping(
         add_body.len()
     );
     let rem = deadline.saturating_duration_since(TokioInstant::now());
-    let (add_status, add_xml) = http_exchange_bounded(control.addr, add_req.as_bytes(), rem).await?;
+    let (add_status, add_xml) =
+        http_exchange_bounded(control.addr, add_req.as_bytes(), rem).await?;
     if add_status != 200 || !is_valid_soap_action_response(&add_xml, "AddPortMappingResponse") {
         return None;
     }
@@ -1617,8 +1638,12 @@ async fn upnp_map_via_location(
         return None;
     }
     let (service_type, raw_control) = parse_upnp_igd_control_url(&desc_xml)?;
-    let control =
-        resolve_control_path(&location.path, &raw_control, location.addr, allow_loopback_for_test)?;
+    let control = resolve_control_path(
+        &location.path,
+        &raw_control,
+        location.addr,
+        allow_loopback_for_test,
+    )?;
 
     let rem = deadline.saturating_duration_since(TokioInstant::now());
     upnp_add_and_query_mapping(
@@ -1728,7 +1753,10 @@ destination: default
             parse_macos_route_get_default(mac_out),
             Some(Ipv4Addr::new(192, 168, 31, 1))
         );
-        assert_eq!(parse_macos_route_get_default("   route to: default\n"), None);
+        assert_eq!(
+            parse_macos_route_get_default("   route to: default\n"),
+            None
+        );
 
         let win_out = "\
 IPv4 Route Table
@@ -1756,7 +1784,8 @@ Network Destination        Netmask          Gateway       Interface  Metric
                 .is_none()
         );
 
-        let redirect_resp = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.99:8080/evil.xml\r\n\r\n";
+        let redirect_resp =
+            "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.99:8080/evil.xml\r\n\r\n";
         assert!(
             parse_verified_gateway_ssdp_location(redirect_resp, gw_src, verified_gw, false)
                 .is_none()
@@ -1785,14 +1814,18 @@ Network Destination        Netmask          Gateway       Interface  Metric
         let chunked = b"14\r\n<s:Envelope><s:Body>\r\n10\r\n<u:AddPortMappin\r\n1c\r\ngResponse/></s:Body></s:Enve\r\n5\r\nlope>\r\n0\r\n\r\n";
         let decoded = decode_http_chunked_body(chunked, 4096).expect("valid chunked body");
         let xml = String::from_utf8(decoded).unwrap();
-        assert!(is_valid_soap_action_response(&xml, "AddPortMappingResponse"));
+        assert!(is_valid_soap_action_response(
+            &xml,
+            "AddPortMappingResponse"
+        ));
 
         // Truncated & oversized chunked bodies rejected.
         assert!(decode_http_chunked_body(b"10\r\n<u:AddPortMappin\r\n", 4096).is_none());
         assert!(decode_http_chunked_body(chunked, 16).is_none());
 
         // Commented-out action response inside SOAP Body must be rejected.
-        let commented = "<s:Envelope><s:Body><!-- <u:AddPortMappingResponse/> --></s:Body></s:Envelope>";
+        let commented =
+            "<s:Envelope><s:Body><!-- <u:AddPortMappingResponse/> --></s:Body></s:Envelope>";
         assert!(!is_valid_soap_action_response(
             commented,
             "AddPortMappingResponse"
@@ -1826,7 +1859,9 @@ Network Destination        Netmask          Gateway       Interface  Metric
         let public_ip = Ipv4Addr::new(114, 114, 114, 42);
 
         // 1. Mock PCP responder verifying acquire -> renew (same nonce) -> release (lifetime=0).
-        let pcp_gw = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let pcp_gw = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let pcp_gw_addr = pcp_gw.local_addr().unwrap();
         let pcp_seen_nonces = Arc::new(std::sync::Mutex::new(Vec::<([u8; 12], u32)>::new()));
         let pcp_seen_clone = Arc::clone(&pcp_seen_nonces);
@@ -1886,7 +1921,9 @@ Network Destination        Netmask          Gateway       Interface  Metric
         assert_eq!(recorded[2].1, 0);
 
         // 2. PCP returning a CGNAT (100.64.0.10) mapping MUST delete it immediately and return NonPublicWan.
-        let cgnat_gw = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let cgnat_gw = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let cgnat_addr = cgnat_gw.local_addr().unwrap();
         let cgnat_deletes = Arc::new(AtomicUsize::new(0));
         let cgnat_del_clone = Arc::clone(&cgnat_deletes);
@@ -1934,7 +1971,9 @@ Network Destination        Netmask          Gateway       Interface  Metric
         cgnat_task.abort();
 
         // 3. Mock NAT-PMP responder verifying acquire -> renew -> release.
-        let pmp_gw = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let pmp_gw = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let pmp_gw_addr = pmp_gw.local_addr().unwrap();
         let pmp_deletes = Arc::new(AtomicUsize::new(0));
         let pmp_deletes_clone = Arc::clone(&pmp_deletes);
@@ -1992,7 +2031,7 @@ Network Destination        Netmask          Gateway       Interface  Metric
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn upnp_igd_chunked_renew_without_deleting_on_transient_ext_ip_error_and_reject_oversized_headers()
-    {
+     {
         let public_ip = Ipv4Addr::new(223, 5, 5, 77);
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2003,7 +2042,8 @@ Network Destination        Netmask          Gateway       Interface  Metric
 
         let server = tokio::spawn(async move {
             for _ in 0..8 {
-                let Ok(Ok((mut sock, _))) = timeout(Duration::from_secs(2), listener.accept()).await
+                let Ok(Ok((mut sock, _))) =
+                    timeout(Duration::from_secs(2), listener.accept()).await
                 else {
                     break;
                 };

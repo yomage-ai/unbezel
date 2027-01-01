@@ -1309,11 +1309,11 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn diagnostic_bundle_records_dual_side_p2p_ipv6_nat_summary_and_triage_hints() {
-        use std::io::Read as _;
         use crate::telemetry::{
             NatProfileSnapshot, P2pAttemptOutcome, P2pAttemptRecord, P2pDiagnosticsSummary,
             PeerRttStats,
         };
+        use std::io::Read as _;
         use unbezel_transport::{CandidateOrigin, NatMappingBehavior, PortMapProtocol};
 
         let mut local_diag = DiagnosticsSnapshot::idle("mac-home", 1);
@@ -1444,15 +1444,21 @@ mod tests {
             "expected IPv6 UDP bind hint: {hints:?}"
         );
         assert!(
-            hints.iter().any(|h| h.contains("本机 具备公网 IPv6，但对端未上报 IPv6 候选")),
+            hints
+                .iter()
+                .any(|h| h.contains("本机 具备公网 IPv6，但对端未上报 IPv6 候选")),
             "expected asymmetric IPv6 availability hint: {hints:?}"
         );
         assert!(
-            hints.iter().any(|h| h.contains("对端(win-office) 处于对称 NAT 且无公网 IPv6/网关端口映射")),
+            hints
+                .iter()
+                .any(|h| h.contains("对端(win-office) 处于对称 NAT 且无公网 IPv6/网关端口映射")),
             "expected remote symmetric NAT hint: {hints:?}"
         );
         assert!(
-            hints.iter().any(|h| h.contains("对端(win-office) 处于对称 NAT，但中继节点未返回对端观测 IP")),
+            hints
+                .iter()
+                .any(|h| h.contains("对端(win-office) 处于对称 NAT，但中继节点未返回对端观测 IP")),
             "expected missing peer_observed_ip hint: {hints:?}"
         );
 
@@ -1469,7 +1475,10 @@ mod tests {
         assert_eq!(summary["net_doctor"]["default_gateway_ipv4"], "192.168.1.1");
         assert_eq!(summary["peer_paths"][0]["path_kind"], "relay");
         assert_eq!(summary["peer_paths"][0]["supports_symmetric_v2"], true);
-        assert_eq!(summary["peer_paths"][0]["relay_peer_observed_ip"], "198.51.100.7");
+        assert_eq!(
+            summary["peer_paths"][0]["relay_peer_observed_ip"],
+            "198.51.100.7"
+        );
         assert_eq!(summary["p2p_diagnostics"]["failed"], 2);
         assert_eq!(
             summary["p2p_diagnostics"]["latest_nat_profile"]["port_map_protocol"],

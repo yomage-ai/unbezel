@@ -1139,7 +1139,9 @@ impl MediaDatagramTransport for SaturatedQueueTransport {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn nack_emit_and_retransmit_stay_bounded_under_saturated_queue_and_exhausted_pool() {
-    let w = 192u32;
+    // Keep all source symbols in a single 64-bit NACK mask. Otherwise
+    // crossing the stall deadline adds a second mask for the unseen tail.
+    let w = 128u32;
     let h = 128u32;
     let (tx_a, tx_out) = InMemoryQuicDatagramPair::connected(512, 1452);
     let (rx_a, rx_in) = InMemoryQuicDatagramPair::connected(512, 1452);
@@ -1201,7 +1203,7 @@ fn nack_emit_and_retransmit_stay_bounded_under_saturated_queue_and_exhausted_poo
     while let Some(pkt) = tx_out.try_recv_datagram().unwrap() {
         wire.push(pkt);
     }
-    assert!(wire.len() >= 8);
+    assert!((8..=64).contains(&wire.len()));
     let fid = decode_header(&wire[0]).unwrap().frame_id;
 
     // 1. Saturated TX queue on RECEIVER during NACK emit MUST return within bounded budget (<< 200ms).
@@ -1238,9 +1240,26 @@ fn nack_emit_and_retransmit_stay_bounded_under_saturated_queue_and_exhausted_poo
     );
     assert_eq!(receiver.nack_requests_sent(), 0);
     drop(held_rx_bufs);
-    // Once pool pressure clears, the pending hole NACK transmits cleanly.
+    // Keep the block live while preserving the hole at symbol 2. A scheduling
+    // pause during either pressure phase can consume the LAN reorder window.
+    // The receiver unit test covers recovery without any new symbol and expiry.
+    let next = wire
+        .iter()
+        .find(|p| decode_header(p).unwrap().sym_idx == 5)
+        .unwrap();
+    rx_in.send_datagram(next.clone()).unwrap();
     assert!(receiver.poll_frame(Duration::ZERO).unwrap().is_none());
     assert_eq!(receiver.nack_requests_sent(), 1);
+    let packet = rx_in.try_recv_datagram().unwrap().expect("pending NACK");
+    assert_eq!(
+        decode_header(&packet).unwrap().packet_type,
+        PacketType::ControlSync
+    );
+
+    let nack = decode_control_sync(&packet[HEADER_LEN..]).unwrap();
+    let mask = nack.nack_missing_mask().expect("NACK after pool recovery");
+    assert_eq!(nack, ControlSync::nack(fid, 0, mask));
+    assert_eq!(mask & 0b11_1111, 1 << 2, "only symbol 2 is missing in 0..6");
 
     // Helper to enqueue 6 `ControlSync::Nack` packets into sender's feedback inbox.
     let push_nacks_to_sender = |count: usize| {

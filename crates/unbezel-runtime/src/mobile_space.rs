@@ -2433,8 +2433,7 @@ impl Actor {
                     && self.peer_has_active_session(&fp)
                 {
                     if let Some(udp_addr) = relay_udp_addr {
-                        self.deferred_p2p_ready
-                            .insert(fp, (from.clone(), udp_addr));
+                        self.deferred_p2p_ready.insert(fp, (from.clone(), udp_addr));
                     }
                     let _ = self.hub.client().send_wan_p2p_signal(
                         from,

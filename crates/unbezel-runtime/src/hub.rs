@@ -72,9 +72,8 @@ use crate::{
     },
     table_drop::{DropReply, TableDrops},
     telemetry::{
-        ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder,
-        P2pAttemptRecord, RuntimeTrafficSnapshot, TraceAnomalySnapshot, TraceEventKind,
-        TraceSample, TraceStatus,
+        ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder, P2pAttemptRecord,
+        RuntimeTrafficSnapshot, TraceAnomalySnapshot, TraceEventKind, TraceSample, TraceStatus,
     },
     usp_stream::{
         IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PeerQuicMediaInbox,

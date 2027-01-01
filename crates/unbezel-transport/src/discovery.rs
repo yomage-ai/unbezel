@@ -801,7 +801,10 @@ fn rank_candidate_ipv6s(
         } else {
             continue;
         };
-        if let Some(existing) = ranked.iter_mut().find(|(_, existing_ip)| *existing_ip == v6) {
+        if let Some(existing) = ranked
+            .iter_mut()
+            .find(|(_, existing_ip)| *existing_ip == v6)
+        {
             existing.0 = existing.0.min(rank);
         } else {
             ranked.push((rank, v6));
@@ -1045,16 +1048,25 @@ mod tests {
 
     #[test]
     fn ipv6_candidate_ranking_prefers_default_egress_global_unicast_and_filters_link_local_and_virtual()
-    {
+     {
         let pref = Ipv6Addr::new(0x240e, 0x390, 0x100, 0x1, 0, 0, 0, 0x42);
         let alt_global = Ipv6Addr::new(0x2409, 0x8a00, 0x200, 0x2, 0, 0, 0, 0x11);
         let ula = Ipv6Addr::new(0xfd12, 0x3456, 0x789a, 1, 0, 0, 0, 1);
         let ifaces = vec![
             ("lo0".to_owned(), Ipv6Addr::LOCALHOST),
             ("en0".to_owned(), Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4)),
-            ("utun3".to_owned(), Ipv6Addr::new(0x240e, 0x999, 0, 0, 0, 0, 0, 9)),
-            ("en0".to_owned(), Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)), // RFC 3849 doc
-            ("en0".to_owned(), Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0, 1)), // Teredo
+            (
+                "utun3".to_owned(),
+                Ipv6Addr::new(0x240e, 0x999, 0, 0, 0, 0, 0, 9),
+            ),
+            (
+                "en0".to_owned(),
+                Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+            ), // RFC 3849 doc
+            (
+                "en0".to_owned(),
+                Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0, 1),
+            ), // Teredo
             ("en0".to_owned(), ula),
             ("en0".to_owned(), alt_global),
             ("en0".to_owned(), pref),
