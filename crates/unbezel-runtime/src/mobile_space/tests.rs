@@ -902,12 +902,22 @@ async fn oneshot_otp_fails_closed_when_blocked_and_confirms_legacy_bulk_receipt(
     let space = iphone.client.space();
     let roster_path = space.path().to_path_buf();
     // A directory in the roster's place makes the save fail on every platform.
+    // A live background sync can recreate `roster_path` between `rename` and `create_dir`, so
+    // retry the swap until the blocking directory is in place.
     let saved_roster = roster_path.with_extension("saved");
-    std::fs::rename(&roster_path, &saved_roster).unwrap();
-    std::fs::create_dir(&roster_path).unwrap();
+    loop {
+        if roster_path.is_file() {
+            unbezel_transport::storage::rename(&roster_path, &saved_roster).unwrap();
+        }
+        match std::fs::create_dir(&roster_path) {
+            Ok(()) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => panic!("failed to block {}: {err}", roster_path.display()),
+        }
+    }
     let remove_res = space.remove(&mac.fp);
     std::fs::remove_dir(&roster_path).unwrap();
-    std::fs::rename(&saved_roster, &roster_path).unwrap();
+    unbezel_transport::storage::rename(&saved_roster, &roster_path).unwrap();
     assert!(remove_res.is_err(), "remove must fail while the roster cannot be replaced");
     assert!(space.is_blocked(), "failed roster persistence must block live space");
 

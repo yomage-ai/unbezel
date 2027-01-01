@@ -4119,5 +4119,4 @@ async fn send_otp_legacy(
 }
 
 #[cfg(test)]
-#[expect(clippy::disallowed_methods, reason = "tests move files to provoke save failures")]
 mod tests;
