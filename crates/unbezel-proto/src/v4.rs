@@ -46,6 +46,13 @@ pub const TLV_TAG_APP_VERSION: u16 = 0x0001;
 /// Well-known TLV tag reserved for optional space/mesh metadata extensions.
 pub const TLV_TAG_SPACE_METADATA: u16 = 0x0002;
 
+/// Well-known TLV tag carrying multi-monitor metadata (`Vec<RemoteDisplayInfo>` encoded via postcard).
+pub const TLV_TAG_DISPLAY_METADATA: u16 = 0x0003;
+
+/// Well-known TLV tag carrying local unicast LAN MAC addresses for same-Personal-Space Wake-on-LAN
+/// (packed 6-byte big-endian MAC entries, up to [`crate::MAX_WOL_MAC_ADDRS`]).
+pub const TLV_TAG_WOL_MAC_ADDRS: u16 = 0x0004;
+
 /// Extensible 128-bit capability bitmask advertised during a Control Protocol v4 handshake.
 ///
 /// Unknown higher bits set by newer peers are preserved across serialization so forward-compatible
@@ -123,8 +130,16 @@ impl ControlCapabilities {
     /// Mutually required before enabling bounded Phase-2 port spraying against a relay-attested IPv4.
     pub const WAN_P2P_SYMMETRIC_V2: Self = Self(1 << 18);
 
+    /// Lease-governed Unicode/IME text input (`ControlMessage::InputText`) and structured
+    /// controlled-side input error feedback (`ControlMessage::InputFeedback`).
+    pub const INPUT_TEXT: Self = Self(1 << 19);
+
+    /// Same-Personal-Space LAN / proxied Wake-on-LAN (`WakeOnLanRequest` / `WakeOnLanResult`
+    /// and [`TLV_TAG_WOL_MAC_ADDRS`]).
+    pub const WAKE_ON_LAN: Self = Self(1 << 20);
+
     /// Mask of all capability bits currently assigned in Control Protocol v4.
-    const ALL_KNOWN_BITS: u128 = (1 << 19) - 1;
+    const ALL_KNOWN_BITS: u128 = (1 << 21) - 1;
 
     /// Constructs a capability bitmask from raw `u128` bits, preserving unknown future bits.
     #[must_use]
@@ -204,6 +219,8 @@ impl ControlCapabilities {
                 | Self::MULTI_MONITOR.0
                 | Self::WAN_P2P.0
                 | Self::WAN_P2P_SYMMETRIC_V2.0
+                | Self::INPUT_TEXT.0
+                | Self::WAKE_ON_LAN.0
                 | Self::TABLE_METADATA.0,
         )
     }
@@ -242,7 +259,10 @@ impl ControlCapabilities {
             }
             HandshakeMode::Standard | HandshakeMode::CircleInvite | HandshakeMode::SpaceAttest => {
                 self.without(Self(
-                    Self::MULTI_MONITOR.0 | Self::WAN_P2P.0 | Self::WAN_P2P_SYMMETRIC_V2.0,
+                    Self::MULTI_MONITOR.0
+                        | Self::WAN_P2P.0
+                        | Self::WAN_P2P_SYMMETRIC_V2.0
+                        | Self::WAKE_ON_LAN.0,
                 ))
             }
         }
@@ -673,4 +693,88 @@ pub fn decode_v4_handshake(bytes: &[u8]) -> Result<ControlHandshakeV4, WireError
     }
     hs.validate()?;
     Ok(hs)
+}
+
+/// Encodes up to [`crate::MAX_REMOTE_DISPLAYS`] display descriptors into a bounded
+/// [`TLV_TAG_DISPLAY_METADATA`] payload.
+pub fn encode_display_metadata_tlv(
+    displays: &[crate::RemoteDisplayInfo],
+) -> Result<Vec<u8>, WireError> {
+    let bounded: Vec<crate::RemoteDisplayInfo> = displays
+        .iter()
+        .take(crate::MAX_REMOTE_DISPLAYS)
+        .cloned()
+        .collect();
+    let bytes = crate::encode_frame(&bounded)?;
+    if bytes.len() > MAX_CAPABILITY_TLV_VALUE_BYTES {
+        return Err(WireError::InvalidHandshake(format!(
+            "display metadata TLV size {} exceeds limit {MAX_CAPABILITY_TLV_VALUE_BYTES}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Decodes a [`TLV_TAG_DISPLAY_METADATA`] payload, rejecting oversized or trailing-byte inputs.
+pub fn decode_display_metadata_tlv(
+    bytes: &[u8],
+) -> Result<Vec<crate::RemoteDisplayInfo>, WireError> {
+    if bytes.len() > MAX_CAPABILITY_TLV_VALUE_BYTES {
+        return Err(WireError::InvalidHandshake(format!(
+            "display metadata TLV size {} exceeds limit {MAX_CAPABILITY_TLV_VALUE_BYTES}",
+            bytes.len()
+        )));
+    }
+    let (displays, trailing): (Vec<crate::RemoteDisplayInfo>, &[u8]) =
+        postcard::take_from_bytes(bytes).map_err(WireError::Decode)?;
+    if !trailing.is_empty() {
+        return Err(WireError::InvalidHandshake(format!(
+            "display metadata TLV has {} unexpected trailing byte(s)",
+            trailing.len()
+        )));
+    }
+    if displays.len() > crate::MAX_REMOTE_DISPLAYS {
+        return Err(WireError::InvalidHandshake(format!(
+            "display metadata TLV count {} exceeds limit {}",
+            displays.len(),
+            crate::MAX_REMOTE_DISPLAYS
+        )));
+    }
+    Ok(displays)
+}
+
+/// Encodes unique valid unicast MAC addresses into a compact [`TLV_TAG_WOL_MAC_ADDRS`] payload.
+pub fn encode_wol_macs_tlv(macs: &[[u8; 6]]) -> Result<Vec<u8>, WireError> {
+    let mut unique: Vec<[u8; 6]> = Vec::new();
+    for &mac in macs {
+        if !crate::is_valid_wol_mac(mac) || unique.contains(&mac) {
+            continue;
+        }
+        unique.push(mac);
+        if unique.len() >= crate::MAX_WOL_MAC_ADDRS {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(unique.len() * 6);
+    for mac in unique {
+        out.extend_from_slice(&mac);
+    }
+    Ok(out)
+}
+
+/// Decodes a [`TLV_TAG_WOL_MAC_ADDRS`] payload, filtering out malformed or invalid addresses.
+pub fn decode_wol_macs_tlv(bytes: &[u8]) -> Result<Vec<[u8; 6]>, WireError> {
+    if !bytes.len().is_multiple_of(6) || bytes.len() > crate::MAX_WOL_MAC_ADDRS * 6 {
+        return Err(WireError::InvalidHandshake(format!(
+            "invalid WoL MAC TLV byte length {}",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 6);
+    for &mac in bytes.as_chunks::<6>().0 {
+        if crate::is_valid_wol_mac(mac) && !out.contains(&mac) {
+            out.push(mac);
+        }
+    }
+    Ok(out)
 }

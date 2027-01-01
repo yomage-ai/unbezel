@@ -65,12 +65,17 @@ pub use update::{DeviceUpdateStatus, UpdateStage, UpdateTriggerRequest};
 pub use v4::{
     CapabilityTlv, ControlCapabilities, ControlHandshakeV4, HandshakeMode, HandshakeRole,
     MAX_CAPABILITY_TLV_TOTAL_BYTES, MAX_CAPABILITY_TLV_VALUE_BYTES, MAX_CAPABILITY_TLVS,
-    MAX_V4_HANDSHAKE_BYTES, PROTOCOL_VERSION_V4, TLV_TAG_APP_VERSION, TLV_TAG_SPACE_METADATA,
-    decode_v4_handshake, encode_v4_handshake,
+    MAX_V4_HANDSHAKE_BYTES, PROTOCOL_VERSION_V4, TLV_TAG_APP_VERSION, TLV_TAG_DISPLAY_METADATA,
+    TLV_TAG_SPACE_METADATA, TLV_TAG_WOL_MAC_ADDRS, decode_display_metadata_tlv,
+    decode_v4_handshake, decode_wol_macs_tlv, encode_display_metadata_tlv, encode_v4_handshake,
+    encode_wol_macs_tlv,
 };
 pub use workspace::{
-    DisplayProfileAck, DisplayProfileRequest, EdgePortalSlot, PortalLayoutSync,
-    PrivacyCurtainConfig, PrivacyCurtainState, WakeDisplay, WakeDisplayResult,
+    DisplayProfileAck, DisplayProfileRequest, EdgePortalSlot, MAX_INPUT_TEXT_BYTES,
+    MAX_REMOTE_DISPLAYS, MAX_WOL_MAC_ADDRS, PortalLayoutSync, PrivacyCurtainConfig,
+    PrivacyCurtainState, RemoteDisplayInfo, RemoteInputErrorCode, WakeDisplay, WakeDisplayResult,
+    WakeOnLanRequest, WakeOnLanResult, build_wol_magic_packet, format_mac_address,
+    is_valid_wol_mac, parse_mac_address,
 };
 
 /// Wire protocol version negotiated during `Hello` and advertised on LAN discovery.
@@ -767,6 +772,101 @@ mod tests {
             decode_empty_map::<DeviceNotificationDismiss>(),
             DeviceNotificationDismiss::default()
         );
+    }
+
+    #[test]
+    fn mobile_remote_append_only_variants_and_wol_helpers_roundtrip() {
+        const MOBILE_REMOTE_BASE_TAG: u8 = 73;
+
+        let wol_req = WakeOnLanRequest {
+            request_id: 9,
+            target_fingerprint: "abcd1234".to_owned(),
+            target_device_id: Some(DeviceId::new("studio-mac")),
+            mac_address: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            broadcast_ipv4: Some([192, 168, 1, 255]),
+        };
+        let wol_res = WakeOnLanResult {
+            request_id: 9,
+            sent: true,
+            proxy_device_id: Some(DeviceId::new("mini-proxy")),
+            error: None,
+        };
+        let msgs: [(u8, ControlMessage); 4] = [
+            (
+                MOBILE_REMOTE_BASE_TAG,
+                ControlMessage::InputText {
+                    generation: 42,
+                    text: "你好 Unbezel 🚀".to_owned(),
+                },
+            ),
+            (
+                MOBILE_REMOTE_BASE_TAG + 1,
+                ControlMessage::InputFeedback {
+                    code: RemoteInputErrorCode::SasElevationRequired,
+                    message: "请开启 Windows 提权输入助手".to_owned(),
+                },
+            ),
+            (
+                MOBILE_REMOTE_BASE_TAG + 2,
+                ControlMessage::WakeOnLanRequest(Box::new(wol_req)),
+            ),
+            (
+                MOBILE_REMOTE_BASE_TAG + 3,
+                ControlMessage::WakeOnLanResult(Box::new(wol_res)),
+            ),
+        ];
+        for (expected_tag, msg) in msgs {
+            let bytes = encode_frame(&msg).expect("encode mobile remote msg");
+            assert_eq!(
+                bytes[0], expected_tag,
+                "append-only discriminant shifted for {msg:?}"
+            );
+            let decoded: ControlMessage = decode_frame(&bytes).expect("decode mobile remote msg");
+            assert_eq!(decoded, msg);
+        }
+
+        // Verify MAC validation and 102-byte magic packet framing.
+        assert!(!is_valid_wol_mac([0, 0, 0, 0, 0, 0]));
+        assert!(!is_valid_wol_mac([0xff; 6]));
+        assert!(!is_valid_wol_mac([0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]));
+        let mac = parse_mac_address("02:11:22:33:44:55").expect("valid mac");
+        assert!(is_valid_wol_mac(mac));
+        assert_eq!(format_mac_address(mac), "02:11:22:33:44:55");
+        let pkt = build_wol_magic_packet(mac);
+        assert_eq!(&pkt[..6], &[0xff; 6]);
+        for i in 0..16 {
+            assert_eq!(&pkt[6 + i * 6..6 + (i + 1) * 6], &mac);
+        }
+
+        // Verify TLV roundtrips.
+        let displays = RemoteDisplayInfo::from_display_and_monitors(
+            &DisplaySpec {
+                pixel_width: 2560,
+                pixel_height: 1440,
+                physical_width_mm: 597.0,
+                physical_height_mm: 336.0,
+                scale_factor: 2.0,
+            },
+            &[
+                MonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 2560,
+                    height: 1440,
+                },
+                MonitorRect {
+                    x: 2560,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+            ],
+        );
+        let disp_tlv = encode_display_metadata_tlv(&displays).expect("encode display tlv");
+        assert_eq!(decode_display_metadata_tlv(&disp_tlv).unwrap(), displays);
+
+        let mac_tlv = encode_wol_macs_tlv(&[[0; 6], mac, mac, [0xff; 6]]).expect("encode mac tlv");
+        assert_eq!(decode_wol_macs_tlv(&mac_tlv).unwrap(), vec![mac]);
 
         // Verify NotificationKind snake_case JSON roundtrip.
         for kind in [

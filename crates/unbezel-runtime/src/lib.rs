@@ -52,6 +52,7 @@ pub use hub::{
     DEFAULT_RELAY_AUTO_CLIPBOARD_MAX_BYTES, DeskHubClient, DeskHubHandle, DeskHubRuntime,
     DrawerPlacement, HostControlStatus, HubCommand, HubConfig, HubEvent, HubNotification,
     HubPeerSnapshot, HubSnapshot, MAX_INLINE_CLIPBOARD_BYTES, USP_PREWARM_REQUEST_ID,
+    wol::{advertise_local_v4_tlvs, discover_local_lan_macs, send_wol_magic_packet},
 };
 pub use ipc::{
     AppIpcRequest, ControlEndpointInfo, DaemonControlState, IpcCommand, IpcServerGuard,

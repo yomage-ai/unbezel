@@ -637,6 +637,31 @@ pub async fn validate_relay_path(
     overall_timeout: Duration,
     wait_for_peer: bool,
 ) -> Result<RelayPathStatus, TransportError> {
+    let seq = std::sync::atomic::AtomicU64::new(1);
+    validate_relay_path_from_seq(
+        socket,
+        relay,
+        ticket,
+        side,
+        &seq,
+        overall_timeout,
+        wait_for_peer,
+    )
+    .await
+}
+
+/// Completes a 1-RTT `UBRC` return-routability bind using a caller-supplied monotonic sequence
+/// counter so repeated rebinds on the same live circuit satisfy server-side replay protection.
+#[allow(clippy::too_many_lines)]
+pub(super) async fn validate_relay_path_from_seq(
+    socket: &UdpSocket,
+    relay: SocketAddr,
+    ticket: &Ticket,
+    side: u8,
+    seq_counter: &std::sync::atomic::AtomicU64,
+    overall_timeout: Duration,
+    wait_for_peer: bool,
+) -> Result<RelayPathStatus, TransportError> {
     if side > 1 {
         return Err(TransportError::Handshake("invalid relay side".into()));
     }
@@ -645,7 +670,6 @@ pub async fn validate_relay_path(
     let sock = TokioUdpSocket::from_std(cloned)?;
 
     let deadline = TokioInstant::now() + overall_timeout;
-    let mut seq = 1_u64;
     let mut client_nonce = [0_u8; TAG];
     SystemRandom::new()
         .fill(&mut client_nonce)
@@ -663,8 +687,7 @@ pub async fn validate_relay_path(
                 "relay UDP path validation timed out waiting for challenge".into(),
             ));
         }
-        let req_seq = seq;
-        seq += 1;
+        let req_seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let wire = ControlFrame {
             op: ControlOp::BindRequest,
             side,
@@ -701,8 +724,7 @@ pub async fn validate_relay_path(
                 "relay UDP path validation timed out waiting for bind ack".into(),
             ));
         }
-        let conf_seq = seq;
-        seq += 1;
+        let conf_seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let wire = ControlFrame {
             op: ControlOp::BindConfirm,
             side,
@@ -741,8 +763,7 @@ pub async fn validate_relay_path(
                     "timed out waiting for peer to bind on relay".into(),
                 ));
             }
-            let ka_seq = seq;
-            seq += 1;
+            let ka_seq = seq_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let wire = ControlFrame {
                 op: ControlOp::Keepalive,
                 side,
@@ -864,17 +885,27 @@ impl QuicNode {
         };
         let socket = UdpSocket::bind(bind_addr)?;
         let ticket = Ticket::new(lease.circuit, &lease.secret);
-        let status = validate_relay_path(
+        let control_seq = std::sync::atomic::AtomicU64::new(1);
+        let status = validate_relay_path_from_seq(
             &socket,
             lease.udp_addr,
             &ticket,
             lease.side,
+            &control_seq,
             wait_timeout,
             true,
         )
         .await?;
+        let next_control_seq = control_seq.load(std::sync::atomic::Ordering::Relaxed);
         let session = self
-            .resume_via_relay(socket, lease.udp_addr, ticket, peer_fp)
+            .resume_via_relay_with_rebind(
+                socket,
+                lease.udp_addr,
+                ticket,
+                lease.side,
+                next_control_seq,
+                peer_fp,
+            )
             .await?;
         session.set_relay_peer_observed_ip(lease.peer_observed_ip);
         Ok((

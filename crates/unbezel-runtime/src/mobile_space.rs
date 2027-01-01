@@ -3,9 +3,10 @@
 mod input;
 
 pub use input::{
-    LatestUspCursor, LatestUspFrame, UspFrameCallback, coerce_mobile_stream_mode_for_caps,
-    key_code_to_canonical_name, mobile_audio_playback_supported, mobile_has_hw_video_decoder,
-    mouse_button_from_code, parse_key_code, parse_stream_mode,
+    LatestUspCursor, LatestUspFrame, UspCursorCallback, UspFrameCallback,
+    coerce_mobile_stream_mode_for_caps, key_code_to_canonical_name,
+    mobile_audio_playback_supported, mobile_has_hw_video_decoder, mouse_button_from_code,
+    parse_key_code, parse_stream_mode,
 };
 
 use input::{FastInputController, FastRouteInfo};
@@ -32,7 +33,8 @@ use unbezel_proto::{
     ClipboardIsolation, ControlMessage, DeviceId, DeviceInfo, DeviceNotification,
     DeviceNotificationDismiss, DisplaySpec, Edge, ImageFormat, InlineClipboard, KeyCode,
     MouseButton, PROTOCOL_VERSION, PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy,
-    PeerRelation, PermissionPolicy, ScreenCaptureRequest,
+    PeerRelation, PermissionPolicy, Platform, PrivacyCurtainConfig, PrivacyCurtainState,
+    RemoteDisplayInfo, ScreenCaptureRequest, format_mac_address, parse_mac_address,
 };
 use unbezel_transport::{
     ConnectionPath, NodeIdentity, PeerSession, PersonalLink, QuicConfig, QuicNode,
@@ -291,6 +293,63 @@ enum Request {
         #[serde(default)]
         target: Option<String>,
     },
+    /// Session-level controlled-side privacy curtain and lock-on-disconnect switch.
+    SetPrivacyCurtain {
+        target: String,
+        #[serde(default)]
+        mask_display: bool,
+        #[serde(default)]
+        lock_on_disconnect: bool,
+    },
+    /// Live controllable <-> view-only toggle (switching to view-only immediately releases all keys/buttons).
+    SetViewOnly {
+        view_only: bool,
+    },
+    /// Mobile app foreground/background lifecycle signal replacing crude 35s timeout teardown.
+    SetAppForeground {
+        foreground: bool,
+    },
+    /// Mobile network interface change signal (Wi-Fi <-> 5G), debounced 300ms before UBRC rebind/reconnect.
+    NetworkChanged {
+        interface_epoch: u64,
+    },
+    /// M3: Same-Personal-Space Wake-on-LAN (direct LAN broadcast or via online Personal LAN proxy).
+    WakeOnLan {
+        target_fingerprint: String,
+        #[serde(default)]
+        mac_address: Option<String>,
+        #[serde(default)]
+        broadcast_ipv4: Option<String>,
+    },
+    /// M3: Opt-in (default OFF) toggle for receiving away desktop -> mobile metadata-only notifications.
+    SetAwayDesktopNotifications {
+        enabled: bool,
+    },
+    /// UU-style relative mouse movement delta over JSON fallback.
+    RemotePointerDelta {
+        target: String,
+        dx: f32,
+        dy: f32,
+    },
+    /// UU-style mouse button press/release at current remote cursor position.
+    RemoteRelativeMouseButton {
+        target: String,
+        button: u8,
+        down: bool,
+    },
+    /// UU-style scroll at current remote cursor position.
+    RemoteRelativeScroll {
+        target: String,
+        dx: f32,
+        dy: f32,
+    },
+    /// Toggles `DeskEngine` relative pointer lock mode for a remote target.
+    SetRemoteRelativeLock {
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        locked: bool,
+    },
 }
 
 const fn default_true() -> bool {
@@ -518,6 +577,14 @@ impl MobileSpace {
             relay_busy_fps: HashSet::new(),
             active_file_transfer_fps: HashMap::new(),
             active_adaptive_display: None,
+            app_foreground: true,
+            view_only: false,
+            away_desktop_notifications_enabled: false,
+            suspended_stream: None,
+            pending_network_change: None,
+            last_network_epoch: 0,
+            known_wol_macs: HashMap::new(),
+            next_route_token: 1,
             latest_frame: Arc::clone(&latest_frame),
             latest_cursor: Arc::clone(&latest_cursor),
             frame_seq: Arc::new(AtomicU64::new(0)),
@@ -559,12 +626,159 @@ impl MobileSpace {
             .clone()
     }
 
-    /// Returns the latest decoupled hardware cursor position/visibility from USP.
+    /// Returns the latest decoupled hardware cursor position, visibility, and RGBA8 shape from USP.
     pub fn latest_usp_cursor(&self) -> LatestUspCursor {
-        *self
-            .latest_cursor
+        self.latest_cursor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Resolves the numeric `route_token` for `route` so 120 Hz FFI input calls can avoid
+    /// per-event UTF-8 string allocations.
+    pub fn route_token_for(&self, route: &str) -> Option<u64> {
+        self.fast_input.route_token_for(route)
+    }
+
+    /// Toggles live controllable <-> view-only mode; switching to view-only immediately releases
+    /// every held key and mouse button.
+    pub fn set_view_only(&self, view_only: bool) {
+        self.fast_input.set_view_only(view_only);
+        let _ = self
+            .tx
+            .send(ActorCmd::Json(Request::SetViewOnly { view_only }));
+    }
+
+    /// Returns whether mobile remote input is currently locked in view-only mode.
+    pub fn is_view_only(&self) -> bool {
+        self.fast_input.is_view_only()
+    }
+
+    /// Engages or releases `DeskEngine` relative pointer lock for `route`.
+    pub fn set_remote_relative_pointer_lock(
+        &self,
+        route: Option<&str>,
+        locked: bool,
+    ) -> Result<()> {
+        self.fast_input.set_relative_pointer_lock(route, locked)
+    }
+
+    /// Hot-path UU-style relative pointer delta (`DatagramFrame::PointerDelta`) bypassing JSON.
+    pub fn send_remote_pointer_delta(&self, route: &str, dx: f32, dy: f32) -> Result<()> {
+        self.fast_input.send_pointer_delta(route, dx, dy)
+    }
+
+    /// Zero-allocation token-addressed UU-style relative pointer delta.
+    pub fn send_remote_pointer_delta_by_token(
+        &self,
+        route_token: u64,
+        dx: f32,
+        dy: f32,
+    ) -> Result<()> {
+        self.fast_input
+            .send_pointer_delta_by_token(route_token, dx, dy)
+    }
+
+    /// Hot-path UU-style mouse button press/release at current remote cursor position.
+    pub fn send_remote_relative_mouse_button(
+        &self,
+        route: &str,
+        button: MouseButton,
+        down: bool,
+    ) -> Result<()> {
+        self.fast_input
+            .send_relative_mouse_button(route, button, down)
+    }
+
+    /// Zero-allocation token-addressed UU-style mouse button press/release.
+    pub fn send_remote_relative_mouse_button_by_token(
+        &self,
+        route_token: u64,
+        button: MouseButton,
+        down: bool,
+    ) -> Result<()> {
+        self.fast_input
+            .send_relative_mouse_button_by_token(route_token, button, down)
+    }
+
+    /// Hot-path UU-style relative scroll at current remote cursor position.
+    pub fn send_remote_relative_scroll(&self, route: &str, dx: f32, dy: f32) -> Result<()> {
+        self.fast_input.send_relative_scroll(route, dx, dy)
+    }
+
+    /// Zero-allocation token-addressed UU-style relative scroll.
+    pub fn send_remote_relative_scroll_by_token(
+        &self,
+        route_token: u64,
+        dx: f32,
+        dy: f32,
+    ) -> Result<()> {
+        self.fast_input
+            .send_relative_scroll_by_token(route_token, dx, dy)
+    }
+
+    /// Zero-allocation token-addressed direct-touch normalized pointer move.
+    pub fn send_remote_pointer_move_by_token(
+        &self,
+        route_token: u64,
+        normalized_x: f32,
+        normalized_y: f32,
+    ) -> Result<()> {
+        self.fast_input
+            .send_pointer_move_by_token(route_token, normalized_x, normalized_y)
+    }
+
+    /// Zero-allocation token-addressed direct-touch mouse button event.
+    pub fn send_remote_mouse_button_by_token(
+        &self,
+        route_token: u64,
+        normalized_x: f32,
+        normalized_y: f32,
+        button: MouseButton,
+        down: bool,
+    ) -> Result<()> {
+        self.fast_input.send_mouse_button_by_token(
+            route_token,
+            normalized_x,
+            normalized_y,
+            button,
+            down,
+        )
+    }
+
+    /// Zero-allocation token-addressed direct-touch scroll event.
+    pub fn send_remote_scroll_by_token(
+        &self,
+        route_token: u64,
+        normalized_x: f32,
+        normalized_y: f32,
+        dx: f32,
+        dy: f32,
+    ) -> Result<()> {
+        self.fast_input
+            .send_scroll_by_token(route_token, normalized_x, normalized_y, dx, dy)
+    }
+
+    /// Sends lease-governed Unicode/IME text (`ControlMessage::InputText`) on the hot input lane.
+    pub fn send_remote_input_text(&self, route: &str, text: String) -> Result<()> {
+        self.fast_input.send_input_text(route, text)
+    }
+
+    /// Notifies the mobile runtime of app foreground/background transitions.
+    pub fn set_app_foreground(&self, foreground: bool) -> Result<()> {
+        if !foreground {
+            self.fast_input.release_all();
+        }
+        self.tx
+            .send(ActorCmd::Json(Request::SetAppForeground { foreground }))
+            .map_err(|_| "个人空间已停止".into())
+    }
+
+    /// Notifies the mobile runtime of an OS network interface change (Wi-Fi <-> 5G), debounced 300ms.
+    pub fn notify_network_changed(&self, interface_epoch: u64) -> Result<()> {
+        self.tx
+            .send(ActorCmd::Json(Request::NetworkChanged { interface_epoch }))
+            .map_err(|_| "个人空间已停止".into())
     }
 
     /// Clears the binary latest-frame slot (used when leaving viewer or switching targets).
@@ -793,19 +1007,31 @@ struct Approval {
     session: PeerSession,
     expires: Instant,
 }
+#[allow(clippy::struct_field_names)]
 struct Route {
     id: DeviceId,
     name: String,
     input: bool,
+    supports_input_text: bool,
+    supports_wake_on_lan: bool,
     generation: u64,
+    route_token: u64,
     key: String,
     connection_path: ConnectionPath,
     rtt_ms: f64,
     screen_off: bool,
+    screen_locked: bool,
     monitor_count: usize,
+    displays: Vec<RemoteDisplayInfo>,
+    wol_mac_addrs: Vec<[u8; 6]>,
+    privacy_curtain: Option<PrivacyCurtainState>,
     logical_width: f32,
     logical_height: f32,
     connected_at: Instant,
+}
+struct SuspendedStreamContext {
+    fingerprint: String,
+    request: UspStreamRequest,
 }
 struct ActiveStreamState {
     request_id: u64,
@@ -877,6 +1103,21 @@ enum Job {
         value: Value,
         file_transfer_fp: Option<String>,
     },
+    ForegroundProbe {
+        fingerprint: String,
+        route: String,
+        alive: bool,
+    },
+    RelayRebind {
+        fingerprint: String,
+        route: String,
+        interface_epoch: u64,
+        result: Result<()>,
+    },
+    WakeOnLan {
+        target_fingerprint: String,
+        result: Result<unbezel_proto::WakeOnLanResult>,
+    },
 }
 struct Actor {
     local_fp: String,
@@ -919,6 +1160,14 @@ struct Actor {
     relay_busy_fps: HashSet<String>,
     active_file_transfer_fps: HashMap<String, usize>,
     active_adaptive_display: Option<ActiveAdaptiveDisplay>,
+    app_foreground: bool,
+    view_only: bool,
+    away_desktop_notifications_enabled: bool,
+    suspended_stream: Option<SuspendedStreamContext>,
+    pending_network_change: Option<(u64, Instant)>,
+    last_network_epoch: u64,
+    known_wol_macs: HashMap<String, Vec<[u8; 6]>>,
+    next_route_token: u64,
     latest_frame: Arc<OrderedMutex<Option<LatestUspFrame>>>,
     latest_cursor: Arc<OrderedMutex<LatestUspCursor>>,
     frame_seq: Arc<AtomicU64>,
@@ -1063,25 +1312,173 @@ impl Actor {
     }
 
     fn wake(&mut self, background_ms: u64) {
-        // Swift measures wall time, including time for which the process
-        // was frozen. A brief app switch should not interrupt a live transfer.
         self.nearby.clear();
+        let has_stream_context = self.active_stream.is_some() || self.suspended_stream.is_some();
         if self.retry_listener.is_some()
-            || background_ms >= crate::hub::IDLE_TIMEOUT_MS
             || (self.peers.is_empty() && self.pending.is_none() && !self.pairing)
         {
-            self.renew_listener();
-            if self.relay_config.enabled && background_ms >= crate::hub::IDLE_TIMEOUT_MS {
-                let mut disabled = self.relay_config.clone();
-                disabled.enabled = false;
-                let _ = self.relay.client.update_config(disabled, None);
-                let _ = self
-                    .relay
-                    .client
-                    .update_config(self.relay_config.clone(), Some(self.relay_secret.clone()));
-            }
+            self.renew_listener_preserving_stream(background_ms >= crate::hub::IDLE_TIMEOUT_MS);
+            return;
+        }
+        // When a remote-desktop stream is active or suspended, abolish the crude 35s cliff:
+        // always run a 1.5s control probe first so a healthy socket resumes in milliseconds.
+        if has_stream_context {
+            self.probe_active_or_suspended_peer();
+            return;
+        }
+        if background_ms >= crate::hub::IDLE_TIMEOUT_MS {
+            self.renew_listener_preserving_stream(true);
         } else {
             self.announce_listener();
+        }
+    }
+
+    fn handle_app_foreground(&mut self, foreground: bool) {
+        self.app_foreground = foreground;
+        if !foreground {
+            self.fast_input.release_all();
+            if let Some(active) = self.active_stream.as_ref() {
+                self.suspended_stream = Some(SuspendedStreamContext {
+                    fingerprint: active.fingerprint.clone(),
+                    request: active.request,
+                });
+                self.stop_active_stream("app entered background");
+            }
+            return;
+        }
+        self.nearby.clear();
+        if self.retry_listener.is_some() {
+            self.renew_listener_preserving_stream(true);
+            return;
+        }
+        if self.suspended_stream.is_some() || !self.peers.is_empty() {
+            self.probe_active_or_suspended_peer();
+        } else {
+            self.announce_listener();
+        }
+    }
+
+    fn probe_active_or_suspended_peer(&mut self) {
+        let target_fp = self
+            .suspended_stream
+            .as_ref()
+            .map(|s| s.fingerprint.clone())
+            .or_else(|| self.active_stream.as_ref().map(|s| s.fingerprint.clone()))
+            .or_else(|| self.peers.keys().next().map(|fp| fp.to_ascii_lowercase()));
+        let Some(fp_lower) = target_fp else {
+            self.announce_listener();
+            return;
+        };
+        let Some((route_key, peer_id, generation)) = self
+            .peers
+            .iter()
+            .find(|(fp, _)| fp.eq_ignore_ascii_case(&fp_lower))
+            .map(|(_, r)| (r.key.clone(), r.id.clone(), r.generation))
+        else {
+            // Peer already disconnected while backgrounded: re-arm pending stream / reconnect fast.
+            self.recover_suspended_stream_via_reconnect();
+            return;
+        };
+        let client = self
+            .hub
+            .client()
+            .for_connection(peer_id.clone(), generation);
+        self.jobs.spawn(async move {
+            let alive = client
+                .probe_peer_control(peer_id, Duration::from_millis(1_500))
+                .await;
+            Job::ForegroundProbe {
+                fingerprint: fp_lower,
+                route: route_key,
+                alive,
+            }
+        });
+    }
+
+    fn recover_suspended_stream_via_reconnect(&mut self) {
+        let suspended = self.suspended_stream.take();
+        self.renew_listener_preserving_stream(true);
+        if let Some(ctx) = suspended {
+            self.pending_stream = Some(PendingStreamConnect {
+                fingerprint: ctx.fingerprint.clone(),
+                request: ctx.request,
+                expires_at: Instant::now() + Duration::from_secs(20),
+            });
+            if self.relay_config.enabled {
+                let _ = self.relay.client.dial_peer(ctx.fingerprint, true);
+            }
+        }
+    }
+
+    fn handle_network_changed_debounced(&mut self, interface_epoch: u64) {
+        self.last_network_epoch = interface_epoch;
+        self.nearby.clear();
+        // Prefer in-place 1-RTT UBRC UDP rebind for any active or suspended relayed peer so
+        // Wi-Fi <-> 5G transitions survive without repeating TLS/PersonalSpace handshakes.
+        let relayed_target = self
+            .active_stream
+            .as_ref()
+            .map(|s| s.fingerprint.clone())
+            .or_else(|| {
+                self.suspended_stream
+                    .as_ref()
+                    .map(|s| s.fingerprint.clone())
+            })
+            .or_else(|| {
+                self.peers
+                    .iter()
+                    .find(|(_, r)| r.connection_path.is_relay())
+                    .map(|(fp, _)| fp.to_ascii_lowercase())
+            });
+        if let Some(fp_lower) = relayed_target
+            && let Some((route_key, peer_id, generation)) = self
+                .peers
+                .iter()
+                .find(|(fp, r)| fp.eq_ignore_ascii_case(&fp_lower) && r.connection_path.is_relay())
+                .map(|(_, r)| (r.key.clone(), r.id.clone(), r.generation))
+        {
+            let client = self
+                .hub
+                .client()
+                .for_connection(peer_id.clone(), generation);
+            self.jobs.spawn(async move {
+                let result = client
+                    .rebind_peer_relay_udp(peer_id, Duration::from_millis(2_500))
+                    .await;
+                Job::RelayRebind {
+                    fingerprint: fp_lower,
+                    route: route_key,
+                    interface_epoch,
+                    result,
+                }
+            });
+            return;
+        }
+        if self.peers.is_empty() {
+            self.renew_listener_preserving_stream(true);
+        } else {
+            self.probe_active_or_suspended_peer();
+        }
+    }
+
+    fn renew_listener_preserving_stream(&mut self, refresh_relay: bool) {
+        if let Some(active) = self.active_stream.as_ref()
+            && self.suspended_stream.is_none()
+        {
+            self.suspended_stream = Some(SuspendedStreamContext {
+                fingerprint: active.fingerprint.clone(),
+                request: active.request,
+            });
+        }
+        self.renew_listener();
+        if refresh_relay && self.relay_config.enabled {
+            let mut disabled = self.relay_config.clone();
+            disabled.enabled = false;
+            let _ = self.relay.client.update_config(disabled, None);
+            let _ = self
+                .relay
+                .client
+                .update_config(self.relay_config.clone(), Some(self.relay_secret.clone()));
         }
     }
 
@@ -1202,6 +1599,15 @@ impl Actor {
                 .active_stream
                 .as_ref()
                 .is_some_and(|s| s.fingerprint == fp_lower);
+            let wol_macs: Vec<String> = route
+                .map(|r| r.wol_mac_addrs.as_slice())
+                .filter(|m| !m.is_empty())
+                .or_else(|| self.known_wol_macs.get(&fp_lower).map(Vec::as_slice))
+                .unwrap_or(&[])
+                .iter()
+                .map(|&m| format_mac_address(m))
+                .collect();
+            let displays = route.map_or_else(Vec::new, |r| r.displays.clone());
             devices.push(json!({
                 "fingerprint": member.fingerprint,
                 "code": code,
@@ -1209,7 +1615,11 @@ impl Actor {
                 "platform": member.platform,
                 "paused": member.paused,
                 "route": route.map(|r| &r.key),
+                "route_token": route.map(|r| r.route_token),
                 "input": route.is_some_and(|r| r.input),
+                "supports_input_text": route.is_some_and(|r| r.supports_input_text),
+                "supports_wake_on_lan": route.is_some_and(|r| r.supports_wake_on_lan),
+                "wol_mac_addrs": wol_macs,
                 "id": route.map(|r| &r.id),
                 "connection_path": connection_path,
                 "rtt_ms": rtt_ms,
@@ -1217,7 +1627,10 @@ impl Actor {
                 "wan_connecting": wan_connecting,
                 "wan_error": wan_error,
                 "screen_off": route.is_some_and(|r| r.screen_off),
+                "screen_locked": route.is_some_and(|r| r.screen_locked),
                 "monitor_count": route.map_or(1, |r| r.monitor_count),
+                "displays": displays,
+                "privacy_curtain": route.and_then(|r| r.privacy_curtain.as_ref()),
                 "streaming": streaming,
             }));
         }
@@ -1294,6 +1707,9 @@ impl Actor {
             "clipboard_materialized": clip_materialized,
             "clipboard_bytes": clip_bytes,
             "clipboard_mimes": clip_mimes,
+            "view_only": self.view_only,
+            "app_foreground": self.app_foreground,
+            "away_desktop_notifications": self.away_desktop_notifications_enabled,
             "relay": relay_snap,
         });
         if value != self.last {
@@ -1563,11 +1979,117 @@ impl Actor {
                     self.error("接收设备已断开，无法确认文件发送结果");
                 }
             }
+            Job::ForegroundProbe {
+                fingerprint,
+                route,
+                alive,
+            } => {
+                if alive {
+                    self.announce_listener();
+                    if self
+                        .suspended_stream
+                        .as_ref()
+                        .is_some_and(|s| s.fingerprint == fingerprint)
+                        && self.active_stream.is_none()
+                        && let Some(ctx) = self.suspended_stream.take()
+                        && self.route(&route).is_ok()
+                    {
+                        let _ = self.start_stream_for_route(&route, ctx.request);
+                    }
+                    self.snapshot();
+                } else {
+                    self.recover_suspended_stream_via_reconnect();
+                }
+            }
+            Job::RelayRebind {
+                fingerprint,
+                route,
+                interface_epoch,
+                result,
+            } => {
+                if interface_epoch < self.last_network_epoch {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        self.logs.record(
+                            "info",
+                            "network",
+                            format!("中继电路 UBRC 原地重绑成功（epoch={interface_epoch}）"),
+                        );
+                        (self.emit)(json!({
+                            "type": "personal",
+                            "event": "network_rebound",
+                            "route": route,
+                            "fingerprint": fingerprint,
+                            "interface_epoch": interface_epoch,
+                            "rebound_in_place": true,
+                        }));
+                        if self
+                            .suspended_stream
+                            .as_ref()
+                            .is_some_and(|s| s.fingerprint == fingerprint)
+                            && self.active_stream.is_none()
+                            && let Some(ctx) = self.suspended_stream.take()
+                            && self.route(&route).is_ok()
+                        {
+                            let _ = self.start_stream_for_route(&route, ctx.request);
+                        }
+                    }
+                    Err(err) => {
+                        self.logs.record(
+                            "warn",
+                            "network",
+                            format!("中继 UBRC 原地重绑失败，回退无缝重建电路：{err}"),
+                        );
+                        if let Some(active) = self.active_stream.as_ref()
+                            && active.fingerprint == fingerprint
+                        {
+                            self.suspended_stream = Some(SuspendedStreamContext {
+                                fingerprint: active.fingerprint.clone(),
+                                request: active.request,
+                            });
+                        }
+                        self.recover_suspended_stream_via_reconnect();
+                    }
+                }
+            }
+            Job::WakeOnLan {
+                target_fingerprint,
+                result,
+            } => match result {
+                Ok(res) => {
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "wol_result",
+                        "target_fingerprint": target_fingerprint,
+                        "ok": res.sent,
+                        "proxy_device_id": res.proxy_device_id,
+                        "message": res.error,
+                    }));
+                }
+                Err(err) => {
+                    (self.emit)(json!({
+                        "type": "personal",
+                        "event": "wol_result",
+                        "target_fingerprint": target_fingerprint,
+                        "ok": false,
+                        "proxy_device_id": Value::Null,
+                        "message": err,
+                    }));
+                }
+            },
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn tick(&mut self) {
+        if let Some((epoch, fire_at)) = self.pending_network_change
+            && Instant::now() >= fire_at
+        {
+            self.pending_network_change = None;
+            self.handle_network_changed_debounced(epoch);
+        }
         if let Some(next) = self.retry_listener {
             if Instant::now() < next {
                 return;
@@ -1799,9 +2321,11 @@ impl Actor {
                 (
                     r.key.clone(),
                     FastRouteInfo {
+                        route_token: r.route_token,
                         id: r.id.clone(),
                         generation: r.generation,
                         input: r.input,
+                        supports_input_text: r.supports_input_text,
                         logical_width: r.logical_width,
                         logical_height: r.logical_height,
                         logical_origin_x: 0.0,
@@ -2235,21 +2759,40 @@ impl Actor {
         );
         self.next += 1;
         let route_key = format!("{fp}/{}", self.next);
+        let route_token = self.next_route_token;
+        self.next_route_token = self.next_route_token.wrapping_add(1).max(1);
         let is_wan = peer.connection_path.is_wan();
         let peer_id = peer.device.id.clone();
         let connected_at = Instant::now();
+        if !peer.wol_mac_addrs.is_empty() {
+            self.known_wol_macs
+                .insert(fp_lower.clone(), peer.wol_mac_addrs.clone());
+        }
+        let displays = if peer.displays.is_empty() {
+            RemoteDisplayInfo::from_display_and_monitors(&peer.device.display, &peer.monitors)
+        } else {
+            peer.displays
+        };
+        let monitor_count = displays.len().max(peer.monitors.len()).max(1);
         self.peers.insert(
             fp.clone(),
             Route {
                 id: peer.device.id,
                 generation,
+                route_token,
                 name: peer.device.name,
                 input: peer.device.capabilities.input_inject,
+                supports_input_text: peer.supports_input_text,
+                supports_wake_on_lan: peer.supports_wake_on_lan,
                 key: route_key.clone(),
                 connection_path: peer.connection_path,
                 rtt_ms: peer.rtt_ms,
                 screen_off: peer.screen_off,
-                monitor_count: peer.monitors.len().max(1),
+                screen_locked: false,
+                monitor_count,
+                displays,
+                wol_mac_addrs: peer.wol_mac_addrs,
+                privacy_curtain: None,
                 logical_width: lw,
                 logical_height: lh,
                 connected_at,
@@ -2380,16 +2923,27 @@ impl Actor {
                 let mut changed = false;
                 for peer in peers {
                     if let Some(route) = self.peers.get_mut(&peer.fingerprint) {
-                        let next_monitors = peer.monitors.len().max(1);
+                        let next_displays = if peer.displays.is_empty() {
+                            RemoteDisplayInfo::from_display_and_monitors(
+                                &peer.device.display,
+                                &peer.monitors,
+                            )
+                        } else {
+                            peer.displays
+                        };
+                        let next_monitors = next_displays.len().max(peer.monitors.len()).max(1);
                         let rtt_changed = (route.rtt_ms - peer.rtt_ms).abs() >= 2.0;
+                        let displays_changed = route.displays != next_displays;
                         if route.connection_path != peer.connection_path
                             || route.screen_off != peer.screen_off
                             || route.monitor_count != next_monitors
+                            || displays_changed
                             || rtt_changed
                         {
                             route.connection_path = peer.connection_path;
                             route.screen_off = peer.screen_off;
                             route.monitor_count = next_monitors;
+                            route.displays = next_displays;
                             route.rtt_ms = peer.rtt_ms;
                             changed = true;
                         }
@@ -2561,15 +3115,32 @@ impl Actor {
                     .as_ref()
                     .is_some_and(|s| s.session_id == Some(cursor.session_id))
                 {
-                    *self
+                    let mut slot = self
                         .latest_cursor
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = LatestUspCursor {
-                        session_id: cursor.session_id,
-                        x: cursor.x,
-                        y: cursor.y,
-                        visible: cursor.visible,
-                    };
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let preserve_shape = cursor.shape.is_none()
+                        && slot.session_id == cursor.session_id
+                        && slot.shape_id == cursor.shape_id
+                        && slot.shape_id != 0;
+                    slot.session_id = cursor.session_id;
+                    slot.x = cursor.x;
+                    slot.y = cursor.y;
+                    slot.visible = cursor.visible;
+                    slot.shape_id = cursor.shape_id;
+                    if let Some(shape) = cursor.shape {
+                        slot.hotspot_x = i32::from(shape.hotspot_x);
+                        slot.hotspot_y = i32::from(shape.hotspot_y);
+                        slot.width = u32::from(shape.width);
+                        slot.height = u32::from(shape.height);
+                        slot.rgba = shape.rgba;
+                    } else if !preserve_shape {
+                        slot.hotspot_x = 0;
+                        slot.hotspot_y = 0;
+                        slot.width = 0;
+                        slot.height = 0;
+                        slot.rgba = Arc::from([]);
+                    }
                 }
                 return;
             }
@@ -2680,13 +3251,11 @@ impl Actor {
                     .then(|| self.pending_wake.take())
                     .flatten();
                 let ok = result.awake && result.error.is_none();
-                if ok
-                    && let Some((_, route)) = self
-                        .peers
-                        .iter_mut()
-                        .find(|(_, r)| r.id == device_id)
-                {
-                    route.screen_off = false;
+                if let Some((_, route)) = self.peers.iter_mut().find(|(_, r)| r.id == device_id) {
+                    if ok {
+                        route.screen_off = false;
+                    }
+                    route.screen_locked = result.screen_locked;
                 }
                 let should_open_stream =
                     ok && pending.as_ref().is_some_and(|w| w.open_stream);
@@ -2816,6 +3385,43 @@ impl Actor {
                     "source_name": route.name,
                     "notification": notification,
                 }));
+                // Opt-in (default OFF) privacy-first away desktop -> mobile alert: strictly strips
+                // message summary/body and only emits app metadata / task kind.
+                if self.away_desktop_notifications_enabled {
+                    let is_desktop = self
+                        .space
+                        .devices()
+                        .into_iter()
+                        .find(|d| {
+                            d.fingerprint.eq_ignore_ascii_case(
+                                self.peers
+                                    .iter()
+                                    .find(|(_, r)| r.id == from)
+                                    .map_or("", |(fp, _)| fp.as_str()),
+                            )
+                        })
+                        .is_some_and(|d| {
+                            matches!(
+                                d.platform,
+                                Platform::MacOs | Platform::Windows | Platform::Linux
+                            )
+                        });
+                    if is_desktop {
+                        (self.emit)(json!({
+                            "type": "personal",
+                            "event": "away_desktop_notification",
+                            "route": route.key,
+                            "source": from,
+                            "source_name": route.name,
+                            "notification_id": notification.notification_id,
+                            "app_id": notification.app_id,
+                            "app_name": notification.app_name,
+                            "kind": notification.kind,
+                            "unread_count": notification.unread_count,
+                            "timestamp_ms": notification.timestamp_ms,
+                        }));
+                    }
+                }
                 return;
             }
             HubNotification::PeerNotificationDismissed { from, dismiss } => {
@@ -2958,6 +3564,92 @@ impl Actor {
                     }));
                 }
                 return;
+            }
+            HubNotification::ControlBusy {
+                target,
+                holder,
+                holder_label,
+            } => {
+                // Clear local FastInputController state without transmitting key/button releases
+                // back to the remote host so the new lease holder is never disrupted.
+                self.fast_input.clear_target_without_remote_release(&target);
+                let route_key = self
+                    .peers
+                    .values()
+                    .find(|r| r.id == target)
+                    .map(|r| r.key.clone());
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "control_busy",
+                    "route": route_key,
+                    "target": target,
+                    "holder": holder,
+                    "holder_label": holder_label,
+                    "evicted_by_host": holder == target,
+                }));
+            }
+            HubNotification::ControlLeaseChanged(info) => {
+                if info.holder.as_ref().is_some_and(|h| *h != self.local.id)
+                    && let Some(active_id) =
+                        self.active_stream.as_ref().map(|s| s.device_id.clone())
+                {
+                    self.fast_input
+                        .clear_target_without_remote_release(&active_id);
+                }
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "control_lease_changed",
+                    "holder": info.holder,
+                    "holder_label": info.holder_label,
+                    "acquired_at_ms": info.acquired_at_ms,
+                }));
+            }
+            HubNotification::PrivacyCurtainChanged {
+                device_id,
+                is_local,
+                state,
+            } => {
+                let mut route_key = None;
+                if !is_local
+                    && let Some(route) = self.peers.values_mut().find(|r| r.id == device_id)
+                {
+                    route.privacy_curtain = Some(state.clone());
+                    route_key = Some(route.key.clone());
+                }
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "privacy_curtain",
+                    "route": route_key,
+                    "device_id": device_id,
+                    "is_local": is_local,
+                    "state": state,
+                }));
+            }
+            HubNotification::HostControlStateChanged(status) => {
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "host_control_state",
+                    "status": status,
+                }));
+            }
+            HubNotification::RemoteInputFeedback {
+                source,
+                code,
+                message,
+            } => {
+                let route_key = self
+                    .peers
+                    .values()
+                    .find(|r| r.id == source)
+                    .map(|r| r.key.clone());
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "input_feedback",
+                    "route": route_key,
+                    "source": source,
+                    "code": code,
+                    "message": message,
+                }));
             }
             HubNotification::Warning(e) => self.error(&e),
             _ => return,
@@ -3537,6 +4229,81 @@ impl Actor {
                 self.send_device_notification_dismiss(dismiss, target.as_deref())?;
                 return Ok(());
             }
+            Request::SetPrivacyCurtain {
+                target,
+                mask_display,
+                lock_on_disconnect,
+            } => {
+                let route = self.route(&target)?;
+                let device_id = route.id.clone();
+                let generation = route.generation;
+                self.hub
+                    .client()
+                    .for_connection(device_id.clone(), generation)
+                    .set_remote_privacy_curtain(
+                        device_id,
+                        PrivacyCurtainConfig {
+                            mask_display,
+                            lock_on_disconnect,
+                        },
+                    )?;
+                return Ok(());
+            }
+            Request::SetViewOnly { view_only } => {
+                self.view_only = view_only;
+                self.fast_input.set_view_only(view_only);
+                if view_only {
+                    self.flush_deferred_p2p_upgrades();
+                }
+            }
+            Request::SetAppForeground { foreground } => {
+                self.handle_app_foreground(foreground);
+            }
+            Request::NetworkChanged { interface_epoch } => {
+                self.pending_network_change =
+                    Some((interface_epoch, Instant::now() + Duration::from_millis(300)));
+                return Ok(());
+            }
+            Request::WakeOnLan {
+                target_fingerprint,
+                mac_address,
+                broadcast_ipv4,
+            } => {
+                self.start_wake_on_lan(
+                    &target_fingerprint,
+                    mac_address.as_deref(),
+                    broadcast_ipv4.as_deref(),
+                )?;
+                return Ok(());
+            }
+            Request::SetAwayDesktopNotifications { enabled } => {
+                self.away_desktop_notifications_enabled = enabled;
+            }
+            Request::RemotePointerDelta { target, dx, dy } => {
+                self.fast_input.send_pointer_delta(&target, dx, dy)?;
+                return Ok(());
+            }
+            Request::RemoteRelativeMouseButton {
+                target,
+                button,
+                down,
+            } => {
+                self.fast_input.send_relative_mouse_button(
+                    &target,
+                    mouse_button_from_code(button),
+                    down,
+                )?;
+                return Ok(());
+            }
+            Request::RemoteRelativeScroll { target, dx, dy } => {
+                self.fast_input.send_relative_scroll(&target, dx, dy)?;
+                return Ok(());
+            }
+            Request::SetRemoteRelativeLock { target, locked } => {
+                self.fast_input
+                    .set_relative_pointer_lock(target.as_deref(), locked)?;
+                return Ok(());
+            }
             request => self.task(request)?,
         }
         self.snapshot();
@@ -3624,6 +4391,24 @@ impl Actor {
         if !route.input && !matches!(request, Request::File { .. } | Request::Screen { .. }) {
             return Err("目标设备仅支持查看画面".into());
         }
+        // Prefer lease-governed `ControlMessage::InputText` over legacy `AgentAction::Keyboard(TypeText)`
+        // whenever the remote host negotiated `ControlCapabilities::INPUT_TEXT`, removing the
+        // dependency on `allow_agent` and enforcing ControlLease generation checks.
+        if let Request::Text { target, text } = &request {
+            if self.view_only {
+                return Err("当前处于仅查看模式".into());
+            }
+            if route.supports_input_text {
+                self.fast_input.send_input_text(target, text.clone())?;
+                (self.emit)(json!({
+                    "type": "personal",
+                    "event": "input",
+                    "route": key,
+                    "ok": true,
+                }));
+                return Ok(());
+            }
+        }
         let id = route.id.clone();
         let generation = route.generation;
         let file_transfer_fp = if matches!(request, Request::File { .. }) {
@@ -3689,6 +4474,71 @@ impl Actor {
                 route: key,
                 value,
                 file_transfer_fp,
+            }
+        });
+        Ok(())
+    }
+
+    fn start_wake_on_lan(
+        &mut self,
+        target_fingerprint: &str,
+        mac_address: Option<&str>,
+        broadcast_ipv4: Option<&str>,
+    ) -> Result<()> {
+        let fp_lower = target_fingerprint.trim().to_ascii_lowercase();
+        if !self.space.allows(&fp_lower) {
+            return Err("安全拒绝：仅允许唤醒当前个人空间内未暂停的设备".into());
+        }
+        let mac = if let Some(raw) = mac_address {
+            parse_mac_address(raw).ok_or_else(|| format!("无效的 MAC 地址: {raw}"))?
+        } else {
+            self.peers
+                .iter()
+                .find(|(fp, _)| fp.eq_ignore_ascii_case(&fp_lower))
+                .and_then(|(_, r)| r.wol_mac_addrs.first().copied())
+                .or_else(|| {
+                    self.known_wol_macs
+                        .get(&fp_lower)
+                        .and_then(|v| v.first().copied())
+                })
+                .ok_or_else(|| {
+                    "尚未获取到目标设备的网卡 MAC 地址，请先在局域网连接一次".to_owned()
+                })?
+        };
+        let bcast = match broadcast_ipv4.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                raw.parse::<Ipv4Addr>()
+                    .map_err(|_| format!("无效的广播地址: {raw}"))?
+                    .octets(),
+            ),
+            None => None,
+        };
+        let target_device_id = self
+            .space
+            .devices()
+            .into_iter()
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(&fp_lower))
+            .map(|d| DeviceId::new(d.name));
+        // Prefer an online same-Personal-Space peer that supports Wake-on-LAN proxy (favoring LAN
+        // peers when available; over WAN, any online desktop in the same space can proxy LAN WoL).
+        let proxy_peer = self
+            .peers
+            .iter()
+            .filter(|(fp, r)| {
+                !fp.eq_ignore_ascii_case(&fp_lower)
+                    && self.space.allows(fp)
+                    && r.supports_wake_on_lan
+            })
+            .min_by_key(|(_, r)| u8::from(r.connection_path.is_wan()))
+            .map(|(_, r)| r.id.clone());
+        let client = self.hub.client();
+        self.jobs.spawn(async move {
+            let result = client
+                .send_wake_on_lan(fp_lower.clone(), target_device_id, mac, bcast, proxy_peer)
+                .await;
+            Job::WakeOnLan {
+                target_fingerprint: fp_lower,
+                result,
             }
         });
         Ok(())

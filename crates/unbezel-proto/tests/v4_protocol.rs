@@ -62,6 +62,8 @@ fn capabilities_bitmask_operations_and_platform_mode_scoping() {
         ControlCapabilities::TABLE_METADATA,
         ControlCapabilities::MOBILE_TABLE,
         ControlCapabilities::WAN_P2P_SYMMETRIC_V2,
+        ControlCapabilities::INPUT_TEXT,
+        ControlCapabilities::WAKE_ON_LAN,
     ];
     let mut combined = ControlCapabilities::NONE;
     for flag in flags {
@@ -105,12 +107,16 @@ fn capabilities_bitmask_operations_and_platform_mode_scoping() {
     assert!(personal.contains(ControlCapabilities::MULTI_MONITOR));
     assert!(personal.contains(ControlCapabilities::WAN_P2P));
     assert!(personal.contains(ControlCapabilities::WAN_P2P_SYMMETRIC_V2));
+    assert!(personal.contains(ControlCapabilities::INPUT_TEXT));
+    assert!(personal.contains(ControlCapabilities::WAKE_ON_LAN));
 
     let standard = mac.scoped_for_mode(HandshakeMode::Standard);
     assert!(standard.contains(ControlCapabilities::SPACE_SYNC));
     assert!(!standard.contains(ControlCapabilities::MULTI_MONITOR));
     assert!(!standard.contains(ControlCapabilities::WAN_P2P));
     assert!(!standard.contains(ControlCapabilities::WAN_P2P_SYMMETRIC_V2));
+    assert!(standard.contains(ControlCapabilities::INPUT_TEXT));
+    assert!(!standard.contains(ControlCapabilities::WAKE_ON_LAN));
 
     let table_only = mac.scoped_for_mode(HandshakeMode::TableOnly);
     assert_eq!(table_only, ControlCapabilities::TABLE_METADATA);
