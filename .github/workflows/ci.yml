@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: "Use an Intel runner when hosted ARM64 capacity is unavailable"
+        description: "Override the macOS runner (e.g. Intel fallback or self-hosted Mac mini)"
         type: choice
         default: macos-15
-        options: [macos-15, macos-15-intel, macos-latest]
+        options: [macos-15, macos-15-intel, macos-latest, unbezel-macmini]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -23,6 +23,48 @@ env:
   RUST_TEST_THREADS: "2"
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.pr_filter.outputs.code || steps.non_pr_filter.outputs.code }}
+    steps:
+      - name: Always run full checks on push and manual runs
+        id: non_pr_filter
+        if: github.event_name != 'pull_request'
+        run: echo "code=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Classify pull request file changes
+        id: pr_filter
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          code=false
+          mapfile -t files < <(git diff --name-only "${BASE_SHA}...HEAD")
+          if [[ ${#files[@]} -eq 0 ]]; then
+            code=true
+          else
+            for f in "${files[@]}"; do
+              case "$f" in
+                README.md|DESIGN.md|AGENTS.md|CONTRIBUTING.md|SECURITY.md|CLA.md|TRADEMARK.md|THIRD_PARTY_NOTICES.md|NOTICE|LICENSE)
+                  ;;
+                docs/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md|.github/CODEOWNERS|.github/dependabot.yml|.github/release.yml)
+                  ;;
+                *)
+                  code=true
+                  break
+                  ;;
+              esac
+            done
+          fi
+          echo "code=${code}" >> "$GITHUB_OUTPUT"
+          echo "PR changes require full platform CI: ${code} (${#files[@]} file(s))"
+
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -42,21 +84,29 @@ jobs:
     uses: ./.github/workflows/usp.yml
 
   checks-linux:
+    needs: changes
     permissions:
       contents: read
       actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Skip platform checks (docs/metadata-only PR)
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Docs/metadata-only PR; skipping platform build & tests."
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code == 'true'
         with:
           persist-credentials: false
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.100.1
+        if: needs.changes.outputs.code == 'true'
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.code == 'true'
       - name: Check rustfmt on changed Rust files
+        if: needs.changes.outputs.code == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -68,51 +118,90 @@ jobs:
             ./scripts/fmt-check.sh --base "$base"
           fi
       - name: Run Linux clippy (includes Linux unbezel-relay GRO/GSO/sendmmsg)
+        if: needs.changes.outputs.code == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run Linux tests (wire/storage golden, fuzz regressions, lock-order, relay)
+        if: needs.changes.outputs.code == 'true'
         run: cargo test --locked --workspace
       - name: Run Loom weak-memory-order concurrency checks
+        if: needs.changes.outputs.code == 'true'
         run: cargo test --manifest-path loom/Cargo.toml --locked --release
       - name: Run brief micro + runtime IO soak & resource-leak gate
+        if: needs.changes.outputs.code == 'true'
         run: cargo run --release --locked -p unbezel-perf -- soak --mode all --duration-secs 12
 
   checks-windows:
-    runs-on: windows-latest
+    needs: changes
+    runs-on: ${{ needs.changes.outputs.code == 'true' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
+      - name: Skip platform checks (docs/metadata-only PR)
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Docs/metadata-only PR; skipping platform build & tests."
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code == 'true'
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.1
+        if: needs.changes.outputs.code == 'true'
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.code == 'true'
       - name: Run Windows clippy
+        if: needs.changes.outputs.code == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run Windows tests
+        if: needs.changes.outputs.code == 'true'
         run: cargo test --locked --workspace
 
   checks-macos:
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    needs: changes
+    # PRs always run on GitHub-hosted macOS runners for isolation; trusted post-merge pushes
+    # to `main` default to the self-hosted Mac mini to avoid hosted ARM64 queue stalls.
+    runs-on: ${{ needs.changes.outputs.code != 'true' && 'ubuntu-latest' || inputs.macos_runner || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'unbezel-macmini') || 'macos-15' }}
     timeout-minutes: 60
     steps:
+      - name: Skip platform checks (docs/metadata-only PR)
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Docs/metadata-only PR; skipping platform build & tests."
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code == 'true'
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.1
+        if: needs.changes.outputs.code == 'true'
         with:
           components: clippy
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.code == 'true' && runner.environment != 'self-hosted'
+      - name: Attach persistent Cargo target cache (self-hosted)
+        if: needs.changes.outputs.code == 'true' && runner.environment == 'self-hosted'
+        run: |
+          CACHE_DIR="$HOME/actions-runner-unbezel/cargo-target-ci"
+          FREE_KB="$(df -k / | awk 'NR==2 {print $4}')"
+          if [[ "${FREE_KB:-0}" -lt 20971520 ]]; then
+            echo "Free disk below 20 GiB (${FREE_KB} KiB); clearing persistent CI cargo-target cache..."
+            rm -rf "${CACHE_DIR}"
+          fi
+          mkdir -p "${CACHE_DIR}"
+          rm -rf target
+          ln -sfn "${CACHE_DIR}" target
       - name: Run macOS clippy
+        if: needs.changes.outputs.code == 'true'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run macOS tests
+        if: needs.changes.outputs.code == 'true'
         run: cargo test --locked --workspace
       - name: Verify iOS Swift MobileUiSnapshot contract
+        if: needs.changes.outputs.code == 'true'
         run: ./scripts/test-ios-contract.sh
       - name: Cross-check iOS Rust staticlib
+        if: needs.changes.outputs.code == 'true'
         run: cargo clippy --locked -p unbezel-ios --target aarch64-apple-ios -- -D warnings
       - name: Compile full iOS Simulator app (Rust staticlib + XCFramework + SwiftUI)
+        if: needs.changes.outputs.code == 'true'
         run: |
           IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo build --locked -p unbezel-ios --target aarch64-apple-ios-sim
           rm -rf ios/Frameworks/UnbezelCore.xcframework
@@ -133,31 +222,49 @@ jobs:
             ENABLE_DEBUG_DYLIB=NO \
             CODE_SIGNING_ALLOWED=NO \
             build
+      - name: Detach persistent Cargo target symlink (self-hosted)
+        if: always() && needs.changes.outputs.code == 'true' && runner.environment == 'self-hosted'
+        run: |
+          if [[ -L target ]]; then
+            rm -f target
+          fi
 
   checks-android:
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
+      - name: Skip platform checks (docs/metadata-only PR)
+        if: needs.changes.outputs.code != 'true'
+        run: echo "Docs/metadata-only PR; skipping platform build & tests."
       - uses: actions/checkout@v7
+        if: needs.changes.outputs.code == 'true'
         with:
           persist-credentials: false
       - uses: actions/setup-java@v6
+        if: needs.changes.outputs.code == 'true'
         with:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v6
+        if: needs.changes.outputs.code == 'true'
         with:
           gradle-version: "8.14.3"
       - uses: dtolnay/rust-toolchain@1.100.1
+        if: needs.changes.outputs.code == 'true'
         with:
           components: clippy
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.code == 'true'
       - uses: ./.github/actions/android-tests
+        if: needs.changes.outputs.code == 'true'
       - name: Compile Debug APK
+        if: needs.changes.outputs.code == 'true'
         working-directory: android
         run: gradle --no-daemon assembleDebug
       - name: Cross-check Android Rust JNI library
+        if: needs.changes.outputs.code == 'true'
         run: |
           NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
           if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then

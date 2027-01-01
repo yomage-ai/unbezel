@@ -19,6 +19,65 @@ def api(path):
     return json.loads(output("gh", "api", path))
 
 
+def run_passed_all_jobs(repo, run, expected_sha):
+    root = f"repos/{repo}/actions"
+    print(f"Checking {run['html_url']} ({run['conclusion'] or run['status']})")
+    if run["conclusion"] != "success":
+        return False
+    jobs = api(f"{root}/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+    if any(
+        s.get("name") == "Skip platform checks (docs/metadata-only PR)"
+        and s.get("conclusion") == "success"
+        for j in jobs if j["name"] in REQUIRED for s in (j.get("steps") or [])
+    ):
+        print("CI run used docs-only fast path; full platform CI required for release")
+        return False
+    passed = {j["name"] for j in jobs if j["conclusion"] == "success" and j["head_sha"] == expected_sha}
+    if missing := REQUIRED - passed:
+        print("Missing passing jobs:", ", ".join(sorted(missing)))
+        return False
+    return True
+
+
+def commit_tree_sha(repo, sha):
+    return api(f"repos/{repo}/git/commits/{sha}")["tree"]["sha"]
+
+
+def green_pr_ci_for_identical_tree(repo, sha):
+    """Accept a same-repo merged PR's green CI if its Git tree is bit-for-bit identical to `sha`."""
+    pulls = api(f"repos/{repo}/commits/{sha}/pulls")
+    if not isinstance(pulls, list):
+        return False
+    target_tree = None
+    root = f"repos/{repo}/actions"
+    for pr in pulls:
+        if (not pr.get("merged_at")
+                or pr.get("merge_commit_sha") != sha
+                or (pr.get("base") or {}).get("ref") != "main"
+                or ((pr.get("base") or {}).get("repo") or {}).get("full_name") != repo
+                or ((pr.get("head") or {}).get("repo") or {}).get("full_name") != repo):
+            continue
+        pr_head = (pr.get("head") or {}).get("sha")
+        if not pr_head:
+            continue
+        if target_tree is None:
+            target_tree = commit_tree_sha(repo, sha)
+        if commit_tree_sha(repo, pr_head) != target_tree:
+            print(f"PR #{pr.get('number')} tree differs from {sha[:7]}; full main CI required")
+            continue
+        runs = api(f"{root}/workflows/ci.yml/runs?event=pull_request&head_sha={pr_head}&per_page=100")
+        pr_runs = [r for r in runs["workflow_runs"]
+                   if r["head_sha"] == pr_head and r["event"] == "pull_request"
+                   and (r.get("head_repository") or {}).get("full_name") == repo]
+        if not pr_runs:
+            continue
+        latest = max(pr_runs, key=lambda r: r["run_number"])
+        if run_passed_all_jobs(repo, latest, pr_head):
+            print(f"Reusing identical-tree PR #{pr.get('number')} CI ({pr_head[:7]} == {sha[:7]} tree {target_tree[:7]})")
+            return True
+    return False
+
+
 def green_ci(repo, sha):
     root = f"repos/{repo}/actions"
     runs = api(f"{root}/workflows/ci.yml/runs?branch=main&head_sha={sha}&per_page=100")
@@ -26,19 +85,23 @@ def green_ci(repo, sha):
                   if r["head_sha"] == sha and r["head_branch"] == "main"
                   and r["event"] in ("push", "workflow_dispatch")
                   and (r.get("head_repository") or {}).get("full_name") == repo]
-    if not candidates:
-        print(f"No main CI for {repo}@{sha}")
-        return False
-    run = max(candidates, key=lambda r: r["run_number"])
-    print(f"Checking {run['html_url']} ({run['conclusion'] or run['status']})")
-    if run["conclusion"] != "success":
-        return False
-    jobs = api(f"{root}/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
-    passed = {j["name"] for j in jobs if j["conclusion"] == "success" and j["head_sha"] == sha}
-    if missing := REQUIRED - passed:
-        print("Missing passing jobs:", ", ".join(sorted(missing)))
-        return False
-    return True
+    if candidates:
+        run = max(candidates, key=lambda r: r["run_number"])
+        if run["conclusion"] == "success":
+            return run_passed_all_jobs(repo, run, sha)
+        if run["conclusion"] in ("failure", "timed_out"):
+            jobs = api(f"{root}/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+            failed_jobs = [j["name"] for j in jobs
+                           if j["head_sha"] == sha and j["conclusion"] in ("failure", "timed_out")]
+            if failed_jobs:
+                print(f"Main CI failed: {run['html_url']} ({', '.join(sorted(failed_jobs))})")
+                return False
+            print(f"Main CI ended without job failures (e.g. runner cancellation): {run['html_url']}; checking identical-tree PR CI")
+        else:
+            print(f"Main CI still {run['conclusion'] or run['status']}: {run['html_url']}; checking identical-tree PR CI")
+    else:
+        print(f"No main CI for {repo}@{sha}; checking identical-tree PR CI")
+    return green_pr_ci_for_identical_tree(repo, sha)
 
 
 CRITICAL_NIGHTLY = {"fuzz-nightly", "sanitizers-linux", "sanitizers-macos",
