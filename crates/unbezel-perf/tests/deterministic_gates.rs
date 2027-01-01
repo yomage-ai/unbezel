@@ -183,22 +183,65 @@ fn gate_report_json_roundtrip_preserves_int_and_float_values() {
 }
 
 #[test]
-fn mobile_deterministic_snapshot_size_gate() {
+fn mobile_deterministic_snapshot_size_and_zero_alloc_hot_path_gates() {
     let budget = M0Budget::default();
     let results = run_mobile_deterministic_gates(&budget);
-    assert!(
-        results.iter().any(|r| r.name == "mobile.snapshot_json_bytes"),
-        "missing mobile.snapshot_json_bytes gate"
-    );
+    for required in ["mobile.snapshot_json_bytes", "mobile.zero_alloc_hot_path"] {
+        assert!(
+            results.iter().any(|r| r.name == required),
+            "missing {required} deterministic gate"
+        );
+    }
     for r in results {
         assert!(
             !r.status.is_failure(),
-            "Mobile deterministic gate failed for `{}`: measured={} {} (hard gate <= {} {})",
+            "Mobile deterministic gate failed for `{}`: measured={} {} (hard gate <= {} {}, detail: {})",
             r.name,
             r.measured,
             r.unit,
             r.hard_gate,
-            r.unit
+            r.unit,
+            r.detail
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn mobile_release_gates_skip_gracefully_in_debug_profile() {
+    let budget = M0Budget::default();
+    let results = unbezel_perf::mobile_gates::run_mobile_release_gates(&budget, false);
+    assert_eq!(results.len(), 5);
+    assert!(results.iter().all(|r| r.status == GateStatus::SkippedDebug));
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn mobile_release_gates_pass_in_release_profile() {
+    let budget = M0Budget::default();
+    let results = unbezel_perf::mobile_gates::run_mobile_release_gates(&budget, false);
+    for required in [
+        "mobile.projection_update_p99_us",
+        "mobile.viewport_cursor_120hz_p99_us",
+        "mobile.dirty_present_1080p_p50_us",
+        "mobile.audio_spsc_48khz_msps",
+        "mobile.gesture_120hz_p99_us",
+    ] {
+        assert!(
+            results.iter().any(|r| r.name == required),
+            "missing {required} release gate"
+        );
+    }
+    for r in results {
+        assert!(
+            !r.status.is_failure(),
+            "Mobile release gate failed for `{}`: measured={} {} (hard gate {} {}, detail: {})",
+            r.name,
+            r.measured,
+            r.unit,
+            r.hard_gate,
+            r.unit,
+            r.detail
         );
     }
 }
