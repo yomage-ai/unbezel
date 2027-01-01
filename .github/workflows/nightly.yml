@@ -89,7 +89,7 @@ jobs:
             grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log" || failed=1
           done
           exit "$failed"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: tsan-mobile-${{ github.run_attempt }}
@@ -227,7 +227,7 @@ jobs:
           key: nightly-fuzz-corpus-${{ github.run_id }}
       - name: Upload fuzz crash artifacts (on failure)
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-crash-artifacts
           retention-days: 30
@@ -329,7 +329,7 @@ jobs:
           fi
       - name: Archive nightly perf and soak reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-perf-and-soak
           retention-days: 30

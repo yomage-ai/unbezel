@@ -114,7 +114,7 @@ jobs:
         run: python3 scripts/measure_perf.py "$RUNNER_TEMP/release-perf"
       - name: Keep all performance attempts
         if: always() && steps.perf.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: perf-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-perf/
@@ -179,7 +179,7 @@ jobs:
             security list-keychain -d user -s login.keychain-db || true
             security delete-keychain "${UNBEZEL_SIGN_KEYCHAIN}" || rm -f "${UNBEZEL_SIGN_KEYCHAIN}" || true
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
         with:
           name: release-darwin
@@ -224,7 +224,7 @@ jobs:
           & $iscc "/DAppVersion=$version" "/DStageDir=$stage" "/DOutputDir=$outDir" scripts\windows\unbezel.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem "$outDir\Unbezel-*-windows-x86_64*"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
           path: |
@@ -265,7 +265,7 @@ jobs:
         run: |
           chmod +x scripts/package-android-apk.sh
           ./scripts/package-android-apk.sh --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-android-universal
           path: dist/Unbezel-*-android.apk
