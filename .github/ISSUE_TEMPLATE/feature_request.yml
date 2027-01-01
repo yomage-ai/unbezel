@@ -1,0 +1,29 @@
+name: 功能建议 / Feature Request
+description: 提出新功能想法或交互体验改进建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 使用场景与痛点
+      description: 请描述您想解决的问题或当前流程中的不便之处。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案
+      description: 您希望 Unbezel 如何支持这项能力？
+    validations:
+      required: true
+  - type: checkboxes
+    id: platforms
+    attributes:
+      label: 涉及平台
+      options:
+        - label: macOS
+        - label: Windows
+        - label: iOS / iPadOS
+        - label: Android
+        - label: CLI / MCP
+        - label: Linux / Relay 服务端

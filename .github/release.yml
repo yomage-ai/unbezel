@@ -1,0 +1,27 @@
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+    authors:
+      - dependabot
+  categories:
+    - title: Features
+      labels:
+        - enhancement
+        - feat
+    - title: Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: Security & Reliability
+      labels:
+        - security
+        - reliability
+    - title: Maintenance & CI
+      labels:
+        - ci
+        - dependencies
+        - documentation
+    - title: Other Changes
+      labels:
+        - "*"

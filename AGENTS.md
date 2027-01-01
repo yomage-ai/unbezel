@@ -4,11 +4,11 @@
 
 修改界面后，按设计文档末尾的清单检查受影响的页面与状态。若调整了共用样式、导航或交互规则，同步更新设计文档。
 
-## 验证
+## 验证与分支协作
 
-改动桌面端、本地控制接口、权限或持久化后，按 [verify-unbezel](.claude/skills/verify-unbezel/SKILL.md) 在隔离实例上验证。不要直接操作用户正在运行的 Unbezel。
-
-提交前运行 `scripts/gate.ps1`（Windows）或 `scripts/gate.sh`（macOS）。
+- `main` 分支受 GitHub Ruleset 保护，**禁止直接推送或强推**。所有改动（含发版版本变更）须在独立功能分支或 worktree 上开发，提交 Pull Request 并通过全部 6 项跨平台 CI（`audit`、`verify-usp / formal`、`checks-linux`、`checks-windows`、`checks-macos`、`checks-android`）后，以 Squash 或 Rebase 合入（支持开启 Auto-merge）。
+- 改动桌面端、本地控制接口、权限或持久化后，按 [verify-unbezel](.claude/skills/verify-unbezel/SKILL.md) 在隔离实例上验证。不要直接操作用户正在运行的 Unbezel。
+- 提交前运行 `scripts/gate.ps1`（Windows）或 `scripts/gate.sh`（macOS）。
 
 ## 规则由什么保证
 
