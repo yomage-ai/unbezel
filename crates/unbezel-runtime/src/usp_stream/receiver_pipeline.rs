@@ -2804,11 +2804,9 @@ impl ReceiverPipeline {
         let sharp_overlay =
             (has_roi && roi_mask_info.is_some()).then_some(self.compositor_rgba_scratch.as_slice());
         if let Some((dst_w, dst_h)) = scale_target {
-            if sharp_overlay.is_none() {
-                // Pure video downscale: let `WinDxgiSurface::read_rgba_scaled_into` perform
-                // GPU `ID3D11VideoProcessor` downscaling before staging readback.
-                return None;
-            }
+            // Pure video downscale: let `WinDxgiSurface::read_rgba_scaled_into` perform
+            // GPU `ID3D11VideoProcessor` downscaling before staging readback.
+            let sharp = sharp_overlay?;
             let gpu_res = {
                 let scratch = Arc::make_mut(&mut self.video_src_rgba_scratch);
                 if scratch.len() != expected {
@@ -2816,7 +2814,7 @@ impl ReceiverPipeline {
                 }
                 composer.compose_hybrid_cas(
                     surface,
-                    sharp_overlay,
+                    Some(sharp),
                     roi_mask_info,
                     cas_sharpness,
                     Some(scratch),
