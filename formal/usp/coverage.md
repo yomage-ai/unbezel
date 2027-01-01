@@ -12,6 +12,19 @@
 | Windows 边界位移、阻力计时 | `EdgeResistance.Direction` | [tlc_edge_resistance](../../crates/unbezel-runtime/src/usp_stream/pipeline.rs) |
 | CPU 与 GPU 呈现、颜色转换 | `Presentation.Visible` | [tlc_presentation](../../crates/unbezel-runtime/src/usp_stream/pipeline.rs) |
 
+### 移动端远控与个人空间扩展验证模型（Phase 5 / 9 扩展与 Phase 12）
+
+下列模型已接入 `scripts/verify-usp.py` 经 TLC 全状态空间穷举与负例校验（基础重放表保持向后兼容，扩展表与 Phase 12 转换表随 Wave 2 移动端与运行时代码合入接入对应 Rust 重放及 `scripts/usp_coverage.py` 规则）：
+
+| 模型 | 覆盖边界 | 核心性质 |
+| --- | --- | --- |
+| [ControlLease](ControlLease.tla)（`extended`） | `Personal` 模式抢占 `ControlBusy` 回收、租约受控 `InputText`、撤权同步清租约 | `Exclusive`、`FreshGrant`、`EvictionDelivered`、`NoPingPong`、`RevokeClearsLease` |
+| [InputFocus](InputFocus.tla)（`extended`） | 移动端 `RemoteWindow` + `RelativeLock`（UU 风格 `PointerDelta`）、退后台与 `ControlBusy` 回收 | `LocalWins`、`UnlockClean`、`Ownership`、`NoStaleDelta` |
+| [StreamPermission](StreamPermission.tla) / [SenderRevocation](SenderRevocation.tla)（`extended`） | 个人空间远程访问权限与 `allow_agent` 解耦、撤权同步清租约且隔离同空间他端 | `ContinuousGrant`、`PreserveValid`、`DecoupledAccess`、`LeaseRevokedWithPermission`、`LeaseClearedOnRevoke`、`OtherPeerIsolated`、`Recovery` |
+| [MobileLifecycle](MobileLifecycle.tla) | 前后台切换、GPU Surface 同步 Drain 解绑、Wi-Fi↔5G `UBRC` 重绑 / `DirectWan` 路径升级与首帧门禁 | `NoGpuSubmitAfterDetach`、`NoBlindInputBeforeFirstFrame`、`NewSessionNeverStoppedByStaleEvent`、`UpgradePreservesParams` |
+| [MobileGesture](MobileGesture.tla) | 全屏默认鼠标模拟 / 直接触控双模式、80ms 消歧、拖拽配对、粘滞修饰键与外部中断清零 | `SingleActiveGesture`、`ZeroStuckButtonsOnInterrupt`、`DragAlwaysPaired`、`ViewOnlyBlocksMutation` |
+| [PrivacyCurtain](PrivacyCurtain.tla) | 隐私黑屏归属独占、本机 `Esc×3` 撤幕不锁屏、同空间无缝接力不误锁屏与断连/崩溃 RAII 锁屏 | `ExclusiveCurtainHolder`、`LocalEscapeAlwaysWins`、`SameSpaceHandoffNeverLocks`、`NoOrphanCurtainOnDisconnect` |
+
 每个受影响的边界都要更新对应的实现重放。新增事件、状态、假设或性质时，同步修改模型和故障对照。现有抽象仍然成立时，可在下面另起一行，写明已有动作怎样覆盖新情况，以及实现重放增加了哪项断言。格式为 `- 模型名.性质名 说明`。脚本只认可本次差异新增的记录，评审人仍须核对说明和断言是否充分。
 
 在仓库根目录运行 `python3 scripts/usp_coverage.py` 可快速检查相对于 HEAD 的改动，含暂存区和未跟踪的新文件。通过 `USP_COVERAGE_BASE` 指定完整提交哈希可检查已提交的变更。CI 对 PR 使用目标分支提交，对 main 推送使用推送前的提交。无 Git 元数据的本地源码包会明确报告跳过差异检查。
