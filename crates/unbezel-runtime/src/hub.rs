@@ -15454,6 +15454,7 @@ mod tests {
         cfg_b.poll_local_clipboard = false;
         cfg_b.usp_capture_mode = UspCaptureMode::Synthetic;
 
+        let test_origin = Instant::now();
         let mut hub_a = DeskHubRuntime::spawn(dev_a.clone(), services_a, rx_a, cfg_a).unwrap();
         let hub_b = DeskHubRuntime::spawn(dev_b.clone(), services_b, rx_b, cfg_b).unwrap();
 
@@ -15506,26 +15507,29 @@ mod tests {
         while hub_a.notifications.try_recv().is_ok() {}
 
         // 1. Push gently on right edge of monitor 1 -> EdgeApproach progress grows past 0.25 and pre-warms USP.
+        // Anchor mock timestamps to the hub's real monotonic clock so slow CI startup cannot
+        // trip `TickStale` in `DeskHubRuntime::select!` between consecutive pointer samples.
+        let base_ms = (test_origin.elapsed().as_millis() as u64).max(1_000);
         mock_a.emit_event(PlatformEvent::PointerMove {
             x_px: 3839.0,
             y_px: 540.0,
             dx_px: 4.0,
             dy_px: 0.0,
-            now_ms: 1000,
+            now_ms: base_ms,
         });
         mock_a.emit_event(PlatformEvent::PointerMove {
             x_px: 3839.0,
             y_px: 540.0,
             dx_px: 4.0,
             dy_px: 0.0,
-            now_ms: 1065,
+            now_ms: base_ms + 65,
         });
         mock_a.emit_event(PlatformEvent::PointerMove {
             x_px: 3839.0,
             y_px: 540.0,
             dx_px: 4.0,
             dy_px: 0.0,
-            now_ms: 1120,
+            now_ms: base_ms + 120,
         });
         // 2. Break through at >= 200ms dwell -> SlideFocusEntered on monitor_index == 1.
         mock_a.emit_event(PlatformEvent::PointerMove {
@@ -15533,7 +15537,7 @@ mod tests {
             y_px: 540.0,
             dx_px: 4.0,
             dy_px: 0.0,
-            now_ms: 1210,
+            now_ms: base_ms + 210,
         });
 
         let mut saw_prewarm_approach = false;
@@ -16627,6 +16631,7 @@ mod tests {
             cfg
         };
 
+        let test_origin = Instant::now();
         let mut hub_host =
             DeskHubRuntime::spawn(dev_host.clone(), svcs_host, rx_host, cfg_host).unwrap();
         let hub_c = DeskHubRuntime::spawn(
@@ -16712,13 +16717,17 @@ mod tests {
         while hub_host.notifications.try_recv().is_ok() {}
 
         // 1. Push Monitor 1 (B) right outer edge -> SlideFocusEntered(C, monitor 1, return_edge_occupied=true).
-        for &(now_ms, dx) in &[(1_000, 4.0), (1_070, 4.0), (1_130, 4.0), (1_220, 4.0)] {
+        // Anchor synthetic pointer timestamps to the hub's real monotonic clock so a slower CI
+        // handshake or first-frame render never makes `DeskHubRuntime`'s edge-dwell tick treat the
+        // burst as stale and cancel the prewarm stream with "edge approach retreated".
+        let base_c = (test_origin.elapsed().as_millis() as u64).max(1_000);
+        for &(dt_ms, dx) in &[(0, 4.0), (70, 4.0), (130, 4.0), (220, 4.0)] {
             mock_host.emit_event(PlatformEvent::PointerMove {
                 x_px: 3839.0,
                 y_px: 540.0,
                 dx_px: dx,
                 dy_px: 0.0,
-                now_ms,
+                now_ms: base_c + dt_ms,
             });
         }
 
@@ -16779,21 +16788,22 @@ mod tests {
 
         // 2. Move across OS-internal seam (A | B) onto Monitor 0 (A) and push A's left outer edge ->
         //    enters Peer D on monitor 0 concurrently WITHOUT stopping Peer C on monitor 1!
-        for &(x_px, dx, now_ms) in &[
-            (1920.0, -8.0, 2_000),
-            (1919.0, -8.0, 2_020),
-            (960.0, -8.0, 2_040),
-            (0.0, -4.0, 2_100),
-            (0.0, -4.0, 2_170),
-            (0.0, -4.0, 2_230),
-            (0.0, -4.0, 2_330),
+        let base_d = (test_origin.elapsed().as_millis() as u64).max(base_c + 1_000);
+        for &(x_px, dx, dt_ms) in &[
+            (1920.0, -8.0, 0),
+            (1919.0, -8.0, 20),
+            (960.0, -8.0, 40),
+            (0.0, -4.0, 100),
+            (0.0, -4.0, 170),
+            (0.0, -4.0, 230),
+            (0.0, -4.0, 330),
         ] {
             mock_host.emit_event(PlatformEvent::PointerMove {
                 x_px,
                 y_px: 540.0,
                 dx_px: dx,
                 dy_px: 0.0,
-                now_ms,
+                now_ms: base_d + dt_ms,
             });
         }
 
