@@ -262,10 +262,12 @@ impl RelayProfileUri {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         let scheme = "unbezel-relay://";
-        if trimmed.len() < scheme.len() || !trimmed[..scheme.len()].eq_ignore_ascii_case(scheme) {
+        let Some((prefix, rest)) = trimmed.split_at_checked(scheme.len()) else {
+            return Err("invalid URI scheme (expected unbezel-relay://)".to_owned());
+        };
+        if !prefix.eq_ignore_ascii_case(scheme) {
             return Err("invalid URI scheme (expected unbezel-relay://)".to_owned());
         }
-        let rest = &trimmed[scheme.len()..];
         if rest.contains('#') {
             return Err("URI fragment '#' is not allowed".to_owned());
         }

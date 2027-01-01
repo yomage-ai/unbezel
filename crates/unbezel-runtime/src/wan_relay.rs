@@ -1537,17 +1537,19 @@ impl WanRelayActor {
                     Err(err) => {
                         self.p2p_in_flight.remove(&fp);
                         self.record_p2p_failure(&fp, Instant::now());
-                        let _ = self.event_tx.send(WanRelayEvent::P2pAttemptRecorded(Box::new(
-                            P2pAttemptRecord {
-                                peer_id: peer_id.as_str().to_owned(),
-                                role: "initiator".to_owned(),
-                                attempt_id,
-                                outcome: P2pAttemptOutcome::Failed,
-                                duration_ms,
-                                detail: Some(err.clone()),
-                                ..P2pAttemptRecord::default()
-                            },
-                        )));
+                        let _ = self
+                            .event_tx
+                            .send(WanRelayEvent::P2pAttemptRecorded(Box::new(
+                                P2pAttemptRecord {
+                                    peer_id: peer_id.as_str().to_owned(),
+                                    role: "initiator".to_owned(),
+                                    attempt_id,
+                                    outcome: P2pAttemptOutcome::Failed,
+                                    duration_ms,
+                                    detail: Some(err.clone()),
+                                    ..P2pAttemptRecord::default()
+                                },
+                            )));
                         let _ = self.event_tx.send(WanRelayEvent::P2pUpgradeFailed {
                             peer_id,
                             fingerprint: fp,
@@ -2073,8 +2075,10 @@ impl WanRelayActor {
                     role: "initiator".to_owned(),
                     attempt_id: offer.attempt_id,
                     outcome: P2pAttemptOutcome::Expired,
-                    duration_ms: u64::try_from(now.saturating_duration_since(offer.created_at).as_millis())
-                        .unwrap_or(u64::MAX),
+                    duration_ms: u64::try_from(
+                        now.saturating_duration_since(offer.created_at).as_millis(),
+                    )
+                    .unwrap_or(u64::MAX),
                     detail: Some("offer timed out waiting for Answer".to_owned()),
                     ..P2pAttemptRecord::default()
                 };
@@ -2513,9 +2517,10 @@ impl WanRelayActor {
                             stun_timeout: P2P_STUN_TIMEOUT,
                             ..P2pDiscoveryOptions::default()
                         };
-                        let bundle = P2pPathBundle::prepare(effective_stun, punch_token, &disc_opts)
-                            .await
-                            .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                        let bundle =
+                            P2pPathBundle::prepare(effective_stun, punch_token, &disc_opts)
+                                .await
+                                .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
                         record.apply_bundle_telemetry(&bundle.telemetry_summary());
                         let local_candidates = bundle.wire_candidates();
                         let _ = event_tx.send(WanRelayEvent::P2pSignalOutbound {
@@ -2627,8 +2632,9 @@ impl WanRelayActor {
                             symmetric_v2_secret,
                             ..P2pPunchOptions::default()
                         };
-                        record.symmetric_v2_eligible =
-                            offer.bundle.is_symmetric_v2_eligible(&candidates, &punch_opts);
+                        record.symmetric_v2_eligible = offer
+                            .bundle
+                            .is_symmetric_v2_eligible(&candidates, &punch_opts);
                         let (session, strategy, path_kind) = node
                             .establish_direct_p2p(
                                 offer.bundle,
@@ -2944,8 +2950,7 @@ mod tests {
     async fn wan_relay_reconcile_presence_clears_p2p_ready_peers() {
         let dir = tempfile::tempdir().unwrap();
         let identity = NodeIdentity::generate("relay-reconcile").unwrap();
-        let space =
-            PersonalSpace::open(dir.path().join("roster.json"), identity.clone()).unwrap();
+        let space = PersonalSpace::open(dir.path().join("roster.json"), identity.clone()).unwrap();
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         let mut actor = WanRelayActor::new(
             test_device("relay-reconcile"),

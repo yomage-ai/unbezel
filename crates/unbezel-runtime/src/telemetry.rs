@@ -2977,8 +2977,7 @@ mod tests {
                 local_v4_candidates: usize::from(nat_behavior != NatMappingBehavior::Unknown),
                 strategy,
                 path_kind,
-                detail: (outcome != P2pAttemptOutcome::Succeeded)
-                    .then(|| "x".repeat(300)),
+                detail: (outcome != P2pAttemptOutcome::Succeeded).then(|| "x".repeat(300)),
                 ..P2pAttemptRecord::default()
             });
         }
@@ -3027,8 +3026,7 @@ mod tests {
         );
 
         let raw = serde_json::to_string(&snap).expect("serialize snapshot");
-        let parsed: DiagnosticsSnapshot =
-            serde_json::from_str(&raw).expect("deserialize snapshot");
+        let parsed: DiagnosticsSnapshot = serde_json::from_str(&raw).expect("deserialize snapshot");
         assert_eq!(parsed.p2p, snap.p2p);
 
         // Verify backward compatibility with legacy DiagnosticsSnapshot JSON lacking `p2p` / `path_kind`.

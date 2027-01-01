@@ -10,6 +10,8 @@ try {
     } else {
         "python3"
     }
+    & $python scripts/fmt_check.py
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     & $python scripts/verify-usp.py
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

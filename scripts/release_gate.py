@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 
 REQUIRED = {"verify-usp / formal", "audit", "checks-linux", "checks-windows",
             "checks-macos", "checks-android"}
@@ -38,6 +39,49 @@ def green_ci(repo, sha):
         print("Missing passing jobs:", ", ".join(sorted(missing)))
         return False
     return True
+
+
+CRITICAL_NIGHTLY = {"fuzz-nightly", "sanitizers-linux", "sanitizers-macos",
+                    "miri-core", "loom-and-mesh"}
+
+
+def require_nightly(repo):
+    root = f"repos/{repo}/actions"
+    runs = api(f"{root}/workflows/nightly.yml/runs?branch=main&status=completed&per_page=100")
+    for run in runs["workflow_runs"]:
+        if (run["event"] not in ("schedule", "workflow_dispatch")
+                or (run.get("head_repository") or {}).get("full_name") != repo):
+            continue
+        jobs = api(f"{root}/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+        results = {j["name"]: j["conclusion"] for j in jobs if j["head_sha"] == run["head_sha"]}
+        failed = {name for name in CRITICAL_NIGHTLY if results.get(name) != "success"}
+        if run["conclusion"] == "cancelled" and not any(
+                results.get(name) in ("failure", "timed_out") for name in failed):
+            continue
+        if failed:
+            raise SystemExit(f"Nightly {run['html_url']} needs a clean main rerun: {sorted(failed)}")
+        print(f"Critical Nightly checks passed: {run['html_url']}")
+        return
+    raise SystemExit("Run Nightly on main before publishing: no completed verification found")
+
+
+def check_release_format(repo, tag, sha):
+    # Unpublished tags can point to failed builds. Compare to a published release.
+    releases = api(f"repos/{repo}/releases?per_page=100")
+    previous = max((r for r in releases if not r["draft"] and not r["prerelease"]
+                    and r["tag_name"] != tag and re.fullmatch(r"v\d+\.\d+\.\d+", r["tag_name"])),
+                   key=lambda r: r["published_at"], default=None)
+    if not previous:
+        subprocess.run(["cargo", "fmt", "--all", "--", "--check"], check=True)
+        return
+    ref = "refs/tags/" + previous["tag_name"]
+    if subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref],
+                      stdout=subprocess.DEVNULL).returncode:
+        subprocess.run(["git", "fetch", "origin", ref + ":" + ref], check=True)
+    base = output("git", "merge-base", sha, ref)
+    if subprocess.run(["git", "diff", "--quiet", sha, "--", "*.rs", "rustfmt.toml"]).returncode:
+        raise SystemExit("Release format check requires a clean Rust checkout")
+    subprocess.run([sys.executable, "scripts/fmt_check.py", base], check=True)
 
 
 def check_tag(tag, sha, creating=False):
@@ -80,6 +124,9 @@ def main():
         check_tag(tag, sha, creating=bool(args.push_tag))
     if not green_ci(repo, sha):
         raise SystemExit(f"Full main CI must pass for {sha} before release")
+    require_nightly(repo)
+    if tag:
+        check_release_format(repo, tag, sha)
     if args.push_tag:
         subprocess.run(["git", "push", "origin", f"{sha}:refs/tags/{tag}"], check=True)
 

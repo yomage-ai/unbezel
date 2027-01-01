@@ -804,8 +804,9 @@ impl P2pPathBundle {
             }
             (Some(s6), Some(s4)) => match role {
                 PunchRole::Responder => {
-                    let responder_timeout =
-                        opts.overall_timeout.saturating_add(RESPONDER_QUIC_COMMIT_GRACE);
+                    let responder_timeout = opts
+                        .overall_timeout
+                        .saturating_add(RESPONDER_QUIC_COMMIT_GRACE);
                     let mut responder_opts = opts.clone();
                     responder_opts.overall_timeout = responder_timeout;
 
@@ -867,7 +868,9 @@ impl P2pPathBundle {
                         }
                     }
                     Err(last_err.unwrap_or_else(|| {
-                        TransportError::Handshake("dual-stack P2P UDP hole-punching timed out".into())
+                        TransportError::Handshake(
+                            "dual-stack P2P UDP hole-punching timed out".into(),
+                        )
                     }))
                 }
                 PunchRole::Initiator => {
@@ -1205,7 +1208,10 @@ async fn discover_ipv4_path_with_port_map(
         match (stun_res, owned_lease) {
             (Ok(mut discovered), owned_lease) => {
                 discovered.bypassed_tun = bypassed_tun;
-                let has_lease = owned_lease.as_ref().and_then(OwnedPortMapping::lease).is_some();
+                let has_lease = owned_lease
+                    .as_ref()
+                    .and_then(OwnedPortMapping::lease)
+                    .is_some();
 
                 let nat_behavior = if has_lease {
                     NatMappingBehavior::EndpointIndependent
@@ -1925,7 +1931,9 @@ async fn discover_wan_udp_candidates_with_aux(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CommitPolicy {
-    OnAckOrInitial { accept_initial: bool },
+    OnAckOrInitial {
+        accept_initial: bool,
+    },
     /// Keep all admitted `verified_peers` active and replying until a strict RFC 9000 QUIC Initial
     /// arrives from an admitted source (prevents a single stalled ACK from closing same-family
     /// alternatives on Responder).
@@ -2383,11 +2391,7 @@ fn spawn_ubh2_birthday_pool(
         .saturating_mul(k as u32)
         .max(BIRTHDAY_SPRAY_PACE);
 
-    for (idx, (sock, dests)) in owned_sockets
-        .into_iter()
-        .zip(per_socket_dests)
-        .enumerate()
-    {
+    for (idx, (sock, dests)) in owned_sockets.into_iter().zip(per_socket_dests).enumerate() {
         let mut nonce = [0u8; 8];
         if rng.fill(&mut nonce).is_err() {
             continue;
@@ -2458,8 +2462,7 @@ async fn punch_ipv4_continuous(
             }));
         }
 
-        let bd_wait = birthday_deadline
-            .map(|d| d.saturating_duration_since(TokioInstant::now()));
+        let bd_wait = birthday_deadline.map(|d| d.saturating_duration_since(TokioInstant::now()));
 
         tokio::select! {
             res = tasks.join_next() => {
@@ -2819,8 +2822,8 @@ impl QuicNode {
         let responder_punch_timeout = punch_opts
             .overall_timeout
             .saturating_add(RESPONDER_QUIC_COMMIT_GRACE);
-        let overall_deadline = TokioInstant::now()
-            + responder_punch_timeout.saturating_add(handshake_timeout);
+        let overall_deadline =
+            TokioInstant::now() + responder_punch_timeout.saturating_add(handshake_timeout);
         let punch_deadline = TokioInstant::now() + responder_punch_timeout;
 
         let mut punch_tasks: JoinSet<Result<ReadySocket, TransportError>> = JoinSet::new();
@@ -2998,46 +3001,45 @@ impl QuicNode {
             .and_then(OwnedPortMapping::lease)
             .cloned();
 
-        let try_handshake_ready = |ready: ReadySocket,
-                                   budget: Duration,
-                                   pm: &mut Option<OwnedPortMapping>| {
-            let node = self.clone();
-            let path_kind = direct_path_kind_for(ready.peer_addr);
-            let uses_port_map = matches!(
-                (ready.kind, &lease_meta),
-                (WinningSocketKind::PrimaryV4, Some(lease))
-                    if path_kind != TransportPathKind::DirectLan
-                        && lease.matches_socket(&ready.socket)
-            );
-            let strategy = match ready.kind {
-                WinningSocketKind::Ipv6 => PunchStrategy::DirectIpv6,
-                WinningSocketKind::BirthdayPoolV4 => PunchStrategy::SymmetricBirthdayIpv4,
-                WinningSocketKind::PrimaryV4 => {
-                    if uses_port_map {
-                        PunchStrategy::PortMappedIpv4
-                    } else {
-                        PunchStrategy::SimultaneousIpv4
+        let try_handshake_ready =
+            |ready: ReadySocket, budget: Duration, pm: &mut Option<OwnedPortMapping>| {
+                let node = self.clone();
+                let path_kind = direct_path_kind_for(ready.peer_addr);
+                let uses_port_map = matches!(
+                    (ready.kind, &lease_meta),
+                    (WinningSocketKind::PrimaryV4, Some(lease))
+                        if path_kind != TransportPathKind::DirectLan
+                            && lease.matches_socket(&ready.socket)
+                );
+                let strategy = match ready.kind {
+                    WinningSocketKind::Ipv6 => PunchStrategy::DirectIpv6,
+                    WinningSocketKind::BirthdayPoolV4 => PunchStrategy::SymmetricBirthdayIpv4,
+                    WinningSocketKind::PrimaryV4 => {
+                        if uses_port_map {
+                            PunchStrategy::PortMappedIpv4
+                        } else {
+                            PunchStrategy::SimultaneousIpv4
+                        }
                     }
+                };
+                let taken_pm = if uses_port_map { pm.take() } else { None };
+                async move {
+                    let session = node
+                        .resume_via_punched_udp_internal(
+                            ready.socket,
+                            ready.peer_addr,
+                            punch_token,
+                            path_kind,
+                            ready.initial_datagram,
+                            ready.v2_state,
+                            taken_pm,
+                            expected,
+                            budget,
+                        )
+                        .await?;
+                    Ok::<_, TransportError>((session, strategy, path_kind))
                 }
             };
-            let taken_pm = if uses_port_map { pm.take() } else { None };
-            async move {
-                let session = node
-                    .resume_via_punched_udp_internal(
-                        ready.socket,
-                        ready.peer_addr,
-                        punch_token,
-                        path_kind,
-                        ready.initial_datagram,
-                        ready.v2_state,
-                        taken_pm,
-                        expected,
-                        budget,
-                    )
-                    .await?;
-                Ok::<_, TransportError>((session, strategy, path_kind))
-            }
-        };
 
         match (v6_sock, v4_sock) {
             (Some(s6), None) => {
@@ -3177,7 +3179,8 @@ impl QuicNode {
 
                 // Phase B: attempt QUIC on preferred path while keeping alternate punch running.
                 let first_is_v6 = first_choice.kind == WinningSocketKind::Ipv6;
-                let first_hs = try_handshake_ready(first_choice, first_hs_budget, &mut port_mapping);
+                let first_hs =
+                    try_handshake_ready(first_choice, first_hs_budget, &mut port_mapping);
                 tokio::pin!(first_hs);
 
                 let first_res = loop {
@@ -3478,7 +3481,9 @@ mod tests {
     }
 
     async fn spawn_loopback_stun_v4() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let stun_sock = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let stun_sock = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let stun_addr = stun_sock.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let mut rx = [0u8; 64];
@@ -3521,7 +3526,9 @@ mod tests {
             }
         }
         if sanitized.is_empty() {
-            return Err(TransportError::Handshake("no v0.3.x IPv4 candidates".into()));
+            return Err(TransportError::Handshake(
+                "no v0.3.x IPv4 candidates".into(),
+            ));
         }
         let cloned = socket.try_clone()?;
         cloned.set_nonblocking(true)?;
@@ -3659,8 +3666,11 @@ mod tests {
         let phase1_pkt = encode_p2p_punch_packet(PUNCH_OP_PROBE, phase1_token);
         let mut guessed_secret_bytes = [0u8; 32];
         guessed_secret_bytes[..16].copy_from_slice(&phase1_pkt[8..24]);
-        let attacker_from_phase1 =
-            Ubh2Auth::new(P2pV2Secret::new(guessed_secret_bytes), 42, PunchRole::Responder);
+        let attacker_from_phase1 = Ubh2Auth::new(
+            P2pV2Secret::new(guessed_secret_bytes),
+            42,
+            PunchRole::Responder,
+        );
 
         let probe = init.encode_probe(nonce);
         assert!(!probe.windows(16).any(|w| w == phase1_token));
@@ -3775,8 +3785,12 @@ mod tests {
             direct_path_kind_for(peer_for_a)
         );
         // Verify RFC 8446 TLS 1.3 keying material exporter matches identically on both endpoints.
-        let exp_a = sess_a.export_p2p_v2_secret().expect("TLS 1.3 exporter on A");
-        let exp_b = sess_b.export_p2p_v2_secret().expect("TLS 1.3 exporter on B");
+        let exp_a = sess_a
+            .export_p2p_v2_secret()
+            .expect("TLS 1.3 exporter on A");
+        let exp_b = sess_b
+            .export_p2p_v2_secret()
+            .expect("TLS 1.3 exporter on B");
         assert_eq!(exp_a, exp_b);
 
         sess_a
@@ -3796,7 +3810,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn dual_stack_establish_direct_p2p_prefers_ipv6_and_falls_back_when_ipv6_drops_quic_initial()
-    {
+     {
         if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
             return;
         }
@@ -3868,7 +3882,9 @@ mod tests {
         let resp_v6_real = b_resp2.v6_socket.as_ref().unwrap().local_addr().unwrap();
         let init_v6_real = b_init2.v6_socket.as_ref().unwrap().local_addr().unwrap();
 
-        let mtu_proxy = TokioUdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+        let mtu_proxy = TokioUdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let mtu_proxy_addr = mtu_proxy.local_addr().unwrap();
         let mtu_proxy_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
@@ -3940,7 +3956,9 @@ mod tests {
         let resp_addr = sock_resp.local_addr().unwrap();
         let sock_init_real = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let init_real_addr = sock_init_real.local_addr().unwrap();
-        let stalled_src = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let stalled_src = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let stalled_addr = stalled_src.local_addr().unwrap();
 
         let bundle_resp = P2pPathBundle {
@@ -3948,7 +3966,10 @@ mod tests {
             v6_socket: None,
             port_mapping: None,
             punch_token: token,
-            candidates: vec![P2pCandidate::new(resp_addr, CandidateOrigin::StunPrimaryIpv4)],
+            candidates: vec![P2pCandidate::new(
+                resp_addr,
+                CandidateOrigin::StunPrimaryIpv4,
+            )],
             nat_profile: NatProfile::default(),
             physical_bind_ipv4: None,
         };
@@ -4033,7 +4054,9 @@ mod tests {
         let init_wire = b_init.wire_candidates();
         let resp_wire = b_resp.wire_candidates();
 
-        let attacker = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let attacker = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let attack_task = tokio::spawn(async move {
             let probe = encode_p2p_punch_packet(PUNCH_OP_PROBE, token);
             let _ = attacker.send_to(&probe, resp_v4_addr).await;
@@ -4109,7 +4132,10 @@ mod tests {
             v6_socket: None,
             port_mapping: None,
             punch_token: token,
-            candidates: vec![P2pCandidate::new(resp_addr, CandidateOrigin::StunPrimaryIpv4)],
+            candidates: vec![P2pCandidate::new(
+                resp_addr,
+                CandidateOrigin::StunPrimaryIpv4,
+            )],
             nat_profile: sym_profile,
             physical_bind_ipv4: None,
         };
@@ -4179,8 +4205,12 @@ mod tests {
         // - Two strict symmetric NAT external ports (`nat_a_ext`, `nat_b_ext`) enforce
         //   endpoint-dependent mapping + strict Address+Port-Dependent inbound filtering: neither
         //   peer receives any packet until BOTH sides have opened matching outbound pinholes!
-        let eavesdrop_a = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let eavesdrop_b = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let eavesdrop_a = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let eavesdrop_b = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let fake_init_stun = eavesdrop_a.local_addr().unwrap();
         let fake_resp_stun = eavesdrop_b.local_addr().unwrap();
         let captured_token_count = Arc::new(AtomicUsize::new(0));
@@ -4195,13 +4225,23 @@ mod tests {
                     forged_sec[..16].copy_from_slice(&buf[8..24]);
                     let fake_auth =
                         Ubh2Auth::new(P2pV2Secret::new(forged_sec), 9001, PunchRole::Responder);
-                    let _ = eavesdrop_b.send_to(&fake_auth.encode_ack([0; 8]), src).await;
+                    let _ = eavesdrop_b
+                        .send_to(&fake_auth.encode_ack([0; 8]), src)
+                        .await;
                 }
             }
         });
 
-        let nat_a_ext = Arc::new(TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
-        let nat_b_ext = Arc::new(TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap());
+        let nat_a_ext = Arc::new(
+            TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let nat_b_ext = Arc::new(
+            TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
         let nat_a_addr = nat_a_ext.local_addr().unwrap();
         let nat_b_addr = nat_b_ext.local_addr().unwrap();
 
@@ -4355,7 +4395,8 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn frozen_v03x_legacy_peer_interoperates_in_both_roles_and_never_triggers_birthday_spray() {
+    async fn frozen_v03x_legacy_peer_interoperates_in_both_roles_and_never_triggers_birthday_spray()
+    {
         if UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
             return;
         }
@@ -4488,11 +4529,17 @@ mod tests {
 
     #[tokio::test]
     async fn bundle_prepare_handles_split_route_and_out_of_order_aux_stun_classification() {
-        let primary_stun = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let primary_stun = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let primary_addr = primary_stun.local_addr().unwrap();
-        let aux1 = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let aux1 = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let aux1_addr = aux1.local_addr().unwrap();
-        let aux2 = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let aux2 = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let aux2_addr = aux2.local_addr().unwrap();
 
         let spawn_fixed = |sock: TokioUdpSocket, port: u16, delay: Duration| {
@@ -4565,7 +4612,9 @@ mod tests {
         aux_task.abort();
 
         // 2. Mock PCP gateway counting every lifetime=0 deletion across all ownership transitions.
-        let pcp_gw = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let pcp_gw = TokioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
         let pcp_gw_addr = pcp_gw.local_addr().unwrap();
         let public_ip = Ipv4Addr::new(114, 114, 114, 99);
         let deleted = Arc::new(AtomicUsize::new(0));
@@ -4630,7 +4679,9 @@ mod tests {
         assert!(b_pm.port_mapping().is_some());
         drop(b_pm);
         assert!(
-            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed) >= 1).await,
+            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed)
+                >= 1)
+            .await,
             "dropping unused bundle must release PCP lease"
         );
 
@@ -4657,7 +4708,9 @@ mod tests {
         )
         .await;
         assert!(
-            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed) >= 2).await,
+            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed)
+                >= 2)
+            .await,
             "cancelling race_punch mid-flight must release PCP lease"
         );
 
@@ -4680,7 +4733,9 @@ mod tests {
         assert_eq!(lan_punched.strategy, PunchStrategy::SimultaneousIpv4);
         assert!(lan_punched.port_mapping().is_none());
         assert!(
-            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed) >= 3).await,
+            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed)
+                >= 3)
+            .await,
             "LAN shortcut must release unused gateway lease"
         );
 
@@ -4702,7 +4757,9 @@ mod tests {
         // Dropping an unconsumed PunchedPath must ALSO release its gateway lease!
         drop(wan_punched);
         assert!(
-            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed) >= 4).await,
+            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed)
+                >= 4)
+            .await,
             "dropping unconsumed PunchedPath must release gateway lease"
         );
 
@@ -4734,7 +4791,9 @@ mod tests {
         // Drop all PeerSession clones WITHOUT calling `close()` — lease manager MUST exit and release!
         drop(sess_a);
         assert!(
-            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed) >= 5).await,
+            poll_until(Duration::from_secs(1), || deleted.load(Ordering::Relaxed)
+                >= 5)
+            .await,
             "dropping all PeerSession handles must stop lease manager and release mapping"
         );
         sess_b.close("done");

@@ -25,6 +25,9 @@
 | 撤销远程查看权限须作废待处理的中继请求，关闭旧发送器的控制与媒体提交入口。重新授权后须重新请求串流 | [StreamPermission.tla](formal/usp/StreamPermission.tla)、[SenderRevocation.tla](formal/usp/SenderRevocation.tla) 与 [Rust 重放](scripts/verify-usp.py) |
 | 只有系统拖放能唤出茶几，按住鼠标选文字不能 | [hub.rs](crates/unbezel-runtime/src/hub.rs) 的手势测试，[drag.rs](crates/unbezel-platform/src/win/drag.rs) 用真实的 `DoDragDrop` 核对系统窗口类名 |
 | 用 `python3 scripts/release_gate.py --push-tag vX.Y.Z` 创建正式标签，须有同一提交的完整 main CI，发布前再通过 Windows 和 macOS 的 Clippy 与测试 | [release.yml](.github/workflows/release.yml)、[release_gate.py](scripts/release_gate.py) 与 [test_gates.py](formal/usp/test_gates.py) |
+| 主分支格式检查覆盖上次成功 CI 后的全部推送，正式发布检查上个已发布版本以来的改动。Nightly 关键检查失败时禁止正式发布，正式 TestFlight 上传等待 GitHub Release 成功 | [基准选择](scripts/ci_base.py)、[发布检查](scripts/release_gate.py) 与 [门禁测试](formal/usp/test_gates.py) |
+| 单线程串流回环测试须在等待桌面帧时同时处理发送端反馈，超时记录队列、池、重传和帧状态。控制包恢复按实际缺失符号验收 | [超宽屏与打字回环](crates/unbezel-stream/tests/e2e_pipeline.rs) 与 [NACK 压力回归](crates/unbezel-stream/tests/hybrid_nack_and_dirty_rects.rs) |
+| 按字节截取外部字符串须验证 UTF-8 边界，错误信息不得包含凭据 | [中继 URI 回归](crates/unbezel-transport/tests/fuzz_regression.rs) |
 | 采样进程级 RSS、文件描述符和线程数的长稳测试，每种负载独占一个测试进程，避免把其他测试的套接字算作泄漏 | [内存负载](crates/unbezel-perf/tests/soak_micro.rs) 与 [运行时负载](crates/unbezel-perf/tests/soak_runtime.rs) |
 | 单线程零分配测试只统计被测线程，避免测试框架的并发分配干扰计数。跨线程中继测试仍须覆盖收发线程 | [alloc_counter.rs](crates/unbezel-perf/src/alloc_counter.rs)、[并发分配回归](crates/unbezel-stream/tests/zero_alloc_hot_path.rs) 与 [中继测试](crates/unbezel-stream-transport/tests/zero_alloc.rs) |
 | UDP 发送节流测试用逻辑时钟检查预约时隙和抢占顺序，真实回环检查收包顺序，避免把运行机调度延迟算作额外时隙 | [udp.rs](crates/unbezel-stream-transport/src/udp.rs) 的 `microsecond_pacer_preserves_spacing_when_paced_interactive_preempts_bulk` |

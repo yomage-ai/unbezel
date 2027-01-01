@@ -1615,14 +1615,20 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
     let sym_v2_b = sess_b
         .negotiated_capabilities()
         .contains(unbezel_proto::ControlCapabilities::WAN_P2P_SYMMETRIC_V2);
-    assert!(sym_v2_a && sym_v2_b, "both relay peers must negotiate WAN_P2P_SYMMETRIC_V2");
+    assert!(
+        sym_v2_a && sym_v2_b,
+        "both relay peers must negotiate WAN_P2P_SYMMETRIC_V2"
+    );
     let secret_a = sess_a
         .export_p2p_v2_secret()
         .expect("relay session A must export TLS 1.3 P2P v2 secret");
     let secret_b = sess_b
         .export_p2p_v2_secret()
         .expect("relay session B must export TLS 1.3 P2P v2 secret");
-    assert_eq!(secret_a, secret_b, "both relay peers must derive identical TLS 1.3 P2P v2 secrets");
+    assert_eq!(
+        secret_a, secret_b,
+        "both relay peers must derive identical TLS 1.3 P2P v2 secrets"
+    );
     let relay_udp_addr = server.udp_addrs()[0];
 
     // Confirm relayed session installation (mirrors Hub PeerConnected -> mark_peer_connected),
@@ -1703,7 +1709,12 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
                 }
             }
         }
-        (got_a.unwrap(), got_b.unwrap(), rec_a.unwrap(), rec_b.unwrap())
+        (
+            got_a.unwrap(),
+            got_b.unwrap(),
+            rec_a.unwrap(),
+            rec_b.unwrap(),
+        )
     })
     .await
     .expect("timed out waiting for DirectWan P2P upgrade");

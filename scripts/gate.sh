@@ -5,6 +5,8 @@ cd "$(dirname "$0")/.."
 
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
 
+python3 scripts/fmt_check.py
+
 echo "[1/4] Verifying USP models and Rust replay..."
 python3 scripts/verify-usp.py
 

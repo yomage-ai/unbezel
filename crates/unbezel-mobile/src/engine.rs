@@ -778,11 +778,14 @@ mod tests {
         .expect("start engine");
 
         let engine = Arc::new(engine);
-        let eng_for_cb = Arc::clone(&engine);
+        let eng_for_cb = Arc::downgrade(&engine);
         *sink.on_event.lock().expect("cb") = Some(Arc::new(move |val| {
             if val.get("type").and_then(Value::as_str) == Some("ui_snapshot") {
                 // Reentrant call back into engine from host callback must never deadlock.
-                let _ = eng_for_cb.snapshot_value();
+                let _ = eng_for_cb
+                    .upgrade()
+                    .expect("engine alive during dispatch")
+                    .snapshot_value();
             }
         }));
 
@@ -804,6 +807,13 @@ mod tests {
         assert!(
             versions.windows(2).all(|w| w[0] < w[1]),
             "snapshot_version must arrive strictly increasing: {versions:?}"
+        );
+        drop(events);
+        let weak = Arc::downgrade(&engine);
+        drop(engine);
+        assert!(
+            weak.upgrade().is_none(),
+            "callback must not retain the runtime"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -2924,9 +2924,10 @@ impl BackendState {
                             stun_timeout: P2P_STUN_TIMEOUT,
                             ..P2pDiscoveryOptions::default()
                         };
-                        let bundle = P2pPathBundle::prepare(effective_stun, punch_token, &disc_opts)
-                            .await
-                            .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                        let bundle =
+                            P2pPathBundle::prepare(effective_stun, punch_token, &disc_opts)
+                                .await
+                                .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
                         record.apply_bundle_telemetry(&bundle.telemetry_summary());
                         let local_candidates = bundle.wire_candidates();
 
@@ -3047,8 +3048,9 @@ impl BackendState {
                             symmetric_v2_secret,
                             ..P2pPunchOptions::default()
                         };
-                        record.symmetric_v2_eligible =
-                            offer.bundle.is_symmetric_v2_eligible(&candidates, &punch_opts);
+                        record.symmetric_v2_eligible = offer
+                            .bundle
+                            .is_symmetric_v2_eligible(&candidates, &punch_opts);
                         let (session, strategy, path_kind) = node
                             .establish_direct_p2p(
                                 offer.bundle,

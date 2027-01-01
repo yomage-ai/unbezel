@@ -151,3 +151,71 @@ fn tlc_priority_reorder() {
         }
     });
 }
+
+#[test]
+fn pending_nack_after_pool_recovery_respects_reorder_expiry() {
+    use unbezel_stream_transport::QuicDatagramBackend;
+
+    let (local, peer) = InMemoryQuicDatagramPair::connected(16, 1500);
+    let transport = Arc::new(QuicDatagramFallback::new(
+        local,
+        QuicDatagramConfig::default(),
+        None,
+    ));
+    let mut rx = UspReceiver::with_transport(
+        ReceiverConfig::new(128, 64, 60, StreamMode::SharpDesktop),
+        transport.clone(),
+        None,
+    )
+    .unwrap();
+    let mut symbol = [0; 6];
+    encode_fec_symbol_len_into(4, &mut symbol).unwrap();
+    for idx in [0, 2] {
+        let hdr = PacketHeader::new(
+            PacketType::DamageTile,
+            PacketFlags::KEYFRAME,
+            0,
+            0,
+            0,
+            CodecMode::YCoCgRLossless,
+            u16::from(idx),
+            1,
+            idx,
+            3,
+            0,
+            1000,
+        );
+        rx.process_received_packet(&make_raw_packet(&hdr, &symbol))
+            .unwrap();
+    }
+
+    // Drive NACK emission separately from expiry so preemption cannot decide
+    // which branch is exercised. No new packet arrives after the failed send.
+    let held: Vec<_> = std::iter::from_fn(|| transport.pool().try_acquire()).collect();
+    rx.maybe_send_hybrid_nacks();
+    assert_eq!(rx.nack_requests_sent(), 0);
+    assert!(peer.try_recv_datagram().unwrap().is_none());
+    drop(held);
+    rx.maybe_send_hybrid_nacks();
+    assert_eq!(rx.nack_requests_sent(), 1);
+    let packet = peer.try_recv_datagram().unwrap().unwrap();
+    assert_eq!(
+        unbezel_stream_proto::decode_control_sync(&packet[HEADER_LEN..]).unwrap(),
+        ControlSync::nack(1, 0, 1 << 1)
+    );
+
+    // With the same hole still open, expiry must request a clean keyframe.
+    let expired = Instant::now()
+        .checked_sub(rx.hybrid_reorder_timeout())
+        .unwrap();
+    rx.slot_meta
+        .iter_mut()
+        .find(|slot| slot.partial_since.is_some())
+        .unwrap()
+        .partial_since = Some(expired);
+    assert!(rx.poll_frame(Duration::ZERO).unwrap().is_none());
+    let packet = peer.try_recv_datagram().unwrap().unwrap();
+    let ack = unbezel_stream_proto::decode_feedback_ack(&packet[HEADER_LEN..]).unwrap();
+    assert!(ack.flags.contains(FeedbackFlags::REQUEST_KEYFRAME));
+    assert_eq!(rx.nack_requests_sent(), 1);
+}
