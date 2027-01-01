@@ -18,7 +18,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Verify or record CLA signature
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           CLA_ALLOWLIST: ${{ vars.CLA_ALLOWLIST }}
         with:
