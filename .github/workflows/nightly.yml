@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
@@ -91,7 +91,7 @@ jobs:
             grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$log" || failed=1
           done
           exit "$failed"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: tsan-mobile-${{ github.run_attempt }}
@@ -102,7 +102,7 @@ jobs:
     runs-on: ${{ inputs.macos_runner || 'unbezel-macmini' }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
@@ -127,7 +127,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
@@ -157,7 +157,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -176,7 +176,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@nightly
@@ -185,7 +185,7 @@ jobs:
           workspaces: "fuzz -> fuzz/target"
           key: nightly-fuzz-v2
       - name: Restore persistent fuzz corpus across nightly runs
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: fuzz/corpus
           key: nightly-fuzz-corpus-${{ github.run_id }}
@@ -223,13 +223,13 @@ jobs:
           rm -rf fuzz/corpus-min
       - name: Persist minimized fuzz corpus for next nightly run
         if: success()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: fuzz/corpus
           key: nightly-fuzz-corpus-${{ github.run_id }}
       - name: Upload fuzz crash artifacts (on failure)
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fuzz-crash-artifacts
           retention-days: 30
@@ -243,7 +243,7 @@ jobs:
     runs-on: ${{ inputs.macos_runner || 'unbezel-macmini' }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -257,7 +257,7 @@ jobs:
           VERSION="$(awk '/^\[workspace\.package\]/{flag=1;next}/^\[/{flag=0}flag && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
           echo "version=${VERSION:-0.0.0}" >> "$GITHUB_OUTPUT"
       - name: Restore previous rolling perf baseline JSON
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: target/perf-baseline/baseline.json
           key: perf-baseline-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-${{ github.sha }}
@@ -265,7 +265,7 @@ jobs:
             perf-baseline-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-
       - name: Restore fixed release anchor baseline JSON (prevents gradual drift)
         id: anchor-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: target/perf-baseline/anchor.json
           key: perf-anchor-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-v${{ steps.ver.outputs.version }}
@@ -294,13 +294,13 @@ jobs:
           cp target/perf-baseline/current.json target/perf-baseline/baseline.json
       - name: Save updated rolling perf baseline JSON
         if: success()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: target/perf-baseline/baseline.json
           key: perf-baseline-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-${{ github.sha }}
       - name: Save fixed release anchor JSON (first run per version only)
         if: success() && steps.anchor-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: target/perf-baseline/anchor.json
           key: perf-anchor-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-v${{ steps.ver.outputs.version }}
@@ -331,7 +331,7 @@ jobs:
           fi
       - name: Archive nightly perf and soak reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nightly-perf-and-soak
           retention-days: 30
@@ -341,7 +341,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.100.1

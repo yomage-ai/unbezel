@@ -39,7 +39,7 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -62,7 +62,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
@@ -81,7 +81,7 @@ jobs:
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'unbezel-macmini' }}
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -114,7 +114,7 @@ jobs:
         run: python3 scripts/measure_perf.py "$RUNNER_TEMP/release-perf"
       - name: Keep all performance attempts
         if: always() && steps.perf.outcome != 'skipped'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: perf-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-perf/
@@ -179,7 +179,7 @@ jobs:
             security list-keychain -d user -s login.keychain-db || true
             security delete-keychain "${UNBEZEL_SIGN_KEYCHAIN}" || rm -f "${UNBEZEL_SIGN_KEYCHAIN}" || true
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
         with:
           name: release-darwin
@@ -198,7 +198,7 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Build Windows Desktop & CLI
@@ -224,7 +224,7 @@ jobs:
           & $iscc "/DAppVersion=$version" "/DStageDir=$stage" "/DOutputDir=$outDir" scripts\windows\unbezel.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-ChildItem "$outDir\Unbezel-*-windows-x86_64*"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
           path: |
@@ -236,12 +236,12 @@ jobs:
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: "8.14.3"
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -265,7 +265,7 @@ jobs:
         run: |
           chmod +x scripts/package-android-apk.sh
           ./scripts/package-android-apk.sh --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-android-universal
           path: dist/Unbezel-*-android.apk
@@ -285,7 +285,7 @@ jobs:
         - 修复 macOS 前台窗口检测崩溃风险：用主线程 `NSWorkspace`/`NSApplication` 观察者与按外部 PID 隔离的 AX 查询替换后台全局 AX 轮询，彻底避免同进程 AX 重入 AppKit / `accesskit_macos` 触发异常。
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -295,7 +295,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release_gate.py
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: release-artifacts
@@ -340,7 +340,7 @@ jobs:
             --out release-artifacts/latest.json
           cat release-artifacts/latest.json
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: Unbezel ${{ env.RELEASE_TAG }}
@@ -362,7 +362,7 @@ jobs:
     runs-on: ${{ inputs.macos_runner || 'unbezel-macmini' }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
