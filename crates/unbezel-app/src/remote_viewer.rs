@@ -728,6 +728,14 @@ pub(crate) fn format_usp_session_traffic_line(
     }
 }
 
+const fn gpu_cas_label() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "D3D11 GPU CAS"
+    } else {
+        "Metal GPU CAS"
+    }
+}
+
 /// Formats full USP telemetry details for hover tooltips & diagnostics summary.
 pub(crate) fn format_usp_telemetry_detail(tel: &StreamTelemetrySnapshot) -> String {
     let idle_pct = (tel.idle_ratio.clamp(0.0, 1.0) * 100.0).round() as u32;
@@ -3093,7 +3101,7 @@ pub(crate) fn render_telemetry_quality_popover(
 
                         let mut hw_parts = Vec::new();
                         if tel.gpu_zero_copy && tel.gpu_cas_active {
-                            hw_parts.push("Metal GPU CAS".to_owned());
+                            hw_parts.push(gpu_cas_label().to_owned());
                         } else if tel.gpu_zero_copy {
                             hw_parts.push("GPU 零拷贝".to_owned());
                         }
@@ -6236,7 +6244,7 @@ mod tests {
             ..StreamTelemetrySnapshot::default()
         };
         assert!(format_usp_telemetry_detail(&tel).contains("音频 150 帧 (PLC 2)"));
-        assert!(format_usp_telemetry_detail(&tel).contains("Metal GPU CAS"));
+        assert!(format_usp_telemetry_detail(&tel).contains(gpu_cas_label()));
 
         app.viewer.on_usp_frame(UspUiFrame {
             request_id,
@@ -6394,7 +6402,7 @@ mod tests {
         assert_eq!(relay_tel.transport_label(), "Relay");
         assert!(format_usp_telemetry_secondary(&relay_tel, true).contains("Relay"));
         assert!(format_usp_telemetry_detail(&relay_tel).contains("(Relay)"));
-        assert!(format_usp_telemetry_detail(&relay_tel).contains("Metal GPU CAS"));
+        assert!(format_usp_telemetry_detail(&relay_tel).contains(gpu_cas_label()));
 
         app.viewer.on_usp_frame(UspUiFrame {
             request_id,
