@@ -197,9 +197,11 @@ jobs:
       - name: Verify iOS Swift MobileUiSnapshot contract
         if: needs.changes.outputs.code == 'true'
         run: ./scripts/test-ios-contract.sh
-      - name: Cross-check iOS Rust staticlib
+      - name: Cross-check iOS Rust staticlib (device + simulator)
         if: needs.changes.outputs.code == 'true'
-        run: cargo clippy --locked -p unbezel-ios --target aarch64-apple-ios -- -D warnings
+        run: |
+          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --locked -p unbezel-ios --target aarch64-apple-ios -- -D warnings
+          IPHONEOS_DEPLOYMENT_TARGET=16.0 cargo clippy --locked -p unbezel-ios --target aarch64-apple-ios-sim -- -D warnings
       - name: Compile full iOS Simulator app (Rust staticlib + XCFramework + SwiftUI)
         if: needs.changes.outputs.code == 'true'
         run: |
@@ -263,15 +265,34 @@ jobs:
         if: needs.changes.outputs.code == 'true'
         working-directory: android
         run: gradle --no-daemon assembleDebug
-      - name: Cross-check Android Rust JNI library
+      - name: Cross-check and link Android Rust JNI library (NDK clang26)
         if: needs.changes.outputs.code == 'true'
         run: |
           NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
           if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then
             NDK_DIR="$(ls -d "${ANDROID_HOME}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
           fi
+          if [[ -z "${NDK_DIR}" || ! -d "${NDK_DIR}" ]]; then
+            echo "::error::Android NDK not found under ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+            exit 1
+          fi
           LLVM_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          CC_aarch64_linux_android="${LLVM_BIN}/aarch64-linux-android26-clang" \
-          AR_aarch64_linux_android="${LLVM_BIN}/llvm-ar" \
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${LLVM_BIN}/aarch64-linux-android26-clang" \
+          if [[ ! -x "${LLVM_BIN}/aarch64-linux-android26-clang" ]]; then
+            echo "::error::Missing Android NDK clang26 linker at ${LLVM_BIN}/aarch64-linux-android26-clang"
+            exit 1
+          fi
+          export CC_aarch64_linux_android="${LLVM_BIN}/aarch64-linux-android26-clang"
+          export AR_aarch64_linux_android="${LLVM_BIN}/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${LLVM_BIN}/aarch64-linux-android26-clang"
           cargo clippy --locked -p unbezel-android --target aarch64-linux-android -- -D warnings
+          cargo build --locked -p unbezel-android --target aarch64-linux-android
+          SO_PATH="target/aarch64-linux-android/debug/libunbezel_android.so"
+          test -f "${SO_PATH}"
+          NEEDED="$("${LLVM_BIN}/llvm-readelf" -d "${SO_PATH}" | grep '(NEEDED)' || true)"
+          echo "${NEEDED}"
+          for req in libmediandk.so libaaudio.so libEGL.so libGLESv3.so libandroid.so; do
+            if ! grep -Fq "[${req}]" <<< "${NEEDED}"; then
+              echo "::error::Expected Android NDK library ${req} missing from ${SO_PATH} DT_NEEDED"
+              exit 1
+            fi
+          done

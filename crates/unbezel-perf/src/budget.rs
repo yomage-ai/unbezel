@@ -146,11 +146,20 @@ pub struct M0Budget {
     pub target_relay_worker_probe_p99_us: u64,
     pub max_relay_worker_probe_p99_us: u64,
 
-    // Mobile authoritative UI snapshot projection budgets
+    // Mobile authoritative UI snapshot projection, zero-copy presentation & gesture hot-path budgets
     pub target_mobile_snapshot_json_bytes: u64,
     pub max_mobile_snapshot_json_bytes: u64,
+    pub max_mobile_hot_path_allocs: usize,
     pub target_mobile_projection_p99_us: u64,
     pub max_mobile_projection_p99_us: u64,
+    pub target_mobile_viewport_cursor_120hz_p99_us: u64,
+    pub max_mobile_viewport_cursor_120hz_p99_us: u64,
+    pub target_mobile_dirty_present_1080p_p50_us: u64,
+    pub max_mobile_dirty_present_1080p_p50_us: u64,
+    pub target_mobile_audio_spsc_48khz_msps: f64,
+    pub min_mobile_audio_spsc_48khz_msps: f64,
+    pub target_mobile_gesture_120hz_p99_us: u64,
+    pub max_mobile_gesture_120hz_p99_us: u64,
 }
 
 impl Default for M0Budget {
@@ -284,8 +293,17 @@ impl Default for M0Budget {
 
             target_mobile_snapshot_json_bytes: 8_192,
             max_mobile_snapshot_json_bytes: 16_384,
+            max_mobile_hot_path_allocs: 0,
             target_mobile_projection_p99_us: 150,
             max_mobile_projection_p99_us: 500,
+            target_mobile_viewport_cursor_120hz_p99_us: 100,
+            max_mobile_viewport_cursor_120hz_p99_us: 1_000,
+            target_mobile_dirty_present_1080p_p50_us: 800,
+            max_mobile_dirty_present_1080p_p50_us: 4_000,
+            target_mobile_audio_spsc_48khz_msps: 200.0,
+            min_mobile_audio_spsc_48khz_msps: 50.0,
+            target_mobile_gesture_120hz_p99_us: 150,
+            max_mobile_gesture_120hz_p99_us: 1_500,
         }
     }
 }
