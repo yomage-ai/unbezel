@@ -304,12 +304,11 @@ jobs:
     needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.14
+        Unbezel v0.3.15
 
-        - 新增隐私优先的跨设备应用通知同步：仅同步应用名与时间等元数据（不采集正文内容），支持 macOS、Windows 与 Android 端按需开启发送、桌面悬浮通知胶囊、按应用静音以及聚焦/远程画面内自动免打扰。
-        - 新增控制面协议 v4（`unbezel/2` ALPN）：使用 128 位显式能力位图与有界 TLV 扩展完成 1-RTT/0-RTT 能力协商，消除旧版多轮能力探测与等待竞态，同时保持与 v3 设备及历史语料的无缝兼容。
-        - 新增 Windows 端零拷贝 GPU 远程画面呈现管线：基于 D3D11 + DirectComposition（`IDCompositionVisual` + `IDXGISwapChain1`）与 HLSL 单趟混合无损遮罩 + FidelityFX CAS 锐化着色器，对齐 macOS Metal / `CALayer` 零拷贝链路，并支持浮层自动退让与 CPU 无缝回退。
-        - 重构 USP 串流编排层与 2D 统一工作空间：以全局 2D 坐标为单一真源，移除单向门户边段，支持未暂停离线设备留位、跨设备签名几何同步、中继变更静默同步与空闲自动休眠，并修复跨网休眠设备按需连上后丢失待拉起滑屏与唤醒请求的问题；新增 USP 与大文件直连/中继分项累计流量遥测。
+        - 无感跨网常驻与中继稳定性全面升级：桌面端默认保持轻量跨网控制连接（空闲 15 秒心跳、零常驻音视频流、中继自动剪贴板 256 KB 上限，并保留按需省流量模式开关），滑屏即可快速拉起 USP 串流；中继服务端新增已消耗重放窗口陈旧电路阻断、`POST /v1/renew` 控制与 UBR3 媒体电路原地续租及跨重启防撞号电路 ID，客户端拆分 15 秒中继握手超时、支持手动抢占/主动撤销与老服务端空闲轮换兼容，根治跨网重连卡住连接中的问题。
+        - 新增双栈 IPv6 P2P、路由器端口映射与 UBH2 对称 NAT 穿透：支持 IPv6 + IPv4 并发发现与打洞（优先 IPv6 并具备 QUIC Initial MTU 黑洞自动回退 IPv4）、纯 Rust 网关端口映射（PCP / NAT-PMP / UPnP IGD）、多 STUN NAT 分类、中继可信观测 IP 证明及基于 TLS 1.3 导出密钥的 UBH2 穿透，并在诊断包内记录双端 P2P 尝试与自动分诊建议。
+        - 修复 macOS 前台窗口检测崩溃风险：用主线程 `NSWorkspace`/`NSApplication` 观察者与按外部 PID 隔离的 AX 查询替换后台全局 AX 轮询，彻底避免同进程 AX 重入 AppKit / `accesskit_macos` 触发异常。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
