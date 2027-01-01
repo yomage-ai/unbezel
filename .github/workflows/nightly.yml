@@ -183,7 +183,7 @@ jobs:
           workspaces: "fuzz -> fuzz/target"
           key: nightly-fuzz-v2
       - name: Restore persistent fuzz corpus across nightly runs
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: fuzz/corpus
           key: nightly-fuzz-corpus-${{ github.run_id }}
@@ -221,7 +221,7 @@ jobs:
           rm -rf fuzz/corpus-min
       - name: Persist minimized fuzz corpus for next nightly run
         if: success()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: fuzz/corpus
           key: nightly-fuzz-corpus-${{ github.run_id }}
@@ -255,7 +255,7 @@ jobs:
           VERSION="$(awk '/^\[workspace\.package\]/{flag=1;next}/^\[/{flag=0}flag && /^version[[:space:]]*=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)"
           echo "version=${VERSION:-0.0.0}" >> "$GITHUB_OUTPUT"
       - name: Restore previous rolling perf baseline JSON
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: target/perf-baseline/baseline.json
           key: perf-baseline-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-${{ github.sha }}
@@ -263,7 +263,7 @@ jobs:
             perf-baseline-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-
       - name: Restore fixed release anchor baseline JSON (prevents gradual drift)
         id: anchor-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: target/perf-baseline/anchor.json
           key: perf-anchor-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-v${{ steps.ver.outputs.version }}
@@ -292,13 +292,13 @@ jobs:
           cp target/perf-baseline/current.json target/perf-baseline/baseline.json
       - name: Save updated rolling perf baseline JSON
         if: success()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: target/perf-baseline/baseline.json
           key: perf-baseline-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-${{ github.sha }}
       - name: Save fixed release anchor JSON (first run per version only)
         if: success() && steps.anchor-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: target/perf-baseline/anchor.json
           key: perf-anchor-v2-${{ inputs.macos_runner || 'unbezel-macmini' }}-${{ runner.arch }}-v${{ steps.ver.outputs.version }}
