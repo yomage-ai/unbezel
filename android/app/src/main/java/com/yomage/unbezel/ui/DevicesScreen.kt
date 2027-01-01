@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -166,6 +167,8 @@ fun DevicesScreen(
                                 name = it.displayName,
                                 kind = it.platformKind,
                                 standby = it.wanReachable && !it.online,
+                                screenOff = it.screenOff,
+                                streaming = it.streaming,
                             )
                         } + thisDevice,
                     selectedKey = selected?.fingerprint,
@@ -212,6 +215,12 @@ fun DevicesScreen(
                         }
                     },
                     onViewScreen = onViewScreen,
+                    onSendWakeOnLan = { member ->
+                        val peerKey = member.peerId?.takeIf { it.isNotBlank() } ?: member.fingerprint
+                        if (MobileActions.sendWakeOnLan(peerKey)) {
+                            onShowMessage("已向「${member.displayName}」发送局域网唤醒 (WoL)")
+                        }
+                    },
                     onRequestRemove = { removeMember = it },
                 )
             }
@@ -404,6 +413,7 @@ private fun MyDevicesCard(
     onOpenUpdates: (UpdatePlanUi) -> Unit,
     onSendFile: (member: PersonalMemberUi) -> Unit,
     onViewScreen: (member: PersonalMemberUi) -> Unit,
+    onSendWakeOnLan: (member: PersonalMemberUi) -> Unit,
     onRequestRemove: (PersonalMemberUi) -> Unit,
 ) {
     UnbezelCard {
@@ -463,7 +473,13 @@ private fun MyDevicesCard(
             personal.members.forEach { member ->
                 key(member.fingerprint) {
                     val active = member.fingerprint == selected?.fingerprint
-                    MemberRow(member, active, onSelect = { onSelect(member) }, onRemove = { onRequestRemove(member) })
+                    MemberRow(
+                        member = member,
+                        active = active,
+                        onSelect = { onSelect(member) },
+                        onSendWakeOnLan = { onSendWakeOnLan(member) },
+                        onRemove = { onRequestRemove(member) },
+                    )
                     val viewLabel = member.viewActionLabel.ifBlank { if (member.streaming) "回到画面" else "进入画面" }
                     if (active && member.reachable) {
                         val dialingForFile = pendingFileMemberFingerprint == member.fingerprint
@@ -486,6 +502,20 @@ private fun MyDevicesCard(
                                 modifier = Modifier.weight(1f),
                             ) {
                                 onViewScreen(member)
+                            }
+                        }
+                    } else if (active && !member.reachable && !member.paused && member.wolSupported) {
+                        Row(
+                            modifier = Modifier.padding(top = 4.dp, bottom = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ActionButton(
+                                label = "唤醒电脑 (WoL)",
+                                icon = Icons.Rounded.PowerSettingsNew,
+                                primary = true,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                onSendWakeOnLan(member)
                             }
                         }
                     }
@@ -516,6 +546,7 @@ private fun MemberRow(
     member: PersonalMemberUi,
     active: Boolean,
     onSelect: () -> Unit,
+    onSendWakeOnLan: () -> Unit,
     onRemove: () -> Unit,
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -603,6 +634,15 @@ private fun MemberRow(
                                 target = member.route ?: member.fingerprint,
                                 openStream = false,
                             )
+                        },
+                    )
+                }
+                if (!member.reachable && !member.paused && member.wolSupported) {
+                    DropdownMenuItem(
+                        text = { Text("唤醒电脑 (WoL)") },
+                        onClick = {
+                            menuExpanded = false
+                            onSendWakeOnLan()
                         },
                     )
                 }

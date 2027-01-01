@@ -235,6 +235,81 @@ object UnbezelState {
         _videoSurfaceAttached.value = attached
     }
 
+    /**
+     * Reads the latest lightweight hardware cursor metadata directly from Rust without copying
+     * any cursor bitmap across JNI. Returns `null` when no active stream cursor is available.
+     */
+    fun getLatestCursorMeta(): RemoteCursorMeta? {
+        val out = FloatArray(4)
+        val ok = runCatching { UnbezelNative.nativeGetLatestCursor(out) }.getOrDefault(false)
+        if (!ok) return null
+        return RemoteCursorMeta(
+            x = out[0],
+            y = out[1],
+            visible = out[2] >= 0.5f,
+            shapeIdLo = out[3].toLong(),
+        )
+    }
+
+    /** Safe zero-copy JNI wrapper for updating the GPU viewport zoom/pan & 2.2x loupe uniforms. */
+    fun setViewportTransform(
+        zoom: Float,
+        panX: Float,
+        panY: Float,
+        magnifierActive: Boolean = false,
+        magnifierX: Float = 0.5f,
+        magnifierY: Float = 0.5f,
+        magnifierZoom: Float = 2.2f,
+    ) {
+        runCatching {
+            UnbezelNative.nativeSetViewportTransform(
+                zoom = zoom,
+                panX = panX,
+                panY = panY,
+                magnifierActive = magnifierActive,
+                magnifierX = magnifierX,
+                magnifierY = magnifierY,
+                magnifierZoom = magnifierZoom,
+            )
+        }
+    }
+
+    /** Safe zero-copy JNI wrapper feeding Choreographer hardware VBlank timing to Rust VSync PLL. */
+    fun reportVblank(timestampUs: Long, periodUs: Long) {
+        runCatching { UnbezelNative.nativeReportVblank(timestampUs, periodUs) }
+    }
+
+    /** Safe zero-copy JNI wrapper engaging or releasing UU-style relative pointer lock. */
+    fun setRelativeLock(routeToken: Long, locked: Boolean) {
+        runCatching { UnbezelNative.nativeSetRelativeLock(routeToken, locked) }
+    }
+
+    /** Safe zero-copy JNI wrapper emitting relative pointer deltas addressed by numeric token. */
+    fun sendPointerDelta(routeToken: Long, dx: Float, dy: Float) {
+        runCatching { UnbezelNative.nativeSendPointerDelta(routeToken, dx, dy) }
+    }
+
+    /** Safe zero-copy JNI wrapper emitting relative mouse button state addressed by numeric token. */
+    fun sendRelativeMouseButton(routeToken: Long, button: Int, down: Boolean) {
+        runCatching { UnbezelNative.nativeSendRelativeMouseButton(routeToken, button, down) }
+    }
+
+    /** Safe zero-copy JNI wrapper emitting relative two-finger scroll addressed by numeric token. */
+    fun sendRelativeScroll(routeToken: Long, dx: Float, dy: Float) {
+        runCatching { UnbezelNative.nativeSendRelativeScroll(routeToken, dx, dy) }
+    }
+
+    /** Safe zero-copy JNI wrapper sending lease-governed Unicode/IME text (`ControlMessage::InputText`). */
+    fun sendInputText(text: String) {
+        if (text.isEmpty()) return
+        runCatching { UnbezelNative.nativeSendInputText(text) }
+    }
+
+    /** Safe zero-copy JNI wrapper releasing every held key, mouse button, and relative lock. */
+    fun releaseAllRemoteInput() {
+        runCatching { UnbezelNative.nativeReleaseAllInput() }
+    }
+
     fun putTablePreview(key: String, bmp: Bitmap) {
         if (key !in _snapshot.value.table.allPreviewKeys) return
         val evicted = mutableListOf<String>()

@@ -85,10 +85,10 @@ private val BrandColors = UnbezelExtendedColors(
     errSoft = Color(0xFFFEF3F2),
 )
 
-/** The remote screen is the one dark surface, like the desktop's remote window stage. */
+/** The remote screen is the one dark surface, like the desktop's remote window stage (`#0F131C`). */
 internal object StageColors {
-    val background = Color(0xFF131722)
-    val control = Color(0xFF1E2534)
+    val background = Color(0xFF0F131C)
+    val control = Color(0xFF1A202E)
     val controlBorder = Color(0xFF2F384E)
     val text = Color(0xFFFFFFFF)
     val muted = Color(0xFF94A3B8)
