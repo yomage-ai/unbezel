@@ -304,12 +304,12 @@ jobs:
     needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.12
+        Unbezel v0.3.13
 
-        - 新增个人设备间跨机文件复制与拖放：支持按需传输剪贴板文件、远程画面原生文件拖放与物理跨屏交接。
-        - 修复多屏远程滑屏的串流预热、落屏与返回边缘判定：严格校验预热目标显示器与进入落点，避免错进副屏并卡在连接中；未与本地或其它设备相连的远端外沿保持实体边界，不再误触发返回。
-        - 修复 macOS 全屏看视频时误触跨屏及远控窗口被全屏空间遮挡的问题：新增 macOS 前台全屏识别（支持原生全屏空间、HTML5 全屏视频、无边框播放器与全屏游戏），默认全屏锁边防误触；远控滑屏窗口在 macOS 13+ 启用 `CanJoinAllApplications` 并按 `isOnActiveSpace` 有界重试置顶。
-        - 修复 Windows 虚拟屏幕中新打开的应用窗口落回主屏的问题，保持窗口停留在当前虚拟屏幕内。
+        - 新增隐私优先的跨设备应用通知同步：仅同步应用名与时间等元数据（不采集正文内容），支持 macOS、Windows 与 Android 端按需开启发送、桌面悬浮通知胶囊、按应用静音以及聚焦/远程画面内自动免打扰。
+        - 新增控制面协议 v4（`unbezel/2` ALPN）：使用 128 位显式能力位图与有界 TLV 扩展完成 1-RTT/0-RTT 能力协商，消除旧版多轮能力探测与等待竞态，同时保持与 v3 设备及历史语料的无缝兼容。
+        - 新增 Windows 端零拷贝 GPU 远程画面呈现管线：基于 D3D11 + DirectComposition（`IDCompositionVisual` + `IDXGISwapChain1`）与 HLSL 单趟混合无损遮罩 + FidelityFX CAS 锐化着色器，对齐 macOS Metal / `CALayer` 零拷贝链路，并支持浮层自动退让与 CPU 无缝回退。
+        - 重构 USP 串流编排层与 2D 统一工作空间：将串流核心拆解为纯确定性会话状态机、会话级呈现句柄、统一传输拨号与收发管线；2D 画布支持未暂停离线设备留位与固定列表顺序，并新增 USP 与大文件直连/中继分项累计流量遥测。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
