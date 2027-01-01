@@ -304,12 +304,12 @@ jobs:
     needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.13
+        Unbezel v0.3.14
 
         - 新增隐私优先的跨设备应用通知同步：仅同步应用名与时间等元数据（不采集正文内容），支持 macOS、Windows 与 Android 端按需开启发送、桌面悬浮通知胶囊、按应用静音以及聚焦/远程画面内自动免打扰。
         - 新增控制面协议 v4（`unbezel/2` ALPN）：使用 128 位显式能力位图与有界 TLV 扩展完成 1-RTT/0-RTT 能力协商，消除旧版多轮能力探测与等待竞态，同时保持与 v3 设备及历史语料的无缝兼容。
         - 新增 Windows 端零拷贝 GPU 远程画面呈现管线：基于 D3D11 + DirectComposition（`IDCompositionVisual` + `IDXGISwapChain1`）与 HLSL 单趟混合无损遮罩 + FidelityFX CAS 锐化着色器，对齐 macOS Metal / `CALayer` 零拷贝链路，并支持浮层自动退让与 CPU 无缝回退。
-        - 重构 USP 串流编排层与 2D 统一工作空间：将串流核心拆解为纯确定性会话状态机、会话级呈现句柄、统一传输拨号与收发管线；2D 画布支持未暂停离线设备留位与固定列表顺序，并新增 USP 与大文件直连/中继分项累计流量遥测。
+        - 重构 USP 串流编排层与 2D 统一工作空间：以全局 2D 坐标为单一真源，移除单向门户边段，支持未暂停离线设备留位、跨设备签名几何同步、中继变更静默同步与空闲自动休眠，并修复跨网休眠设备按需连上后丢失待拉起滑屏与唤醒请求的问题；新增 USP 与大文件直连/中继分项累计流量遥测。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
