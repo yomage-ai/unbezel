@@ -457,6 +457,7 @@ async fn query_os_default_gateway_ipv4(budget: Duration) -> Option<Ipv4Addr> {
     target_os = "macos",
     target_os = "windows"
 )))]
+#[allow(clippy::unused_async)]
 async fn query_os_default_gateway_ipv4(_budget: Duration) -> Option<Ipv4Addr> {
     // Sandboxed platforms (e.g. iOS) cannot reliably inspect the routing table in pure safe Rust:
     // fail closed instead of guessing arbitrary LAN addresses.
