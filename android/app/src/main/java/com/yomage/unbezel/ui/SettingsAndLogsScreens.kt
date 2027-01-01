@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NotificationsActive
@@ -114,11 +115,14 @@ fun SettingsScreen(
     allowFileAccess: Boolean,
     enhancedMode: Boolean,
     allowCommandExec: Boolean,
+    autoUnmuteHeadphones: Boolean,
     onControlRoleChange: (Boolean) -> Unit,
     onAllowAgentChange: (Boolean) -> Unit,
     onAllowFileAccessChange: (Boolean) -> Unit,
     onEnhancedModeChange: (Boolean) -> Unit,
     onAllowCommandExecChange: (Boolean) -> Unit,
+    onAutoUnmuteHeadphonesChange: (Boolean) -> Unit,
+    onAwayDesktopNotificationsChange: (Boolean) -> Unit,
     onEnhancedPrimaryAction: () -> Unit,
     onManualPairSubmit: (port: Int, code: String) -> Unit,
     onEnhancedRootStart: () -> Unit,
@@ -201,6 +205,43 @@ fun SettingsScreen(
                 relay = snapshot.relay,
                 onShowMessage = onShowMessage,
             )
+        }
+
+        item(key = "remote_preferences") {
+            UnbezelCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Rounded.Headphones,
+                        contentDescription = null,
+                        tint = UnbezelColors.cobalt,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "远控声音与离席提醒",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = UnbezelColors.ink,
+                    )
+                }
+
+                SettingsSwitchRow(
+                    title = "连接耳机自动开启远端声音",
+                    subtitle = "远控默认静音；开启后检测到有线/蓝牙耳机接入时自动开启远端电脑声音。",
+                    checked = autoUnmuteHeadphones,
+                    enabled = true,
+                    onCheckedChange = onAutoUnmuteHeadphonesChange,
+                )
+
+                HorizontalDivider(color = UnbezelColors.border)
+
+                SettingsSwitchRow(
+                    title = "离席接收电脑重要提醒",
+                    subtitle = "默认关闭。开启后在离席时仅推送电脑应用元数据提醒（绝不传输正文），点击通知直达该电脑远控画面。",
+                    checked = snapshot.awayDesktopNotificationsEnabled,
+                    enabled = true,
+                    onCheckedChange = onAwayDesktopNotificationsChange,
+                )
+            }
         }
 
         item(key = "remote_access") {
