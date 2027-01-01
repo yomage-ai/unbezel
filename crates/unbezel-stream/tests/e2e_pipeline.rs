@@ -200,10 +200,7 @@ fn e2e_desktop_hybrid_encrypted_loopback_udp() {
         .expect("send initial desktop keyframe");
     assert!(!init_rep.is_idle);
     assert!(init_rep.wire_bytes > 0);
-    let init_rx = receiver
-        .poll_frame(Duration::from_secs(2))
-        .expect("recv initial frame")
-        .expect("initial desktop frame must arrive");
+    let init_rx = poll_desktop(&mut sender, &mut receiver, init_rep, 0);
     assert!(matches!(init_rx, ReceivedFrame::Desktop { .. }));
     assert_eq!(
         count_pixel_errors(scene.pixels(), receiver.compositor().unwrap().framebuffer()),
@@ -242,10 +239,7 @@ fn e2e_desktop_hybrid_encrypted_loopback_udp() {
         scroll_wire_bytes += rep.wire_bytes;
         total_blits += rep.blit_count;
 
-        let rx = receiver
-            .poll_frame(Duration::from_secs(2))
-            .expect("poll scroll frame")
-            .expect("scroll desktop frame must arrive");
+        let rx = poll_desktop(&mut sender, &mut receiver, rep, i);
         scroll_e2e_us.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
         assert!(matches!(rx, ReceivedFrame::Desktop { .. }));
         scroll_pixel_errors +=
@@ -254,13 +248,10 @@ fn e2e_desktop_hybrid_encrypted_loopback_udp() {
 
     // Return viewport cleanly to scroll_y = 0 before measuring typing + caret + popup.
     scene.render_ide(0, 0, true, None, None);
-    sender
+    let reset_rep = sender
         .send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32)
         .expect("reset scroll_y = 0");
-    let _ = receiver
-        .poll_frame(Duration::from_secs(2))
-        .expect("recv scroll_y = 0 reset")
-        .expect("reset frame must arrive");
+    let _ = poll_desktop(&mut sender, &mut receiver, reset_rep, scroll_frames + 1);
 
     // 4. Realistic typing (~20 chars/s) + blinking caret + autocomplete popup (60 frames @ 60fps).
     let typing_frames = 60usize;

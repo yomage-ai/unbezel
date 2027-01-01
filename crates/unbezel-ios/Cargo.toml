@@ -7,7 +7,7 @@ license.workspace = true
 
 [lib]
 name = "unbezel_ios"
-crate-type = ["staticlib", "rlib"]
+crate-type = ["staticlib"]
 
 [dependencies]
 serde_json.workspace = true

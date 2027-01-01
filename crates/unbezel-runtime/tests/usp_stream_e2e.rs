@@ -48,19 +48,27 @@ fn scaled_timeout(base_secs: u64) -> Duration {
     Duration::from_secs(base_secs.saturating_mul(scale))
 }
 
-async fn wait_for_zero_workers(hub: &DeskHubHandle, label: &str) {
+async fn wait_for_workers(hub: &DeskHubHandle, expected: usize, label: &str) {
     let deadline = tokio::time::Instant::now() + scaled_timeout(3);
     loop {
-        let count = hub.client().usp_active_workers().await.unwrap_or(0);
-        if count == 0 {
+        let count = hub
+            .client()
+            .usp_active_workers()
+            .await
+            .unwrap_or(usize::MAX);
+        if count == expected {
             return;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "{label} still has {count} active USP workers after teardown"
+            "{label} still has {count} active USP workers (expected {expected})"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+async fn wait_for_zero_workers(hub: &DeskHubHandle, label: &str) {
+    wait_for_workers(hub, 0, label).await;
 }
 
 async fn wait_for_frames(
@@ -1368,7 +1376,7 @@ async fn concurrent_multi_peer_usp_viewer_streams_isolate_mute_keep_warm_stop_an
         .unwrap();
     wait_for_zero_workers(&sender_c_hub, "sender C after disconnect").await;
     let _ = wait_for_frames(&mut viewer_hub, sid_d, 3).await;
-    assert_eq!(viewer_hub.client().usp_active_workers().await.unwrap(), 1);
+    wait_for_workers(&viewer_hub, 1, "viewer after disconnecting Peer C").await;
 
     // 5. Stop Peer D and verify zero leaked workers everywhere.
     viewer_hub
