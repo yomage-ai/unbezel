@@ -9,6 +9,7 @@
 //! - `UpgradePreservesParams`
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use unbezel_core::{
     Alignment, DeskEngine, EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout,
@@ -19,7 +20,10 @@ use unbezel_proto::{
     Platform,
 };
 use unbezel_runtime::{TransportPathKind, UspStreamMode, UspStreamRequest};
-use unbezel_stream_hw::{HeadlessMobilePresenter, MobileNativeSurface, MobileSurfacePresenter};
+use unbezel_stream_hw::{
+    HardwareCursorOverlay, HeadlessMobilePresenter, MobileNativeSurface, MobileSurfacePresenter,
+    ViewportTransform,
+};
 
 type LifecycleState = [u8; 11];
 type LifecycleEdge = [u8; 23];
@@ -502,6 +506,7 @@ fn first_frame_gate_blocks_blind_input_and_upgrade_preserves_params() {
 
 #[test]
 #[ignore = "run scripts/verify-usp.py to export TLC transitions"]
+#[allow(clippy::too_many_lines)]
 fn tlc_mobile_lifecycle() {
     let table_path = std::env::var_os("USP_PIPELINE_TABLE")
         .or_else(|| std::env::var_os("USP_MOBILE_LIFECYCLE_TABLE"))
@@ -565,6 +570,66 @@ fn tlc_mobile_lifecycle() {
     assert_eq!(
         checked, total_edges,
         "BFS missed unreachable/unvisited MobileLifecycle edges"
+    );
+
+    // Regression: static 0 B/f desktop cached re-presents (zoom/loupe, resize, 120 Hz cursor)
+    // execute only while attached with a cached frame and are immediately fenced by `detach_sync()`.
+    let mut static_harness = MobileLifecycleHarness::new();
+    static_harness.apply(1); // AttachSurface
+    static_harness.apply(6); // StartStream
+    static_harness.apply(7); // SubmitGpuFrame
+    static_harness
+        .presenter
+        .set_viewport_transform(ViewportTransform {
+            zoom: 2.2,
+            magnifier_active: true,
+            ..ViewportTransform::default()
+        });
+    static_harness
+        .presenter
+        .resize(2556, 1179, 3.0)
+        .expect("resize while attached");
+    static_harness
+        .presenter
+        .update_cursor(HardwareCursorOverlay {
+            visible: true,
+            x: 8.0,
+            y: 8.0,
+            shape_id: 1,
+            hotspot_x: 1,
+            hotspot_y: 1,
+            width: 4,
+            height: 4,
+            rgba: Some(Arc::from(vec![0xFFu8; 4 * 4 * 4])),
+        });
+    let re_presents_before_detach = static_harness.presenter.cached_re_present_count();
+    assert_eq!(re_presents_before_detach, 3);
+    static_harness.apply(2); // BeginResign
+    static_harness.apply(3); // CompleteDrain -> detach_sync()
+    static_harness
+        .presenter
+        .set_viewport_transform(ViewportTransform::default());
+    static_harness
+        .presenter
+        .resize(1179, 2556, 3.0)
+        .expect("resize while detached stays fenced");
+    static_harness
+        .presenter
+        .update_cursor(HardwareCursorOverlay {
+            visible: true,
+            x: 12.0,
+            y: 12.0,
+            shape_id: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            width: 0,
+            height: 0,
+            rgba: None,
+        });
+    assert_eq!(
+        static_harness.presenter.cached_re_present_count(),
+        re_presents_before_detach,
+        "cached re-presents must never submit GPU work after detach_sync()"
     );
     println!("Checked {checked} TLC cases for MobileLifecycle");
 }

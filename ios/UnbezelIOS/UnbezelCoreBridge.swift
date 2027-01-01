@@ -531,8 +531,8 @@ final class UnbezelCoreBridge {
         )
     }
 
-    func reportVblank(timestampUs: UInt64, periodUs: UInt64) {
-        unbezel_ios_report_vblank(timestampUs, periodUs)
+    func reportVblank(deltaUs: UInt64, periodUs: UInt64) {
+        unbezel_ios_report_vblank(deltaUs, periodUs)
     }
 
     func setRelativeLock(routeToken: UInt64, locked: Bool) {

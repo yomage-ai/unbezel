@@ -189,7 +189,7 @@ final class NetworkPathMonitorService {
 }
 
 /// Drives ProMotion-capable (up to 120Hz) `CADisplayLink` VBlank reporting into Rust `VsyncPll`
-/// via `unbezel_ios_report_vblank(timestamp_us, period_us)`.
+/// via `unbezel_ios_report_vblank(delta_us, period_us)`.
 @MainActor
 final class ProMotionDisplayLinkDriver: NSObject {
     private var displayLink: CADisplayLink?
@@ -222,9 +222,10 @@ final class ProMotionDisplayLinkDriver: NSObject {
         let periodSec = (rawPeriod.isFinite && rawPeriod >= 0.004 && rawPeriod <= 0.05)
             ? rawPeriod
             : fallbackPeriod
-        let tsUs = UInt64(max(link.targetTimestamp, 0.0) * 1_000_000.0)
+        let deltaSec = max(link.targetTimestamp - CACurrentMediaTime(), 0.0)
+        let deltaUs = UInt64(min(deltaSec, periodSec * 2.0) * 1_000_000.0)
         let periodUs = UInt64(periodSec * 1_000_000.0)
-        UnbezelCoreBridge.shared.reportVblank(timestampUs: tsUs, periodUs: periodUs)
+        UnbezelCoreBridge.shared.reportVblank(deltaUs: deltaUs, periodUs: periodUs)
         onFrameTick?(periodSec)
     }
 

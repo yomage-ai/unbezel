@@ -274,9 +274,9 @@ object UnbezelState {
         }
     }
 
-    /** Safe zero-copy JNI wrapper feeding Choreographer hardware VBlank timing to Rust VSync PLL. */
-    fun reportVblank(timestampUs: Long, periodUs: Long) {
-        runCatching { UnbezelNative.nativeReportVblank(timestampUs, periodUs) }
+    /** Safe zero-copy JNI wrapper feeding Choreographer hardware VBlank lead time (`deltaUs`) and period to Rust VSync PLL. */
+    fun reportVblank(deltaUs: Long, periodUs: Long) {
+        runCatching { UnbezelNative.nativeReportVblank(deltaUs, periodUs) }
     }
 
     /** Safe zero-copy JNI wrapper engaging or releasing UU-style relative pointer lock. */

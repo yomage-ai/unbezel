@@ -7,10 +7,11 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+use unbezel_proto::MAX_WOL_MAC_ADDRS;
 use unbezel_proto::{
-    DisplaySpec, MAX_WOL_MAC_ADDRS, MonitorRect, RemoteDisplayInfo, TLV_TAG_DISPLAY_METADATA,
-    TLV_TAG_WOL_MAC_ADDRS, build_wol_magic_packet, encode_display_metadata_tlv,
-    encode_wol_macs_tlv, is_valid_wol_mac,
+    DisplaySpec, MonitorRect, RemoteDisplayInfo, TLV_TAG_DISPLAY_METADATA, TLV_TAG_WOL_MAC_ADDRS,
+    build_wol_magic_packet, encode_display_metadata_tlv, encode_wol_macs_tlv, is_valid_wol_mac,
 };
 use unbezel_transport::QuicNode;
 

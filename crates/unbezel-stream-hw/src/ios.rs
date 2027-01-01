@@ -280,6 +280,12 @@ mod ffi {
             err_buf: *mut c_char,
             err_buf_len: usize,
         ) -> i32;
+        fn unbezel_ios_metal_presenter_re_present(
+            p: *mut OpaqueIosMetalPresenter,
+            vp_uniforms: *const RawIosViewportUniforms,
+            err_buf: *mut c_char,
+            err_buf_len: usize,
+        ) -> i32;
         fn unbezel_ios_metal_presenter_read_last_bgra(
             p: *mut OpaqueIosMetalPresenter,
             dst: *mut u8,
@@ -925,6 +931,27 @@ mod ffi {
             })
         }
 
+        pub(super) fn re_present(&mut self, vp_uniforms: &RawIosViewportUniforms) -> HwResult<()> {
+            let mut err_buf = [0 as c_char; 512];
+            // SAFETY: Valid presenter handle and uniform pointer for synchronous call.
+            let st = unsafe {
+                unbezel_ios_metal_presenter_re_present(
+                    self.ptr.as_ptr(),
+                    vp_uniforms,
+                    err_buf.as_mut_ptr(),
+                    err_buf.len(),
+                )
+            };
+            if st == UNBEZEL_IOS_OK || st == UNBEZEL_IOS_NO_FRAME {
+                return Ok(());
+            }
+            Err(map_status(
+                st,
+                &err_buf,
+                "iOS Metal cached frame re-presentation failed",
+            ))
+        }
+
         pub(super) fn read_last_bgra_into(&mut self, dst: &mut [u8]) -> HwResult<(u32, u32)> {
             let mut w = 0u32;
             let mut h = 0u32;
@@ -1368,6 +1395,14 @@ impl IosMetalPresenter {
             _pad1: 0.0,
         }
     }
+
+    fn re_present_cached_frame(&mut self) {
+        if !self.attached || self.last_src_w == 0 || self.last_src_h == 0 {
+            return;
+        }
+        let uniforms = self.build_viewport_uniforms(self.last_src_w, self.last_src_h);
+        let _ = self.handle.re_present(&uniforms);
+    }
 }
 
 impl MobileSurfacePresenter for IosMetalPresenter {
@@ -1420,11 +1455,16 @@ impl MobileSurfacePresenter for IosMetalPresenter {
         self.drawable_w = width;
         self.drawable_h = height;
         self.scale = safe_scale;
+        self.re_present_cached_frame();
         Ok(())
     }
 
     fn set_viewport_transform(&mut self, transform: ViewportTransform) {
-        self.transform = transform.sanitized();
+        let sanitized = transform.sanitized();
+        if sanitized != self.transform {
+            self.transform = sanitized;
+            self.re_present_cached_frame();
+        }
     }
 
     fn viewport_transform(&self) -> ViewportTransform {
@@ -1432,14 +1472,28 @@ impl MobileSurfacePresenter for IosMetalPresenter {
     }
 
     fn update_cursor(&mut self, cursor: HardwareCursorOverlay) {
-        if let CursorUploadAction::UploadTexture {
-            width,
-            height,
-            rgba,
-            ..
-        } = self.cursor.update(&cursor)
-        {
-            let _ = self.handle.upload_cursor(&rgba, width, height);
+        let was_visible = self.cursor.visible();
+        let prev_pos = self.cursor.position();
+        let prev_hot = self.cursor.hotspot();
+        let uploaded = match self.cursor.update(&cursor) {
+            CursorUploadAction::UploadTexture {
+                width,
+                height,
+                rgba,
+                ..
+            } => {
+                let _ = self.handle.upload_cursor(&rgba, width, height);
+                true
+            }
+            CursorUploadAction::PositionOnly => false,
+        };
+        let now_visible = self.cursor.visible();
+        let changed = uploaded
+            || was_visible != now_visible
+            || (now_visible
+                && (self.cursor.position() != prev_pos || self.cursor.hotspot() != prev_hot));
+        if changed {
+            self.re_present_cached_frame();
         }
     }
 

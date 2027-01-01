@@ -2,12 +2,8 @@ package com.yomage.unbezel.ui
 
 import android.app.Activity
 import android.content.Context
-import android.graphics.Color as AndroidColor
 import android.graphics.PixelFormat
-import android.graphics.SurfaceTexture
 import android.hardware.display.DisplayManager
-import android.os.Handler
-import android.os.Looper
 import android.view.Choreographer
 import android.view.Display
 import android.view.Surface
@@ -36,12 +32,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToLong
 
 /**
- * Synchronous zero-copy Android `SurfaceView` + `SurfaceTexture` (`samplerExternalOES`) lifecycle
- * controller enforcing `MobileLifecycle.tla::NoGpuSubmitAfterDetach`.
+ * Synchronous zero-copy Android `SurfaceView` lifecycle controller enforcing
+ * `MobileLifecycle.tla::NoGpuSubmitAfterDetach`.
  *
- * - On `surfaceCreated` / `surfaceChanged`, attaches/resizes the `ANativeWindow` via JNI.
- * - Optionally manages an attached `SurfaceTexture` (`updateTexImage()` + `getTransformMatrix(mtx)`
- *   -> `UnbezelNative.nativeSetAndroidOesTransform(mtx)`), uploading an identity matrix on attach.
+ * - On `surfaceCreated` / `surfaceChanged`, attaches/resizes the `ANativeWindow` via JNI and
+ *   publishes an identity OES transform matrix.
  * - On `surfaceDestroyed`, `ON_PAUSE`, `ON_STOP`, or `onDispose`, synchronously executes
  *   [onReleaseAllInput] followed by [UnbezelNative.nativeDetachVideoSurface] so zero GPU submits
  *   can race a torn-down `BufferQueue`.
@@ -62,54 +57,13 @@ internal class AndroidVideoSurfaceController(
     }
 
     private val attached = AtomicBoolean(false)
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val oesMatrix = FloatArray(16)
-    private var oesSurfaceTexture: SurfaceTexture? = null
-    private var externalTexId: Int = 0
     @Volatile private var currentHolder: SurfaceHolder? = null
     @Volatile private var lastWidth: Int = 0
     @Volatile private var lastHeight: Int = 0
     @Volatile private var lifecyclePaused: Boolean = false
 
-    fun attachExternalSurfaceTexture(texId: Int) {
-        releaseSurfaceTexture()
-        externalTexId = texId.coerceAtLeast(0)
-        if (externalTexId <= 0) {
-            pushOesTransform(IDENTITY_MAT4)
-            return
-        }
-        runCatching {
-            val st = SurfaceTexture(externalTexId)
-            st.setOnFrameAvailableListener({ texture ->
-                if (!attached.get()) return@setOnFrameAvailableListener
-                runCatching {
-                    texture.updateTexImage()
-                    texture.getTransformMatrix(oesMatrix)
-                    UnbezelNative.nativeSetAndroidOesTransform(oesMatrix)
-                }
-            }, mainHandler)
-            oesSurfaceTexture = st
-            st.getTransformMatrix(oesMatrix)
-            pushOesTransform(oesMatrix)
-        }.onFailure {
-            externalTexId = 0
-            pushOesTransform(IDENTITY_MAT4)
-        }
-    }
-
     private fun pushOesTransform(matrix: FloatArray) {
         runCatching { UnbezelNative.nativeSetAndroidOesTransform(matrix) }
-    }
-
-    private fun releaseSurfaceTexture() {
-        val st = oesSurfaceTexture
-        oesSurfaceTexture = null
-        if (st != null) {
-            runCatching {
-                st.setOnFrameAvailableListener(null)
-                st.release()
-            }
-        }
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -166,7 +120,6 @@ internal class AndroidVideoSurfaceController(
      */
     fun detachSync() {
         onReleaseAllInput()
-        releaseSurfaceTexture()
         val wasAttached = attached.getAndSet(false)
         if (wasAttached || UnbezelState.videoSurfaceAttached.value) {
             runCatching { UnbezelNative.nativeDetachVideoSurface() }
@@ -186,13 +139,13 @@ internal class AndroidVideoSurfaceController(
                 width = lastWidth,
                 height = lastHeight,
                 scale = scale,
-                externalTexId = externalTexId,
+                externalTexId = 0,
             )
         }.getOrDefault(false)
         attached.set(ok)
         UnbezelState.setVideoSurfaceAttached(ok)
         if (ok) {
-            pushOesTransform(if (oesSurfaceTexture != null) oesMatrix else IDENTITY_MAT4)
+            pushOesTransform(IDENTITY_MAT4)
         }
         onSurfaceReadyChanged(ok)
     }
@@ -262,8 +215,9 @@ internal fun ZeroCopyRemoteVideoSurface(
         val frameCallback = object : Choreographer.FrameCallback {
             override fun doFrame(frameTimeNanos: Long) {
                 if (!running.get()) return
-                val tsUs = (frameTimeNanos / 1_000L).coerceAtLeast(0L)
-                UnbezelState.reportVblank(tsUs, resolvePeriodUs())
+                val periodUs = resolvePeriodUs()
+                val deltaUs = ((frameTimeNanos - System.nanoTime()) / 1_000L).coerceAtLeast(0L)
+                UnbezelState.reportVblank(deltaUs, periodUs)
                 choreographer.postFrameCallback(this)
             }
         }
@@ -299,7 +253,9 @@ internal fun ZeroCopyRemoteVideoSurface(
             SurfaceView(ctx).apply {
                 setZOrderMediaOverlay(false)
                 holder.setFormat(PixelFormat.RGBA_8888)
-                setBackgroundColor(AndroidColor.parseColor("#0F131C"))
+                // Do not call setBackgroundColor here: clearing WILL_NOT_DRAW paints an opaque
+                // View layer over the SurfaceView punch-through video surface. The parent stage
+                // container and GLES3 glClearColor already render the #0F131C backdrop.
                 holder.addCallback(controller)
             }
         },

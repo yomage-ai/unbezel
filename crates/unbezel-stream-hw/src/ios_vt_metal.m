@@ -1048,6 +1048,8 @@ typedef struct UnbezelIosMetalPresenter {
     uint32_t drawable_w;
     uint32_t drawable_h;
     float display_scale;
+    /* 0 = none, 1 = mtl_composed_tex_retained (hybrid/video), 2 = mtl_lossless_tex_retained (RGBA). */
+    uint8_t last_frame_source;
     _Atomic bool detached;
     pthread_mutex_t lock;
 } UnbezelIosMetalPresenter;
@@ -1976,6 +1978,7 @@ int32_t unbezel_ios_metal_presenter_present_hybrid(
             out_info->zero_copy = zero_copy ? 1u : 0u;
             out_info->cas_applied = (u.cas_sharpness > 0.001f) ? 1u : 0u;
             out_info->hybrid_mask_applied = use_mask ? 1u : 0u;
+            p->last_frame_source = 1u;
 
             locked = NO;
             pthread_mutex_unlock(&p->lock);
@@ -2076,12 +2079,79 @@ int32_t unbezel_ios_metal_presenter_present_rgba_dirty(
             out_info->gpu_compose_us = out_info->total_us;
             out_info->width = width;
             out_info->height = height;
+            p->last_frame_source = 2u;
             locked = NO;
             pthread_mutex_unlock(&p->lock);
             return UNBEZEL_IOS_OK;
         } @catch (NSException *ex) {
             if (locked) pthread_mutex_unlock(&p->lock);
             ios_write_nsexception(err_buf, err_buf_len, "iOS Metal present_rgba_dirty threw exception", ex);
+            return UNBEZEL_IOS_ERROR;
+        }
+    }
+}
+
+int32_t unbezel_ios_metal_presenter_re_present(
+    UnbezelIosMetalPresenter *p,
+    const UnbezelIosViewportUniforms *vp_uniforms,
+    char *err_buf,
+    size_t err_buf_len
+) {
+    if (p == NULL || vp_uniforms == NULL) {
+        ios_write_err(err_buf, err_buf_len, "invalid argument to ios_metal_presenter_re_present");
+        return UNBEZEL_IOS_INVALID_ARG;
+    }
+    if (atomic_load_explicit(&p->detached, memory_order_acquire)) {
+        ios_write_err(err_buf, err_buf_len, "iOS Metal presenter detached; GPU submit blocked");
+        return UNBEZEL_IOS_UNAVAILABLE;
+    }
+    @autoreleasepool {
+        BOOL locked = NO;
+        @try {
+            pthread_mutex_lock(&p->lock);
+            locked = YES;
+            if (atomic_load_explicit(&p->detached, memory_order_acquire) || p->metal_layer_retained == NULL) {
+                locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                ios_write_err(err_buf, err_buf_len, "iOS Metal presenter detached");
+                return UNBEZEL_IOS_UNAVAILABLE;
+            }
+            id<MTLTexture> cached_tex = nil;
+            if (p->last_frame_source == 1u &&
+                p->mtl_composed_tex_retained != NULL &&
+                p->composed_w > 0 && p->composed_h > 0) {
+                cached_tex = (__bridge id<MTLTexture>)p->mtl_composed_tex_retained;
+            } else if (p->last_frame_source == 2u &&
+                       p->mtl_lossless_tex_retained != NULL &&
+                       p->lossless_w > 0 && p->lossless_h > 0) {
+                cached_tex = (__bridge id<MTLTexture>)p->mtl_lossless_tex_retained;
+            }
+            if (cached_tex == nil) {
+                locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                return UNBEZEL_IOS_NO_FRAME;
+            }
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)p->mtl_queue_retained;
+            id<MTLCommandBuffer> cmd = [queue commandBuffer];
+            int32_t render_rc = ios_metal_render_to_drawable_locked(
+                p, cmd, cached_tex, vp_uniforms, err_buf, err_buf_len
+            );
+            if (render_rc != UNBEZEL_IOS_OK) {
+                locked = NO;
+                pthread_mutex_unlock(&p->lock);
+                return render_rc;
+            }
+            [cmd commit];
+            if (p->last_cmd_retained != NULL) {
+                (void)CFBridgingRelease(p->last_cmd_retained);
+            }
+            p->last_cmd_retained = (void *)CFBridgingRetain(cmd);
+            locked = NO;
+            pthread_mutex_unlock(&p->lock);
+            return UNBEZEL_IOS_OK;
+        } @catch (NSException *ex) {
+            if (locked) pthread_mutex_unlock(&p->lock);
+            ios_write_nsexception(err_buf, err_buf_len, "iOS Metal re_present threw exception", ex);
             return UNBEZEL_IOS_ERROR;
         }
     }
@@ -2251,6 +2321,9 @@ typedef struct UnbezelIosDisplayLink {
     _Atomic uint64_t last_callback_ns;
     _Atomic uint64_t period_ns;
     _Atomic bool destroyed;
+    /* Refcount tracking caller ownership + any in-flight main-queue dispatch block so
+     * `free(dl)` never races a queued `addToRunLoop` or `[link invalidate]` block. */
+    _Atomic uint32_t refcount;
     uint32_t timebase_numer;
     uint32_t timebase_denom;
 } UnbezelIosDisplayLink;
@@ -2308,6 +2381,7 @@ int32_t unbezel_ios_display_link_create(UnbezelIosDisplayLink **out_dl) {
             atomic_init(&dl->last_callback_ns, 0ULL);
             atomic_init(&dl->period_ns, init_period);
             atomic_init(&dl->destroyed, false);
+            atomic_init(&dl->refcount, 1u);
 
             UnbezelIosDisplayLinkTarget *target = [[UnbezelIosDisplayLinkTarget alloc] init];
             target.owner = dl;
@@ -2323,6 +2397,7 @@ int32_t unbezel_ios_display_link_create(UnbezelIosDisplayLink **out_dl) {
             if ([NSThread isMainThread]) {
                 [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
             } else {
+                atomic_fetch_add_explicit(&dl->refcount, 1u, memory_order_acq_rel);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     @autoreleasepool {
                         @try {
@@ -2331,6 +2406,9 @@ int32_t unbezel_ios_display_link_create(UnbezelIosDisplayLink **out_dl) {
                             }
                         } @catch (NSException *ex) {
                             (void)ex;
+                        }
+                        if (atomic_fetch_sub_explicit(&dl->refcount, 1u, memory_order_acq_rel) == 1u) {
+                            free(dl);
                         }
                     }
                 });
@@ -2388,25 +2466,38 @@ void unbezel_ios_display_link_destroy(UnbezelIosDisplayLink *dl) {
                 : nil;
             dl->target_retained = NULL;
             dl->display_link_retained = NULL;
-            if (target != nil) {
-                target.owner = NULL;
-            }
-            if (link != nil) {
-                if ([NSThread isMainThread]) {
-                    [link invalidate];
-                } else {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        @autoreleasepool {
-                            @try {
-                                [link invalidate];
-                            } @catch (NSException *ex) {
-                                (void)ex;
-                            }
-                        }
-                    });
+            if ([NSThread isMainThread]) {
+                if (target != nil) {
+                    target.owner = NULL;
                 }
+                if (link != nil) {
+                    [link invalidate];
+                }
+                if (atomic_fetch_sub_explicit(&dl->refcount, 1u, memory_order_acq_rel) == 1u) {
+                    free(dl);
+                }
+            } else {
+                /* Defer `target.owner = NULL`, `[link invalidate]`, and `free(dl)` onto the
+                 * serial main queue so any earlier `create` block and active `onDisplayLink:`
+                 * callback complete before `dl` is freed (zero UAF across all thread orderings). */
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    @autoreleasepool {
+                        @try {
+                            if (target != nil) {
+                                target.owner = NULL;
+                            }
+                            if (link != nil) {
+                                [link invalidate];
+                            }
+                        } @catch (NSException *ex) {
+                            (void)ex;
+                        }
+                        if (atomic_fetch_sub_explicit(&dl->refcount, 1u, memory_order_acq_rel) == 1u) {
+                            free(dl);
+                        }
+                    }
+                });
             }
-            free(dl);
         } @catch (NSException *ex) {
             (void)ex;
         }

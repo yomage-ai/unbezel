@@ -285,6 +285,10 @@ impl CursorCache {
     }
 }
 
+/// Maximum number of disjoint dirty rectangles tracked per desktop frame before collapsing to
+/// their bounding box (bounds GPU sub-rect upload call count while keeping zero steady-state allocs).
+const MAX_TRACKED_DIRTY_RECTS: usize = 64;
+
 /// Receiver persistent framebuffer compositor.
 #[derive(Debug, Clone)]
 pub struct Compositor {
@@ -297,6 +301,9 @@ pub struct Compositor {
     // committed image. Only the dirty bounds are copied at commit.
     committed: Vec<u8>,
     editing: Option<Rect>,
+    pending_dirty_rects: Vec<Rect>,
+    pending_dirty_overflow: bool,
+    last_committed_dirty_rects: Vec<Rect>,
     codec: TileCodec,
     codec_scratch: TileCodecScratch,
     cursor_cache: CursorCache,
@@ -334,6 +341,9 @@ impl Compositor {
             framebuffer,
             committed: Vec::new(),
             editing: None,
+            pending_dirty_rects: Vec::with_capacity(MAX_TRACKED_DIRTY_RECTS),
+            pending_dirty_overflow: false,
+            last_committed_dirty_rects: Vec::with_capacity(MAX_TRACKED_DIRTY_RECTS),
             codec: TileCodec::new(),
             codec_scratch: TileCodecScratch::default(),
             cursor_cache: CursorCache::new(32),
@@ -384,14 +394,26 @@ impl Compositor {
             self.committed.clone_from(&self.framebuffer);
         }
         self.editing = Some(Rect::new(0, 0, 0, 0));
+        self.pending_dirty_rects.clear();
+        self.pending_dirty_overflow = false;
     }
 
     fn note_write(&mut self, rect: Rect) {
         if let Some(dirty) = &mut self.editing {
             *dirty = dirty.union(rect);
+            if !rect.is_empty() && !self.pending_dirty_overflow {
+                if self.pending_dirty_rects.len() < MAX_TRACKED_DIRTY_RECTS {
+                    self.pending_dirty_rects.push(rect);
+                } else {
+                    self.pending_dirty_overflow = true;
+                    self.pending_dirty_rects.clear();
+                }
+            }
         } else {
-            // A direct write (e.g. importing a video surface) invalidates the mirror.
+            // A direct write (e.g. importing a video surface) invalidates the mirror and forces
+            // full-frame GPU upload on the next presentation.
             self.committed.clear();
+            self.last_committed_dirty_rects.clear();
         }
     }
 
@@ -403,6 +425,17 @@ impl Compositor {
                 let i = y as usize * self.stride + rect.x as usize * BYTES_PER_PIXEL;
                 self.committed[i..i + len].copy_from_slice(&self.framebuffer[i..i + len]);
             }
+            self.last_committed_dirty_rects.clear();
+            if self.pending_dirty_overflow {
+                if !rect.is_empty() {
+                    self.last_committed_dirty_rects.push(rect);
+                }
+            } else {
+                self.last_committed_dirty_rects
+                    .extend_from_slice(&self.pending_dirty_rects);
+            }
+            self.pending_dirty_rects.clear();
+            self.pending_dirty_overflow = false;
         }
     }
 
@@ -411,7 +444,18 @@ impl Compositor {
         if self.editing.take().is_some() {
             self.framebuffer.copy_from_slice(&self.committed);
             self.reset_tile_history();
+            self.pending_dirty_rects.clear();
+            self.pending_dirty_overflow = false;
         }
+    }
+
+    /// Dirty pixel rectangles written during the most recently committed desktop frame.
+    ///
+    /// Empty after resize, direct raw writes, or an empty commit (GPU presenters fall back to
+    /// uploading the full frame whenever this slice is empty).
+    #[inline]
+    pub fn last_committed_dirty_rects(&self) -> &[Rect] {
+        &self.last_committed_dirty_rects
     }
 
     /// Returns a `FrameView` over the persistent framebuffer.
@@ -475,6 +519,9 @@ impl Compositor {
         self.height = height;
         self.stride = stride;
         self.editing = None;
+        self.pending_dirty_rects.clear();
+        self.pending_dirty_overflow = false;
+        self.last_committed_dirty_rects.clear();
         self.committed.clear();
         self.framebuffer.clear();
         self.framebuffer.resize(needed, 0);
@@ -788,5 +835,40 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn compositor_tracks_committed_dirty_rects_and_clears_on_resize_or_direct_write() {
+        let mut comp = Compositor::new(256, 256, PixelFormat::Rgba8).unwrap();
+        assert!(comp.last_committed_dirty_rects().is_empty());
+
+        let patch = vec![0xABu8; 32 * 32 * 4];
+        let r1 = Rect::new(16, 24, 32, 32);
+        let r2 = Rect::new(128, 64, 32, 32);
+        comp.begin_frame();
+        comp.apply_raw_rect(r1, &patch, 32 * 4).unwrap();
+        comp.apply_raw_rect(r2, &patch, 32 * 4).unwrap();
+        comp.commit_frame();
+        assert_eq!(comp.last_committed_dirty_rects(), &[r1, r2]);
+
+        // Aborted transaction preserves previous committed dirty rects cleanly.
+        comp.begin_frame();
+        comp.apply_raw_rect(Rect::new(0, 0, 32, 32), &patch, 32 * 4)
+            .unwrap();
+        comp.abort_frame();
+        assert_eq!(comp.last_committed_dirty_rects(), &[r1, r2]);
+
+        // Direct write outside begin_frame clears dirty rects to force full GPU upload.
+        comp.apply_raw_rect(Rect::new(0, 0, 32, 32), &patch, 32 * 4)
+            .unwrap();
+        assert!(comp.last_committed_dirty_rects().is_empty());
+
+        // Resize clears dirty rects.
+        comp.begin_frame();
+        comp.apply_raw_rect(r1, &patch, 32 * 4).unwrap();
+        comp.commit_frame();
+        assert_eq!(comp.last_committed_dirty_rects(), &[r1]);
+        comp.resize(128, 128).unwrap();
+        assert!(comp.last_committed_dirty_rects().is_empty());
     }
 }

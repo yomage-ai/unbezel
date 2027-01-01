@@ -205,8 +205,8 @@ void unbezel_ios_set_viewport_transform(
     float magnifier_zoom
 );
 
-/// Feeds a `CADisplayLink` `VBlank` timestamp and refresh period (microseconds) to `VsyncPll`.
-void unbezel_ios_report_vblank(uint64_t timestamp_us, uint64_t period_us);
+/// Feeds a `CADisplayLink` `VBlank` relative lead time (`delta_us` until next VBlank) and refresh period (microseconds) to `VsyncPll`.
+void unbezel_ios_report_vblank(uint64_t delta_us, uint64_t period_us);
 
 /// Engages or releases relative pointer lock addressed by numeric `route_token`.
 void unbezel_ios_set_relative_lock(uint64_t route_token, bool locked);

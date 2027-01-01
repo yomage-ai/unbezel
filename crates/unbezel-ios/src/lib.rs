@@ -86,8 +86,9 @@ fn catch_ffi_void(f: impl FnOnce()) {
 }
 
 fn catch_ffi_json(f: impl FnOnce() -> *mut c_char) -> *mut c_char {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .unwrap_or_else(|_| into_c_string(r#"{"ok":false,"error":"internal panic across iOS FFI"}"#))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        into_c_string(r#"{"ok":false,"error":"internal panic across iOS FFI"}"#)
+    })
 }
 
 /// Frees a C string previously returned by an `unbezel_ios_*` FFI function.
@@ -210,9 +211,7 @@ fn init_inner(
 
     let _roster_guard = roster_lock().lock().map_err(|_| "roster lock")?;
     let previous = {
-        let mut guard = engine_cell()
-            .lock()
-            .map_err(|_| "engine lock".to_owned())?;
+        let mut guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
         guard.take()
     };
     if let Some(prev) = previous {
@@ -228,8 +227,7 @@ fn init_inner(
             bridge: MobileBridgeConfig {
                 platform_label: "iOS",
                 log_lazy_clipboard_offer: false,
-                screenshot_timeout_message:
-                    "iOS in-app screenshot timed out (keep Unbezel in foreground to capture)",
+                screenshot_timeout_message: "iOS in-app screenshot timed out (keep Unbezel in foreground to capture)",
             },
             ui: MobileUiConfig::ios(),
             startup_log,
@@ -239,9 +237,7 @@ fn init_inner(
 
     let engine = Arc::new(engine);
     {
-        let mut guard = engine_cell()
-            .lock()
-            .map_err(|_| "engine lock".to_owned())?;
+        let mut guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
         *guard = Some(engine);
     }
     Ok(json!({
@@ -299,10 +295,11 @@ pub extern "C" fn unbezel_ios_extract_otp(text: *const c_char) -> *mut c_char {
 }
 
 fn snapshot_live_engine() -> Option<(MobileSpace, tokio::runtime::Handle)> {
-    engine_cell()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|eng| (eng.personal_handle(), eng.runtime_handle())))
+    engine_cell().lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .map(|eng| (eng.personal_handle(), eng.runtime_handle()))
+    })
 }
 
 fn push_otp_live(code: &str, sender: Option<&str>) -> Result<usize, String> {
@@ -312,10 +309,7 @@ fn push_otp_live(code: &str, sender: Option<&str>) -> Result<usize, String> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_push_otp(
-    code: *const c_char,
-    sender: *const c_char,
-) -> *mut c_char {
+pub extern "C" fn unbezel_ios_push_otp(code: *const c_char, sender: *const c_char) -> *mut c_char {
     catch_ffi_json(|| {
         let code_str = read_c_str(code);
         let sender_raw = read_c_str(sender);
@@ -772,7 +766,8 @@ pub extern "C" fn unbezel_ios_mouse_button(
             return;
         }
         if let Ok(eng) = current_engine() {
-            let _ = eng.send_remote_mouse_button(&route_s, normalized_x, normalized_y, button, down);
+            let _ =
+                eng.send_remote_mouse_button(&route_s, normalized_x, normalized_y, button, down);
         }
     });
 }
@@ -917,10 +912,10 @@ pub extern "C" fn unbezel_ios_set_viewport_transform(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_report_vblank(timestamp_us: u64, period_us: u64) {
+pub extern "C" fn unbezel_ios_report_vblank(delta_us: u64, period_us: u64) {
     catch_ffi_void(|| {
         if let Ok(eng) = current_engine() {
-            eng.report_vblank(timestamp_us, period_us);
+            eng.report_vblank(delta_us, period_us);
         }
     });
 }
@@ -1032,10 +1027,8 @@ mod tests {
         let id = CString::new("ipad-test").unwrap();
         let name = CString::new("iPad Air M4").unwrap();
         let role = CString::new("pocket").unwrap();
-        let test_root = std::env::temp_dir().join(format!(
-            "unbezel-ios-cabi-test-{}",
-            std::process::id()
-        ));
+        let test_root =
+            std::env::temp_dir().join(format!("unbezel-ios-cabi-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&test_root);
         let inbox_path = test_root.join("inbox");
         let inbox = CString::new(inbox_path.to_string_lossy().as_ref()).unwrap();
@@ -1062,8 +1055,8 @@ mod tests {
         assert!(init_json["personal"]["port"].as_u64().unwrap_or(0) > 0);
         assert!(init_json["snapshot"]["personal"]["device_count_text"].is_string());
 
-        let act = CString::new(r#"{"action":"table_set_message","circle":null,"message":"ok"}"#)
-            .unwrap();
+        let act =
+            CString::new(r#"{"action":"table_set_message","circle":null,"message":"ok"}"#).unwrap();
         let act_ptr = unbezel_ios_dispatch_action(act.as_ptr());
         let act_json: serde_json::Value =
             serde_json::from_str(&read_c_str(act_ptr)).expect("valid action json");
@@ -1114,7 +1107,7 @@ mod tests {
         ));
         unbezel_ios_resize_video_surface(2556, 1179, 3.0);
         unbezel_ios_set_viewport_transform(2.0, 0.5, 0.5, true, 0.4, 0.6, 2.2);
-        unbezel_ios_report_vblank(1_000_000, 8_333);
+        unbezel_ios_report_vblank(4_000, 8_333);
         unbezel_ios_set_relative_lock(0, false);
         unbezel_ios_pointer_delta(0, 4.0, -2.0);
         unbezel_ios_relative_mouse_button(0, 0, true);

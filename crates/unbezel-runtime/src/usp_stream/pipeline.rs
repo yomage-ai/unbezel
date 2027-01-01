@@ -2,13 +2,16 @@
 use super::*;
 use unbezel_core::{
     CrossingMode, DeskEngine, EdgeDecision, EdgeResistanceConfig, EdgeResistanceTracker,
-    EngineConfig, EngineEffect, EngineInput, PlacedDevice, SpaceLayout,
+    EngineConfig, EngineEffect, EngineInput, LockRank, OrderedMutex, PlacedDevice, SpaceLayout,
 };
 use unbezel_platform::win_elevated::compute_win_unlocked_pointer_delta;
 use unbezel_proto::{
     DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Edge, Platform,
 };
-use unbezel_stream_hw::{FrameSurface, NativeSurfaceHandle};
+use unbezel_stream_hw::{
+    FrameSurface, HeadlessMobilePresenter, MobileSurfacePresenter, NativeSurfaceHandle,
+    PlatformVsyncTracker,
+};
 
 #[path = "../../../../formal/usp/replay.rs"]
 mod replay;
@@ -270,6 +273,7 @@ fn presentation_surface(
 
 #[test]
 #[ignore = "scripts/verify-usp.py supplies the TLC table"]
+#[allow(clippy::too_many_lines)]
 fn tlc_presentation() {
     replay::check("Presentation", |[path, gpu, desktop, size, epoch]| {
         let unavailable = Arc::new(AtomicBool::new(false));
@@ -374,6 +378,52 @@ fn tlc_presentation() {
         drop(handle);
         assert_eq!(reader.current(), None);
     });
+
+    // Regression for mobile zero-copy `MobileSurfacePresenter` sink registration under
+    // `Presentation.Visible`: only attached sinks resolve from `active_mobile_gpu_presenter`,
+    // detaching immediately gates GPU submission, and unregistering leaves no stale entry.
+    let owner_id = allocate_usp_viewer_presentation_owner();
+    let attached = Arc::new(AtomicBool::new(false));
+    let presenter: Arc<OrderedMutex<Box<dyn MobileSurfacePresenter>>> =
+        Arc::new(OrderedMutex::new(
+            Box::new(HeadlessMobilePresenter::new()),
+            LockRank::LEAF,
+            "tlc_presentation_mobile_gpu",
+        ));
+    let vsync = Arc::new(PlatformVsyncTracker::new());
+    ViewerPresentationHandle::register_mobile_gpu_presenter(
+        owner_id,
+        Arc::clone(&attached),
+        Arc::clone(&presenter),
+        Arc::clone(&vsync),
+    );
+    assert!(
+        ViewerPresentationReader::active_mobile_gpu_presenter()
+            .is_none_or(|(_, slot)| !Arc::ptr_eq(&slot, &presenter)),
+        "detached mobile presenter must never resolve as active"
+    );
+
+    attached.store(true, Ordering::Release);
+    let (active_flag, active_slot) = ViewerPresentationReader::active_mobile_gpu_presenter()
+        .expect("attached mobile presenter must resolve as active");
+    assert!(Arc::ptr_eq(&active_flag, &attached));
+    assert!(Arc::ptr_eq(&active_slot, &presenter));
+    assert!(ViewerPresentationReader::active_mobile_vsync().is_some());
+
+    attached.store(false, Ordering::Release);
+    assert!(
+        ViewerPresentationReader::active_mobile_gpu_presenter()
+            .is_none_or(|(_, slot)| !Arc::ptr_eq(&slot, &presenter)),
+        "flipping attached gate to false must immediately block mobile presenter resolution"
+    );
+
+    ViewerPresentationHandle::unregister_mobile_gpu_presenter(owner_id);
+    attached.store(true, Ordering::Release);
+    assert!(
+        ViewerPresentationReader::active_mobile_gpu_presenter()
+            .is_none_or(|(_, slot)| !Arc::ptr_eq(&slot, &presenter)),
+        "unregistered mobile presenter must remain absent even if attached flips back"
+    );
 }
 
 #[test]

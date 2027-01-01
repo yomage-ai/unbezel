@@ -202,9 +202,7 @@ fn init_inner(
         .lock()
         .map_err(|_| "lifecycle lock".to_owned())?;
     let previous = {
-        let mut guard = engine_cell()
-            .lock()
-            .map_err(|_| "engine lock".to_owned())?;
+        let mut guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
         guard.take()
     };
     if let Some(prev) = previous {
@@ -220,8 +218,7 @@ fn init_inner(
             bridge: MobileBridgeConfig {
                 platform_label: "Android",
                 log_lazy_clipboard_offer: true,
-                screenshot_timeout_message:
-                    "Android screenshot timed out (enable Unbezel Accessibility Service on Android 11+)",
+                screenshot_timeout_message: "Android screenshot timed out (enable Unbezel Accessibility Service on Android 11+)",
             },
             ui: MobileUiConfig::android(),
             startup_log,
@@ -231,9 +228,7 @@ fn init_inner(
 
     let engine = Arc::new(engine);
     {
-        let mut guard = engine_cell()
-            .lock()
-            .map_err(|_| "engine lock".to_owned())?;
+        let mut guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
         *guard = Some(engine);
     }
     Ok(json!({
@@ -424,7 +419,11 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetAllowAgent
     catch_jni_void(|| {
         let allow = allow_agent != 0;
         if let Ok(eng) = current_engine() {
-            eng.set_allow_agent(allow, "已开启远端 AI 截屏与操控", "已关闭远端 AI 截屏与操控");
+            eng.set_allow_agent(
+                allow,
+                "已开启远端 AI 截屏与操控",
+                "已关闭远端 AI 截屏与操控",
+            );
         }
     });
 }
@@ -445,7 +444,8 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetRemotePerm
         let roots_raw: String = if allowed_roots_json.is_null() {
             String::new()
         } else {
-            env.get_string(&allowed_roots_json).map_or_default(Into::into)
+            env.get_string(&allowed_roots_json)
+                .map_or_default(Into::into)
         };
         let roots: Vec<String> = serde_json::from_str(&roots_raw).unwrap_or_default();
         if let Ok(eng) = current_engine() {
@@ -766,7 +766,8 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRecordLog(
         let level_s: String = if level.is_null() {
             "info".to_owned()
         } else {
-            env.get_string(&level).map_or_else(|_| "info".to_owned(), Into::into)
+            env.get_string(&level)
+                .map_or_else(|_| "info".to_owned(), Into::into)
         };
         let subsystem_s: String = if subsystem.is_null() {
             "android".to_owned()
@@ -1174,12 +1175,12 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetViewportTr
 pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeReportVblank(
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
-    timestamp_us: jlong,
+    delta_us: jlong,
     period_us: jlong,
 ) {
     catch_jni_void(|| {
         if let Ok(eng) = current_engine() {
-            eng.report_vblank(timestamp_us.max(0) as u64, period_us.max(0) as u64);
+            eng.report_vblank(delta_us.max(0) as u64, period_us.max(0) as u64);
         }
     });
 }

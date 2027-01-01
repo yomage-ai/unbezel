@@ -172,7 +172,7 @@ object UnbezelNative {
         magnifierZoom: Float,
     )
 
-    external fun nativeReportVblank(timestampUs: Long, periodUs: Long)
+    external fun nativeReportVblank(deltaUs: Long, periodUs: Long)
     external fun nativeSetRelativeLock(routeToken: Long, locked: Boolean)
     external fun nativeSendPointerDelta(routeToken: Long, dx: Float, dy: Float)
     external fun nativeSendRelativeMouseButton(routeToken: Long, button: Int, down: Boolean)

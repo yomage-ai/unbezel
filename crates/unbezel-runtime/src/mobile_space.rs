@@ -558,9 +558,12 @@ impl MobileSurfacePresenter for MobileGpuPresenterAdapter {
             IosPresenterInner::Headless(p) => p.resize(width, height, scale),
         }
         #[cfg(target_os = "android")]
-        match &mut self.inner {
-            AndroidPresenterInner::Gles(p) => p.resize(width, height, scale),
-            AndroidPresenterInner::Headless(p) => p.resize(width, height, scale),
+        {
+            self.flush_oes_matrix_if_dirty();
+            match &mut self.inner {
+                AndroidPresenterInner::Gles(p) => p.resize(width, height, scale),
+                AndroidPresenterInner::Headless(p) => p.resize(width, height, scale),
+            }
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         self.inner.resize(width, height, scale)
@@ -573,9 +576,12 @@ impl MobileSurfacePresenter for MobileGpuPresenterAdapter {
             IosPresenterInner::Headless(p) => p.set_viewport_transform(transform),
         }
         #[cfg(target_os = "android")]
-        match &mut self.inner {
-            AndroidPresenterInner::Gles(p) => p.set_viewport_transform(transform),
-            AndroidPresenterInner::Headless(p) => p.set_viewport_transform(transform),
+        {
+            self.flush_oes_matrix_if_dirty();
+            match &mut self.inner {
+                AndroidPresenterInner::Gles(p) => p.set_viewport_transform(transform),
+                AndroidPresenterInner::Headless(p) => p.set_viewport_transform(transform),
+            }
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         self.inner.set_viewport_transform(transform);
@@ -603,9 +609,12 @@ impl MobileSurfacePresenter for MobileGpuPresenterAdapter {
             IosPresenterInner::Headless(p) => p.update_cursor(cursor),
         }
         #[cfg(target_os = "android")]
-        match &mut self.inner {
-            AndroidPresenterInner::Gles(p) => p.update_cursor(cursor),
-            AndroidPresenterInner::Headless(p) => p.update_cursor(cursor),
+        {
+            self.flush_oes_matrix_if_dirty();
+            match &mut self.inner {
+                AndroidPresenterInner::Gles(p) => p.update_cursor(cursor),
+                AndroidPresenterInner::Headless(p) => p.update_cursor(cursor),
+            }
         }
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         self.inner.update_cursor(cursor);
@@ -997,7 +1006,7 @@ impl MobileSpace {
             latest_frame: Arc::clone(&latest_frame),
             latest_cursor: Arc::clone(&latest_cursor),
             active_stream_route: Arc::clone(&active_stream_route),
-            gpu: Arc::clone(&gpu),
+            _gpu: Arc::clone(&gpu),
             frame_seq: Arc::new(AtomicU64::new(0)),
             frame_callback,
             fast_input: Arc::clone(&fast_input),
@@ -1126,10 +1135,11 @@ impl MobileSpace {
         guard.set_viewport_transform(transform);
     }
 
-    /// Feeds a host-observed hardware `VBlank` timestamp and refresh period (microseconds) into
-    /// the mobile `PlatformVsyncTracker` for closed-loop 60/120 Hz `VsyncPll` pacing.
-    pub fn report_vblank(&self, timestamp_us: u64, period_us: u64) {
-        self.gpu.vsync.report_vblank(timestamp_us, period_us);
+    /// Feeds a host-observed hardware `VBlank` relative lead time (`delta_us` until next `VBlank`)
+    /// and refresh period (microseconds) into the mobile `PlatformVsyncTracker` for closed-loop
+    /// 60/120 Hz `VsyncPll` pacing aligned to [`unbezel_stream_hw::monotonic_now_us`].
+    pub fn report_vblank(&self, delta_us: u64, period_us: u64) {
+        self.gpu.vsync.report_vblank_delta(delta_us, period_us);
     }
 
     /// Returns the OpenGL ES `GL_TEXTURE_EXTERNAL_OES` texture name bound for Android
@@ -1486,7 +1496,11 @@ impl MobileSpace {
     /// inline clipboard delivery (falling back to lazy offer for older peers).
     /// Returns the number of online Personal peers that confirmed receipt.
     pub async fn push_otp(&self, code: String, sender: Option<String>) -> Result<usize> {
-        Ok(self.push_otp_confirmed(code, sender).await?.confirmed_fps.len())
+        Ok(self
+            .push_otp_confirmed(code, sender)
+            .await?
+            .confirmed_fps
+            .len())
     }
 
     /// Sends a lightweight, metadata-only notification to currently connected `PersonalSpace`
@@ -1693,7 +1707,7 @@ struct Actor {
     latest_frame: Arc<OrderedMutex<Option<LatestUspFrame>>>,
     latest_cursor: Arc<OrderedMutex<LatestUspCursor>>,
     active_stream_route: Arc<OrderedMutex<Option<String>>>,
-    gpu: Arc<MobileGpuRegistration>,
+    _gpu: Arc<MobileGpuRegistration>,
     frame_seq: Arc<AtomicU64>,
     frame_callback: Option<UspFrameCallback>,
     fast_input: Arc<FastInputController>,
@@ -2105,13 +2119,15 @@ impl Actor {
                 .flatten();
             let connection_path = route.map_or("", |r| connection_path_code(&r.connection_path));
             let rtt_ms = route.and_then(|r| {
-                (r.rtt_ms.is_finite() && r.rtt_ms >= 0.0)
-                    .then(|| (r.rtt_ms * 2.0).round() / 2.0)
+                (r.rtt_ms.is_finite() && r.rtt_ms >= 0.0).then(|| (r.rtt_ms * 2.0).round() / 2.0)
             });
             let wan_reachable = !member.paused
                 && (route.is_some_and(|r| r.connection_path.is_wan())
                     || wan_state.is_some_and(|w| {
-                        matches!(w.status, WanPeerStatus::Reachable | WanPeerStatus::Connecting)
+                        matches!(
+                            w.status,
+                            WanPeerStatus::Reachable | WanPeerStatus::Connecting
+                        )
                     }));
             let wan_connecting = !member.paused
                 && (wan_state.is_some_and(|w| w.status == WanPeerStatus::Connecting)
@@ -2449,7 +2465,8 @@ impl Actor {
                                 if !sleep_dur.is_zero() {
                                     time::sleep(sleep_dur).await;
                                 }
-                                let result = client.start_usp_stream(Some(device_id), next_req).await;
+                                let result =
+                                    client.start_usp_stream(Some(device_id), next_req).await;
                                 Job::StreamStart {
                                     request_id: next_request_id,
                                     route: route_owned,
@@ -2831,7 +2848,8 @@ impl Actor {
 
     fn prune(&mut self) {
         let online_route = |route: &str| self.peers.values().any(|r| r.key == route);
-        self.offers.retain(|_, (offer, _)| online_route(&offer.route));
+        self.offers
+            .retain(|_, (offer, _)| online_route(&offer.route));
         self.clipboard = self.clipboard.take().filter(|c| online_route(&c.route));
         let snapshot: Vec<(DeviceId, u64, String)> = self
             .peers
@@ -3146,16 +3164,11 @@ impl Actor {
                     session.close("admission expired");
                     return;
                 }
-                let already_connected = self
-                    .peers
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case(&fp));
+                let already_connected = self.peers.iter().any(|(k, _)| k.eq_ignore_ascii_case(&fp));
                 if via_p2p && already_connected && self.peer_has_active_session(&fp) {
                     self.sync_relay_busy_peers();
-                    if let Some((_, route)) = self
-                        .peers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(&fp))
+                    if let Some((_, route)) =
+                        self.peers.iter().find(|(k, _)| k.eq_ignore_ascii_case(&fp))
                         && let ConnectionPath::Relay { udp_addr, .. } = route.connection_path
                     {
                         self.deferred_p2p_ready
@@ -3178,7 +3191,11 @@ impl Actor {
                     "wan_relay",
                     format!(
                         "跨网会话已建立（{}）: {}",
-                        if via_p2p { "P2P 直连" } else { "中继转发" },
+                        if via_p2p {
+                            "P2P 直连"
+                        } else {
+                            "中继转发"
+                        },
                         session.remote_device().name
                     ),
                 );
@@ -3354,7 +3371,13 @@ impl Actor {
         }
         self.prune();
 
-        if self.resume_pending_wake_on_connect(&fp_lower, &route_key, peer_id, generation, connected_at) {
+        if self.resume_pending_wake_on_connect(
+            &fp_lower,
+            &route_key,
+            peer_id,
+            generation,
+            connected_at,
+        ) {
             return;
         }
         self.resume_pending_stream_on_connect(&fp_lower, &route_key);
@@ -3661,59 +3684,39 @@ impl Actor {
                 return;
             }
             HubNotification::UspStreamCursor(cursor) => {
+                // Mobile GPU presenter updates are already pushed synchronously at the receiver
+                // worker (`receiver_pipeline.rs::handle_cursor_frame`); only refresh the queryable
+                // `latest_cursor` metadata cache here to avoid redundant GPU cursor redraws.
                 if self
                     .active_stream
                     .as_ref()
                     .is_some_and(|s| s.session_id == Some(cursor.session_id))
                 {
-                    let overlay = {
-                        let mut slot = self
-                            .latest_cursor
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let preserve_shape = cursor.shape.is_none()
-                            && slot.session_id == cursor.session_id
-                            && slot.shape_id == cursor.shape_id
-                            && slot.shape_id != 0;
-                        slot.session_id = cursor.session_id;
-                        slot.x = cursor.x;
-                        slot.y = cursor.y;
-                        slot.visible = cursor.visible;
-                        slot.shape_id = cursor.shape_id;
-                        let new_rgba = if let Some(shape) = cursor.shape {
-                            slot.hotspot_x = i32::from(shape.hotspot_x);
-                            slot.hotspot_y = i32::from(shape.hotspot_y);
-                            slot.width = u32::from(shape.width);
-                            slot.height = u32::from(shape.height);
-                            slot.rgba = Arc::clone(&shape.rgba);
-                            Some(shape.rgba)
-                        } else if !preserve_shape {
-                            slot.hotspot_x = 0;
-                            slot.hotspot_y = 0;
-                            slot.width = 0;
-                            slot.height = 0;
-                            slot.rgba = Arc::from([]);
-                            None
-                        } else {
-                            None
-                        };
-                        HardwareCursorOverlay {
-                            x: slot.x as f32,
-                            y: slot.y as f32,
-                            visible: slot.visible,
-                            shape_id: slot.shape_id,
-                            hotspot_x: slot.hotspot_x,
-                            hotspot_y: slot.hotspot_y,
-                            width: slot.width,
-                            height: slot.height,
-                            rgba: new_rgba,
-                        }
-                    };
-                    if self.gpu.attached.load(Ordering::Acquire)
-                        && let Ok(mut guard) = self.gpu.presenter.lock()
-                        && guard.is_attached()
-                    {
-                        guard.update_cursor(overlay);
+                    let mut slot = self
+                        .latest_cursor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let preserve_shape = cursor.shape.is_none()
+                        && slot.session_id == cursor.session_id
+                        && slot.shape_id == cursor.shape_id
+                        && slot.shape_id != 0;
+                    slot.session_id = cursor.session_id;
+                    slot.x = cursor.x;
+                    slot.y = cursor.y;
+                    slot.visible = cursor.visible;
+                    slot.shape_id = cursor.shape_id;
+                    if let Some(shape) = cursor.shape {
+                        slot.hotspot_x = i32::from(shape.hotspot_x);
+                        slot.hotspot_y = i32::from(shape.hotspot_y);
+                        slot.width = u32::from(shape.width);
+                        slot.height = u32::from(shape.height);
+                        slot.rgba = shape.rgba;
+                    } else if !preserve_shape {
+                        slot.hotspot_x = 0;
+                        slot.hotspot_y = 0;
+                        slot.width = 0;
+                        slot.height = 0;
+                        slot.rgba = Arc::from([]);
                     }
                 }
                 return;
@@ -3726,7 +3729,8 @@ impl Actor {
                 let Some(stream) = self.active_stream.as_ref() else {
                     return;
                 };
-                if stream.request_id != request_id && stream.session_id != Some(telemetry.session_id)
+                if stream.request_id != request_id
+                    && stream.session_id != Some(telemetry.session_id)
                 {
                     return;
                 }
@@ -3832,8 +3836,7 @@ impl Actor {
                     }
                     route.screen_locked = result.screen_locked;
                 }
-                let should_open_stream =
-                    ok && pending.as_ref().is_some_and(|w| w.open_stream);
+                let should_open_stream = ok && pending.as_ref().is_some_and(|w| w.open_stream);
                 (self.emit)(json!({
                     "type": "personal",
                     "event": "wake_result",
@@ -3867,9 +3870,7 @@ impl Actor {
                 is_local,
                 ack,
             } => {
-                if !is_local
-                    && let Some(route) = self.peers.values().find(|r| r.id == device_id)
-                {
+                if !is_local && let Some(route) = self.peers.values().find(|r| r.id == device_id) {
                     if ack.restored {
                         self.active_adaptive_display = None;
                     }
@@ -4410,10 +4411,7 @@ impl Actor {
                     self.relay_config.sync_clipboard_over_wan != next_cfg.sync_clipboard_over_wan;
                 self.relay_config = next_cfg.clone();
                 self.relay_secret = next_secret.clone();
-                let _ = self
-                    .relay
-                    .client
-                    .update_config(next_cfg, Some(next_secret));
+                let _ = self.relay.client.update_config(next_cfg, Some(next_secret));
                 self.sync_hub_relay_endpoint();
                 if clip_policy_changed {
                     self.apply_wan_peer_clipboard_policies();
@@ -4428,10 +4426,7 @@ impl Actor {
                 next_secret.save_to_path(&self.relay_secret_path)?;
                 self.relay_config = next_cfg.clone();
                 self.relay_secret = next_secret.clone();
-                let _ = self
-                    .relay
-                    .client
-                    .update_config(next_cfg, Some(next_secret));
+                let _ = self.relay.client.update_config(next_cfg, Some(next_secret));
                 self.sync_hub_relay_endpoint();
             }
             Request::ExportRelayUri => {
@@ -4642,8 +4637,8 @@ impl Actor {
                     }
                 } else {
                     let fp_lower = trimmed.to_ascii_lowercase();
-                    let is_wan_target = self.space.allows(&fp_lower)
-                        && self.wan_peers.contains_key(&fp_lower);
+                    let is_wan_target =
+                        self.space.allows(&fp_lower) && self.wan_peers.contains_key(&fp_lower);
                     if !is_wan_target {
                         return Err("目标已离线或已重新连接，请重新选择".into());
                     }
@@ -4699,8 +4694,8 @@ impl Actor {
                     self.start_stream_for_route(&route_key, req, initial_muted)?;
                 } else {
                     let fp_lower = trimmed.to_ascii_lowercase();
-                    let is_wan_target = self.space.allows(&fp_lower)
-                        && self.wan_peers.contains_key(&fp_lower);
+                    let is_wan_target =
+                        self.space.allows(&fp_lower) && self.wan_peers.contains_key(&fp_lower);
                     if !is_wan_target {
                         return Err("目标设备当前不可达".into());
                     }
@@ -4778,10 +4773,8 @@ impl Actor {
                 modifiers,
                 key,
             } => {
-                let parsed_mods: Vec<KeyCode> = modifiers
-                    .iter()
-                    .filter_map(|m| parse_key_code(m))
-                    .collect();
+                let parsed_mods: Vec<KeyCode> =
+                    modifiers.iter().filter_map(|m| parse_key_code(m)).collect();
                 let parsed_key =
                     parse_key_code(&key).ok_or_else(|| format!("未知快捷键主按键: {key}"))?;
                 self.fast_input
@@ -5231,9 +5224,7 @@ pub async fn push_otp_oneshot_with_space<S: std::hash::BuildHasher>(
     let targets: Vec<(String, Vec<SocketAddr>)> = cached
         .into_iter()
         .filter(|(fp, addrs)| {
-            space.allows(fp)
-                && !excluded.contains(&fp.to_ascii_lowercase())
-                && !addrs.is_empty()
+            space.allows(fp) && !excluded.contains(&fp.to_ascii_lowercase()) && !addrs.is_empty()
         })
         .collect();
 

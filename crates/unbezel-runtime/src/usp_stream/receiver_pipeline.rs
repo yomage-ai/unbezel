@@ -2153,6 +2153,11 @@ pub(super) struct ReceiverPipeline {
     compositor_rgba_scratch: Arc<Vec<u8>>,
     compositor_rgba_dims: (u32, u32),
     compositor_rgba_gen: u64,
+    mobile_dirty_rects_scratch: Vec<unbezel_stream_hw::DirtyRect>,
+    mobile_gpu_dims: (u32, u32),
+    mobile_gpu_desktop_gen: Option<u64>,
+    mobile_gpu_lossless_gen: Option<u64>,
+    mobile_last_cursor_shape_id: u64,
     video_src_rgba_scratch: Arc<Vec<u8>>,
     scale_scratch: RgbaScaleScratch,
     last_pixels: Option<PresentedPixels>,
@@ -2209,6 +2214,11 @@ impl ReceiverPipeline {
             compositor_rgba_scratch: Arc::new(Vec::new()),
             compositor_rgba_dims: (0, 0),
             compositor_rgba_gen: u64::MAX,
+            mobile_dirty_rects_scratch: Vec::with_capacity(64),
+            mobile_gpu_dims: (0, 0),
+            mobile_gpu_desktop_gen: None,
+            mobile_gpu_lossless_gen: None,
+            mobile_last_cursor_shape_id: 0,
             video_src_rgba_scratch: Arc::new(Vec::new()),
             scale_scratch: RgbaScaleScratch::new(),
             last_pixels: None,
@@ -2349,17 +2359,30 @@ impl ReceiverPipeline {
         if !attached_flag.load(Ordering::Acquire) {
             return false;
         }
-        let Some(c) = self.receiver.compositor() else {
-            return false;
-        };
-        let fb = c.framebuffer();
-        let expected = (cur_w as usize)
-            .saturating_mul(cur_h as usize)
-            .saturating_mul(4);
-        if fb.len() != expected || expected == 0 {
-            return false;
-        }
+        let comp_gen = self.receiver.compositor_generation();
+        let incremental = self.mobile_gpu_dims == (cur_w, cur_h)
+            && self
+                .mobile_gpu_desktop_gen
+                .is_some_and(|prev| comp_gen == prev.wrapping_add(1));
+        self.mobile_dirty_rects_scratch.clear();
         {
+            let Some(c) = self.receiver.compositor() else {
+                return false;
+            };
+            let fb = c.framebuffer();
+            let expected = (cur_w as usize)
+                .saturating_mul(cur_h as usize)
+                .saturating_mul(4);
+            if fb.len() != expected || expected == 0 {
+                return false;
+            }
+            if incremental {
+                self.mobile_dirty_rects_scratch.extend(
+                    c.last_committed_dirty_rects()
+                        .iter()
+                        .map(|r| unbezel_stream_hw::DirtyRect::new(r.x, r.y, r.width, r.height)),
+                );
+            }
             let scratch = Arc::make_mut(&mut self.compositor_rgba_scratch);
             if scratch.len() != expected {
                 scratch.resize(expected, 0);
@@ -2367,16 +2390,26 @@ impl ReceiverPipeline {
             bgra_to_rgba_opaque_into(fb, scratch);
         }
         self.compositor_rgba_dims = (cur_w, cur_h);
-        self.compositor_rgba_gen = self.receiver.compositor_generation();
+        self.compositor_rgba_gen = comp_gen;
         let Ok(mut guard) = presenter_slot.lock() else {
             return false;
         };
         if !attached_flag.load(Ordering::Acquire) || !guard.is_attached() {
             return false;
         }
-        guard
-            .present_rgba_dirty(&self.compositor_rgba_scratch, cur_w, cur_h, &[])
-            .is_ok()
+        let presented = guard
+            .present_rgba_dirty(
+                &self.compositor_rgba_scratch,
+                cur_w,
+                cur_h,
+                &self.mobile_dirty_rects_scratch,
+            )
+            .is_ok();
+        if presented {
+            self.mobile_gpu_dims = (cur_w, cur_h);
+            self.mobile_gpu_desktop_gen = Some(comp_gen);
+        }
+        presented
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2390,6 +2423,23 @@ impl ReceiverPipeline {
             ViewerPresentationReader::active_mobile_gpu_presenter()?;
         if !attached_flag.load(Ordering::Acquire) {
             return None;
+        }
+        let w = surface.width();
+        let h = surface.height();
+        let comp_gen = self.receiver.compositor_generation();
+        self.mobile_dirty_rects_scratch.clear();
+        if has_roi
+            && self.mobile_gpu_dims == (w, h)
+            && self
+                .mobile_gpu_lossless_gen
+                .is_some_and(|prev| comp_gen == prev.wrapping_add(1))
+            && let Some(c) = self.receiver.compositor()
+        {
+            self.mobile_dirty_rects_scratch.extend(
+                c.last_committed_dirty_rects()
+                    .iter()
+                    .map(|r| unbezel_stream_hw::DirtyRect::new(r.x, r.y, r.width, r.height)),
+            );
         }
         let cas_sharpness = if self.telemetry.chroma == ChromaFormat::Yuv444 {
             0.0
@@ -2416,8 +2466,18 @@ impl ReceiverPipeline {
             return None;
         }
         let timing = guard
-            .present_hybrid(surface, overlay, &[], cas_sharpness)
+            .present_hybrid(
+                surface,
+                overlay,
+                &self.mobile_dirty_rects_scratch,
+                cas_sharpness,
+            )
             .ok()?;
+        self.mobile_gpu_dims = (w, h);
+        self.mobile_gpu_desktop_gen = None;
+        if has_roi {
+            self.mobile_gpu_lossless_gen = Some(comp_gen);
+        }
         self.telemetry.last_gpu_zero_copy = timing.zero_copy || surface.is_zero_copy_gpu();
         Some(SurfacePresentOutput {
             rgba: Some(Arc::from([])),
@@ -3180,7 +3240,7 @@ impl ReceiverPipeline {
     }
 
     fn handle_cursor_frame(
-        &self,
+        &mut self,
         x: i32,
         y: i32,
         visible: bool,
@@ -3197,30 +3257,59 @@ impl ReceiverPipeline {
         if let Some((attached_flag, presenter_slot)) =
             ViewerPresentationReader::active_mobile_gpu_presenter()
             && attached_flag.load(Ordering::Acquire)
-            && let Ok(mut guard) = presenter_slot.lock()
-            && guard.is_attached()
         {
-            let (w, h, hx, hy, rgba) = match shape_rgba.as_ref() {
-                Some(s) => (
+            // Single authoritative mobile GPU presenter cursor push:
+            // - Fresh shape packets upload directly.
+            // - Cached shape switches (`SelectCached` with `shape == None`) resolve from the
+            //   receiver compositor's cursor cache when `shape_id` changed.
+            // - High-frequency 120 Hz position moves keep `rgba: None` and `width/height = 0` so
+            //   `CursorUploadCache` preserves the uploaded texture and hotspot with zero upload.
+            let gpu_shape = if let Some(s) = shape_rgba.as_ref() {
+                Some((
                     u32::from(s.width),
                     u32::from(s.height),
                     i32::from(s.hotspot_x),
                     i32::from(s.hotspot_y),
-                    Some(Arc::clone(&s.rgba)),
-                ),
-                None => (0, 0, 0, 0, None),
+                    Arc::clone(&s.rgba),
+                ))
+            } else if shape_id != 0
+                && shape_id != self.mobile_last_cursor_shape_id
+                && let Some(comp) = self.receiver.compositor_mut()
+                && let Some(cached) = comp.active_cursor_shape()
+                && cached.shape_id == shape_id
+            {
+                Some((
+                    u32::from(cached.width),
+                    u32::from(cached.height),
+                    i32::from(cached.hotspot_x),
+                    i32::from(cached.hotspot_y),
+                    bgra_to_rgba_alpha_arc(&cached.pixels),
+                ))
+            } else {
+                None
             };
-            guard.update_cursor(HardwareCursorOverlay {
-                x: x as f32,
-                y: y as f32,
-                visible,
-                shape_id,
-                hotspot_x: hx,
-                hotspot_y: hy,
-                width: w,
-                height: h,
-                rgba,
-            });
+            if let Ok(mut guard) = presenter_slot.lock()
+                && guard.is_attached()
+            {
+                let (w, h, hx, hy, rgba) = match gpu_shape {
+                    Some((w, h, hx, hy, rgba)) => {
+                        self.mobile_last_cursor_shape_id = shape_id;
+                        (w, h, hx, hy, Some(rgba))
+                    }
+                    None => (0, 0, 0, 0, None),
+                };
+                guard.update_cursor(HardwareCursorOverlay {
+                    x: x as f32,
+                    y: y as f32,
+                    visible,
+                    shape_id,
+                    hotspot_x: hx,
+                    hotspot_y: hy,
+                    width: w,
+                    height: h,
+                    rgba,
+                });
+            }
         }
         let _ = self
             .notify_tx

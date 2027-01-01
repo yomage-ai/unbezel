@@ -785,18 +785,26 @@ async fn nearby_table_sleeps_and_wakes_for_download_publish_and_removal() {
     let data = vec![72; 512_000];
     std::fs::write(&path, &data).unwrap();
     a.table(&json!({"action":"post","circle":circle,"path":path}));
-    a.tea("catalog", |p| p["cards"][0]["name"] == "source.bin").await;
+    a.tea("catalog", |p| p["cards"][0]["name"] == "source.bin")
+        .await;
     a.invite(&mut b, &circle, true).await;
     let joined = b.tea("catalog", |p| p["cards"][0]["online"] == true).await;
     let key = &joined["cards"][0]["key"];
-    let party = joined["members"].as_array().unwrap().iter()
-        .find(|m| m["mine"] == true).unwrap();
+    let party = joined["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mine"] == true)
+        .unwrap();
     parked(&a, &b).await;
     tokio::time::sleep(Duration::from_millis(900)).await;
     assert!(a.client.tables.parked(&b.fp) && b.client.tables.parked(&a.fp));
     b.table(&json!({"action":"take","circle":circle,"key":key}));
     let saved = b.tea("saved", |p| p["key"] == *key).await;
-    assert_eq!(std::fs::read(saved["paths"][0].as_str().unwrap()).unwrap(), data);
+    assert_eq!(
+        std::fs::read(saved["paths"][0].as_str().unwrap()).unwrap(),
+        data
+    );
     parked(&a, &b).await;
     while b.rx.try_recv().is_ok() {}
     b.send(&json!({"action":"nearby","peers":[]}));
@@ -806,7 +814,8 @@ async fn nearby_table_sleeps_and_wakes_for_download_publish_and_removal() {
     b.tea("catalog", |p| p["cards"][0]["online"] == true).await;
     parked(&a, &b).await;
     a.table(&json!({"action":"post","circle":circle,"text":"after sleep"}));
-    b.tea("catalog", |p| p["cards"][0]["text"] == "after sleep").await;
+    b.tea("catalog", |p| p["cards"][0]["text"] == "after sleep")
+        .await;
     parked(&a, &b).await;
     a.table(&json!({"action":"leave","circle":circle,"party":party["id"]}));
     b.tea("catalog", |p| p["circles"] == json!([])).await;
@@ -944,8 +953,14 @@ async fn oneshot_otp_fails_closed_when_blocked_and_confirms_legacy_bulk_receipt(
     let remove_res = space.remove(&mac.fp);
     std::fs::remove_dir(&roster_path).unwrap();
     unbezel_transport::storage::rename(&saved_roster, &roster_path).unwrap();
-    assert!(remove_res.is_err(), "remove must fail while the roster cannot be replaced");
-    assert!(space.is_blocked(), "failed roster persistence must block live space");
+    assert!(
+        remove_res.is_err(),
+        "remove must fail while the roster cannot be replaced"
+    );
+    assert!(
+        space.is_blocked(),
+        "failed roster persistence must block live space"
+    );
 
     // Live push_otp_confirmed and shared-space oneshot must both fail closed (0 delivered).
     let live_report = iphone
@@ -1072,10 +1087,7 @@ async fn oneshot_otp_fails_closed_when_blocked_and_confirms_legacy_bulk_receipt(
     .await
     .unwrap();
     assert_eq!(report.confirmed_fps.len(), 1);
-    let received_bytes = timeout(PATIENCE, legacy_task)
-        .await
-        .unwrap()
-        .unwrap();
+    let received_bytes = timeout(PATIENCE, legacy_task).await.unwrap().unwrap();
     assert_eq!(received_bytes, b"654321");
 }
 
@@ -1110,15 +1122,17 @@ async fn relay_config_persists_atomically_redacts_secret_and_roundtrips_uri() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&secret_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "relay-secret.json must be mode 0600");
     }
 
     // Export URI sideband roundtrips the persisted profile.
     phone.send(&json!({ "action": "export_relay_uri" }));
-    let exported = phone
-        .wait("relay_uri", |v| v["uri"].is_string())
-        .await;
+    let exported = phone.wait("relay_uri", |v| v["uri"].is_string()).await;
     let exported_uri = exported["uri"].as_str().unwrap();
     assert!(exported_uri.starts_with("unbezel-relay://relay.example.com:44781?"));
     assert!(exported_uri.contains(pin));
@@ -1155,7 +1169,8 @@ async fn fast_remote_input_tracks_and_releases_held_keys_with_zero_stuck_keys() 
         },
     )
     .unwrap();
-    let target_addr = json!({"code": target_code, "addr": format!("127.0.0.1:{}", target_client.info()["port"])});
+    let target_addr =
+        json!({"code": target_code, "addr": format!("127.0.0.1:{}", target_client.info()["port"])});
     let mut target = Phone {
         client: target_client,
         rx: trx,
@@ -1219,7 +1234,9 @@ async fn fast_remote_input_tracks_and_releases_held_keys_with_zero_stuck_keys() 
         }
     })
     .await
-    .expect("first KeyDown/KeyUp after control activation must not be dropped by dual-channel race");
+    .expect(
+        "first KeyDown/KeyUp after control activation must not be dropped by dual-channel race",
+    );
 
     // Hotkey clears tracked held keys in FastInputController so sticky modifiers never desync.
     controller
@@ -1252,7 +1269,8 @@ fn mobile_punctuation_key_parsing_and_stream_mode_coercion() {
         "Slash",
         "Grave",
     ] {
-        let parsed = parse_key_code(name).unwrap_or_else(|| panic!("punctuation {name} must parse"));
+        let parsed =
+            parse_key_code(name).unwrap_or_else(|| panic!("punctuation {name} must parse"));
         assert_eq!(key_code_to_canonical_name(parsed), name);
     }
     assert_eq!(mouse_button_from_code(1), MouseButton::Right);
@@ -1343,9 +1361,20 @@ async fn mobile_space_gpu_surface_lifecycle_vsync_and_token_relative_lock() {
         magnifier_y: 0.5,
         magnifier_zoom: 2.2,
     });
-    phone
-        .client
-        .report_vblank(unbezel_stream_hw::monotonic_now_us(), 8_333);
+    let vblank_before = unbezel_stream_hw::monotonic_now_us();
+    phone.client.report_vblank(4_000, 8_333);
+    let vsync_sample = phone.client.gpu.vsync.bridge().predict_next_vblank_us();
+    let vblank_after = unbezel_stream_hw::monotonic_now_us();
+    assert!(vsync_sample.is_live);
+    assert_eq!(vsync_sample.refresh_hz, 120);
+    assert_eq!(vsync_sample.period_us, 8_333);
+    assert!(
+        vsync_sample.next_vblank_ts_us >= vblank_before
+            && vsync_sample.next_vblank_ts_us <= vblank_after.saturating_add(8_333 * 2),
+        "MobileSpace::report_vblank must align next_vblank_ts_us={} into monotonic_now_us() epoch [{vblank_before}, {}]",
+        vsync_sample.next_vblank_ts_us,
+        vblank_after.saturating_add(8_333 * 2),
+    );
     assert_eq!(phone.client.android_external_oes_texture_id(), 0);
     phone
         .client

@@ -696,8 +696,57 @@ void main() {
         plane0_fmt: GLenum,
         oes_transform: [f32; 16],
         last_was_oes: bool,
+        last_oes_tex_id: u32,
+        last_planar_mode: u32,
+        last_has_mask: bool,
+        last_tile_size: u32,
+        last_mask_cols: u32,
+        last_mask_rows: u32,
+        last_cas_sharpness: f32,
         last_src_w: u32,
         last_src_h: u32,
+    }
+
+    /// Scope-bound RAII guard binding `(display, surface, context)` on the calling thread and
+    /// unconditionally releasing (`EGL_NO_SURFACE` / `EGL_NO_CONTEXT`) on every exit path so
+    /// cross-thread UI/worker transitions never hit `EGL_BAD_ACCESS`.
+    struct EglCurrentGuard {
+        display: EGLDisplay,
+    }
+
+    impl EglCurrentGuard {
+        fn make_current(
+            display: EGLDisplay,
+            surface: EGLSurface,
+            context: EGLContext,
+            err_msg: &str,
+        ) -> HwResult<Self> {
+            if display.is_null() || surface.is_null() || context.is_null() {
+                return Err(HwError::Surface(err_msg.to_owned()));
+            }
+            // SAFETY: Valid non-null EGL handles exclusively owned by `&mut EglGlesState`.
+            let ok = unsafe { eglMakeCurrent(display, surface, surface, context) };
+            if ok == 0 {
+                return Err(HwError::Surface(err_msg.to_owned()));
+            }
+            Ok(Self { display })
+        }
+    }
+
+    impl Drop for EglCurrentGuard {
+        fn drop(&mut self) {
+            if !self.display.is_null() {
+                // SAFETY: Unbind EGL context from the calling thread without locks or panics.
+                unsafe {
+                    let _ = eglMakeCurrent(
+                        self.display,
+                        EGL_NO_SURFACE,
+                        EGL_NO_SURFACE,
+                        EGL_NO_CONTEXT,
+                    );
+                }
+            }
+        }
     }
 
     // SAFETY: EGL/GLES3 context is exclusively owned and mutated through `&mut self`.
@@ -817,6 +866,13 @@ void main() {
                         1.0,
                     ],
                     last_was_oes: false,
+                    last_oes_tex_id: 0,
+                    last_planar_mode: 0,
+                    last_has_mask: false,
+                    last_tile_size: 64,
+                    last_mask_cols: 1,
+                    last_mask_rows: 1,
+                    last_cas_sharpness: 0.0,
                     last_src_w: 0,
                     last_src_h: 0,
                 })
@@ -948,8 +1004,19 @@ void main() {
                 self.mask_h = 0;
                 self.plane0_w = 0;
                 self.plane0_h = 0;
+                self.plane0_fmt = 0;
                 self.readback_w = 0;
                 self.readback_h = 0;
+                self.last_was_oes = false;
+                self.last_oes_tex_id = 0;
+                self.last_planar_mode = 0;
+                self.last_has_mask = false;
+                self.last_tile_size = 64;
+                self.last_mask_cols = 1;
+                self.last_mask_rows = 1;
+                self.last_cas_sharpness = 0.0;
+                self.last_src_w = 0;
+                self.last_src_h = 0;
             }
         }
 
@@ -966,7 +1033,7 @@ void main() {
                 ));
             };
             // SAFETY: Acquire ANativeWindow reference before creating EGLSurface.
-            unsafe {
+            let surface = unsafe {
                 ANativeWindow_acquire(win.as_ptr());
                 let surface = eglCreateWindowSurface(
                     self.display,
@@ -978,18 +1045,33 @@ void main() {
                     ANativeWindow_release(win.as_ptr());
                     return Err(HwError::Surface("eglCreateWindowSurface failed".to_owned()));
                 }
-                if eglMakeCurrent(self.display, surface, surface, self.context) == 0 {
-                    let _ = eglDestroySurface(self.display, surface);
-                    ANativeWindow_release(win.as_ptr());
-                    return Err(HwError::Surface(
-                        "eglMakeCurrent failed on attach".to_owned(),
-                    ));
-                }
-                self.surface = surface;
-                self.window = Some(win);
-            }
+                surface
+            };
 
-            self.ensure_gl_resources()?;
+            let egl_guard = match EglCurrentGuard::make_current(
+                self.display,
+                surface,
+                self.context,
+                "eglMakeCurrent failed on attach",
+            ) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    // SAFETY: Surface was created above and never became current.
+                    unsafe {
+                        let _ = eglDestroySurface(self.display, surface);
+                        ANativeWindow_release(win.as_ptr());
+                    }
+                    return Err(err);
+                }
+            };
+            self.surface = surface;
+            self.window = Some(win);
+
+            if let Err(err) = self.ensure_gl_resources() {
+                drop(egl_guard);
+                self.detach_sync_inner();
+                return Err(err);
+            }
             if external_tex_id != 0 {
                 self.tex_external_oes = external_tex_id;
                 self.owns_external_oes = false;
@@ -1010,11 +1092,14 @@ void main() {
 
             let mut w = 0i32;
             let mut h = 0i32;
-            // SAFETY: Query actual EGL surface dimensions.
+            // SAFETY: Query actual EGL surface dimensions while surface is valid.
             unsafe {
                 let _ = eglQuerySurface(self.display, self.surface, EGL_WIDTH, &raw mut w);
                 let _ = eglQuerySurface(self.display, self.surface, EGL_HEIGHT, &raw mut h);
             }
+            // `egl_guard` drops here, unbinding EGLContext from the UI thread so the receiver
+            // worker thread can bind without hitting `EGL_BAD_ACCESS`.
+            drop(egl_guard);
             Ok((w.max(1) as u32, h.max(1) as u32))
         }
 
@@ -1035,13 +1120,14 @@ void main() {
             if self.surface.is_null() || self.tex_cursor == 0 {
                 return Ok(());
             }
-            // SAFETY: Context is current on render thread.
+            let _egl_guard = EglCurrentGuard::make_current(
+                self.display,
+                self.surface,
+                self.context,
+                "eglMakeCurrent failed for cursor upload",
+            )?;
+            // SAFETY: Context is current for the scope of `_egl_guard`.
             unsafe {
-                if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == 0 {
-                    return Err(HwError::Surface(
-                        "eglMakeCurrent failed for cursor upload".to_owned(),
-                    ));
-                }
                 glBindTexture(GL_TEXTURE_2D, self.tex_cursor);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
                 glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -1223,46 +1309,9 @@ void main() {
             }
         }
 
-        pub(super) fn draw_external_oes(
-            &mut self,
-            tex_id: u32,
-            lossless_rgba: Option<&[u8]>,
-            dirty_rects: &[DirtyRect],
-            mask: Option<(&[u8], u32, u32)>,
-            params: &DrawParams,
-        ) -> HwResult<()> {
-            if self.surface.is_null() || self.prog_oes == 0 {
-                return Err(HwError::Surface(
-                    "Android GLES3 OES presenter unavailable".to_owned(),
-                ));
-            }
-            let effective_oes = if tex_id != 0 {
-                tex_id
-            } else {
-                self.tex_external_oes
-            };
-            if effective_oes == 0 {
-                return Err(HwError::Surface(
-                    "no GL_TEXTURE_EXTERNAL_OES texture bound".to_owned(),
-                ));
-            }
-            // SAFETY: Context is made current on render thread.
+        fn draw_external_oes_pass_while_current(&self, effective_oes: u32, params: &DrawParams) {
+            // SAFETY: Caller holds an active `EglCurrentGuard` and `prog_oes != 0`.
             unsafe {
-                if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == 0 {
-                    return Err(HwError::Surface("eglMakeCurrent failed".to_owned()));
-                }
-                if let (Some(l_rgba), Some((m_bytes, mc, mr))) = (lossless_rgba, mask) {
-                    Self::upload_rgba_texture_rects(
-                        self.tex_lossless,
-                        &mut self.lossless_w,
-                        &mut self.lossless_h,
-                        l_rgba,
-                        params.src_w,
-                        params.src_h,
-                        dirty_rects,
-                    );
-                    self.upload_mask(m_bytes, mc, mr);
-                }
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 glViewport(0, 0, params.dst_w as GLsizei, params.dst_h as GLsizei);
                 glClearColor(
@@ -1307,7 +1356,119 @@ void main() {
                 glDrawArrays(GL_TRIANGLES, 0, 3);
                 let _ = eglSwapBuffers(self.display, self.surface);
             }
+        }
+
+        fn draw_planar_pass_while_current(&self, mode: u32, params: &DrawParams) {
+            // SAFETY: Caller holds an active `EglCurrentGuard` and `prog_planar != 0`.
+            unsafe {
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glViewport(0, 0, params.dst_w as GLsizei, params.dst_h as GLsizei);
+                glClearColor(
+                    0x0F as f32 / 255.0,
+                    0x13 as f32 / 255.0,
+                    0x1C as f32 / 255.0,
+                    1.0,
+                );
+                glClear(GL_COLOR_BUFFER_BIT);
+
+                glUseProgram(self.prog_planar);
+                glUniform1ui(
+                    glGetUniformLocation(self.prog_planar, c"uMode".as_ptr()),
+                    mode,
+                );
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, self.tex_plane0);
+                glUniform1i(
+                    glGetUniformLocation(self.prog_planar, c"uPlane0".as_ptr()),
+                    0,
+                );
+                glActiveTexture(GL_TEXTURE0 + 1);
+                glBindTexture(GL_TEXTURE_2D, self.tex_plane1);
+                glUniform1i(
+                    glGetUniformLocation(self.prog_planar, c"uPlane1".as_ptr()),
+                    1,
+                );
+                glActiveTexture(GL_TEXTURE0 + 2);
+                glBindTexture(GL_TEXTURE_2D, self.tex_plane2);
+                glUniform1i(
+                    glGetUniformLocation(self.prog_planar, c"uPlane2".as_ptr()),
+                    2,
+                );
+                glActiveTexture(GL_TEXTURE0 + 3);
+                glBindTexture(GL_TEXTURE_2D, self.tex_lossless);
+                glUniform1i(
+                    glGetUniformLocation(self.prog_planar, c"uLosslessTex".as_ptr()),
+                    3,
+                );
+                glActiveTexture(GL_TEXTURE0 + 4);
+                glBindTexture(GL_TEXTURE_2D, self.tex_mask);
+                glUniform1i(
+                    glGetUniformLocation(self.prog_planar, c"uMaskTex".as_ptr()),
+                    4,
+                );
+                glActiveTexture(GL_TEXTURE0 + 5);
+                glBindTexture(GL_TEXTURE_2D, self.tex_cursor);
+                glUniform1i(
+                    glGetUniformLocation(self.prog_planar, c"uCursorTex".as_ptr()),
+                    5,
+                );
+
+                Self::bind_common_uniforms(self.prog_planar, params);
+                glBindVertexArray(self.vao);
+                glDrawArrays(GL_TRIANGLES, 0, 3);
+                let _ = eglSwapBuffers(self.display, self.surface);
+            }
+        }
+
+        pub(super) fn draw_external_oes(
+            &mut self,
+            tex_id: u32,
+            lossless_rgba: Option<&[u8]>,
+            dirty_rects: &[DirtyRect],
+            mask: Option<(&[u8], u32, u32)>,
+            params: &DrawParams,
+        ) -> HwResult<()> {
+            if self.surface.is_null() || self.prog_oes == 0 {
+                return Err(HwError::Surface(
+                    "Android GLES3 OES presenter unavailable".to_owned(),
+                ));
+            }
+            let effective_oes = if tex_id != 0 {
+                tex_id
+            } else {
+                self.tex_external_oes
+            };
+            if effective_oes == 0 {
+                return Err(HwError::Surface(
+                    "no GL_TEXTURE_EXTERNAL_OES texture bound".to_owned(),
+                ));
+            }
+            let _egl_guard = EglCurrentGuard::make_current(
+                self.display,
+                self.surface,
+                self.context,
+                "eglMakeCurrent failed",
+            )?;
+            if let (Some(l_rgba), Some((m_bytes, mc, mr))) = (lossless_rgba, mask) {
+                Self::upload_rgba_texture_rects(
+                    self.tex_lossless,
+                    &mut self.lossless_w,
+                    &mut self.lossless_h,
+                    l_rgba,
+                    params.src_w,
+                    params.src_h,
+                    dirty_rects,
+                );
+                self.upload_mask(m_bytes, mc, mr);
+            }
+            self.draw_external_oes_pass_while_current(effective_oes, params);
             self.last_was_oes = true;
+            self.last_oes_tex_id = effective_oes;
+            self.last_has_mask = params.has_mask;
+            self.last_tile_size = params.tile_size;
+            self.last_mask_cols = params.mask_cols;
+            self.last_mask_rows = params.mask_rows;
+            self.last_cas_sharpness = params.cas_sharpness;
             self.last_src_w = params.src_w;
             self.last_src_h = params.src_h;
             Ok(())
@@ -1331,12 +1492,21 @@ void main() {
                     "Android GLES3 planar presenter unavailable".to_owned(),
                 ));
             }
-            // SAFETY: Context is made current on render thread.
+            let _egl_guard = EglCurrentGuard::make_current(
+                self.display,
+                self.surface,
+                self.context,
+                "eglMakeCurrent failed",
+            )?;
+            // SAFETY: Context is current for the scope of `_egl_guard`.
             unsafe {
-                if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == 0 {
-                    return Err(HwError::Surface("eglMakeCurrent failed".to_owned()));
-                }
                 if mode == 0 {
+                    // Switching from NV12/I420 (`GL_R8`) back to lossless desktop (`GL_RGBA8`)
+                    // must reallocate `tex_plane0` with `glTexImage2D` even if `dirty_rects` is set.
+                    if self.plane0_fmt != GL_RGBA8 {
+                        self.plane0_w = 0;
+                        self.plane0_h = 0;
+                    }
                     Self::upload_rgba_texture_rects(
                         self.tex_plane0,
                         &mut self.plane0_w,
@@ -1426,67 +1596,47 @@ void main() {
                     );
                     self.upload_mask(m_bytes, mc, mr);
                 }
-
-                glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                glViewport(0, 0, params.dst_w as GLsizei, params.dst_h as GLsizei);
-                glClearColor(
-                    0x0F as f32 / 255.0,
-                    0x13 as f32 / 255.0,
-                    0x1C as f32 / 255.0,
-                    1.0,
-                );
-                glClear(GL_COLOR_BUFFER_BIT);
-
-                glUseProgram(self.prog_planar);
-                glUniform1ui(
-                    glGetUniformLocation(self.prog_planar, c"uMode".as_ptr()),
-                    mode,
-                );
-                glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, self.tex_plane0);
-                glUniform1i(
-                    glGetUniformLocation(self.prog_planar, c"uPlane0".as_ptr()),
-                    0,
-                );
-                glActiveTexture(GL_TEXTURE0 + 1);
-                glBindTexture(GL_TEXTURE_2D, self.tex_plane1);
-                glUniform1i(
-                    glGetUniformLocation(self.prog_planar, c"uPlane1".as_ptr()),
-                    1,
-                );
-                glActiveTexture(GL_TEXTURE0 + 2);
-                glBindTexture(GL_TEXTURE_2D, self.tex_plane2);
-                glUniform1i(
-                    glGetUniformLocation(self.prog_planar, c"uPlane2".as_ptr()),
-                    2,
-                );
-                glActiveTexture(GL_TEXTURE0 + 3);
-                glBindTexture(GL_TEXTURE_2D, self.tex_lossless);
-                glUniform1i(
-                    glGetUniformLocation(self.prog_planar, c"uLosslessTex".as_ptr()),
-                    3,
-                );
-                glActiveTexture(GL_TEXTURE0 + 4);
-                glBindTexture(GL_TEXTURE_2D, self.tex_mask);
-                glUniform1i(
-                    glGetUniformLocation(self.prog_planar, c"uMaskTex".as_ptr()),
-                    4,
-                );
-                glActiveTexture(GL_TEXTURE0 + 5);
-                glBindTexture(GL_TEXTURE_2D, self.tex_cursor);
-                glUniform1i(
-                    glGetUniformLocation(self.prog_planar, c"uCursorTex".as_ptr()),
-                    5,
-                );
-
-                Self::bind_common_uniforms(self.prog_planar, params);
-                glBindVertexArray(self.vao);
-                glDrawArrays(GL_TRIANGLES, 0, 3);
-                let _ = eglSwapBuffers(self.display, self.surface);
             }
+            self.draw_planar_pass_while_current(mode, params);
             self.last_was_oes = false;
+            self.last_planar_mode = mode;
+            self.last_has_mask = params.has_mask;
+            self.last_tile_size = params.tile_size;
+            self.last_mask_cols = params.mask_cols;
+            self.last_mask_rows = params.mask_rows;
+            self.last_cas_sharpness = params.cas_sharpness;
             self.last_src_w = params.src_w;
             self.last_src_h = params.src_h;
+            Ok(())
+        }
+
+        /// Re-presents the GPU-resident last frame with updated viewport/loupe/cursor/drawable
+        /// uniforms and zero pixel upload (keeps static 0 B/f desktop interactive at 120 Hz).
+        pub(super) fn re_present_cached_frame(&mut self, params: &DrawParams) -> HwResult<()> {
+            if self.surface.is_null() || self.last_src_w == 0 || self.last_src_h == 0 {
+                return Ok(());
+            }
+            let _egl_guard = EglCurrentGuard::make_current(
+                self.display,
+                self.surface,
+                self.context,
+                "eglMakeCurrent failed for cached re-present",
+            )?;
+            let effective = DrawParams {
+                has_mask: self.last_has_mask,
+                tile_size: self.last_tile_size,
+                mask_cols: self.last_mask_cols,
+                mask_rows: self.last_mask_rows,
+                cas_sharpness: self.last_cas_sharpness,
+                ..*params
+            };
+            if self.last_was_oes {
+                if self.prog_oes != 0 && self.last_oes_tex_id != 0 {
+                    self.draw_external_oes_pass_while_current(self.last_oes_tex_id, &effective);
+                }
+            } else if self.prog_planar != 0 {
+                self.draw_planar_pass_while_current(self.last_planar_mode, &effective);
+            }
             Ok(())
         }
 
@@ -1510,13 +1660,14 @@ void main() {
                     dst.len()
                 )));
             }
-            // SAFETY: Context is made current; renders last frame 1:1 into offscreen FBO and reads via PBO.
+            let _egl_guard = EglCurrentGuard::make_current(
+                self.display,
+                self.surface,
+                self.context,
+                "eglMakeCurrent failed for FBO readback",
+            )?;
+            // SAFETY: Context is current for the scope of `_egl_guard`; renders last frame 1:1 into offscreen FBO and reads via PBO.
             unsafe {
-                if eglMakeCurrent(self.display, self.surface, self.surface, self.context) == 0 {
-                    return Err(HwError::Surface(
-                        "eglMakeCurrent failed for FBO readback".to_owned(),
-                    ));
-                }
                 if self.fbo_readback == 0 {
                     glGenFramebuffers(1, &raw mut self.fbo_readback);
                     glGenTextures(1, &raw mut self.tex_readback);
@@ -1611,7 +1762,11 @@ void main() {
                     glUseProgram(self.prog_planar);
                     glUniform1ui(
                         glGetUniformLocation(self.prog_planar, c"uMode".as_ptr()),
-                        u32::from(self.plane0_fmt != GL_RGBA8),
+                        if self.plane0_fmt == GL_RGBA8 {
+                            0
+                        } else {
+                            self.last_planar_mode.max(1)
+                        },
                     );
                     glActiveTexture(GL_TEXTURE0);
                     glBindTexture(GL_TEXTURE_2D, self.tex_plane0);
@@ -1624,6 +1779,12 @@ void main() {
                     glUniform1i(
                         glGetUniformLocation(self.prog_planar, c"uPlane1".as_ptr()),
                         1,
+                    );
+                    glActiveTexture(GL_TEXTURE0 + 2);
+                    glBindTexture(GL_TEXTURE_2D, self.tex_plane2);
+                    glUniform1i(
+                        glGetUniformLocation(self.prog_planar, c"uPlane2".as_ptr()),
+                        2,
                     );
                     Self::bind_common_uniforms(self.prog_planar, &identity);
                 }
@@ -1808,6 +1969,13 @@ impl AndroidGlesPresenter {
             cas_sharpness,
         }
     }
+    fn re_present_cached_frame(&mut self) {
+        if !self.attached.load(Ordering::Acquire) || self.last_src_w == 0 || self.last_src_h == 0 {
+            return;
+        }
+        let params = self.build_draw_params(self.last_src_w, self.last_src_h, false, 64, 1, 1, 0.0);
+        let _ = self.egl.re_present_cached_frame(&params);
+    }
 }
 
 impl MobileSurfacePresenter for AndroidGlesPresenter {
@@ -1849,6 +2017,8 @@ impl MobileSurfacePresenter for AndroidGlesPresenter {
             1.0
         };
         self.cursor.invalidate_gpu_texture();
+        self.last_src_w = 0;
+        self.last_src_h = 0;
         self.attached.store(true, Ordering::Release);
         Ok(())
     }
@@ -1864,11 +2034,16 @@ impl MobileSurfacePresenter for AndroidGlesPresenter {
         if scale.is_finite() && scale > 0.0 {
             self.scale = scale;
         }
+        self.re_present_cached_frame();
         Ok(())
     }
 
     fn set_viewport_transform(&mut self, transform: ViewportTransform) {
-        self.transform = transform.sanitized();
+        let sanitized = transform.sanitized();
+        if sanitized != self.transform {
+            self.transform = sanitized;
+            self.re_present_cached_frame();
+        }
     }
 
     fn viewport_transform(&self) -> ViewportTransform {
@@ -1876,15 +2051,30 @@ impl MobileSurfacePresenter for AndroidGlesPresenter {
     }
 
     fn update_cursor(&mut self, cursor: HardwareCursorOverlay) {
-        if let CursorUploadAction::UploadTexture {
-            width,
-            height,
-            rgba,
-            ..
-        } = self.cursor.update(&cursor)
-            && self.attached.load(Ordering::Acquire)
-        {
-            let _ = self.egl.upload_cursor(&rgba, width, height);
+        let was_visible = self.cursor.visible();
+        let prev_pos = self.cursor.position();
+        let prev_hot = self.cursor.hotspot();
+        let uploaded = match self.cursor.update(&cursor) {
+            CursorUploadAction::UploadTexture {
+                width,
+                height,
+                rgba,
+                ..
+            } => {
+                if self.attached.load(Ordering::Acquire) {
+                    let _ = self.egl.upload_cursor(&rgba, width, height);
+                }
+                true
+            }
+            CursorUploadAction::PositionOnly => false,
+        };
+        let now_visible = self.cursor.visible();
+        let changed = uploaded
+            || was_visible != now_visible
+            || (now_visible
+                && (self.cursor.position() != prev_pos || self.cursor.hotspot() != prev_hot));
+        if changed {
+            self.re_present_cached_frame();
         }
     }
 
@@ -2135,6 +2325,8 @@ impl MobileSurfacePresenter for AndroidGlesPresenter {
 
     fn detach_sync(&mut self) {
         self.attached.store(false, Ordering::Release);
+        self.last_src_w = 0;
+        self.last_src_h = 0;
         self.egl.detach_sync_inner();
         self.cursor.invalidate_gpu_texture();
     }

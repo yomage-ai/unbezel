@@ -205,6 +205,7 @@ pub struct VsyncClockBridge {
     last_report_ts_us: AtomicU64,
     period_us: AtomicU64,
     refresh_hz: AtomicU32,
+    has_sample: AtomicBool,
 }
 
 impl fmt::Debug for VsyncClockBridge {
@@ -230,6 +231,7 @@ impl VsyncClockBridge {
             last_report_ts_us: AtomicU64::new(0),
             period_us: AtomicU64::new(period_us),
             refresh_hz: AtomicU32::new(hz),
+            has_sample: AtomicBool::new(false),
         }
     }
 
@@ -250,6 +252,7 @@ impl VsyncClockBridge {
         self.last_vblank_ts_us
             .store(vblank_ts_us, Ordering::Release);
         self.last_report_ts_us.store(now_us, Ordering::Release);
+        self.has_sample.store(true, Ordering::Release);
     }
 
     /// Records a hardware `VBlank` reported as a relative `delta_us` from "now" (useful when the
@@ -257,8 +260,9 @@ impl VsyncClockBridge {
     /// `monotonic_now_us()`).
     pub fn report_vblank_delta(&self, delta_to_next_vblank_us: u64, period_us: u64) {
         let now_us = monotonic_now_us();
-        let clamped_delta = delta_to_next_vblank_us.min(period_us.saturating_mul(2));
-        self.report_vblank_at(now_us.saturating_add(clamped_delta), period_us, now_us);
+        let clamped_period = period_us.clamp(4_167, 41_667);
+        let clamped_delta = delta_to_next_vblank_us.min(clamped_period.saturating_mul(2));
+        self.report_vblank_at(now_us.saturating_add(clamped_delta), clamped_period, now_us);
     }
 
     /// Returns the most recently observed display refresh rate in Hz (`24..=240`).
@@ -273,6 +277,7 @@ impl VsyncClockBridge {
 
     /// Deterministic clock-injected variant of [`Self::predict_next_vblank_us`].
     pub fn predict_next_vblank_at(&self, now_us: u64) -> VsyncSample {
+        let has_sample = self.has_sample.load(Ordering::Acquire);
         let period_us = self.period_us.load(Ordering::Acquire).clamp(4_167, 41_667);
         let refresh_hz = self.refresh_hz();
         let last_vblank = self.last_vblank_ts_us.load(Ordering::Acquire);
@@ -280,8 +285,7 @@ impl VsyncClockBridge {
 
         // Reject stale callbacks (app backgrounded / paused display link) after 6 periods or 150 ms.
         let stale_limit_us = period_us.saturating_mul(6).max(150_000);
-        if last_vblank == 0
-            || last_report == 0
+        if !has_sample
             || now_us < last_report
             || now_us.saturating_sub(last_report) > stale_limit_us
         {
@@ -359,14 +363,14 @@ impl CursorUploadCache {
         self.visible = cursor.visible;
         self.x = if cursor.x.is_finite() { cursor.x } else { 0.0 };
         self.y = if cursor.y.is_finite() { cursor.y } else { 0.0 };
-        self.hotspot_x = cursor.hotspot_x;
-        self.hotspot_y = cursor.hotspot_y;
 
         if cursor.shape_id != 0
             && (cursor.shape_id != self.uploaded_shape_id || !self.has_texture)
             && cursor.has_valid_rgba()
             && let Some(ref rgba) = cursor.rgba
         {
+            self.hotspot_x = cursor.hotspot_x;
+            self.hotspot_y = cursor.hotspot_y;
             self.width = cursor.width;
             self.height = cursor.height;
             self.uploaded_shape_id = cursor.shape_id;
@@ -378,6 +382,12 @@ impl CursorUploadCache {
                 height: cursor.height,
                 rgba: Arc::clone(rgba),
             };
+        }
+
+        // Preserve cached hotspot on lightweight move-only updates (`width == 0 && height == 0`).
+        if cursor.width > 0 && cursor.height > 0 {
+            self.hotspot_x = cursor.hotspot_x;
+            self.hotspot_y = cursor.hotspot_y;
         }
 
         CursorUploadAction::PositionOnly
@@ -543,6 +553,7 @@ pub struct HeadlessMobilePresenter {
     last_frame_h: u32,
     last_frame_bgra: Vec<u8>,
     submitted_frames: u64,
+    cached_re_presents: u64,
     last_upload_was_partial: bool,
 }
 
@@ -579,6 +590,7 @@ impl HeadlessMobilePresenter {
             last_frame_h: 0,
             last_frame_bgra: Vec::new(),
             submitted_frames: 0,
+            cached_re_presents: 0,
             last_upload_was_partial: false,
         }
     }
@@ -586,6 +598,12 @@ impl HeadlessMobilePresenter {
     /// Number of GPU frames submitted while attached.
     pub const fn submitted_frames(&self) -> u64 {
         self.submitted_frames
+    }
+
+    /// Number of zero-copy static cached frame re-presents triggered by viewport/cursor/resize
+    /// updates while attached with a cached frame (`last_frame_w > 0 && last_frame_h > 0`).
+    pub const fn cached_re_present_count(&self) -> u64 {
+        self.cached_re_presents
     }
 
     /// Number of cursor shape texture uploads executed.
@@ -596,6 +614,13 @@ impl HeadlessMobilePresenter {
     /// Whether the most recent lossless upload used partial dirty-rect updates.
     pub const fn last_upload_was_partial(&self) -> bool {
         self.last_upload_was_partial
+    }
+
+    #[inline]
+    fn re_present_cached_frame(&mut self) {
+        if self.attached && self.last_frame_w > 0 && self.last_frame_h > 0 {
+            self.cached_re_presents = self.cached_re_presents.saturating_add(1);
+        }
     }
 }
 
@@ -644,11 +669,16 @@ impl MobileSurfacePresenter for HeadlessMobilePresenter {
         if scale.is_finite() && scale > 0.0 {
             self.scale = scale;
         }
+        self.re_present_cached_frame();
         Ok(())
     }
 
     fn set_viewport_transform(&mut self, transform: ViewportTransform) {
-        self.transform = transform.sanitized();
+        let sanitized = transform.sanitized();
+        if sanitized != self.transform {
+            self.transform = sanitized;
+            self.re_present_cached_frame();
+        }
     }
 
     fn viewport_transform(&self) -> ViewportTransform {
@@ -656,7 +686,21 @@ impl MobileSurfacePresenter for HeadlessMobilePresenter {
     }
 
     fn update_cursor(&mut self, cursor: HardwareCursorOverlay) {
-        let _ = self.cursor.update(&cursor);
+        let was_visible = self.cursor.visible();
+        let prev_pos = self.cursor.position();
+        let prev_hot = self.cursor.hotspot();
+        let uploaded = matches!(
+            self.cursor.update(&cursor),
+            CursorUploadAction::UploadTexture { .. }
+        );
+        let now_visible = self.cursor.visible();
+        let changed = uploaded
+            || was_visible != now_visible
+            || (now_visible
+                && (self.cursor.position() != prev_pos || self.cursor.hotspot() != prev_hot));
+        if changed {
+            self.re_present_cached_frame();
+        }
     }
 
     fn present_hybrid(
@@ -772,6 +816,8 @@ impl MobileSurfacePresenter for HeadlessMobilePresenter {
 
     fn detach_sync(&mut self) {
         self.attached = false;
+        self.last_frame_w = 0;
+        self.last_frame_h = 0;
         self.cursor.invalidate_gpu_texture();
     }
 }
@@ -963,6 +1009,14 @@ impl PlatformVsyncTracker {
     /// epoch) and refresh period (`period_us`).
     pub fn report_vblank(&self, vblank_ts_us: u64, period_us: u64) {
         self.bridge.report_vblank(vblank_ts_us, period_us);
+    }
+
+    /// Reports a host-observed `VBlank` as a relative lead time `delta_to_next_vblank_us` from
+    /// "now" and refresh period `period_us`, aligning OS uptime clocks (`CACurrentMediaTime` /
+    /// `CLOCK_MONOTONIC`) into the [`monotonic_now_us`] epoch.
+    pub fn report_vblank_delta(&self, delta_to_next_vblank_us: u64, period_us: u64) {
+        self.bridge
+            .report_vblank_delta(delta_to_next_vblank_us, period_us);
     }
 
     /// Returns the active display refresh rate in Hz (`24..=240`).
@@ -1190,6 +1244,140 @@ mod tests {
         let stale = bridge.predict_next_vblank_at(400_000);
         assert!(!stale.is_live);
         assert_eq!(stale.next_vblank_ts_us, 400_000 + 8_333 / 2);
+    }
+
+    #[test]
+    fn vsync_clock_bridge_report_vblank_delta_aligns_to_monotonic_epoch() {
+        let tracker = PlatformVsyncTracker::new();
+        let before = monotonic_now_us();
+        tracker.report_vblank_delta(4_000, 8_333);
+        let sample = tracker.bridge().predict_next_vblank_us();
+        let after = monotonic_now_us();
+        assert!(sample.is_live);
+        assert_eq!(sample.refresh_hz, 120);
+        assert_eq!(sample.period_us, 8_333);
+        assert!(
+            sample.next_vblank_ts_us >= before
+                && sample.next_vblank_ts_us <= after.saturating_add(sample.period_us * 2),
+            "next_vblank_ts_us={} must align to monotonic_now_us() window [{before}, {}]",
+            sample.next_vblank_ts_us,
+            after.saturating_add(sample.period_us * 2)
+        );
+
+        // Zero delta (just-fired Android Choreographer VSync) extrapolates one period ahead.
+        let before0 = monotonic_now_us();
+        tracker.report_vblank_delta(0, 16_667);
+        let s0 = tracker.bridge().predict_next_vblank_us();
+        let after0 = monotonic_now_us();
+        assert!(s0.is_live);
+        assert_eq!(s0.refresh_hz, 60);
+        assert!(
+            s0.next_vblank_ts_us >= before0
+                && s0.next_vblank_ts_us <= after0.saturating_add(s0.period_us * 2),
+            "zero-delta vblank must align to monotonic_now_us() window"
+        );
+    }
+
+    #[test]
+    fn headless_presenter_re_presents_cached_frame_on_static_desktop_interactions() {
+        let mut p = HeadlessMobilePresenter::new();
+        let surf = CpuFrameSurface::from_bgra(64, 64, vec![0x55u8; 64 * 64 * 4]).expect("surf");
+        let shape: Arc<[u8]> = Arc::from(vec![0xFFu8; 16 * 16 * 4]);
+
+        // Detached: viewport/cursor/resize must never trigger re-present.
+        p.set_viewport_transform(ViewportTransform {
+            zoom: 2.0,
+            ..ViewportTransform::default()
+        });
+        p.update_cursor(HardwareCursorOverlay {
+            visible: true,
+            x: 10.0,
+            y: 10.0,
+            shape_id: 7,
+            hotspot_x: 3,
+            hotspot_y: 4,
+            width: 16,
+            height: 16,
+            rgba: Some(Arc::clone(&shape)),
+        });
+        assert_eq!(p.cached_re_present_count(), 0);
+
+        // Attached before first frame: still no cached frame to re-present.
+        p.attach_surface(
+            MobileNativeSurface::IosMetalLayer { layer_ptr: 0x1000 },
+            1170,
+            2532,
+            3.0,
+        )
+        .expect("attach");
+        p.resize(2532, 1170, 3.0).expect("resize before frame");
+        assert_eq!(p.cached_re_present_count(), 0);
+
+        // Present initial frame, then interact on a static 0 B/f desktop.
+        p.present_hybrid(&surf, None, &[], 0.0).expect("present");
+        assert_eq!(p.submitted_frames(), 1);
+        assert_eq!(p.cached_re_present_count(), 0);
+
+        // 1. Pinch-zoom / 2.2x loupe triggers zero-copy cached re-present.
+        p.set_viewport_transform(ViewportTransform {
+            zoom: 2.5,
+            pan_x: 0.4,
+            pan_y: 0.6,
+            magnifier_active: true,
+            magnifier_x: 0.5,
+            magnifier_y: 0.5,
+            magnifier_zoom: 2.2,
+        });
+        assert_eq!(p.cached_re_present_count(), 1);
+
+        // Identical viewport transform is deduplicated.
+        p.set_viewport_transform(ViewportTransform {
+            zoom: 2.5,
+            pan_x: 0.4,
+            pan_y: 0.6,
+            magnifier_active: true,
+            magnifier_x: 0.5,
+            magnifier_y: 0.5,
+            magnifier_zoom: 2.2,
+        });
+        assert_eq!(p.cached_re_present_count(), 1);
+
+        // 2. Orientation resize triggers zero-copy cached re-present.
+        p.resize(1170, 2532, 3.0).expect("rotate resize");
+        assert_eq!(p.cached_re_present_count(), 2);
+
+        // 3. Hardware cursor move-only update triggers re-present and preserves cached hotspot.
+        p.update_cursor(HardwareCursorOverlay {
+            visible: true,
+            x: 24.0,
+            y: 36.0,
+            shape_id: 7,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            width: 0,
+            height: 0,
+            rgba: None,
+        });
+        assert_eq!(p.cached_re_present_count(), 3);
+        assert_eq!(p.cursor.hotspot(), (3, 4));
+        assert_eq!(p.submitted_frames(), 1);
+
+        // 4. Detach immediately fences cached re-presents (`NoGpuSubmitAfterDetach`).
+        p.detach_sync();
+        p.set_viewport_transform(ViewportTransform::default());
+        p.resize(1170, 2532, 3.0).expect("resize detached");
+        p.update_cursor(HardwareCursorOverlay {
+            visible: true,
+            x: 50.0,
+            y: 50.0,
+            shape_id: 7,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            width: 0,
+            height: 0,
+            rgba: None,
+        });
+        assert_eq!(p.cached_re_present_count(), 3);
     }
 
     #[test]

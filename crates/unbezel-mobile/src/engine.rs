@@ -362,9 +362,9 @@ impl MobileEngine {
         self.personal.set_viewport_transform(transform);
     }
 
-    /// Feeds a host hardware `VBlank` timestamp and period (microseconds) to the `VsyncPll`.
-    pub fn report_vblank(&self, timestamp_us: u64, period_us: u64) {
-        self.personal.report_vblank(timestamp_us, period_us);
+    /// Feeds a host hardware `VBlank` relative lead time (`delta_us` until next `VBlank`) and refresh period (microseconds) to the `VsyncPll`.
+    pub fn report_vblank(&self, delta_us: u64, period_us: u64) {
+        self.personal.report_vblank(delta_us, period_us);
     }
 
     /// Returns the OpenGL ES `GL_TEXTURE_EXTERNAL_OES` texture name bound for Android `SurfaceTexture`.
@@ -444,7 +444,11 @@ impl MobileEngine {
     }
 
     /// Engages or releases remote window control (with optional hardware keyboard capture).
-    pub fn set_remote_control(&self, route: Option<&str>, keyboard_capture: bool) -> Result<(), String> {
+    pub fn set_remote_control(
+        &self,
+        route: Option<&str>,
+        keyboard_capture: bool,
+    ) -> Result<(), String> {
         self.personal.set_remote_control(route, keyboard_capture)
     }
 
@@ -462,13 +466,8 @@ impl MobileEngine {
         button: u8,
         down: bool,
     ) -> Result<(), String> {
-        self.personal.send_remote_mouse_button(
-            route,
-            nx,
-            ny,
-            mouse_button_from_code(button),
-            down,
-        )
+        self.personal
+            .send_remote_mouse_button(route, nx, ny, mouse_button_from_code(button), down)
     }
 
     /// Hot-path normalized two-axis scroll bypassing JSON serialization.
@@ -496,10 +495,7 @@ impl MobileEngine {
         modifiers: &[&str],
         key: &str,
     ) -> Result<(), String> {
-        let parsed_mods = modifiers
-            .iter()
-            .filter_map(|m| parse_key_code(m))
-            .collect();
+        let parsed_mods = modifiers.iter().filter_map(|m| parse_key_code(m)).collect();
         let parsed_key = parse_key_code(key).ok_or_else(|| format!("未知快捷键主按键: {key}"))?;
         self.personal
             .send_remote_hotkey(route, parsed_mods, parsed_key)
@@ -573,9 +569,9 @@ impl MobileEngine {
     }
 
     pub fn push_clipboard(&self, text: String, manual: bool) -> bool {
-        let Some(seq) = self
-            .bridge
-            .update_local_clipboard_for_publish(text, manual, Instant::now())
+        let Some(seq) =
+            self.bridge
+                .update_local_clipboard_for_publish(text, manual, Instant::now())
         else {
             return false;
         };
