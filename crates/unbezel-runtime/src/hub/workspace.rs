@@ -463,14 +463,14 @@ impl DeskHubRuntime {
 
     pub(super) fn remove_reachable_peer(&mut self, device_id: &DeviceId) {
         self.dormant_peers.remove(device_id);
-        self.fail_pending_wake_for_peer(device_id, "device_offline: 目标设备已离线");
-        self.pending_dormant_slide_display.remove(device_id);
         if self.peers.contains_key(device_id) {
             self.dispatch_engine(EngineInput::SetPeerReachable {
                 device: device_id.clone(),
                 reachable: false,
             });
         } else {
+            self.fail_pending_wake_for_peer(device_id, "device_offline: 目标设备已离线");
+            self.pending_dormant_slide_display.remove(device_id);
             let now_ms = self.now_ms();
             self.dispatch_engine(EngineInput::SetPeerReachable {
                 device: device_id.clone(),

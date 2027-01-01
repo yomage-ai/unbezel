@@ -16177,6 +16177,114 @@ mod tests {
         node_legacy.close("done");
     }
 
+    #[tokio::test]
+    async fn remove_reachable_peer_preserves_pending_slide_and_wake_when_peer_connected() {
+        let dev_a = make_device("dormant-hub", Platform::MacOs, 1920, 1080, 14.2);
+        let dev_connected = make_device("connected-peer", Platform::Windows, 1920, 1080, 24.0);
+        let dev_offline = make_device("offline-peer", Platform::Windows, 1920, 1080, 24.0);
+
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_a.clone(),
+            NodeIdentity::generate("dormant-hub").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+        let addr_a = node_a.local_addr().unwrap();
+        let node_connected = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_connected.clone(),
+            NodeIdentity::generate("connected-peer").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap();
+
+        let (sa, sb) = tokio::join!(node_a.accept(), node_connected.connect(addr_a));
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let (mut rt, _client, _cmd_rx, _wire_rx, mut notify_rx) =
+            DeskHubRuntime::build(dev_a.clone(), services, cfg).unwrap();
+
+        // 1. Dormant peer transitions to live connection: backend calls `remove_reachable_peer`
+        //    right after `LayoutChanged`, before v3 capability probes return.
+        rt.upsert_reachable_peer(
+            dev_connected.clone(),
+            &"c".repeat(64),
+            None,
+            Some(Edge::Right),
+        );
+        rt.wake_remote_display(dev_connected.id.clone(), true);
+        rt.pending_dormant_slide_display
+            .insert(dev_connected.id.clone(), 0);
+
+        rt.add_peer(sa.unwrap().unwrap(), Some(Edge::Right), None);
+        // Drain notifications emitted before dormant cleanup.
+        while notify_rx.try_recv().is_ok() {}
+
+        rt.remove_reachable_peer(&dev_connected.id);
+
+        assert!(
+            rt.pending_wakes.contains_key(&dev_connected.id),
+            "cleaning up dormant record for a live peer must preserve pending wake"
+        );
+        assert_eq!(
+            rt.pending_dormant_slide_display.get(&dev_connected.id),
+            Some(&0),
+            "cleaning up dormant record for a live peer must preserve pending dormant slide display"
+        );
+        while let Ok(n) = notify_rx.try_recv() {
+            if let HubNotification::WakeDisplayResult { device_id, result } = n
+                && device_id == dev_connected.id
+            {
+                panic!(
+                    "connected peer must not receive bogus device_offline wake failure: {result:?}"
+                );
+            }
+        }
+
+        // 2. Truly offline dormant peer: `remove_reachable_peer` must fail pending wake and
+        //    clear `pending_dormant_slide_display`.
+        rt.upsert_reachable_peer(dev_offline.clone(), &"d".repeat(64), None, Some(Edge::Left));
+        rt.wake_remote_display(dev_offline.id.clone(), false);
+        rt.pending_dormant_slide_display
+            .insert(dev_offline.id.clone(), 1);
+        while notify_rx.try_recv().is_ok() {}
+
+        rt.remove_reachable_peer(&dev_offline.id);
+
+        assert!(!rt.pending_wakes.contains_key(&dev_offline.id));
+        assert!(
+            !rt.pending_dormant_slide_display
+                .contains_key(&dev_offline.id)
+        );
+        let mut saw_offline_failure = false;
+        while let Ok(n) = notify_rx.try_recv() {
+            if let HubNotification::WakeDisplayResult { device_id, result } = n
+                && device_id == dev_offline.id
+                && !result.awake
+                && result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("device_offline"))
+            {
+                saw_offline_failure = true;
+            }
+        }
+        assert!(
+            saw_offline_failure,
+            "truly offline dormant peer must fail pending wake with device_offline"
+        );
+
+        rt.shutdown_all_peers();
+        sb.unwrap().close("done");
+        node_a.close("done");
+        node_connected.close("done");
+    }
+
     #[test]
     fn usp_prewarm_request_ids_are_monotonic_unique_and_tracked_per_peer() {
         let peek_before = peek_next_usp_prewarm_request_id();

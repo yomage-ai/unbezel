@@ -24,9 +24,9 @@ static E2E_BENCH_LOCK: Mutex<()> = Mutex::new(());
 use unbezel_stream::{
     AUDIO_SAMPLE_RATE_HZ, AUDIO_SAMPLES_2_5MS, AUDIO_SAMPLES_5MS, AudioCodecTag, CURSOR_MOVE_LEN,
     ChaosDropConfig, ChaosTransport, CipherSuite, CursorShape, DEFAULT_AV_SYNC_BUDGET_US,
-    HybridPixelFormat, MediaDatagramTransport, ReceivedFrame, ReceiverConfig, SenderConfig,
-    SessionCredentials, StreamCapabilities, StreamMode, UspReceiver, UspSender, VideoCodec,
-    build_stream_offer, negotiate_stream_accept,
+    HybridPixelFormat, LinkProfile, MediaDatagramTransport, ReceivedFrame, ReceiverConfig,
+    SenderConfig, SessionCredentials, StreamCapabilities, StreamMode, UspReceiver, UspSender,
+    VideoCodec, build_stream_offer, negotiate_stream_accept,
 };
 use unbezel_stream_hw::{
     DecodeConfig, EncodeConfig, HardwareVideoDecoder, HardwareVideoEncoder, SyntheticCaptureSource,
@@ -2855,6 +2855,11 @@ fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() 
 
     let mut recv_cfg = ReceiverConfig::new(width, height, fps, StreamMode::HybridAdaptive);
     recv_cfg.max_symbol_bytes = 1500;
+    // On Windows runners without `timeBeginPeriod(1)`, the 15.625 ms OS timer tick exceeds LAN's
+    // 15 ms `hybrid_reorder_timeout()`. Keep sender on `LinkProfile::Lan` while using `WanRelay`'s
+    // 40 ms receiver reorder budget so transient CI timer ticks or loopback NACK round-trips do
+    // not force spurious desync across 52 sequential settle batches.
+    recv_cfg.cc.profile = LinkProfile::WanRelay;
 
     let (mut sender, mut receiver) =
         bind_loopback_pair(&sender_cfg, &recv_cfg, &creds, Some(enc), Some(dec));
@@ -2977,10 +2982,22 @@ fn ultrawide_3440x1440_hybrid_drag_and_progressive_settle_never_exhausts_pool() 
         max_blocks_per_tick = max_blocks_per_tick.max(rep.blocks_sent);
         settle_batches += 1;
 
-        let rx = receiver
-            .poll_frame(Duration::from_secs(2))
-            .expect("poll progressive settle chunk")
-            .expect("settle chunk must arrive");
+        let poll_deadline = Instant::now() + Duration::from_secs(2);
+        let rx = loop {
+            if let Some(frame) = receiver
+                .poll_frame(Duration::from_millis(5))
+                .expect("poll progressive settle chunk")
+            {
+                break frame;
+            }
+            // Pump sender feedback so any loopback packet loss or stall NACK retransmits promptly
+            // instead of deadlocking the single-threaded test loop.
+            let _ = sender.poll_feedback();
+            assert!(
+                Instant::now() < poll_deadline,
+                "settle chunk must arrive (batch {settle_batches})"
+            );
+        };
         assert!(matches!(rx, ReceivedFrame::Desktop { .. }));
         assert!(settle_batches <= 80, "progressive settle failed to finish");
     }
