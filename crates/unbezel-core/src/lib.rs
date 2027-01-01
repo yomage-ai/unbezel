@@ -12,6 +12,7 @@ pub mod error;
 pub mod keymap;
 pub mod layout;
 pub mod lock_order;
+pub mod mobile_gesture;
 pub mod otp;
 pub mod resistance;
 

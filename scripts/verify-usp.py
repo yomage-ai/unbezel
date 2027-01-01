@@ -123,6 +123,13 @@ PIPELINE_REPLAYS = {
                        ("unbezel-runtime", "usp_stream::pipeline::tlc_congestion_loop")],
     "EdgeResistance": [("unbezel-runtime", "usp_stream::pipeline::tlc_edge_resistance")],
     "Presentation": [("unbezel-runtime", "usp_stream::pipeline::tlc_presentation")],
+    "MobileLifecycle": [("unbezel-runtime", "tlc_mobile_lifecycle")],
+    "MobileGesture": [("unbezel-core", "tlc_mobile_gesture")],
+    "PrivacyCurtain": [("unbezel-runtime", "hub::tests::privacy_curtain::tlc_privacy_curtain")],
+}
+PIPELINE_TARGETS = {
+    "MobileLifecycle": ["--test", "tlc_mobile_lifecycle"],
+    "MobileGesture": ["--test", "mobile_gesture_contract"],
 }
 MOBILE_MODELS = ("MobileLifecycle", "MobileGesture", "PrivacyCurtain")
 PACING_MODELS = ("QuicPacing",)
@@ -253,24 +260,28 @@ def main():
     PHASE12.mkdir(parents=True, exist_ok=True)
     jar = tools()
     tables = {}
-    extended_counts = {}
+    extended_tables = {}
     for model, (_, controls) in MODELS.items():
         for mode, prop in controls.items():
             check(jar, model, mode, prop)
         tables[model] = check(jar, model, "fixed")
         if model in EXTENDED_MODES:
-            extended_counts[model] = check(jar, model, "extended", width=EXTENDED_MODES[model])[1]
+            extended_tables[model] = check(jar, model, "extended", width=EXTENDED_MODES[model])
     if "--models-only" in sys.argv[1:]:
         mobile_edges = sum(tables[name][1] for name in MOBILE_MODELS)
-        ext_edges = sum(extended_counts.values())
+        ext_edges = sum(n for _, n in extended_tables.values())
         print(f"TLC models passed ({len(MODELS)} models, {ext_edges} extended edges, {mobile_edges} Phase 12 mobile edges)")
         return
     pipeline_count = 0
+    mobile = {}
     for model, consumers in PIPELINE_REPLAYS.items():
         table, rows = tables.pop(model)
         pipeline_count += rows
+        if model in MOBILE_MODELS:
+            mobile[model] = rows
+        target = PIPELINE_TARGETS.get(model, ["--lib"])
         for package, test in consumers:
-            replay(["--lib"], test, {"USP_PIPELINE_TABLE": str(table)},
+            replay(target, test, {"USP_PIPELINE_TABLE": str(table)},
                    [f"Checked {rows} TLC cases for {model}"], package=package)
     desktop, count = tables.pop("Desktop")
     ltr, ltr_count = tables.pop("Ltr")
@@ -282,7 +293,6 @@ def main():
     tiles = {name: tables.pop(name)[1] for name in TILE_MODELS}
     sender = {name: tables.pop(name)[1] for name in SENDER_MODELS}
     display = {name: tables.pop(name)[1] for name in DISPLAY_MODELS}
-    mobile = {name: tables.pop(name)[1] for name in MOBILE_MODELS}
     replay(["--lib"], "desktop::tests::tlc_transitions", {"USP_TLC_TABLE": str(desktop)},
            [f"Checked {count} TLC decisions against DesktopCommit"])
     replay(["--test", "fec_contract"], "tlc_fec_contracts", {"USP_TLC_DIR": str(PHASE2)},
@@ -293,10 +303,17 @@ def main():
            {"USP_SESSION_DIR": str(PHASE4)},
            [f"Checked {n} TLC cases for {model}" for model, n in runtime.items()],
            package="unbezel-runtime")
-    replay(["--test", "input_focus"], "tlc_input_focus", {"USP_FOCUS_TABLE": str(focus)},
-           [f"Checked {focus_count} TLC cases for InputFocus"], package="unbezel-core")
+    focus_ext, focus_ext_count = extended_tables["InputFocus"]
+    replay(["--test", "input_focus"], "tlc_input_focus",
+           {"USP_FOCUS_TABLE": str(focus), "USP_FOCUS_EXTENDED_TABLE": str(focus_ext)},
+           [f"Checked {focus_count} TLC cases for InputFocus",
+            f"Checked {focus_ext_count} TLC cases for InputFocus (extended)"],
+           package="unbezel-core")
+    lease_ext, lease_ext_count = extended_tables["ControlLease"]
     replay(["--lib"], "hub::tests::focus_contract::tlc_control_lease",
-           {"USP_LEASE_TABLE": str(lease)}, [f"Checked {lease_count} TLC cases for ControlLease"],
+           {"USP_LEASE_TABLE": str(lease), "USP_LEASE_EXTENDED_TABLE": str(lease_ext)},
+           [f"Checked {lease_count} TLC cases for ControlLease",
+            f"Checked {lease_ext_count} TLC cases for ControlLease (extended)"],
            package="unbezel-runtime")
     replay(["--lib"], "receiver::tests::display::tlc_display", {"USP_DISPLAY_DIR": str(PHASE6)},
            [f"Checked {display[model]} TLC cases for {model}" for model in ("Resolution", "DecodeEpoch")])
@@ -307,20 +324,28 @@ def main():
            [f"Checked {n} TLC cases for {model}" for model, n in sender.items()])
     replay(["--test", "refinement"], "tlc_refinement", {"USP_TILE_DIR": str(PHASE8)},
            [f"Checked {n} TLC cases for {model}" for model, n in tiles.items()])
+    perm_messages = []
+    for model, n in permissions.items():
+        perm_messages.append(f"Checked {n} TLC cases for {model}")
+        if model in extended_tables:
+            perm_messages.append(f"Checked {extended_tables[model][1]} TLC cases for {model} (extended)")
     replay(["--lib"], "hub::tests::revocation::tlc_permissions",
            {"USP_PERMISSION_DIR": str(PHASE9)},
-           [f"Checked {n} TLC cases for {model}" for model, n in permissions.items()],
+           perm_messages,
            package="unbezel-runtime")
     replay(["--test", "quic_pacing"], "tlc_quic_pacing",
            {"USP_PACING_DIR": str(PHASE10)},
            [f"Checked {n} TLC cases for {model}" for model, n in pacing.items()])
-    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-runtime", "--test", "usp_stream_e2e"],
+    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-runtime",
+                    "--test", "usp_stream_e2e", "--test", "tlc_mobile_lifecycle"],
                    cwd=ROOT, check=True)
-    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-core", "--test", "input_focus"],
+    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-core",
+                    "--test", "input_focus", "--test", "mobile_gesture_contract"],
                    cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-runtime", "--lib",
                     "--", "usp_stream::contracts::", "usp_stream::sender_commit::",
                     "hub::tests::usp_stale_control_", "hub::tests::revocation::",
+                    "hub::tests::privacy_curtain::",
                     "usp_stream::revocation::",
                     "hub::tests::focus_contract::", "session::tests::live_peer_input_",
                     "usp_stream::tests::mid_stream_reconfigure_sender_resolution_"],
@@ -334,14 +359,14 @@ def main():
                     "--test", "quic_pacing", "--test", "visual_quality", "--test", "e2e_pipeline"], cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-stream-hybrid",
                     "--test", "zero_alloc"], cwd=ROOT, check=True)
-    total = (pipeline_count + count + ltr_count + lease_count + focus_count
+    ext_edges = sum(n for _, n in extended_tables.values())
+    mobile_edges = sum(mobile.values())
+    total = (pipeline_count + count + ltr_count + lease_count + focus_count + ext_edges
              + sum(n for _, n in tables.values()) + sum(runtime.values())
              + sum(display.values()) + sum(sender.values()) + sum(tiles.values())
              + sum(permissions.values()) + sum(pacing.values()))
-    mobile_edges = sum(mobile.values())
-    ext_edges = sum(extended_counts.values())
     print(f"USP verification passed ({len(MODELS)} models, {total} Rust replay cases, "
-          f"{ext_edges} extended TLC edges, {mobile_edges} Phase 12 mobile TLC edges)")
+          f"{ext_edges} extended Rust replay edges, {mobile_edges} Phase 12 mobile Rust replay edges)")
     print("Native Mac/Windows pair:", "passed" if all(pair) else "NOT RUN (no device archives)")
 
 

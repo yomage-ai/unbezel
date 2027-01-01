@@ -10735,21 +10735,15 @@ impl DeskHubRuntime {
             return;
         }
         let seq = generation as u32;
-        let (decision, live_after_completed) = {
-            let Some(peer) = self.peers.get_mut(peer_id) else {
-                return;
-            };
-            let decision = peer.entry_warp.observe_entry(seq);
-            let live = peer.entry_warp.is_live_after_completed(seq);
-            (decision, live)
-        };
-        let authorized = match decision {
-            WarpDecision::Accept => self.authorize_entry(peer_id),
-            WarpDecision::Duplicate | WarpDecision::Stale => {
-                live_after_completed && self.authorize_input_event(peer_id, false)
-            }
-        };
-        if !authorized {
+        let matches_active_gen = self.peers.get(peer_id).is_some_and(|peer| {
+            // Side-effect-free exact active generation check (`ControlLease.tla::FreshGrant`):
+            // `InputText` must NEVER open a new generation or accept a stale/completed generation.
+            let mut probe = peer.entry_warp;
+            peer.entry_warp.allows_input()
+                && peer.entry_warp.is_live_after_completed(seq)
+                && probe.observe_entry(seq) == WarpDecision::Duplicate
+        });
+        if !matches_active_gen || !self.authorize_input_event(peer_id, false) {
             return;
         }
         if let Err(err) = self.injector.type_text(text)
@@ -14842,6 +14836,7 @@ mod tests {
 
     mod focus_contract;
     mod mesh;
+    mod privacy_curtain;
     mod revocation;
 
     #[tokio::test]

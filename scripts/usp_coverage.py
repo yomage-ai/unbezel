@@ -13,6 +13,9 @@ RX = "crates/unbezel-stream/src/receiver/tests/pipeline.rs"
 TX = "crates/unbezel-stream/src/sender/tests/commit.rs"
 RUNTIME = "crates/unbezel-runtime/src/usp_stream/pipeline.rs"
 PUMP = "crates/unbezel-stream-transport/src/fallback.rs"
+MOBILE_GESTURE_REPLAY = "crates/unbezel-core/tests/mobile_gesture_contract.rs"
+MOBILE_LIFECYCLE_REPLAY = "crates/unbezel-runtime/tests/tlc_mobile_lifecycle.rs"
+PRIVACY_CURTAIN_REPLAY = "crates/unbezel-runtime/src/hub/tests/privacy_curtain.rs"
 RULES = {
     "HybridRoi": ("Canvas", RX, {
         "stream/src/receiver.rs": r"roi|video_region|compositor_sharp|deferred_video|finish_decoded_video",
@@ -61,15 +64,32 @@ RULES = {
         "stream-hw/src/win_nvenc.rs": r"ColorSpace|AutoProcessingMode",
         "stream-hybrid/src/classifier.rs": r"settle|classify_frame",
     }),
+    "MobileLifecycle": ("NoGpuSubmitAfterDetach", MOBILE_LIFECYCLE_REPLAY, {
+        "stream-hw/src/mobile.rs": r"MobileSurfacePresenter|MobileGpuPresenter|HeadlessMobilePresenter|attach_surface|detach_sync|present_hybrid|present_rgba_dirty|ViewportTransform|HardwareCursorOverlay|VsyncClockBridge",
+        "stream-hw/src/ios.rs": r"IosMetalPresenter|attach_surface|detach_sync|present_hybrid|present_rgba_dirty|VideoToolbox|IosHardwareDecoder",
+        "stream-hw/src/ios_vt_metal.m": r"detach|waitUntilCompleted|present|CAMetalLayer|CVPixelBuffer|IOSurface|CADisplayLink|VTDecompression",
+        "stream-hw/src/android.rs": r"AndroidMediaCodecDecoder|AMediaCodec|ANativeWindow|SurfaceTexture|new_with_surface|oes_readback",
+        "stream-hw/src/android_gles.rs": r"AndroidGlesPresenter|attach_surface|detach_sync|present_hybrid|present_rgba_dirty|eglMakeCurrent|eglDestroySurface|glFinish",
+        "runtime/src/mobile_space.rs": r"app_foreground|handle_app_foreground|handle_network_changed|first_frame|attach_video_surface|detach_video_surface|rebind_udp|RelayRebind|ForegroundProbe|suspended_stream",
+    }),
+    "MobileGesture": ("ZeroStuckButtonsOnInterrupt", MOBILE_GESTURE_REPLAY, {
+        "core/src/mobile_gesture.rs": r"MobileGestureMachine|GestureMode|GestureState|GestureAction|GestureInterrupt|StickyModifiers|disambig|view_only|drag|pinch|scroll|right_click",
+    }),
+    "PrivacyCurtain": ("SameSpaceHandoffNeverLocks", PRIVACY_CURTAIN_REPLAY, {
+        "runtime/src/hub/workspace.rs": r"privacy_curtain|PrivacyCurtain|teardown_privacy_curtain|lock_on_disconnect|locally_escaped|trigger_lock_screen",
+        "runtime/src/hub.rs": r"teardown_privacy_curtain|has_other_active_same_space_controller|handle_privacy_curtain|lock_on_remote_disconnect|allow_privacy_curtain",
+    }),
 }
 # New wire or state fields can have names unknown to today's classifiers.
 STATE = {
     "stream/src/sender.rs": ("UspSender", "EncoderRecovery"),
     "stream/src/receiver.rs": ("UspReceiver", "HybridRoi"),
     "stream-hw/src/types.rs": ("EncodedSlice", "EncoderRecovery"),
+    "stream-hw/src/mobile.rs": ("HeadlessMobilePresenter", "MobileLifecycle"),
     "stream-transport/src/udp.rs": ("PriorityTxState", "PriorityReorder"),
     "stream-core/src/cc.rs": ("UspCc", "CongestionLoop"),
     "stream-transport/src/fallback.rs": ("QuicPacedTxConfig", "CongestionLoop"),
+    "core/src/mobile_gesture.rs": ("MobileGestureMachine", "MobileGesture"),
 }
 ITEM = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*(fn|struct|enum|trait)\s+(\w+)")
 HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
