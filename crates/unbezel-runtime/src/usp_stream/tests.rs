@@ -2956,7 +2956,7 @@ fn paced_quic_sender_transport_tx_bytes_matches_wire_and_excludes_shutdown_drops
             }
             self.sent_wire_bytes
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
-            self.sent_packets.fetch_add(1, Ordering::Relaxed);
+            self.sent_packets.fetch_add(1, Ordering::Release);
             Ok(())
         }
 
@@ -3015,19 +3015,22 @@ fn paced_quic_sender_transport_tx_bytes_matches_wire_and_excludes_shutdown_drops
     let (mut fast_sender, fast_wire, fast_pkts) = make_sender(100_000_000, 4_000);
     let bgra = vec![0x7Fu8; 64 * 64 * 4];
     let view = HybridFrameView::new(&bgra, 64, 64, HybridPixelFormat::Bgra8).unwrap();
-    fast_sender
+    let rep = fast_sender
         .send_desktop_frame(view, &[], 100_000)
         .expect("send frame");
+    let expected_pkts = u64::try_from(rep.packets_sent).expect("packet count fits in u64");
+    assert!(expected_pkts > 0);
     let wait_start = Instant::now();
-    while fast_sender.transport().tx_queue_len() > 0
+    while (fast_sender.transport().tx_queue_len() > 0
+        || fast_pkts.load(Ordering::Acquire) < expected_pkts)
         && wait_start.elapsed() < Duration::from_secs(2)
     {
         std::thread::sleep(Duration::from_millis(2));
     }
     fast_sender.shutdown();
     let fast_stats = fast_sender.stats();
-    let actual_fast_wire = fast_wire.load(Ordering::Relaxed);
-    assert!(actual_fast_wire > 0 && fast_pkts.load(Ordering::Relaxed) > 0);
+    let actual_fast_wire = fast_wire.load(Ordering::Acquire);
+    assert!(actual_fast_wire > 0 && fast_pkts.load(Ordering::Acquire) == expected_pkts);
     assert_eq!(
         fast_stats.transport.tx_bytes, actual_fast_wire,
         "transport.tx_bytes must match actual QUIC datagram bytes transmitted"
