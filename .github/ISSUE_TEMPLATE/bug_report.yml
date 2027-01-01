@@ -1,0 +1,51 @@
+name: Bug 报告 / Bug Report
+description: 反馈 Unbezel 的崩溃、串流异常、跨屏输入或连接问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先确认这**不是未公开的安全漏洞**（安全问题请走 [私密漏洞报告](https://github.com/yomage-ai/unbezel/security/advisories/new)）。
+  - type: input
+    id: version
+    attributes:
+      label: Unbezel 版本
+      description: 例如 v0.3.15 或具体 commit SHA
+      placeholder: "v0.3.15"
+    validations:
+      required: true
+  - type: checkboxes
+    id: platforms
+    attributes:
+      label: 受影响平台
+      options:
+        - label: macOS (Apple Silicon / Intel)
+        - label: Windows
+        - label: iOS / iPadOS
+        - label: Android
+        - label: Linux / Relay 服务端
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与预期行为
+      description: 请简述实际发生了什么，以及您预期的行为。
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏日志 / 诊断信息
+      description: 如涉及连接、串流或崩溃问题，请附带脱敏后的日志片段（注意隐藏令牌与私密信息）。
+      render: text

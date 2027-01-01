@@ -1,0 +1,11 @@
+# Default code owners for sensitive infrastructure, protocols, formal models, and security docs.
+/.github/ @BYC30 @xiaoxiongmao5 @yomage-mage
+/SECURITY.md @BYC30 @xiaoxiongmao5 @yomage-mage
+/CLA.md @BYC30 @xiaoxiongmao5 @yomage-mage
+/LICENSE @BYC30 @xiaoxiongmao5 @yomage-mage
+/TRADEMARK.md @BYC30 @xiaoxiongmao5 @yomage-mage
+/formal/ @BYC30 @xiaoxiongmao5 @yomage-mage
+/scripts/release_gate.py @BYC30 @xiaoxiongmao5 @yomage-mage
+/crates/unbezel-proto/ @BYC30 @xiaoxiongmao5 @yomage-mage
+/crates/unbezel-relay-proto/ @BYC30 @xiaoxiongmao5 @yomage-mage
+/crates/unbezel-stream-proto/ @BYC30 @xiaoxiongmao5 @yomage-mage
