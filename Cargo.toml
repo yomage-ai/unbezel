@@ -131,4 +131,5 @@ debug = false
 [profile.ios-release]
 inherits = "release"
 opt-level = "s"
+lto = true
 codegen-units = 1
