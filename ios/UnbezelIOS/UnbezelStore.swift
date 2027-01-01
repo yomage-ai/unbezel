@@ -896,11 +896,18 @@ private struct PendingPasteboardWrite {
 @MainActor
 final class UnbezelStore: ObservableObject {
     @Published private(set) var snapshot = MobileUiSnapshot()
-    @Published var remoteScreenshot: UIImage?
+    @Published private(set) var remoteScreenshot: UIImage?
     @Published private(set) var remoteScreenshotRoute: String?
     @Published private(set) var remoteScreenshotFrameSeq: UInt64 = 0
     @Published private(set) var remoteScreenshotIsUspLive: Bool = false
     @Published private(set) var remoteScreenshotSessionId: UInt64 = 0
+    @Published private(set) var isMetalSurfaceAttached: Bool = false
+    @Published var autoUnmuteOnHeadphones: Bool = false {
+        didSet {
+            defaults.set(autoUnmuteOnHeadphones, forKey: autoUnmuteOnHeadphonesKey)
+        }
+    }
+    @Published var pendingRemoteDeepLinkQuery: String?
     @Published var activeNotice: UiNotice?
     @Published var tablePreviews: [String: UIImage] = [:]
     private var tablePreviewOrder: [String] = []
@@ -940,11 +947,14 @@ final class UnbezelStore: ObservableObject {
     private var pendingUspFrame: DecodedUspFrame?
     private var noticeDismissTask: Task<Void, Never>?
     private let discovery = BonjourDiscovery()
+    private var networkMonitor: NetworkPathMonitorService?
+    private var deepLinkObserver: NSObjectProtocol?
     private let defaults = UserDefaults.standard
     private var foreground = true
     private var backgroundedAt: Date?
     private let deviceIdKey = "unbezel.ios.device_id"
     private let skippedUpdateVersionKey = "unbezel.ios.skipped_update_version"
+    private let autoUnmuteOnHeadphonesKey = "unbezel.ios.auto_unmute_on_headphones"
     nonisolated static let lastOtpSyncSummaryKey = "unbezel.ios.last_otp_sync_summary"
     private static let manifestURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest/download/latest.json")!
     private static let releasePageURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest")!
@@ -973,9 +983,15 @@ final class UnbezelStore: ObservableObject {
               !remote.stream.connecting,
               !remote.stream.waking,
               let target = remote.viewTarget,
-              remoteScreenshot != nil,
-              remoteScreenshotRoute == target,
               remote.frameSeq > 0 else {
+            return false
+        }
+        // Zero-copy Metal surface mode: frames present directly on GPU without CPU `UIImage` copies.
+        if isMetalSurfaceAttached && remote.stream.active && remote.hasFrame {
+            return true
+        }
+        guard remoteScreenshot != nil,
+              remoteScreenshotRoute == target else {
             return false
         }
         if remoteScreenshotIsUspLive {
@@ -987,7 +1003,9 @@ final class UnbezelStore: ObservableObject {
     }
 
     var activeRemoteFrameSeq: UInt64 {
-        remoteScreenshotIsUspLive ? snapshot.remote.frameSeq : remoteScreenshotFrameSeq
+        (isMetalSurfaceAttached && snapshot.remote.stream.active) || remoteScreenshotIsUspLive
+            ? snapshot.remote.frameSeq
+            : remoteScreenshotFrameSeq
     }
 
     init() {
@@ -1021,12 +1039,18 @@ final class UnbezelStore: ObservableObject {
         }
 
         self.skippedUpdateVersion = defaults.string(forKey: skippedUpdateVersionKey).map(Self.normalizeVersion)
+        self.autoUnmuteOnHeadphones = defaults.bool(forKey: autoUnmuteOnHeadphonesKey)
         setupCallbacks()
         bootEngine()
+        startNetworkPathMonitor()
+        setupDeepLinkObserver()
         ensureBackgroundReadableStorage()
         loadExistingInboxFilesAsync()
         refreshOtpSyncSummary()
         scheduleInitialUpdateCheck()
+        if let pending = RemoteDesktopDeepLinkBridge.shared.consumePendingTargetQuery() {
+            pendingRemoteDeepLinkQuery = pending
+        }
     }
 
     static func resolvedDeviceIdentity() -> (inboxDir: String, deviceId: String, deviceName: String) {
@@ -1338,7 +1362,8 @@ final class UnbezelStore: ObservableObject {
 
     // MARK: - Targets & Clipboard
 
-    func selectFileTarget(_ route: String?) {
+    @discardableResult
+    func selectFileTarget(_ route: String?) -> Bool {
         dispatchAction("select_file_target", ["route": route ?? NSNull()])
     }
 
@@ -1444,11 +1469,22 @@ final class UnbezelStore: ObservableObject {
         return (false, nil, "暂未送到在线设备，请确认两台设备在同一局域网且保持连接。")
     }
 
+    func onAppWillResignActive() {
+        releaseAllInput()
+        if isMetalSurfaceAttached {
+            detachVideoSurfaceSync()
+        }
+    }
+
     func onAppEnteredBackground() {
         guard foreground else { return }
         foreground = false
         backgroundedAt = Date()
         releaseAllInput()
+        detachVideoSurfaceSync()
+        if personalPort > 0 {
+            setAppForeground(false)
+        }
         if snapshot.remote.stream.active || snapshot.remote.stream.connecting || snapshot.remote.stream.waking {
             stopRemoteStream()
         }
@@ -1460,6 +1496,9 @@ final class UnbezelStore: ObservableObject {
     func onAppBecameActive() {
         let currentCount = UIPasteboard.general.changeCount
         foreground = true
+        if personalPort > 0 {
+            setAppForeground(true)
+        }
         validatePendingPasteboardWrite(against: snapshot.personal)
         if let pending = pendingPasteboardWrite {
             pendingPasteboardWrite = nil
@@ -1476,6 +1515,9 @@ final class UnbezelStore: ObservableObject {
             PasteboardCoordinator.shared.syncChangeCount()
         }
         refreshOtpSyncSummary()
+        if let pendingQuery = RemoteDesktopDeepLinkBridge.shared.consumePendingTargetQuery() {
+            pendingRemoteDeepLinkQuery = pendingQuery
+        }
         if let since = backgroundedAt {
             backgroundedAt = nil
             let elapsed = max(0, Int(Date().timeIntervalSince(since) * 1000))
@@ -1486,6 +1528,95 @@ final class UnbezelStore: ObservableObject {
         refreshDiscovery()
         syncShareExtension()
         publishSharedContent()
+    }
+
+    private func startNetworkPathMonitor() {
+        let monitor = NetworkPathMonitorService { [weak self] epoch in
+            Task { @MainActor [weak self] in
+                guard let self, self.personalPort > 0 else { return }
+                self.lanIp = self.bridge.detectLanIp() ?? self.lanIp
+                self.notifyNetworkChanged(interfaceEpoch: epoch)
+            }
+        }
+        networkMonitor = monitor
+        monitor.start()
+    }
+
+    private func setupDeepLinkObserver() {
+        deepLinkObserver = NotificationCenter.default.addObserver(
+            forName: RemoteDesktopDeepLinkBridge.pendingTargetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                if let query = RemoteDesktopDeepLinkBridge.shared.consumePendingTargetQuery() {
+                    self?.pendingRemoteDeepLinkQuery = query
+                }
+            }
+        }
+    }
+
+    func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "unbezel" else { return }
+        let host = url.host?.lowercased() ?? ""
+        if host == "remote" || url.path.lowercased().contains("remote") {
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let target = comps?.queryItems?.first(where: { $0.name == "target" || $0.name == "device" })?.value
+            let cleaned = target?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            pendingRemoteDeepLinkQuery = cleaned.isEmpty ? "__auto__" : cleaned
+        }
+    }
+
+    func resolveMemberForDeepLink(query: String) -> PersonalMemberUi? {
+        let members = snapshot.personal.members.filter { !$0.paused }
+        if query == "__auto__" || query.isEmpty {
+            return members.first(where: { $0.reachable && $0.platformKind != "mobile" })
+                ?? members.first(where: \.reachable)
+        }
+        let lower = query.lowercased()
+        if let exact = members.first(where: {
+            $0.fingerprint.lowercased() == lower
+                || $0.route?.lowercased() == lower
+                || $0.peerId?.lowercased() == lower
+                || $0.displayName.lowercased() == lower
+                || $0.code.lowercased() == lower
+        }) {
+            return exact
+        }
+        return members.first(where: {
+            $0.displayName.lowercased().contains(lower) || $0.name.lowercased().contains(lower)
+        })
+    }
+
+    func sendPickedPhotosToTarget(_ items: [PhotosPickerItem], expectedTarget: String) {
+        guard !items.isEmpty, !expectedTarget.isEmpty else { return }
+        let count = items.count
+        showNotice(level: "info", message: "正在投递 \(count) 项相册内容到当前桌面…")
+        Task { [weak self] in
+            guard let self else { return }
+            let stagingDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("unbezel-outgoing", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            do {
+                let staged = try await Task.detached(priority: .userInitiated) { () -> [URL] in
+                    try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                    return try await TableStaging.load(items, into: stagingDir)
+                }.value
+                var sentCount = 0
+                for fileUrl in staged {
+                    if self.dispatchAction("send_file", ["expected_target": expectedTarget, "path": fileUrl.path]) {
+                        sentCount += 1
+                    }
+                }
+                if sentCount > 0 {
+                    self.showNotice(level: "ok", message: "已将 \(sentCount) 项相册内容投递至当前桌面收件箱")
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: stagingDir)
+                self.appendLog(level: "error", message: "读取所选相册内容失败: \(error.localizedDescription)")
+                self.showNotice(level: "error", message: "读取所选照片失败，请重试")
+            }
+        }
     }
 
     // MARK: - Direct File Transfer & Remote Control
@@ -1756,6 +1887,76 @@ final class UnbezelStore: ObservableObject {
 
     func releaseAllInput() {
         bridge.releaseAllInput()
+    }
+
+    // MARK: - Zero-Copy Metal Surface, Viewport Transform, Relative Token Input & Cursor
+
+    func setMetalSurfaceAttached(_ attached: Bool) {
+        if isMetalSurfaceAttached != attached {
+            isMetalSurfaceAttached = attached
+        }
+    }
+
+    func detachVideoSurfaceSync() {
+        isMetalSurfaceAttached = false
+        bridge.detachVideoSurface()
+    }
+
+    func setViewportTransform(_ transform: ViewportTransformState) {
+        let t = transform.sanitized()
+        bridge.setViewportTransform(
+            zoom: t.zoom,
+            panX: t.panX,
+            panY: t.panY,
+            magnifierActive: t.magnifierActive,
+            magnifierX: t.magnifierX,
+            magnifierY: t.magnifierY,
+            magnifierZoom: t.magnifierZoom
+        )
+    }
+
+    func setRelativeLock(routeToken: UInt64, locked: Bool) {
+        bridge.setRelativeLock(routeToken: routeToken, locked: locked)
+    }
+
+    func sendPointerDelta(routeToken: UInt64, dx: Float, dy: Float) {
+        guard canInteractWithRemote, routeToken != 0 else { return }
+        bridge.pointerDelta(routeToken: routeToken, dx: dx, dy: dy)
+    }
+
+    func sendRelativeMouseButton(routeToken: UInt64, button: UInt8, down: Bool) {
+        guard routeToken != 0 else { return }
+        if down && !canInteractWithRemote { return }
+        bridge.relativeMouseButton(routeToken: routeToken, button: button, down: down)
+    }
+
+    func sendRelativeScroll(routeToken: UInt64, dx: Float, dy: Float) {
+        guard canInteractWithRemote, routeToken != 0 else { return }
+        bridge.relativeScroll(routeToken: routeToken, dx: dx, dy: dy)
+    }
+
+    func sendRemoteInputTextDirect(_ text: String) {
+        guard !text.isEmpty, canInteractWithRemote else { return }
+        bridge.inputText(text)
+    }
+
+    func latestCursor() -> RemoteCursorMeta? {
+        bridge.latestCursor()
+    }
+
+    func latestCursorNormalized() -> CGPoint? {
+        guard let meta = bridge.latestCursor() else { return nil }
+        let remote = snapshot.remote
+        let srcW = remote.stream.width > 0
+            ? Float(remote.stream.width)
+            : max(remote.logicalWidth, 1.0)
+        let srcH = remote.stream.height > 0
+            ? Float(remote.stream.height)
+            : max(remote.logicalHeight, 1.0)
+        guard srcW > 1, srcH > 1 else { return nil }
+        let nx = min(max(meta.x / srcW, 0.0), 1.0)
+        let ny = min(max(meta.y / srcH, 0.0), 1.0)
+        return CGPoint(x: CGFloat(nx), y: CGFloat(ny))
     }
 
     func sendRemoteClick(

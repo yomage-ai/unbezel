@@ -28,6 +28,10 @@
 		B10000020000000000000023 /* DevicesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000023 /* DevicesView.swift */; };
 		B10000020000000000000024 /* TransfersView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000024 /* TransfersView.swift */; };
 		B10000020000000000000025 /* RemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000025 /* RemoteView.swift */; };
+		B10000020000000000000026 /* MetalRemoteSurfaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000026 /* MetalRemoteSurfaceView.swift */; };
+		B10000020000000000000027 /* RemoteGestureController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000027 /* RemoteGestureController.swift */; };
+		B10000020000000000000028 /* RemoteAudioNetworkManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000028 /* RemoteAudioNetworkManager.swift */; };
+		B10000020000000000000029 /* RemoteOverlaysView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000029 /* RemoteOverlaysView.swift */; };
 		B10000040000000000000001 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000040000000000000001 /* ShareViewController.swift */; };
 		B10000040000000000000002 /* ShareOutbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000020000000000000009 /* ShareOutbox.swift */; };
 		B10000040000000000000003 /* UnbezelShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000010000000000000002 /* UnbezelShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -81,6 +85,10 @@
 		A10000020000000000000023 /* DevicesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicesView.swift; sourceTree = "<group>"; };
 		A10000020000000000000024 /* TransfersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransfersView.swift; sourceTree = "<group>"; };
 		A10000020000000000000025 /* RemoteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteView.swift; sourceTree = "<group>"; };
+		A10000020000000000000026 /* MetalRemoteSurfaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MetalRemoteSurfaceView.swift; sourceTree = "<group>"; };
+		A10000020000000000000027 /* RemoteGestureController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteGestureController.swift; sourceTree = "<group>"; };
+		A10000020000000000000028 /* RemoteAudioNetworkManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteAudioNetworkManager.swift; sourceTree = "<group>"; };
+		A10000020000000000000029 /* RemoteOverlaysView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteOverlaysView.swift; sourceTree = "<group>"; };
 		A10000020000000000000014 /* UnbezelIOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = UnbezelIOS.entitlements; sourceTree = "<group>"; };
 		A10000010000000000000002 /* UnbezelShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = UnbezelShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000040000000000000001 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
@@ -141,6 +149,10 @@
 				A10000020000000000000023 /* DevicesView.swift */,
 				A10000020000000000000024 /* TransfersView.swift */,
 				A10000020000000000000025 /* RemoteView.swift */,
+				A10000020000000000000026 /* MetalRemoteSurfaceView.swift */,
+				A10000020000000000000027 /* RemoteGestureController.swift */,
+				A10000020000000000000028 /* RemoteAudioNetworkManager.swift */,
+				A10000020000000000000029 /* RemoteOverlaysView.swift */,
 				A10000020000000000000014 /* UnbezelIOS.entitlements */,
 			);
 			path = UnbezelIOS;
@@ -284,6 +296,10 @@
 				B10000020000000000000023 /* DevicesView.swift in Sources */,
 				B10000020000000000000024 /* TransfersView.swift in Sources */,
 				B10000020000000000000025 /* RemoteView.swift in Sources */,
+				B10000020000000000000026 /* MetalRemoteSurfaceView.swift in Sources */,
+				B10000020000000000000027 /* RemoteGestureController.swift in Sources */,
+				B10000020000000000000028 /* RemoteAudioNetworkManager.swift in Sources */,
+				B10000020000000000000029 /* RemoteOverlaysView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -375,6 +391,22 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lresolv",
+					"-framework",
+					"VideoToolbox",
+					"-framework",
+					"CoreMedia",
+					"-framework",
+					"CoreVideo",
+					"-framework",
+					"IOSurface",
+					"-framework",
+					"Metal",
+					"-framework",
+					"QuartzCore",
+					"-framework",
+					"AudioToolbox",
+					"-framework",
+					"AVFoundation",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(UNBEZEL_BUNDLE_ID)";
 				PRODUCT_NAME = Unbezel;
@@ -413,6 +445,22 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-lresolv",
+					"-framework",
+					"VideoToolbox",
+					"-framework",
+					"CoreMedia",
+					"-framework",
+					"CoreVideo",
+					"-framework",
+					"IOSurface",
+					"-framework",
+					"Metal",
+					"-framework",
+					"QuartzCore",
+					"-framework",
+					"AudioToolbox",
+					"-framework",
+					"AVFoundation",
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "$(UNBEZEL_BUNDLE_ID)";
 				PRODUCT_NAME = Unbezel;

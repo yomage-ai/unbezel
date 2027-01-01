@@ -17,13 +17,13 @@ struct DevicesView: View {
     @State private var recipientChanged = false
 
     private var personal: PersonalUiSnapshot { store.snapshot.personal }
-    private var orderedMembers: [PersonalMemberUi] {
-        let reachable = personal.members.filter(\.reachable)
-        let unreachable = personal.members.filter { !$0.reachable }
-        return reachable + unreachable
-    }
+    /// Strictly preserves the stable order projected by Rust (`personal.members`),
+    /// preventing rows from jumping up and down on transient network changes.
+    private var orderedMembers: [PersonalMemberUi] { personal.members }
     private var selected: PersonalMemberUi? {
-        orderedMembers.first { $0.fingerprint == chosen } ?? orderedMembers.first { $0.reachable }
+        orderedMembers.first { $0.fingerprint == chosen }
+            ?? orderedMembers.first { $0.reachable }
+            ?? orderedMembers.first
     }
 
     var body: some View {
@@ -56,6 +56,7 @@ struct DevicesView: View {
                 viewingScreen = false
             }
             .onChange(of: personal.members) { members in
+                consumePendingRemoteDeepLinkIfReady()
                 guard let pendingFp = pendingFileMemberFingerprint else { return }
                 guard let member = members.first(where: { $0.fingerprint == pendingFp }) else {
                     pendingFileMemberFingerprint = nil
@@ -70,6 +71,12 @@ struct DevicesView: View {
                 } else if !member.reachable || member.paused {
                     pendingFileMemberFingerprint = nil
                 }
+            }
+            .onAppear {
+                consumePendingRemoteDeepLinkIfReady()
+            }
+            .onChange(of: store.pendingRemoteDeepLinkQuery) { _ in
+                consumePendingRemoteDeepLinkIfReady()
             }
     }
 
@@ -220,7 +227,11 @@ struct DevicesView: View {
                         },
                         onRemove: { removing = member }
                     )
-                    if active && member.reachable { actions(for: member) }
+                    if active && member.reachable {
+                        actions(for: member)
+                    } else if active && !member.reachable && !member.paused && member.wolSupported {
+                        wolAction(for: member)
+                    }
                 }
             }
             if personal.pairing { WaitingRow(text: "等待另一台设备确认…") }
@@ -270,6 +281,19 @@ struct DevicesView: View {
         .padding(.vertical, 4)
     }
 
+    private func wolAction(for member: PersonalMemberUi) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                let peerKey = member.peerId ?? member.fingerprint
+                store.sendWakeOnLan(peerId: peerKey)
+            } label: {
+                Label("唤醒电脑 (WoL)", systemImage: "power")
+            }
+            .buttonStyle(ActionButtonStyle(primary: true))
+        }
+        .padding(.vertical, 4)
+    }
+
     private func openRemote(for member: PersonalMemberUi, isReturning: Bool) {
         if isReturning,
            store.snapshot.remote.stream.active,
@@ -281,6 +305,31 @@ struct DevicesView: View {
         let target = member.route ?? member.fingerprint
         if store.switchWorkspaceTarget(target) {
             viewingScreen = true
+        }
+    }
+
+    private func consumePendingRemoteDeepLinkIfReady() {
+        guard let query = store.pendingRemoteDeepLinkQuery else { return }
+        guard personal.joined else { return }
+        if let member = store.resolveMemberForDeepLink(query: query) {
+            store.pendingRemoteDeepLinkQuery = nil
+            chosen = member.fingerprint
+            if member.reachable {
+                let isReturning = member.viewActionLabel == "回到画面"
+                openRemote(for: member, isReturning: isReturning)
+            } else if member.wolSupported && !member.paused {
+                store.sendWakeOnLan(peerId: member.peerId ?? member.fingerprint)
+                store.showNotice(level: "info", message: "「\(member.displayName)」当前离线，已发送网络唤醒 (WoL)")
+            } else {
+                store.showNotice(level: "warn", message: "「\(member.displayName)」当前离线，暂无法进入画面")
+            }
+        } else if !personal.members.isEmpty {
+            store.pendingRemoteDeepLinkQuery = nil
+            if query != "__auto__" {
+                store.showNotice(level: "warn", message: "未在个人空间找到「\(query)」")
+            } else {
+                store.showNotice(level: "info", message: "当前没有可达的个人电脑")
+            }
         }
     }
 
@@ -440,6 +489,13 @@ private struct MemberRow: View {
                 Section("\(connectionDetailLine) · 配对码 \(member.code)") {
                     if let wanErr = member.wanError, !wanErr.isEmpty {
                         Text(wanErr)
+                    }
+                    if !member.reachable && !member.paused && member.wolSupported {
+                        Button {
+                            store.sendWakeOnLan(peerId: member.peerId ?? member.fingerprint)
+                        } label: {
+                            Label("唤醒电脑 (WoL)", systemImage: "power")
+                        }
                     }
                     Button(member.paused ? "恢复连接" : "暂停连接") {
                         store.dispatchAction("pause_member", ["fingerprint": member.id, "paused": !member.paused])
