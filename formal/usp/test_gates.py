@@ -34,7 +34,10 @@ class Gates(unittest.TestCase):
         self.assertIn("main", ci["on"]["push"]["branches"])
         self.assertIn("workflow_call", checks["on"])
         self.assertEqual(ci["jobs"]["verify-usp"], {"uses": "./.github/workflows/usp.yml"})
-        self.assertEqual({name.split(" / ")[0] for name in release_gate.REQUIRED}, set(ci["jobs"]))
+        self.assertEqual({"changes"} | {name.split(" / ")[0] for name in release_gate.REQUIRED}, set(ci["jobs"]))
+        mac_runner = ci["jobs"]["checks-macos"]["runs-on"]
+        self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", mac_runner)
+        self.assertIn("'macos-15'", mac_runner)
         job = checks["jobs"]["formal"]
         base = job["env"]["USP_COVERAGE_BASE"]
         self.assertIn("github.event.pull_request.base.sha", base)
@@ -53,20 +56,20 @@ class Gates(unittest.TestCase):
         ready = jobs["release-ready"]
         self.assertNotIn("if", ready)
         self.assertEqual(ready["permissions"]["actions"], "read")
+        self.assertEqual(ready["permissions"]["pull-requests"], "read")
         commands = {s.get("run"): s.get("if") for s in ready["steps"]}
         self.assertEqual(commands["python3 scripts/release_gate.py"], "!inputs.testflight_only")
         self.assertEqual(commands["python3 scripts/release_gate.py --testflight"], "inputs.testflight_only")
-        for name in ("checks-windows", "build-macos", "build-windows", "build-android", "publish"):
+        self.assertNotIn("checks-windows", jobs)
+        for name in ("build-macos", "build-windows", "build-android", "publish"):
             with self.subTest(job=name):
                 needs = jobs[name]["needs"]
                 self.assertIn("release-ready", needs if isinstance(needs, list) else [needs])
                 self.assertNotIn("always()", jobs[name].get("if", ""))
         self.assertIn("python3 scripts/release_gate.py", [s.get("run") for s in jobs["publish"]["steps"]])
         self.assertEqual(jobs["publish"]["permissions"]["actions"], "read")
-        for name in ("checks-windows", "build-macos"):
-            steps = [s.get("run", "") for s in jobs[name]["steps"]]
-            self.assertIn("cargo clippy --locked --workspace --all-targets -- -D warnings", steps)
-            self.assertIn("cargo test --locked --workspace", steps)
+        self.assertEqual(jobs["publish"]["permissions"]["pull-requests"], "read")
+        for name in ("build-macos", "build-windows", "build-android"):
             self.assertIn(name, jobs["publish"]["needs"])
 
     def test_only_latest_successful_main_ci_with_all_jobs_counts(self):
@@ -76,7 +79,8 @@ class Gates(unittest.TestCase):
         jobs = [dict(name=name, head_sha=sha, conclusion="success") for name in release_gate.REQUIRED]
 
         def passes(runs, results=jobs):
-            with patch.object(release_gate, "api", side_effect=[{"workflow_runs": runs}, {"jobs": results}]):
+            with patch.object(release_gate, "api", side_effect=[{"workflow_runs": runs}, {"jobs": results}]), \
+                    patch.object(release_gate, "green_pr_ci_for_identical_tree", return_value=False):
                 return release_gate.green_ci(repo, sha)
 
         self.assertTrue(passes([run]))
@@ -85,10 +89,80 @@ class Gates(unittest.TestCase):
                        dict(head_repository={"full_name": "other/repo"})):
             self.assertFalse(passes([{**run, **change}]))
         for result in ("failure", "cancelled", None):
-            self.assertFalse(passes([{**run, "run_number": 2, "conclusion": result, "status": "queued"}, run]))
+            with patch.object(release_gate, "api", side_effect=[
+                {"workflow_runs": [{**run, "run_number": 2, "conclusion": result, "status": "queued"}, run]},
+                {"jobs": [{**jobs[0], "conclusion": "failure"}, *jobs[1:]]},
+            ]), patch.object(release_gate, "green_pr_ci_for_identical_tree", return_value=False):
+                self.assertFalse(release_gate.green_ci(repo, sha))
         for bad in (dict(head_sha="other"), dict(conclusion="skipped"), dict(conclusion="failure")):
             self.assertFalse(passes([run], [{**jobs[0], **bad}, *jobs[1:]]))
         self.assertFalse(passes([run], [j for j in jobs if j["name"] != "verify-usp / formal"]))
+
+    def test_identical_tree_pr_ci_reuse_and_guards(self):
+        repo, sha, pr_head, tree = "owner/repo", "main_sha", "pr_sha", "tree_123"
+        pr = dict(
+            number=15,
+            merged_at="2027-01-01T15:12:35Z",
+            merge_commit_sha=sha,
+            base={"ref": "main", "repo": {"full_name": repo}},
+            head={"sha": pr_head, "repo": {"full_name": repo}},
+        )
+        pr_run = dict(head_sha=pr_head, event="pull_request", run_number=1, id=456,
+                      head_repository={"full_name": repo}, html_url="pr-ci", conclusion="success")
+        pr_jobs = [dict(name=name, head_sha=pr_head, conclusion="success", steps=[])
+                   for name in release_gate.REQUIRED]
+        queued_main = dict(head_sha=sha, head_branch="main", event="push", run_number=2, id=789,
+                           head_repository={"full_name": repo}, html_url="main-ci",
+                           status="queued", conclusion=None)
+
+        # Queued main CI + identical-tree same-repo merged PR with 6/6 full CI passes.
+        with patch.object(release_gate, "api", side_effect=[
+            {"workflow_runs": [queued_main]}, [pr], {"tree": {"sha": tree}},
+            {"tree": {"sha": tree}}, {"workflow_runs": [pr_run]}, {"jobs": pr_jobs},
+        ]):
+            self.assertTrue(release_gate.green_ci(repo, sha))
+
+        # Hosted runner capacity cancellation (overall failure, 0 failed jobs) can still reuse identical-tree PR CI.
+        cancelled_main_jobs = [
+            dict(name="checks-macos", head_sha=sha, conclusion="cancelled"),
+            *[dict(name=n, head_sha=sha, conclusion="success") for n in release_gate.REQUIRED if n != "checks-macos"],
+        ]
+        with patch.object(release_gate, "api", side_effect=[
+            {"workflow_runs": [{**queued_main, "status": "completed", "conclusion": "failure"}]},
+            {"jobs": cancelled_main_jobs}, [pr], {"tree": {"sha": tree}},
+            {"tree": {"sha": tree}}, {"workflow_runs": [pr_run]}, {"jobs": pr_jobs},
+        ]):
+            self.assertTrue(release_gate.green_ci(repo, sha))
+
+        # A real job failure on main CI is NEVER overridden by an earlier PR pass.
+        failed_main_jobs = [dict(name="checks-windows", head_sha=sha, conclusion="failure")]
+        with patch.object(release_gate, "api", side_effect=[
+            {"workflow_runs": [{**queued_main, "status": "completed", "conclusion": "failure"}]},
+            {"jobs": failed_main_jobs},
+        ]):
+            self.assertFalse(release_gate.green_ci(repo, sha))
+
+        # Different Git tree SHA (e.g. another commit landed before squash merge) must be rejected.
+        with patch.object(release_gate, "api", side_effect=[
+            {"workflow_runs": []}, [pr], {"tree": {"sha": tree}}, {"tree": {"sha": "other_tree"}},
+        ]):
+            self.assertFalse(release_gate.green_ci(repo, sha))
+
+        # Fork PRs must never satisfy release CI reuse.
+        fork_pr = {**pr, "head": {"sha": pr_head, "repo": {"full_name": "fork/repo"}}}
+        with patch.object(release_gate, "api", side_effect=[{"workflow_runs": []}, [fork_pr]]):
+            self.assertFalse(release_gate.green_ci(repo, sha))
+
+        # Docs-only fast-pathed PR CI must never satisfy release CI reuse.
+        docs_jobs = [
+            {**pr_jobs[0], "steps": [{"name": "Skip platform checks (docs/metadata-only PR)", "conclusion": "success"}]},
+            *pr_jobs[1:],
+        ]
+        with patch.object(release_gate, "api", side_effect=[
+            {"workflow_runs": []}, [pr], {"tree": {"sha": tree}},
+            {"tree": {"sha": tree}}, {"workflow_runs": [pr_run]}, {"jobs": docs_jobs},
+        ]):
+            self.assertFalse(release_gate.green_ci(repo, sha))
 
     def test_tag_must_match_workspace_and_remote_commit(self):
         manifest = '[workspace.package]\nversion = "0.3.4"'
@@ -203,7 +277,7 @@ class Gates(unittest.TestCase):
         self.assertIn("needs.publish.result == 'success'", jobs["testflight"]["if"])
         self.assertEqual([name for name, job in jobs.items() if any(
             "--upload-testflight" in s.get("run", "") for s in job["steps"])], ["testflight"])
-        self.assertTrue(set(("checks-windows", "build-windows", "build-android", "build-macos"))
+        self.assertTrue(set(("release-ready", "build-windows", "build-android", "build-macos"))
                         <= set(jobs["publish"]["needs"]))
 
     def test_performance_rechecks_only_known_timing_outliers(self):
