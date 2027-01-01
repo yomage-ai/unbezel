@@ -278,11 +278,12 @@ jobs:
     needs: [release-ready, checks-windows, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.15
+        Unbezel v0.3.16
 
         - 无感跨网常驻与中继稳定性全面升级：桌面端默认保持轻量跨网控制连接（空闲 15 秒心跳、零常驻音视频流、中继自动剪贴板 256 KB 上限，并保留按需省流量模式开关），滑屏即可快速拉起 USP 串流；中继服务端新增已消耗重放窗口陈旧电路阻断、`POST /v1/renew` 控制与 UBR3 媒体电路原地续租及跨重启防撞号电路 ID，客户端拆分 15 秒中继握手超时、支持手动抢占/主动撤销与老服务端空闲轮换兼容，根治跨网重连卡住连接中的问题。
         - 新增双栈 IPv6 P2P、路由器端口映射与 UBH2 对称 NAT 穿透：支持 IPv6 + IPv4 并发发现与打洞（优先 IPv6 并具备 QUIC Initial MTU 黑洞自动回退 IPv4）、纯 Rust 网关端口映射（PCP / NAT-PMP / UPnP IGD）、多 STUN NAT 分类、中继可信观测 IP 证明及基于 TLS 1.3 导出密钥的 UBH2 穿透，并在诊断包内记录双端 P2P 尝试与自动分诊建议。
-        - 修复 macOS 前台窗口检测崩溃风险：用主线程 `NSWorkspace`/`NSApplication` 观察者与按外部 PID 隔离的 AX 查询替换后台全局 AX 轮询，彻底避免同进程 AX 重入 AppKit / `accesskit_macos` 触发异常。
+        - 修复 macOS 前台窗口检测崩溃风险与输入边界问题：用主线程 `NSWorkspace`/`NSApplication` 观察者与按外部 PID 隔离的 AX 查询替换后台全局 AX 轮询，彻底避免同进程 AX 重入 AppKit / `accesskit_macos` 触发异常；修复中继 URI 多字节 UTF-8 截断越界问题并加固恶意输入抗性。
+        - 优化 iOS 静态库构建体积：为 `unbezel-ios` 启用纯 `staticlib` 全量 LTO，显著压缩发布包体（`libunbezel_ios.a` 由 68.4 MB 降至 22.3 MB），同时升级全平台 CI 与发布稳定性门禁。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
