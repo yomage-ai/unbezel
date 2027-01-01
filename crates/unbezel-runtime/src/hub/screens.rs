@@ -673,13 +673,10 @@ impl DeskHubRuntime {
             blocked.push(self.local_device.id.clone());
         }
         for (id, peer) in &self.peers {
+            let remote_dev = self.engine.layout().get(id).map(|p| &p.info);
             if peer.session.personal_link().is_none()
                 || !self.local_device.role.accepts_edge_crossing()
-                || !self
-                    .engine
-                    .layout()
-                    .get(id)
-                    .is_some_and(|p| p.info.role.accepts_edge_crossing())
+                || !remote_dev.is_some_and(|info| info.role.accepts_edge_crossing())
             {
                 continue;
             }
@@ -691,6 +688,16 @@ impl DeskHubRuntime {
                 if !place.blocked {
                     continue;
                 }
+            } else if remote_dev.is_some_and(|info| {
+                matches!(
+                    info.platform,
+                    unbezel_proto::Platform::Android | unbezel_proto::Platform::Ios
+                )
+            }) {
+                // Mobile devices with accessibility enabled may report `DeviceRole::Control`
+                // without participating in the 2D desktop edge-crossing canvas; never mark them
+                // blocked simply because they lack a signed 2D desk coordinate.
+                continue;
             }
             // A missing position is never allowed to use a temporary edge.
             blocked.push(id.clone());
@@ -717,9 +724,18 @@ impl DeskHubRuntime {
         let focus = &self.engine.focus().active_device;
         let reclaim = *focus != self.local_device.id
             && (blocked.contains(focus) || blocked.contains(&self.local_device.id));
-        if self.controlling_peer.as_ref().is_some_and(|holder| {
-            blocked.contains(holder) || blocked.contains(&self.local_device.id)
-        }) {
+        let release_blocked_holder = self.controlling_peer.clone().is_some_and(|holder| {
+            let is_mobile_holder = self.peers.get(&holder).is_some_and(|p| {
+                matches!(
+                    p.session.remote_device().platform,
+                    unbezel_proto::Platform::Android | unbezel_proto::Platform::Ios
+                )
+            });
+            !is_mobile_holder
+                && !self.is_peer_streaming_outgoing(&holder)
+                && (blocked.contains(&holder) || blocked.contains(&self.local_device.id))
+        });
+        if release_blocked_holder {
             self.release_control_lease();
         }
         self.engine.set_blocked_screens(blocked);

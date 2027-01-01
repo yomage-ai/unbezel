@@ -1992,6 +1992,7 @@ impl BackendState {
                         0
                     };
                     cfg.allow_agent = self.allow_agent;
+                    cfg.allow_remote_access = self.config.allow_remote_access;
                     cfg.permission_policy = self.config.permission_policy.clone();
                     cfg.local_fingerprint.clone_from(&self.fingerprint);
                     cfg.owner_label.clone_from(&self.config.owner_label);
@@ -7936,10 +7937,24 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         reason,
                     });
                 } else {
-                    let msg =
-                        format!("「{holder_label}」（{holder}）正在操作「{target}」，请稍后重试。");
-                    st.push_log("warn", &msg);
-                    st.push_toast("warn", "公用电脑正在使用中", &msg, Some("desk"));
+                    let is_personal_handoff = st.personal.joined();
+                    let (title, msg) = if is_personal_handoff {
+                        (
+                            "已由同空间设备接管",
+                            format!(
+                                "「{holder_label}」已接管对「{target}」的控制，本机已安全释放焦点。"
+                            ),
+                        )
+                    } else {
+                        (
+                            "公用电脑正在使用中",
+                            format!(
+                                "「{holder_label}」（{holder}）正在操作「{target}」，请稍后重试。"
+                            ),
+                        )
+                    };
+                    st.push_log("info", &msg);
+                    st.push_toast("info", title, &msg, Some("desk"));
                 }
                 st.push_state();
             }
@@ -8309,6 +8324,14 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     st.maybe_push_traffic_summary(traffic);
                 }
             }
+            HubNotification::RemoteInputFeedback {
+                source,
+                code,
+                message,
+            } => {
+                st.push_log("warn", &format!("[{source}] ({code:?}) {message}"));
+                st.push_toast("warn", "远端输入提醒", &message, Some("desk"));
+            }
             HubNotification::Warning(w) => {
                 st.push_log("warn", &w);
                 st.push_toast("warn", "运行提醒", &w, None);
@@ -8545,6 +8568,7 @@ async fn run_multi_peer_listener(
     mut stop_rx: watch::Receiver<ListenerStopMode>,
     tx: mpsc::UnboundedSender<InternalEvent>,
 ) -> Option<QuicNode> {
+    let local_display = local_device.display;
     let node = match QuicNode::bind(
         SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
         local_device,
@@ -8552,7 +8576,11 @@ async fn run_multi_peer_listener(
         trust_store,
         QuicConfig::app_listener(),
     ) {
-        Ok(n) => n,
+        Ok(n) => {
+            let wol_macs = unbezel_runtime::discover_local_lan_macs();
+            unbezel_runtime::advertise_local_v4_tlvs(&n, &local_display, &[], &wol_macs);
+            n
+        }
         Err(e) => {
             let _ = tx.send(InternalEvent::ListenerStopped {
                 session_gen,

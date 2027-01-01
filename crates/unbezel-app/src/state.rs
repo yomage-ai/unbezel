@@ -1049,6 +1049,10 @@ pub(crate) fn test_hub_peer(
         can_demote_to_physical: connected,
         seam_edge: None,
         is_bridged: false,
+        displays: Vec::new(),
+        supports_input_text: false,
+        supports_wake_on_lan: false,
+        wol_mac_addrs: Vec::new(),
     }
 }
 

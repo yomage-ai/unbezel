@@ -354,6 +354,31 @@ pub enum EngineInput {
         modifiers: Vec<KeyCode>,
         key: KeyCode,
     },
+    /// Relative pointer motion delta from a remote viewer / UU-style mobile mouse emulator
+    /// without warping to an absolute coordinate.
+    RemoteWindowPointerDelta {
+        target: DeviceId,
+        dx: f32,
+        dy: f32,
+    },
+    /// Mouse button press/release at the remote host's current cursor position (used with
+    /// relative pointer delta mode so clicks do not warp back to a stale coordinate).
+    RemoteWindowRelativeMouseButton {
+        target: DeviceId,
+        button: MouseButton,
+        state: ButtonState,
+    },
+    /// Scroll wheel / trackpad gesture at the remote host's current cursor position.
+    RemoteWindowRelativeScroll {
+        target: DeviceId,
+        dx: f32,
+        dy: f32,
+    },
+    /// Lease-governed Unicode/IME text commit sent on the interactive control lane.
+    RemoteWindowInputText {
+        target: DeviceId,
+        text: String,
+    },
     /// Triggered by the active `SlideScreen` viewport on `monitor_index` when the pointer pushes
     /// across an outer edge of the remote peer (normal return when `return_edge` is `OsOuter`,
     /// chained advance into another adjacent `SlideScreen` peer, or occupied-return-edge
@@ -1204,6 +1229,11 @@ impl DeskEngine {
         modifier_mask_from_keys(self.remote_held_keys.as_slice())
     }
 
+    /// Returns the canonical 8-bit bitmask of currently held remote-window modifier keys.
+    pub fn remote_window_modifier_mask(&self) -> u8 {
+        modifier_mask_from_keys(self.remote_window_held_keys.as_slice())
+    }
+
     pub fn remote_held_buttons(&self) -> &[MouseButton] {
         self.remote_held_buttons.as_slice()
     }
@@ -1572,6 +1602,22 @@ impl DeskEngine {
                 key,
             } => {
                 self.handle_remote_window_hotkey(target, &modifiers, key, effects);
+            }
+            EngineInput::RemoteWindowPointerDelta { target, dx, dy } => {
+                self.handle_remote_window_pointer_delta(&target, dx, dy, effects);
+            }
+            EngineInput::RemoteWindowRelativeMouseButton {
+                target,
+                button,
+                state,
+            } => {
+                self.handle_remote_window_relative_mouse_button(target, button, state, effects);
+            }
+            EngineInput::RemoteWindowRelativeScroll { target, dx, dy } => {
+                self.handle_remote_window_relative_scroll(target, dx, dy, effects);
+            }
+            EngineInput::RemoteWindowInputText { target, text } => {
+                self.handle_remote_window_input_text(target, text, effects);
             }
             EngineInput::SlideCrossOuterEdge {
                 monitor_index,
@@ -4348,12 +4394,12 @@ impl DeskEngine {
     }
 
     fn can_remote_window_control(&self, target: &DeviceId) -> bool {
+        // Explicit remote-window / mobile screen control is decoupled from 2D physical
+        // seam overlap (`layout.is_blocked`), which only guards physical edge crossing & slides.
         *target != self.local_device
             && !self.focus.is_remote()
             && self.is_peer_connected(target)
             && !self.layout.is_asleep(target)
-            && !self.layout.is_blocked(target)
-            && !self.layout.is_blocked(&self.local_device)
             && self.layout.get(target).is_some()
     }
 
@@ -4752,6 +4798,103 @@ impl DeskEngine {
                 message: ControlMessage::ModifierSync { mask: 0 },
             });
         }
+    }
+
+    fn handle_remote_window_pointer_delta(
+        &mut self,
+        target: &DeviceId,
+        dx: f32,
+        dy: f32,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        if !self.can_remote_window_control(target) {
+            return;
+        }
+        self.enter_remote_window_target(target, None, None, effects);
+        self.datagram_seq = self.datagram_seq.wrapping_add(1);
+        effects.push(EngineEffect::SendDatagram {
+            target: target.clone(),
+            frame: DatagramFrame::PointerDelta {
+                seq: self.datagram_seq,
+                dx,
+                dy,
+            },
+        });
+    }
+
+    fn handle_remote_window_relative_mouse_button(
+        &mut self,
+        target: DeviceId,
+        button: MouseButton,
+        state: ButtonState,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if !self.can_remote_window_control(&target) {
+            return;
+        }
+        self.enter_remote_window_target(&target, None, None, effects);
+        match state {
+            ButtonState::Down => {
+                self.remote_window_held_buttons.insert(button);
+            }
+            ButtonState::Up => {
+                self.remote_window_held_buttons.remove(&button);
+            }
+        }
+        effects.push(EngineEffect::SendControl {
+            target,
+            message: ControlMessage::MouseButton { button, state },
+        });
+    }
+
+    fn handle_remote_window_relative_scroll(
+        &mut self,
+        target: DeviceId,
+        dx: f32,
+        dy: f32,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        if !self.can_remote_window_control(&target) {
+            return;
+        }
+        self.enter_remote_window_target(&target, None, None, effects);
+        self.datagram_seq = self.datagram_seq.wrapping_add(1);
+        effects.push(EngineEffect::SendDatagram {
+            target,
+            frame: DatagramFrame::Scroll {
+                seq: self.datagram_seq,
+                dx,
+                dy,
+            },
+        });
+    }
+
+    fn handle_remote_window_input_text(
+        &mut self,
+        target: DeviceId,
+        text: String,
+        effects: &mut Vec<EngineEffect>,
+    ) {
+        if text.is_empty() || text.len() > unbezel_proto::MAX_INPUT_TEXT_BYTES {
+            return;
+        }
+        if !self.can_remote_window_control(&target) {
+            return;
+        }
+        self.enter_remote_window_target(&target, None, None, effects);
+        effects.push(EngineEffect::SendControl {
+            target,
+            message: ControlMessage::InputText {
+                generation: self.focus.generation,
+                text,
+            },
+        });
     }
 
     fn execute_emergency_escape(
@@ -8415,6 +8558,160 @@ mod clamped_edge_tests {
                 EngineEffect::SlideFocusEntered { target, .. } if *target == lower_c.id
             )),
             "chained slide push through lower_c's segment must enter lower_c: {hit_res:?}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn explicit_remote_window_control_is_decoupled_from_2d_layout_blocking() {
+        let local = DeviceInfo::new(
+            DeviceId::new("phone"),
+            "Phone",
+            Platform::Ios,
+            DeviceRole::Pocket,
+            DisplaySpec {
+                pixel_width: 1170,
+                pixel_height: 2532,
+                physical_width_mm: 65.0,
+                physical_height_mm: 140.0,
+                scale_factor: 3.0,
+            },
+            DeviceCapabilities::desktop_full(),
+        );
+        let peer = DeviceInfo::new(
+            DeviceId::new("mac"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec {
+                pixel_width: 2560,
+                pixel_height: 1440,
+                physical_width_mm: 600.0,
+                physical_height_mm: 340.0,
+                scale_factor: 2.0,
+            },
+            DeviceCapabilities::desktop_full(),
+        );
+        let mut layout = SpaceLayout::new();
+        layout
+            .upsert_device(PlacedDevice::new(local.clone(), 0.0, 0.0))
+            .unwrap();
+        layout
+            .upsert_device(PlacedDevice::new(peer.clone(), 600.0, 0.0))
+            .unwrap();
+
+        let mut engine =
+            DeskEngine::new(local.id.clone(), layout, EngineConfig::default()).unwrap();
+        engine.handle(EngineInput::PeerConnected {
+            device: peer.id.clone(),
+            now_ms: 100,
+        });
+
+        // Even when BOTH local and target are blocked in 2D physical layout, explicit
+        // remote-window / mobile control MUST remain allowed (while physical crossing is blocked).
+        engine.set_blocked_screens([local.id.clone(), peer.id.clone()]);
+        assert!(engine.layout().is_blocked(&local.id));
+        assert!(engine.layout().is_blocked(&peer.id));
+        assert!(
+            engine
+                .layout()
+                .find_crossing(&local.id, Edge::Right, 1169.0, 500.0)
+                .is_none()
+        );
+
+        let delta_effects = engine.handle(EngineInput::RemoteWindowPointerDelta {
+            target: peer.id.clone(),
+            dx: 12.5,
+            dy: -8.0,
+        });
+        assert!(
+            delta_effects.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendDatagram {
+                    target,
+                    frame: DatagramFrame::PointerDelta { dx, dy, .. },
+                } if *target == peer.id && (*dx - 12.5).abs() < 1e-4 && (*dy + 8.0).abs() < 1e-4
+            )),
+            "relative pointer delta must succeed despite 2D blocked layout: {delta_effects:?}"
+        );
+
+        // Subsequent relative clicks and IME text reuse the active generation without re-warping.
+        let click_effects = engine.handle(EngineInput::RemoteWindowRelativeMouseButton {
+            target: peer.id.clone(),
+            button: MouseButton::Left,
+            state: ButtonState::Down,
+        });
+        assert!(
+            click_effects.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendControl {
+                    target,
+                    message: ControlMessage::MouseButton {
+                        button: MouseButton::Left,
+                        state: ButtonState::Down,
+                    },
+                } if *target == peer.id
+            )),
+            "relative mouse button must emit MouseButton without warping: {click_effects:?}"
+        );
+        assert!(
+            !click_effects.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendDatagram {
+                    frame: DatagramFrame::PointerWarp { .. },
+                    ..
+                }
+            )),
+            "relative mouse button on active target must not warp cursor: {click_effects:?}"
+        );
+
+        let text_effects = engine.handle(EngineInput::RemoteWindowInputText {
+            target: peer.id.clone(),
+            text: "你好世界".to_owned(),
+        });
+        assert!(
+            text_effects.iter().any(|e| matches!(
+                e,
+                EngineEffect::SendControl {
+                    target,
+                    message: ControlMessage::InputText { generation, text },
+                } if *target == peer.id && *generation > 0 && text == "你好世界"
+            )),
+            "InputText must emit generation-tagged ControlMessage::InputText: {text_effects:?}"
+        );
+
+        // Oversized or empty text is rejected cleanly.
+        assert!(
+            engine
+                .handle(EngineInput::RemoteWindowInputText {
+                    target: peer.id.clone(),
+                    text: String::new(),
+                })
+                .is_empty()
+        );
+        assert!(
+            engine
+                .handle(EngineInput::RemoteWindowInputText {
+                    target: peer.id.clone(),
+                    text: "a".repeat(unbezel_proto::MAX_INPUT_TEXT_BYTES + 1),
+                })
+                .is_empty()
+        );
+
+        // Remote window modifier mask reflects held modifiers while keyboard capture is active.
+        engine.handle(EngineInput::SetRemoteWindowControl {
+            target: Some(peer.id.clone()),
+            keyboard_capture: true,
+            now_ms: 200,
+        });
+        engine.handle(EngineInput::LocalKey {
+            code: KeyCode::ShiftLeft,
+            state: KeyState::Down,
+            now_ms: 210,
+        });
+        assert_eq!(
+            engine.remote_window_modifier_mask(),
+            unbezel_proto::MODIFIER_SHIFT_LEFT
         );
     }
 }

@@ -497,4 +497,24 @@ pub enum ControlMessage {
     /// Dismisses a prior [`ControlMessage::DeviceNotification`] by ID and/or app between
     /// `Personal` peers (append-only, gated by [`crate::DEVICE_NOTIFY_CAP_PROBE`]).
     DeviceNotificationDismiss(Box<crate::DeviceNotificationDismiss>),
+    /// Lease-governed Unicode/IME text commit on the interactive control lane
+    /// (append-only tag 73, gated by [`crate::ControlCapabilities::INPUT_TEXT`]).
+    /// Subject to `EntryWarpTracker` generation validation and `ControlLease` ownership.
+    InputText {
+        generation: u64,
+        text: String,
+    },
+    /// Structured feedback emitted by the controlled host when an interactive input action fails
+    /// (e.g. Windows `send_sas()` elevation missing; append-only tag 74, gated by
+    /// [`crate::ControlCapabilities::INPUT_TEXT`]).
+    InputFeedback {
+        code: crate::RemoteInputErrorCode,
+        message: String,
+    },
+    /// Request asking a same-Personal-Space LAN peer to proxy-broadcast a Wake-on-LAN packet
+    /// (append-only tag 75, gated by [`crate::ControlCapabilities::WAKE_ON_LAN`]).
+    WakeOnLanRequest(Box<crate::WakeOnLanRequest>),
+    /// Reply reporting whether a proxied [`ControlMessage::WakeOnLanRequest`] succeeded
+    /// (append-only tag 76, gated by [`crate::ControlCapabilities::WAKE_ON_LAN`]).
+    WakeOnLanResult(Box<crate::WakeOnLanResult>),
 }

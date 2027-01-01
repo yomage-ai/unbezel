@@ -20,14 +20,40 @@ impl Phone {
         Self::open(name, platform, tempfile::tempdir().unwrap())
     }
 
+    fn new_desktop(name: &str, platform: Platform) -> Self {
+        Self::open_with(
+            name,
+            platform,
+            DeviceRole::Control,
+            DeviceCapabilities::desktop_full(),
+            tempfile::tempdir().unwrap(),
+        )
+    }
+
     fn open(name: &str, platform: Platform, dir: tempfile::TempDir) -> Self {
+        Self::open_with(
+            name,
+            platform,
+            DeviceRole::Pocket,
+            DeviceCapabilities::mobile_pocket(),
+            dir,
+        )
+    }
+
+    fn open_with(
+        name: &str,
+        platform: Platform,
+        role: DeviceRole,
+        capabilities: DeviceCapabilities,
+        dir: tempfile::TempDir,
+    ) -> Self {
         let local = DeviceInfo::new(
             name.into(),
             name,
             platform,
-            DeviceRole::Pocket,
+            role,
             DisplaySpec::from_diagonal_inches(1080, 1920, 7., 1.),
-            DeviceCapabilities::mobile_pocket(),
+            capabilities,
         );
         let (identity, space) = MobileSpace::load(&dir.path().join("identity.json"), name).unwrap();
         let fp = identity.fingerprint().full_hex();
@@ -1383,4 +1409,202 @@ async fn mobile_space_bidirectional_device_notifications_and_pause_isolation() {
             "paused PersonalSpace peer must never receive notifications: {v}"
         );
     }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn mobile_space_remote_control_view_only_token_delta_foreground_probe_wol_and_away_notify() {
+    let mut phone = Phone::new("phone-rc", Platform::Ios);
+    let mut desktop = Phone::new_desktop("mac-rc", Platform::MacOs);
+
+    // Advertise multi-monitor TLV + WoL MAC TLV from desktop BEFORE pairing.
+    let expected_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let monitors = vec![
+        unbezel_proto::MonitorRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+        unbezel_proto::MonitorRect {
+            x: 2560,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+    ];
+    crate::advertise_local_v4_tlvs(
+        &desktop.client.initial_node,
+        &unbezel_proto::DisplaySpec {
+            pixel_width: 2560,
+            pixel_height: 1440,
+            physical_width_mm: 597.0,
+            physical_height_mm: 336.0,
+            scale_factor: 2.0,
+        },
+        &monitors,
+        &[expected_mac],
+    );
+
+    phone.pair(&mut desktop).await;
+    let route = phone.route(&desktop).await;
+
+    // 1. Verify roster snapshot carries full displays metadata, route_token, InputText, WoL MACs,
+    //    and away_desktop_notifications defaults to false.
+    phone.send(&json!({"action": "refresh"}));
+    let roster = phone
+        .wait("roster", |v| {
+            v["members"].as_array().is_some_and(|arr| {
+                arr.iter().any(|m| {
+                    m["fingerprint"] == desktop.fp && m["route"].as_str() == Some(route.as_str())
+                })
+            })
+        })
+        .await;
+    assert_eq!(roster["away_desktop_notifications"], false);
+    let member = roster["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["fingerprint"] == desktop.fp)
+        .unwrap();
+    assert_eq!(member["supports_input_text"], true);
+    assert_eq!(member["supports_wake_on_lan"], true);
+    assert_eq!(member["monitor_count"], 2);
+    assert_eq!(member["displays"].as_array().unwrap().len(), 2);
+    assert_eq!(member["wol_mac_addrs"][0], "02:11:22:33:44:55");
+    let token = member["route_token"]
+        .as_u64()
+        .expect("non-zero route_token");
+    assert_eq!(phone.client.route_token_for(&route), Some(token));
+
+    // 2. Verify SetViewOnly(true) immediately blocks mutations & releases held inputs,
+    //    and SetViewOnly(false) restores UU-style token-addressed PointerDelta & InputText.
+    phone.client.set_view_only(true);
+    assert!(phone.client.is_view_only());
+    assert!(
+        phone
+            .client
+            .send_remote_pointer_delta_by_token(token, 15.0, -4.0)
+            .is_err()
+    );
+    assert!(
+        phone
+            .client
+            .send_remote_input_text(&route, "blocked".into())
+            .is_err()
+    );
+
+    phone.client.set_view_only(false);
+    assert!(!phone.client.is_view_only());
+    phone
+        .client
+        .send_remote_pointer_delta_by_token(token, 18.0, -6.0)
+        .expect("token delta succeeds when controllable");
+    phone
+        .client
+        .send_remote_relative_mouse_button_by_token(token, MouseButton::Left, true)
+        .expect("token relative button down succeeds");
+    phone
+        .client
+        .send_remote_relative_mouse_button_by_token(token, MouseButton::Left, false)
+        .expect("token relative button up succeeds");
+    phone
+        .client
+        .send_remote_input_text(&route, "你好手机远控".into())
+        .expect("lease-governed InputText succeeds");
+    timeout(PATIENCE, async {
+        while !desktop.mock.injected_actions().iter().any(|a| {
+            matches!(
+                a,
+                unbezel_platform::mock::InjectedAction::TypeText(s) if s == "你好手机远控"
+            )
+        }) {
+            time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("desktop must receive lease-governed InputText over QUIC");
+
+    // 3. Verify SetAppForeground(false -> true) keeps the healthy connection alive via fast 1.5s
+    //    control probe without tearing down the listening port.
+    let old_port = phone.client.info()["port"].clone();
+    phone.client.set_app_foreground(false).unwrap();
+    phone.wait("roster", |v| v["app_foreground"] == false).await;
+    phone.client.set_app_foreground(true).unwrap();
+    phone.wait("roster", |v| v["app_foreground"] == true).await;
+    assert_eq!(
+        phone.client.info()["port"],
+        old_port,
+        "foreground fast probe on healthy link must preserve existing socket/port"
+    );
+    assert_eq!(phone.route(&desktop).await, route);
+
+    // 4. Verify opt-in away desktop -> mobile notifications: disabled by default, metadata-only
+    //    (summary stripped) when enabled.
+    let phone_route = desktop.route(&phone).await;
+    while phone.rx.try_recv().is_ok() {}
+    desktop.send(&json!({
+        "action": "publish_device_notification",
+        "target": phone_route,
+        "notification": {
+            "notification_id": "away-1",
+            "app_id": "com.apple.Terminal",
+            "app_name": "Terminal",
+            "summary": "secret body must be stripped",
+            "kind": "task_event",
+            "timestamp_ms": 1_765_000_000_900u64,
+        },
+    }));
+    let _ = phone
+        .wait("device_notification", |v| {
+            v["notification"]["notification_id"] == "away-1"
+        })
+        .await;
+    while let Ok(v) = phone.rx.try_recv() {
+        assert_ne!(
+            v["event"], "away_desktop_notification",
+            "away_desktop_notification must be OFF by default"
+        );
+    }
+
+    phone.send(&json!({"action": "set_away_desktop_notifications", "enabled": true}));
+    let _ = phone
+        .wait("roster", |v| v["away_desktop_notifications"] == true)
+        .await;
+    desktop.send(&json!({
+        "action": "publish_device_notification",
+        "target": phone_route,
+        "notification": {
+            "notification_id": "away-2",
+            "app_id": "com.apple.Terminal",
+            "app_name": "Terminal",
+            "summary": "secret body must never leak",
+            "kind": "task_event",
+            "timestamp_ms": 1_765_000_001_000u64,
+        },
+    }));
+    let away_ev = phone
+        .wait("away_desktop_notification", |v| {
+            v["notification_id"] == "away-2"
+        })
+        .await;
+    assert_eq!(away_ev["app_name"], "Terminal");
+    assert!(
+        away_ev.get("summary").is_none(),
+        "away_desktop_notification must strictly omit message summary/body: {away_ev}"
+    );
+
+    // 5. Verify WakeOnLan rejects foreign/unknown fingerprints cleanly.
+    phone.send(&json!({
+        "action": "wake_on_lan",
+        "target_fingerprint": "00".repeat(32),
+        "mac_address": "02:11:22:33:44:55",
+    }));
+    let err_ev = phone
+        .wait("error", |v| {
+            v["message"].as_str().unwrap_or("").contains("安全拒绝")
+        })
+        .await;
+    assert!(err_ev["message"].as_str().unwrap().contains("个人空间"));
 }
