@@ -241,6 +241,40 @@ class Gates(unittest.TestCase):
                     self.assertRaisesRegex(SystemExit, "Repeat run failed"):
                 measure_perf.run(Path(tmp))
 
+    def test_prepare_allows_post_build_load_decay_but_rejects_sustained_overload(self):
+        decaying = [dict(load=v, cpus=8, free_gib=32.0, thermal="nominal")
+                    for v in (49.3, 36.1, 27.0, 19.9, 14.5, 10.6, 7.8)]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(measure_perf, "environment", side_effect=decaying), \
+                patch.object(measure_perf.time, "sleep") as sleep:
+            measure_perf.prepare(Path(tmp), 1)
+            self.assertEqual(sleep.call_count, len(decaying) - 1)
+
+        stalled = [dict(load=v, cpus=8, free_gib=32.0, thermal="nominal")
+                   for v in (12.0, 12.1, 12.5, 12.4)]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(measure_perf, "environment", side_effect=stalled), \
+                patch.object(measure_perf.time, "sleep") as sleep, \
+                self.assertRaisesRegex(SystemExit, "overloaded or thermally constrained"):
+            measure_perf.prepare(Path(tmp), 1)
+            self.assertEqual(sleep.call_count, 3)
+
+        overheated = [dict(load=2.0, cpus=8, free_gib=32.0, thermal="serious")] * 4
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(measure_perf, "environment", side_effect=overheated), \
+                patch.object(measure_perf.time, "sleep"), \
+                self.assertRaisesRegex(SystemExit, "overloaded or thermally constrained"):
+            measure_perf.prepare(Path(tmp), 1)
+
+    def test_tsan_suppression_never_hides_unbezel_crates(self):
+        supp = (ROOT / "scripts" / "tsan-linux-tokio-epoll.supp").read_text(encoding="utf-8")
+        rules = [line.strip() for line in supp.splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")]
+        self.assertTrue(rules, "TSan suppression file must stay explicit")
+        for rule in rules:
+            self.assertTrue(rule.startswith("race:tokio::runtime::io::"), rule)
+            self.assertNotIn("unbezel", rule.lower())
+
     def exercise_local_gate(self, shell, script, fail_format=False):
         # No real build in this test. A formal failure must propagate, and
         # the performance gate must not run after it.

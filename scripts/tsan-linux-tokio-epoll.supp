@@ -1,0 +1,10 @@
+# Narrow Linux ThreadSanitizer suppression for Tokio/mio epoll kernel synchronization.
+#
+# On Linux x86_64, mio registers UDP sockets via `epoll_ctl(EPOLL_CTL_ADD)` and the
+# Tokio I/O driver wakes via `epoll_wait`. LLVM TSan does not model a happens-before
+# edge across `epoll_ctl` -> `epoll_wait`, causing false positives between
+# `Arc<ScheduledIo>::new` (during `UdpSocket::from_std`) and `ScheduledIo::set_readiness`
+# / `ScheduledIo::wake` on the I/O driver thread.
+#
+# Never add any `unbezel` crate symbols to this file.
+race:tokio::runtime::io::scheduled_io::ScheduledIo

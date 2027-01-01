@@ -60,6 +60,8 @@ jobs:
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
           RUSTDOCFLAGS: "-Zsanitizer=thread"
+          TSAN_OPTIONS: "exitcode=66:suppressions=${{ github.workspace }}/scripts/tsan-linux-tokio-epoll.supp"
+          UNBEZEL_TEST_TIMEOUT_SCALE: "4"
         run: |
           tsan() { cargo +nightly test --locked -Zbuild-std --target x86_64-unknown-linux-gnu "$@"; }
           tsan -p unbezel-core --lib -- lock_order
@@ -73,7 +75,7 @@ jobs:
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
           RUSTDOCFLAGS: "-Zsanitizer=thread"
-          TSAN_OPTIONS: "exitcode=66"
+          TSAN_OPTIONS: "exitcode=66:suppressions=${{ github.workspace }}/scripts/tsan-linux-tokio-epoll.supp"
         shell: bash
         run: |
           mkdir -p target/tsan-mobile
