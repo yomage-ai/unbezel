@@ -693,6 +693,26 @@ impl FastInputController {
             .map_err(|_| "hub input channel closed".to_owned())
     }
 
+    pub(crate) fn set_relative_pointer_lock_by_token(
+        &self,
+        route_token: u64,
+        locked: bool,
+    ) -> Result<(), String> {
+        if !locked && route_token == 0 {
+            return self.set_relative_pointer_lock(None, false);
+        }
+        let (route, _) = self.resolve_token(route_token)?;
+        self.set_relative_pointer_lock(Some(&route), locked)
+    }
+
+    pub(crate) fn active_route(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .route
+            .clone()
+    }
+
     pub(crate) fn set_relative_pointer_lock(
         &self,
         route: Option<&str>,
@@ -1146,13 +1166,22 @@ pub fn mobile_has_hw_video_decoder() -> bool {
 
 /// Returns whether this mobile build supports live USP remote audio playback.
 ///
-/// Android and iOS builds currently have no native `AudioRenderSink` (`NullAudioRenderSink` only).
-pub const fn mobile_audio_playback_supported() -> bool {
-    false
+/// Enabled on iOS (`AudioQueue`), Android (`AAudio`), and any platform exposing a low-latency
+/// hardware audio renderer (`audio_muted` still defaults to `true` until explicitly unmuted).
+pub fn mobile_audio_playback_supported() -> bool {
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        unbezel_stream_hw::hardware_capabilities().low_latency_audio
+    }
 }
 
 /// Coerces video-dependent USP modes to `SharpDesktop` whenever no hardware video decoder
-/// is available, guaranteeing mobile live streaming never fails with `NoCommonCodec`.
+/// is available, while allowing `HybridAdaptive` and `UltraLowLatencyVideo` on iOS/Android
+/// and desktop targets with native hardware video decoding.
 pub const fn coerce_mobile_stream_mode_for_caps(
     requested: UspStreamMode,
     has_hw_video_decoder: bool,
@@ -1164,20 +1193,18 @@ pub const fn coerce_mobile_stream_mode_for_caps(
     }
 }
 
-/// Parses a USP stream mode string (`"sharp"` | `"lossless"` | `"video"` | `"hybrid"`).
+/// Parses a USP stream mode string (`"hybrid"` | `"video"` | `"sharp"` | `"lossless"`).
 ///
-/// Defaults to [`UspStreamMode::SharpDesktop`] (`"sharp"`), which works with zero mobile
-/// hardware video decoder at 60 fps crisp quality.
+/// Defaults to [`UspStreamMode::HybridAdaptive`] when unspecified (`coerce_mobile_stream_mode_for_caps`
+/// automatically degrades to `SharpDesktop` on hosts lacking a hardware video decoder).
 pub fn parse_stream_mode(raw: Option<&str>) -> UspStreamMode {
     match raw.map_or("", str::trim) {
-        "" | "sharp" | "sharp_desktop" | "SharpDesktop" | "lossless" => {
-            UspStreamMode::SharpDesktop
-        }
         "video" | "ultra_low_latency_video" | "UltraLowLatencyVideo" => {
             UspStreamMode::UltraLowLatencyVideo
         }
-        "hybrid" | "hybrid_adaptive" | "HybridAdaptive" => UspStreamMode::HybridAdaptive,
-        _ => UspStreamMode::SharpDesktop,
+        "sharp" | "sharp_desktop" | "SharpDesktop" | "lossless" => UspStreamMode::SharpDesktop,
+        // `""`, `"hybrid"`, `"hybrid_adaptive"`, `"HybridAdaptive"`, and unknown values default to HybridAdaptive.
+        _ => UspStreamMode::HybridAdaptive,
     }
 }
 

@@ -15,6 +15,7 @@ use std::{
 };
 
 use unbezel_core::{LockRank, OrderedMutex};
+use unbezel_stream_hw::{MobileSurfacePresenter, PlatformVsyncTracker};
 
 /// Presentation mode requested by the active desktop viewer for the USP receiver worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,23 @@ static SESSION_VIEWER_PRESENTATIONS: OnceLock<OrderedMutex<HashMap<u64, Arc<Atom
 fn viewer_presentation_owner_lock() -> &'static OrderedMutex<u64> {
     VIEWER_PRESENTATION_OWNER
         .get_or_init(|| OrderedMutex::new(0, LockRank::LEAF, "usp_viewer_presentation_owner"))
+}
+
+type MobileGpuPresenterSlot = Arc<OrderedMutex<Box<dyn MobileSurfacePresenter>>>;
+
+struct MobileGpuSinkEntry {
+    owner_id: u64,
+    attached: Arc<AtomicBool>,
+    presenter: MobileGpuPresenterSlot,
+    vsync: Arc<PlatformVsyncTracker>,
+}
+
+static MOBILE_GPU_SINKS: OnceLock<OrderedMutex<Vec<MobileGpuSinkEntry>>> = OnceLock::new();
+
+fn mobile_gpu_sinks_lock() -> &'static OrderedMutex<Vec<MobileGpuSinkEntry>> {
+    MOBILE_GPU_SINKS.get_or_init(|| {
+        OrderedMutex::new(Vec::new(), LockRank::LEAF, "usp_mobile_gpu_presenter_sinks")
+    })
 }
 
 fn session_viewer_presentations_lock() -> &'static OrderedMutex<HashMap<u64, Arc<AtomicU64>>> {
@@ -146,6 +164,33 @@ impl ViewerPresentationHandle {
     /// Reads the currently configured explicit presentation mode on this handle.
     pub fn get(&self) -> Option<UspViewerPresentation> {
         unpack_viewer_presentation(self.slot.load(Ordering::Acquire))
+    }
+
+    /// Registers a mobile zero-copy GPU presenter and `VSync` tracker owned by `owner_id` so the
+    /// USP receiver worker can present decoded frames and hardware cursors directly onto the
+    /// native `CAMetalLayer` / `ANativeWindow` surface without CPU RGBA8 readback.
+    pub fn register_mobile_gpu_presenter(
+        owner_id: u64,
+        attached: Arc<AtomicBool>,
+        presenter: Arc<OrderedMutex<Box<dyn MobileSurfacePresenter>>>,
+        vsync: Arc<PlatformVsyncTracker>,
+    ) {
+        if let Ok(mut sinks) = mobile_gpu_sinks_lock().lock() {
+            sinks.retain(|entry| entry.owner_id != owner_id);
+            sinks.push(MobileGpuSinkEntry {
+                owner_id,
+                attached,
+                presenter,
+                vsync,
+            });
+        }
+    }
+
+    /// Unregisters a mobile GPU presenter registration safely (never unwraps locks; Drop-safe).
+    pub fn unregister_mobile_gpu_presenter(owner_id: u64) {
+        if let Ok(mut sinks) = mobile_gpu_sinks_lock().lock() {
+            sinks.retain(|entry| entry.owner_id != owner_id);
+        }
     }
 
     /// Exposes the underlying shared atomic slot for tests and internal compatibility bridges.
@@ -242,6 +287,31 @@ impl ViewerPresentationReader {
             Some(UspViewerPresentation::CpuScaled { width, height }) => Some((width, height)),
             Some(UspViewerPresentation::NativeGpuLayer) | None => None,
         }
+    }
+
+    /// Returns the currently attached mobile zero-copy GPU presenter (if any).
+    ///
+    /// Clones the `Arc` out of the registry lock and drops the registry lock immediately so no
+    /// two `LockRank::LEAF` mutexes are ever held concurrently.
+    pub(super) fn active_mobile_gpu_presenter() -> Option<(Arc<AtomicBool>, MobileGpuPresenterSlot)>
+    {
+        let sinks = mobile_gpu_sinks_lock().lock().ok()?;
+        sinks
+            .iter()
+            .rev()
+            .find(|entry| entry.attached.load(Ordering::Acquire))
+            .map(|entry| (Arc::clone(&entry.attached), Arc::clone(&entry.presenter)))
+    }
+
+    /// Returns the active mobile `PlatformVsyncTracker`, preferring an attached surface's tracker.
+    pub(super) fn active_mobile_vsync() -> Option<Arc<PlatformVsyncTracker>> {
+        let sinks = mobile_gpu_sinks_lock().lock().ok()?;
+        sinks
+            .iter()
+            .rev()
+            .find(|entry| entry.attached.load(Ordering::Acquire))
+            .or_else(|| sinks.last())
+            .map(|entry| Arc::clone(&entry.vsync))
     }
 }
 

@@ -1352,7 +1352,10 @@ impl UspStreamManager {
 
         let stop = Arc::new(WorkerStop::default());
         let audio_enabled = validated.wire.accept.audio.is_some();
-        let audio_muted = Arc::new(AtomicBool::new(false));
+        // Mobile remote sessions start muted by default (`audio_muted = true`) so unmuting works
+        // live without renegotiating the stream and without unexpected speaker bursts on connect.
+        let initial_audio_muted = cfg!(any(target_os = "ios", target_os = "android"));
+        let audio_muted = Arc::new(AtomicBool::new(initial_audio_muted));
         let audio_mode = if self.use_null_audio_sink {
             UspCaptureMode::Synthetic
         } else {

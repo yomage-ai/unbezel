@@ -8,6 +8,7 @@ pub use input::{
     mobile_audio_playback_supported, mobile_has_hw_video_decoder, mouse_button_from_code,
     parse_key_code, parse_stream_mode,
 };
+pub use unbezel_stream_hw::{MobileNativeSurface, ViewportTransform};
 
 use input::{FastInputController, FastRouteInfo};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -19,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -35,6 +36,10 @@ use unbezel_proto::{
     MouseButton, PROTOCOL_VERSION, PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy,
     PeerRelation, PermissionPolicy, Platform, PrivacyCurtainConfig, PrivacyCurtainState,
     RemoteDisplayInfo, ScreenCaptureRequest, format_mac_address, parse_mac_address,
+};
+use unbezel_stream_hw::{
+    DirtyRect, FrameSurface, GpuComposeTiming, HardwareCursorOverlay, HeadlessMobilePresenter,
+    HwResult, HybridOverlayInput, MobileSurfacePresenter, PlatformVsyncTracker,
 };
 use unbezel_transport::{
     ConnectionPath, NodeIdentity, PeerSession, PersonalLink, QuicConfig, QuicNode,
@@ -52,6 +57,7 @@ use crate::{
         table::Tables,
         updates::{UpdateInfo, UpdateTarget, Updates, now_ms},
     },
+    usp_stream::{ViewerPresentationHandle, allocate_usp_viewer_presentation_owner},
     wan_relay::{
         WanPeerReachability, WanPeerStatus, WanRelayClient, WanRelayConfig, WanRelayEvent,
         WanRelayHandle, WanRelaySecret, WanRelayStatus, apply_relay_uri, build_relay_endpoint,
@@ -390,6 +396,401 @@ pub struct OtpDeliveryReport {
 
 type LiveTargets = Arc<OrderedMutex<Vec<(DeviceId, u64, String)>>>;
 
+const IDENTITY_MAT4_F32: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0, //
+    0.0, 0.0, 0.0, 1.0, //
+];
+
+fn new_atomic_mat4() -> Arc<[AtomicU32; 16]> {
+    Arc::new(IDENTITY_MAT4_F32.map(|v| AtomicU32::new(v.to_bits())))
+}
+
+#[cfg(target_os = "android")]
+enum AndroidPresenterInner {
+    Gles(Box<unbezel_stream_hw::AndroidGlesPresenter>),
+    Headless(HeadlessMobilePresenter),
+}
+
+#[cfg(target_os = "ios")]
+enum IosPresenterInner {
+    Metal(Box<unbezel_stream_hw::IosMetalPresenter>),
+    Headless(HeadlessMobilePresenter),
+}
+
+/// Platform-dispatched mobile GPU presenter adapter holding lock-free Android OES state mirrors
+/// alongside the real Metal (`iOS`), GLES3 (`Android`), or `HeadlessMobilePresenter` (desktop tests).
+struct MobileGpuPresenterAdapter {
+    #[cfg(target_os = "ios")]
+    inner: IosPresenterInner,
+    #[cfg(target_os = "android")]
+    inner: AndroidPresenterInner,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    inner: HeadlessMobilePresenter,
+    #[cfg(target_os = "android")]
+    oes_tex_id: Arc<AtomicU32>,
+    #[cfg(target_os = "android")]
+    oes_matrix: Arc<[AtomicU32; 16]>,
+    #[cfg(target_os = "android")]
+    oes_matrix_dirty: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for MobileGpuPresenterAdapter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MobileGpuPresenterAdapter")
+            .field("backend", &self.backend_name())
+            .field("attached", &self.is_attached())
+            .finish()
+    }
+}
+
+impl MobileGpuPresenterAdapter {
+    fn new(
+        #[cfg_attr(not(target_os = "android"), allow(unused_variables))] oes_tex_id: &Arc<
+            AtomicU32,
+        >,
+        #[cfg_attr(not(target_os = "android"), allow(unused_variables))] oes_matrix: &Arc<
+            [AtomicU32; 16],
+        >,
+        #[cfg_attr(not(target_os = "android"), allow(unused_variables))] oes_matrix_dirty: &Arc<
+            AtomicBool,
+        >,
+    ) -> Self {
+        #[cfg(target_os = "ios")]
+        {
+            let inner = match unbezel_stream_hw::IosMetalPresenter::new() {
+                Ok(metal) => IosPresenterInner::Metal(Box::new(metal)),
+                Err(_) => IosPresenterInner::Headless(HeadlessMobilePresenter::new()),
+            };
+            Self { inner }
+        }
+        #[cfg(target_os = "android")]
+        {
+            let inner = match unbezel_stream_hw::AndroidGlesPresenter::new() {
+                Ok(gles) => AndroidPresenterInner::Gles(Box::new(gles)),
+                Err(_) => AndroidPresenterInner::Headless(HeadlessMobilePresenter::new()),
+            };
+            Self {
+                inner,
+                oes_tex_id: Arc::clone(oes_tex_id),
+                oes_matrix: Arc::clone(oes_matrix),
+                oes_matrix_dirty: Arc::clone(oes_matrix_dirty),
+            }
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        {
+            Self {
+                inner: HeadlessMobilePresenter::new(),
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn flush_oes_matrix_if_dirty(&mut self) {
+        if self.oes_matrix_dirty.swap(false, Ordering::AcqRel)
+            && let AndroidPresenterInner::Gles(ref mut gles) = self.inner
+        {
+            let mut mat = [0.0f32; 16];
+            for (dst, src) in mat.iter_mut().zip(self.oes_matrix.iter()) {
+                *dst = f32::from_bits(src.load(Ordering::Relaxed));
+            }
+            gles.set_oes_transform_matrix(mat);
+        }
+    }
+}
+
+impl MobileSurfacePresenter for MobileGpuPresenterAdapter {
+    fn backend_name(&self) -> &'static str {
+        #[cfg(target_os = "ios")]
+        match &self.inner {
+            IosPresenterInner::Metal(p) => p.backend_name(),
+            IosPresenterInner::Headless(p) => p.backend_name(),
+        }
+        #[cfg(target_os = "android")]
+        match &self.inner {
+            AndroidPresenterInner::Gles(p) => p.backend_name(),
+            AndroidPresenterInner::Headless(p) => p.backend_name(),
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner.backend_name()
+    }
+
+    fn attach_surface(
+        &mut self,
+        surface: MobileNativeSurface,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> HwResult<()> {
+        #[cfg(target_os = "ios")]
+        match &mut self.inner {
+            IosPresenterInner::Metal(p) => p.attach_surface(surface, width, height, scale),
+            IosPresenterInner::Headless(p) => p.attach_surface(surface, width, height, scale),
+        }
+        #[cfg(target_os = "android")]
+        {
+            let res = match &mut self.inner {
+                AndroidPresenterInner::Gles(p) => p.attach_surface(surface, width, height, scale),
+                AndroidPresenterInner::Headless(p) => {
+                    p.attach_surface(surface, width, height, scale)
+                }
+            };
+            if res.is_ok() {
+                let tex_id = match &self.inner {
+                    AndroidPresenterInner::Gles(p) => p.external_oes_texture_id(),
+                    AndroidPresenterInner::Headless(_) => 0,
+                };
+                self.oes_tex_id.store(tex_id, Ordering::Release);
+            } else {
+                self.oes_tex_id.store(0, Ordering::Release);
+            }
+            res
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner.attach_surface(surface, width, height, scale)
+    }
+
+    fn resize(&mut self, width: u32, height: u32, scale: f32) -> HwResult<()> {
+        #[cfg(target_os = "ios")]
+        match &mut self.inner {
+            IosPresenterInner::Metal(p) => p.resize(width, height, scale),
+            IosPresenterInner::Headless(p) => p.resize(width, height, scale),
+        }
+        #[cfg(target_os = "android")]
+        match &mut self.inner {
+            AndroidPresenterInner::Gles(p) => p.resize(width, height, scale),
+            AndroidPresenterInner::Headless(p) => p.resize(width, height, scale),
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner.resize(width, height, scale)
+    }
+
+    fn set_viewport_transform(&mut self, transform: ViewportTransform) {
+        #[cfg(target_os = "ios")]
+        match &mut self.inner {
+            IosPresenterInner::Metal(p) => p.set_viewport_transform(transform),
+            IosPresenterInner::Headless(p) => p.set_viewport_transform(transform),
+        }
+        #[cfg(target_os = "android")]
+        match &mut self.inner {
+            AndroidPresenterInner::Gles(p) => p.set_viewport_transform(transform),
+            AndroidPresenterInner::Headless(p) => p.set_viewport_transform(transform),
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner.set_viewport_transform(transform);
+    }
+
+    fn viewport_transform(&self) -> ViewportTransform {
+        #[cfg(target_os = "ios")]
+        match &self.inner {
+            IosPresenterInner::Metal(p) => p.viewport_transform(),
+            IosPresenterInner::Headless(p) => p.viewport_transform(),
+        }
+        #[cfg(target_os = "android")]
+        match &self.inner {
+            AndroidPresenterInner::Gles(p) => p.viewport_transform(),
+            AndroidPresenterInner::Headless(p) => p.viewport_transform(),
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner.viewport_transform()
+    }
+
+    fn update_cursor(&mut self, cursor: HardwareCursorOverlay) {
+        #[cfg(target_os = "ios")]
+        match &mut self.inner {
+            IosPresenterInner::Metal(p) => p.update_cursor(cursor),
+            IosPresenterInner::Headless(p) => p.update_cursor(cursor),
+        }
+        #[cfg(target_os = "android")]
+        match &mut self.inner {
+            AndroidPresenterInner::Gles(p) => p.update_cursor(cursor),
+            AndroidPresenterInner::Headless(p) => p.update_cursor(cursor),
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner.update_cursor(cursor);
+    }
+
+    fn present_hybrid(
+        &mut self,
+        video_surface: &dyn FrameSurface,
+        overlay: Option<HybridOverlayInput<'_>>,
+        dirty_rects: &[DirtyRect],
+        cas_sharpness: f32,
+    ) -> HwResult<GpuComposeTiming> {
+        #[cfg(target_os = "ios")]
+        match &mut self.inner {
+            IosPresenterInner::Metal(p) => {
+                p.present_hybrid(video_surface, overlay, dirty_rects, cas_sharpness)
+            }
+            IosPresenterInner::Headless(p) => {
+                p.present_hybrid(video_surface, overlay, dirty_rects, cas_sharpness)
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.flush_oes_matrix_if_dirty();
+            match &mut self.inner {
+                AndroidPresenterInner::Gles(p) => {
+                    p.present_hybrid(video_surface, overlay, dirty_rects, cas_sharpness)
+                }
+                AndroidPresenterInner::Headless(p) => {
+                    p.present_hybrid(video_surface, overlay, dirty_rects, cas_sharpness)
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner
+            .present_hybrid(video_surface, overlay, dirty_rects, cas_sharpness)
+    }
+
+    fn present_rgba_dirty(
+        &mut self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        dirty_rects: &[DirtyRect],
+    ) -> HwResult<GpuComposeTiming> {
+        #[cfg(target_os = "ios")]
+        match &mut self.inner {
+            IosPresenterInner::Metal(p) => p.present_rgba_dirty(rgba, width, height, dirty_rects),
+            IosPresenterInner::Headless(p) => {
+                p.present_rgba_dirty(rgba, width, height, dirty_rects)
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.flush_oes_matrix_if_dirty();
+            match &mut self.inner {
+                AndroidPresenterInner::Gles(p) => {
+                    p.present_rgba_dirty(rgba, width, height, dirty_rects)
+                }
+                AndroidPresenterInner::Headless(p) => {
+                    p.present_rgba_dirty(rgba, width, height, dirty_rects)
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner
+            .present_rgba_dirty(rgba, width, height, dirty_rects)
+    }
+
+    fn read_last_frame_bgra_into(&mut self, dst: &mut [u8]) -> HwResult<(u32, u32)> {
+        #[cfg(target_os = "ios")]
+        match &mut self.inner {
+            IosPresenterInner::Metal(p) => p.read_last_frame_bgra_into(dst),
+            IosPresenterInner::Headless(p) => p.read_last_frame_bgra_into(dst),
+        }
+        #[cfg(target_os = "android")]
+        match &mut self.inner {
+            AndroidPresenterInner::Gles(p) => p.read_last_frame_bgra_into(dst),
+            AndroidPresenterInner::Headless(p) => p.read_last_frame_bgra_into(dst),
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner.read_last_frame_bgra_into(dst)
+    }
+
+    fn is_attached(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        match &self.inner {
+            IosPresenterInner::Metal(p) => p.is_attached(),
+            IosPresenterInner::Headless(p) => p.is_attached(),
+        }
+        #[cfg(target_os = "android")]
+        match &self.inner {
+            AndroidPresenterInner::Gles(p) => p.is_attached(),
+            AndroidPresenterInner::Headless(p) => p.is_attached(),
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner.is_attached()
+    }
+
+    fn detach_sync(&mut self) {
+        #[cfg(target_os = "ios")]
+        match &mut self.inner {
+            IosPresenterInner::Metal(p) => p.detach_sync(),
+            IosPresenterInner::Headless(p) => p.detach_sync(),
+        }
+        #[cfg(target_os = "android")]
+        {
+            match &mut self.inner {
+                AndroidPresenterInner::Gles(p) => p.detach_sync(),
+                AndroidPresenterInner::Headless(p) => p.detach_sync(),
+            }
+            self.oes_tex_id.store(0, Ordering::Release);
+        }
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        self.inner.detach_sync();
+    }
+}
+
+/// Owns the mobile GPU presenter (`LockRank::LEAF`) and `PlatformVsyncTracker` registration with
+/// `ViewerPresentationHandle`. Automatically detaches synchronously and unregisters on final drop.
+struct MobileGpuRegistration {
+    owner_id: u64,
+    attached: Arc<AtomicBool>,
+    presenter: Arc<OrderedMutex<Box<dyn MobileSurfacePresenter>>>,
+    vsync: Arc<PlatformVsyncTracker>,
+    android_oes_tex_id: Arc<AtomicU32>,
+    android_oes_matrix: Arc<[AtomicU32; 16]>,
+    android_oes_matrix_dirty: Arc<AtomicBool>,
+}
+
+impl MobileGpuRegistration {
+    fn new() -> Self {
+        let owner_id = allocate_usp_viewer_presentation_owner();
+        let attached = Arc::new(AtomicBool::new(false));
+        let android_oes_tex_id = Arc::new(AtomicU32::new(0));
+        let android_oes_matrix = new_atomic_mat4();
+        let android_oes_matrix_dirty = Arc::new(AtomicBool::new(false));
+        let adapter = MobileGpuPresenterAdapter::new(
+            &android_oes_tex_id,
+            &android_oes_matrix,
+            &android_oes_matrix_dirty,
+        );
+        let presenter: Arc<OrderedMutex<Box<dyn MobileSurfacePresenter>>> =
+            Arc::new(OrderedMutex::new(
+                Box::new(adapter),
+                LockRank::LEAF,
+                "MobileSpace::gpu_presenter",
+            ));
+        let vsync = Arc::new(PlatformVsyncTracker::new());
+        ViewerPresentationHandle::register_mobile_gpu_presenter(
+            owner_id,
+            Arc::clone(&attached),
+            Arc::clone(&presenter),
+            Arc::clone(&vsync),
+        );
+        Self {
+            owner_id,
+            attached,
+            presenter,
+            vsync,
+            android_oes_tex_id,
+            android_oes_matrix,
+            android_oes_matrix_dirty,
+        }
+    }
+
+    fn detach_sync(&self) {
+        // Flip the lock-free gate BEFORE locking the presenter so no new receiver frame submits
+        // after detach begins (`MobileLifecycle.tla::NoGpuSubmitAfterDetach`).
+        self.attached.store(false, Ordering::Release);
+        if let Ok(mut guard) = self.presenter.lock() {
+            guard.detach_sync();
+        }
+        self.android_oes_tex_id.store(0, Ordering::Release);
+    }
+}
+
+impl Drop for MobileGpuRegistration {
+    fn drop(&mut self) {
+        // Never unwrap/expect locks inside Drop (`static_invariants.rs`).
+        self.detach_sync();
+        ViewerPresentationHandle::unregister_mobile_gpu_presenter(self.owner_id);
+    }
+}
+
 #[derive(Clone)]
 pub struct MobileSpace {
     #[cfg(test)]
@@ -404,6 +805,8 @@ pub struct MobileSpace {
     port: Arc<AtomicU16>,
     latest_frame: Arc<OrderedMutex<Option<LatestUspFrame>>>,
     latest_cursor: Arc<OrderedMutex<LatestUspCursor>>,
+    active_stream_route: Arc<OrderedMutex<Option<String>>>,
+    gpu: Arc<MobileGpuRegistration>,
     fast_input: Arc<FastInputController>,
 }
 
@@ -523,6 +926,12 @@ impl MobileSpace {
             LockRank::LEAF,
             "MobileSpace::latest_cursor",
         ));
+        let active_stream_route: Arc<OrderedMutex<Option<String>>> = Arc::new(OrderedMutex::new(
+            None,
+            LockRank::LEAF,
+            "MobileSpace::active_stream_route",
+        ));
+        let gpu = Arc::new(MobileGpuRegistration::new());
 
         let (tx, rx) = mpsc::unbounded_channel();
         #[cfg(test)]
@@ -587,6 +996,8 @@ impl MobileSpace {
             next_route_token: 1,
             latest_frame: Arc::clone(&latest_frame),
             latest_cursor: Arc::clone(&latest_cursor),
+            active_stream_route: Arc::clone(&active_stream_route),
+            gpu: Arc::clone(&gpu),
             frame_seq: Arc::new(AtomicU64::new(0)),
             frame_callback,
             fast_input: Arc::clone(&fast_input),
@@ -614,6 +1025,8 @@ impl MobileSpace {
             port,
             latest_frame,
             latest_cursor,
+            active_stream_route,
+            gpu,
             fast_input,
         })
     }
@@ -652,6 +1065,113 @@ impl MobileSpace {
     /// Returns whether mobile remote input is currently locked in view-only mode.
     pub fn is_view_only(&self) -> bool {
         self.fast_input.is_view_only()
+    }
+
+    /// Attaches a native iOS `CAMetalLayer`, Android `ANativeWindow` / `AndroidExternalOesWindow`,
+    /// or `Headless` surface for zero-copy GPU presentation from the USP receiver worker.
+    pub fn attach_video_surface(
+        &self,
+        surface: MobileNativeSurface,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<()> {
+        let mut guard = self
+            .gpu
+            .presenter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.attach_surface(surface, width, height, scale) {
+            Ok(()) => {
+                self.gpu.attached.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => {
+                self.gpu.attached.store(false, Ordering::Release);
+                Err(err.to_string())
+            }
+        }
+    }
+
+    /// Resizes the attached mobile GPU surface drawable/viewport cleanly on rotation or split-view.
+    pub fn resize_video_surface(&self, width: u32, height: u32, scale: f32) -> Result<()> {
+        let mut guard = self
+            .gpu
+            .presenter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .resize(width, height, scale)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Synchronously drains in-flight GPU work and detaches the native surface BEFORE returning,
+    /// enforcing `MobileLifecycle.tla::NoGpuSubmitAfterDetach`.
+    pub fn detach_video_surface_sync(&self) {
+        self.gpu.detach_sync();
+    }
+
+    /// Returns whether a native mobile GPU surface is currently attached for zero-copy rendering.
+    pub fn is_video_surface_attached(&self) -> bool {
+        self.gpu.attached.load(Ordering::Acquire)
+    }
+
+    /// Updates GPU pinch-to-zoom, pan, and inline 2.2x magnifier uniforms for the attached surface.
+    pub fn set_viewport_transform(&self, transform: ViewportTransform) {
+        let mut guard = self
+            .gpu
+            .presenter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.set_viewport_transform(transform);
+    }
+
+    /// Feeds a host-observed hardware `VBlank` timestamp and refresh period (microseconds) into
+    /// the mobile `PlatformVsyncTracker` for closed-loop 60/120 Hz `VsyncPll` pacing.
+    pub fn report_vblank(&self, timestamp_us: u64, period_us: u64) {
+        self.gpu.vsync.report_vblank(timestamp_us, period_us);
+    }
+
+    /// Returns the OpenGL ES `GL_TEXTURE_EXTERNAL_OES` texture name bound for Android
+    /// `SurfaceTexture` (`0` when detached or on non-Android platforms).
+    pub fn android_external_oes_texture_id(&self) -> u32 {
+        self.gpu.android_oes_tex_id.load(Ordering::Acquire)
+    }
+
+    /// Updates the 4x4 column-major texture matrix obtained from Android
+    /// `SurfaceTexture.getTransformMatrix` (lock-free; applied before the next GLES3 draw).
+    pub fn set_android_oes_transform_matrix(&self, matrix: [f32; 16]) {
+        for (dst, &val) in self.gpu.android_oes_matrix.iter().zip(matrix.iter()) {
+            dst.store(val.to_bits(), Ordering::Relaxed);
+        }
+        self.gpu
+            .android_oes_matrix_dirty
+            .store(true, Ordering::Release);
+    }
+
+    /// Engages or releases `DeskEngine` relative pointer lock addressed by numeric `route_token`.
+    pub fn set_remote_relative_pointer_lock_by_token(
+        &self,
+        route_token: u64,
+        locked: bool,
+    ) -> Result<()> {
+        self.fast_input
+            .set_relative_pointer_lock_by_token(route_token, locked)
+    }
+
+    /// Sends lease-governed Unicode/IME text (`ControlMessage::InputText`) to the active remote
+    /// stream or controlled route without JSON round-trip.
+    pub fn send_remote_input_text_active(&self, text: String) -> Result<()> {
+        let stream_route = {
+            self.active_stream_route
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        let route = stream_route
+            .or_else(|| self.fast_input.active_route())
+            .ok_or_else(|| "当前没有活跃的远控设备".to_owned())?;
+        self.fast_input.send_input_text(&route, text)
     }
 
     /// Engages or releases `DeskEngine` relative pointer lock for `route`.
@@ -1032,6 +1552,7 @@ struct Route {
 struct SuspendedStreamContext {
     fingerprint: String,
     request: UspStreamRequest,
+    audio_muted: bool,
 }
 struct ActiveStreamState {
     request_id: u64,
@@ -1051,6 +1572,7 @@ struct ActiveStreamState {
 struct PendingStreamConnect {
     fingerprint: String,
     request: UspStreamRequest,
+    audio_muted: bool,
     expires_at: Instant,
 }
 struct PendingWake {
@@ -1170,6 +1692,8 @@ struct Actor {
     next_route_token: u64,
     latest_frame: Arc<OrderedMutex<Option<LatestUspFrame>>>,
     latest_cursor: Arc<OrderedMutex<LatestUspCursor>>,
+    active_stream_route: Arc<OrderedMutex<Option<String>>>,
+    gpu: Arc<MobileGpuRegistration>,
     frame_seq: Arc<AtomicU64>,
     frame_callback: Option<UspFrameCallback>,
     fast_input: Arc<FastInputController>,
@@ -1341,6 +1865,7 @@ impl Actor {
                 self.suspended_stream = Some(SuspendedStreamContext {
                     fingerprint: active.fingerprint.clone(),
                     request: active.request,
+                    audio_muted: active.audio_muted,
                 });
                 self.stop_active_stream("app entered background");
             }
@@ -1402,6 +1927,7 @@ impl Actor {
             self.pending_stream = Some(PendingStreamConnect {
                 fingerprint: ctx.fingerprint.clone(),
                 request: ctx.request,
+                audio_muted: ctx.audio_muted,
                 expires_at: Instant::now() + Duration::from_secs(20),
             });
             if self.relay_config.enabled {
@@ -1468,6 +1994,7 @@ impl Actor {
             self.suspended_stream = Some(SuspendedStreamContext {
                 fingerprint: active.fingerprint.clone(),
                 request: active.request,
+                audio_muted: active.audio_muted,
             });
         }
         self.renew_listener();
@@ -1933,6 +2460,7 @@ impl Actor {
                             return;
                         }
                         self.active_stream = None;
+                        self.set_active_stream_route(None);
                         self.clear_latest_frame();
                         self.sync_relay_busy_peers();
                         self.flush_deferred_p2p_upgrades();
@@ -1994,7 +2522,7 @@ impl Actor {
                         && let Some(ctx) = self.suspended_stream.take()
                         && self.route(&route).is_ok()
                     {
-                        let _ = self.start_stream_for_route(&route, ctx.request);
+                        let _ = self.start_stream_for_route(&route, ctx.request, ctx.audio_muted);
                     }
                     self.snapshot();
                 } else {
@@ -2033,7 +2561,8 @@ impl Actor {
                             && let Some(ctx) = self.suspended_stream.take()
                             && self.route(&route).is_ok()
                         {
-                            let _ = self.start_stream_for_route(&route, ctx.request);
+                            let _ =
+                                self.start_stream_for_route(&route, ctx.request, ctx.audio_muted);
                         }
                     }
                     Err(err) => {
@@ -2048,6 +2577,7 @@ impl Actor {
                             self.suspended_stream = Some(SuspendedStreamContext {
                                 fingerprint: active.fingerprint.clone(),
                                 request: active.request,
+                                audio_muted: active.audio_muted,
                             });
                         }
                         self.recover_suspended_stream_via_reconnect();
@@ -2434,10 +2964,18 @@ impl Actor {
         }
     }
 
+    fn set_active_stream_route(&self, route: Option<String>) {
+        *self
+            .active_stream_route
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = route;
+    }
+
     fn stop_active_stream(&mut self, reason: &str) {
         self.fast_input.release_all();
         self.restore_adaptive_display_if_active();
         self.clear_latest_frame();
+        self.set_active_stream_route(None);
         if let Some(stream) = self.active_stream.take() {
             let _ = self
                 .hub
@@ -2477,6 +3015,7 @@ impl Actor {
         &mut self,
         route_key: &str,
         mut req: UspStreamRequest,
+        initial_audio_muted: bool,
     ) -> Result<()> {
         let (fp, device_id, generation, screen_off, connected_at) = self
             .peers
@@ -2498,7 +3037,11 @@ impl Actor {
         let request_id = self.next;
         req.request_id = request_id;
         let display_index = req.display_index;
-        let audio_muted = !req.enable_audio;
+        let audio_muted = if mobile_audio_playback_supported() && req.enable_audio {
+            initial_audio_muted
+        } else {
+            true
+        };
         let probe_window = connected_at + Duration::from_millis(2_500);
         let usp_retry_deadline = (Instant::now() < probe_window).then_some(probe_window);
 
@@ -2517,6 +3060,7 @@ impl Actor {
             first_frame_seen: false,
             last_dims: (0, 0, 0, 0),
         });
+        self.set_active_stream_route(Some(route_key.to_owned()));
         self.sync_relay_busy_peers();
 
         (self.emit)(json!({
@@ -2868,7 +3412,8 @@ impl Actor {
             .as_ref()
             .is_some_and(|p| p.fingerprint == fp_lower)
             && let Some(pending) = self.pending_stream.take()
-            && let Err(err) = self.start_stream_for_route(route_key, pending.request)
+            && let Err(err) =
+                self.start_stream_for_route(route_key, pending.request, pending.audio_muted)
         {
             (self.emit)(json!({
                 "type": "personal",
@@ -3029,6 +3574,10 @@ impl Actor {
                 let fp = stream.fingerprint.clone();
                 let audio_muted = stream.audio_muted;
                 let display_index = stream.display_index;
+                let _ = self
+                    .hub
+                    .client()
+                    .set_usp_audio_muted(Some(session_id), audio_muted);
                 let mode_str = match mode {
                     crate::UspStreamMode::SharpDesktop => "sharp",
                     crate::UspStreamMode::UltraLowLatencyVideo => "video",
@@ -3069,26 +3618,28 @@ impl Actor {
                     frame.logical_origin_x,
                     frame.logical_origin_y,
                 );
-                let latest = LatestUspFrame {
-                    seq,
-                    session_id: frame.session_id,
-                    route: route.clone(),
-                    frame_id: frame.frame_id,
-                    width: frame.width,
-                    height: frame.height,
-                    logical_width: logical_w,
-                    logical_height: logical_h,
-                    display_index: frame.display_index,
-                    logical_origin_x: frame.logical_origin_x,
-                    logical_origin_y: frame.logical_origin_y,
-                    rgba: Arc::clone(&frame.rgba),
-                };
-                *self
-                    .latest_frame
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(latest.clone());
-                if let Some(ref cb) = self.frame_callback {
-                    cb(&latest);
+                if !frame.rgba.is_empty() {
+                    let latest = LatestUspFrame {
+                        seq,
+                        session_id: frame.session_id,
+                        route: route.clone(),
+                        frame_id: frame.frame_id,
+                        width: frame.width,
+                        height: frame.height,
+                        logical_width: logical_w,
+                        logical_height: logical_h,
+                        display_index: frame.display_index,
+                        logical_origin_x: frame.logical_origin_x,
+                        logical_origin_y: frame.logical_origin_y,
+                        rgba: Arc::clone(&frame.rgba),
+                    };
+                    *self
+                        .latest_frame
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(latest.clone());
+                    if let Some(ref cb) = self.frame_callback {
+                        cb(&latest);
+                    }
                 }
                 let dims = (frame.width, frame.height, logical_w, logical_h);
                 if !stream.first_frame_seen || stream.last_dims != dims {
@@ -3115,31 +3666,54 @@ impl Actor {
                     .as_ref()
                     .is_some_and(|s| s.session_id == Some(cursor.session_id))
                 {
-                    let mut slot = self
-                        .latest_cursor
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let preserve_shape = cursor.shape.is_none()
-                        && slot.session_id == cursor.session_id
-                        && slot.shape_id == cursor.shape_id
-                        && slot.shape_id != 0;
-                    slot.session_id = cursor.session_id;
-                    slot.x = cursor.x;
-                    slot.y = cursor.y;
-                    slot.visible = cursor.visible;
-                    slot.shape_id = cursor.shape_id;
-                    if let Some(shape) = cursor.shape {
-                        slot.hotspot_x = i32::from(shape.hotspot_x);
-                        slot.hotspot_y = i32::from(shape.hotspot_y);
-                        slot.width = u32::from(shape.width);
-                        slot.height = u32::from(shape.height);
-                        slot.rgba = shape.rgba;
-                    } else if !preserve_shape {
-                        slot.hotspot_x = 0;
-                        slot.hotspot_y = 0;
-                        slot.width = 0;
-                        slot.height = 0;
-                        slot.rgba = Arc::from([]);
+                    let overlay = {
+                        let mut slot = self
+                            .latest_cursor
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let preserve_shape = cursor.shape.is_none()
+                            && slot.session_id == cursor.session_id
+                            && slot.shape_id == cursor.shape_id
+                            && slot.shape_id != 0;
+                        slot.session_id = cursor.session_id;
+                        slot.x = cursor.x;
+                        slot.y = cursor.y;
+                        slot.visible = cursor.visible;
+                        slot.shape_id = cursor.shape_id;
+                        let new_rgba = if let Some(shape) = cursor.shape {
+                            slot.hotspot_x = i32::from(shape.hotspot_x);
+                            slot.hotspot_y = i32::from(shape.hotspot_y);
+                            slot.width = u32::from(shape.width);
+                            slot.height = u32::from(shape.height);
+                            slot.rgba = Arc::clone(&shape.rgba);
+                            Some(shape.rgba)
+                        } else if !preserve_shape {
+                            slot.hotspot_x = 0;
+                            slot.hotspot_y = 0;
+                            slot.width = 0;
+                            slot.height = 0;
+                            slot.rgba = Arc::from([]);
+                            None
+                        } else {
+                            None
+                        };
+                        HardwareCursorOverlay {
+                            x: slot.x as f32,
+                            y: slot.y as f32,
+                            visible: slot.visible,
+                            shape_id: slot.shape_id,
+                            hotspot_x: slot.hotspot_x,
+                            hotspot_y: slot.hotspot_y,
+                            width: slot.width,
+                            height: slot.height,
+                            rgba: new_rgba,
+                        }
+                    };
+                    if self.gpu.attached.load(Ordering::Acquire)
+                        && let Ok(mut guard) = self.gpu.presenter.lock()
+                        && guard.is_attached()
+                    {
+                        guard.update_cursor(overlay);
                     }
                 }
                 return;
@@ -3204,6 +3778,7 @@ impl Actor {
                     return;
                 }
                 let stream = self.active_stream.take().expect("checked");
+                self.set_active_stream_route(None);
                 self.fast_input.release_all();
                 self.restore_adaptive_display_if_active();
                 self.clear_latest_frame();
@@ -3270,22 +3845,20 @@ impl Actor {
                     "open_stream": should_open_stream,
                     "message": result.error,
                 }));
-                if should_open_stream
-                    && let Err(err) = self.start_stream_for_route(
-                        &route_key,
-                        build_usp_request(None, None, None, None, None),
-                    )
-                {
-                    (self.emit)(json!({
-                        "type": "personal",
-                        "event": "stream_stopped",
-                        "route": route_key,
-                        "fingerprint": fp_lower,
-                        "session_id": 0,
-                        "reason": err,
-                        "is_error": true,
-                        "fallback_png": false,
-                    }));
+                if should_open_stream {
+                    let (req, initial_muted) = build_usp_request(None, None, None, None, None);
+                    if let Err(err) = self.start_stream_for_route(&route_key, req, initial_muted) {
+                        (self.emit)(json!({
+                            "type": "personal",
+                            "event": "stream_stopped",
+                            "route": route_key,
+                            "fingerprint": fp_lower,
+                            "session_id": 0,
+                            "reason": err,
+                            "is_error": true,
+                            "fallback_png": false,
+                        }));
+                    }
                 }
                 return;
             }
@@ -3919,7 +4492,7 @@ impl Actor {
                 if !self.space.allows(&fp) {
                     return Err("目标设备不在已启用的个人空间名册中".into());
                 }
-                let req = build_usp_request(
+                let (req, initial_muted) = build_usp_request(
                     mode.as_deref(),
                     max_width,
                     target_fps,
@@ -3933,7 +4506,7 @@ impl Actor {
                     .map(|(_, r)| r.key.clone())
                 {
                     if open_stream {
-                        self.start_stream_for_route(&route_key, req)?;
+                        self.start_stream_for_route(&route_key, req, initial_muted)?;
                     }
                 } else {
                     if open_stream {
@@ -3941,6 +4514,7 @@ impl Actor {
                         self.pending_stream = Some(PendingStreamConnect {
                             fingerprint: fp.clone(),
                             request: req,
+                            audio_muted: initial_muted,
                             expires_at: Instant::now() + Duration::from_secs(20),
                         });
                         (self.emit)(json!({
@@ -3962,14 +4536,14 @@ impl Actor {
                 display_index,
                 enable_audio,
             } => {
-                let req = build_usp_request(
+                let (req, initial_muted) = build_usp_request(
                     mode.as_deref(),
                     max_width,
                     target_fps,
                     display_index,
                     enable_audio,
                 );
-                self.start_stream_for_route(&target, req)?;
+                self.start_stream_for_route(&target, req, initial_muted)?;
             }
             Request::StopRemoteStream => {
                 self.stop_active_stream("stopped by user");
@@ -4105,7 +4679,7 @@ impl Actor {
                 display_index,
                 enable_audio,
             } => {
-                let req = build_usp_request(
+                let (req, initial_muted) = build_usp_request(
                     mode.as_deref(),
                     max_width,
                     target_fps,
@@ -4122,7 +4696,7 @@ impl Actor {
                     })
                     .map(|(_, r)| r.key.clone());
                 if let Some(route_key) = online_route {
-                    self.start_stream_for_route(&route_key, req)?;
+                    self.start_stream_for_route(&route_key, req, initial_muted)?;
                 } else {
                     let fp_lower = trimmed.to_ascii_lowercase();
                     let is_wan_target = self.space.allows(&fp_lower)
@@ -4134,6 +4708,7 @@ impl Actor {
                     self.pending_stream = Some(PendingStreamConnect {
                         fingerprint: fp_lower.clone(),
                         request: req,
+                        audio_muted: initial_muted,
                         expires_at: Instant::now() + Duration::from_secs(20),
                     });
                     (self.emit)(json!({
@@ -4559,19 +5134,26 @@ fn build_usp_request(
     target_fps: Option<u32>,
     display_index: Option<u32>,
     enable_audio: Option<bool>,
-) -> UspStreamRequest {
+) -> (UspStreamRequest, bool) {
     let requested_mode = parse_stream_mode(mode);
     let effective_mode =
         coerce_mobile_stream_mode_for_caps(requested_mode, mobile_has_hw_video_decoder());
-    let effective_audio = mobile_audio_playback_supported() && enable_audio.unwrap_or(false);
-    UspStreamRequest {
-        request_id: 0,
-        mode: effective_mode,
-        max_width: max_width.unwrap_or(1920).clamp(640, 3840),
-        target_fps: target_fps.unwrap_or(60).clamp(15, 120),
-        display_index: display_index.unwrap_or(0).min(15),
-        enable_audio: effective_audio,
-    }
+    let audio_supported = mobile_audio_playback_supported();
+    // Negotiate Opus audio when supported (unless caller explicitly requested `Some(false)`),
+    // while keeping initial playback muted by default unless `enable_audio == Some(true)`.
+    let effective_audio = audio_supported && enable_audio.unwrap_or(true);
+    let initial_audio_muted = !effective_audio || !enable_audio.unwrap_or(false);
+    (
+        UspStreamRequest {
+            request_id: 0,
+            mode: effective_mode,
+            max_width: max_width.unwrap_or(1920).clamp(640, 3840),
+            target_fps: target_fps.unwrap_or(60).clamp(15, 120),
+            display_index: display_index.unwrap_or(0).min(15),
+            enable_audio: effective_audio,
+        },
+        initial_audio_muted,
+    )
 }
 
 async fn admit(

@@ -1257,9 +1257,21 @@ fn mobile_punctuation_key_parsing_and_stream_mode_coercion() {
     }
     assert_eq!(mouse_button_from_code(1), MouseButton::Right);
 
-    // Stream mode defaults to SharpDesktop, maps "lossless" -> SharpDesktop, and coerces
-    // video-dependent modes to SharpDesktop when no mobile HW video decoder exists.
-    assert_eq!(parse_stream_mode(None), crate::UspStreamMode::SharpDesktop);
+    // Stream mode defaults to HybridAdaptive, maps "sharp"/"lossless" -> SharpDesktop, allows
+    // HybridAdaptive and UltraLowLatencyVideo when a HW video decoder exists, and falls back to
+    // SharpDesktop when no HW video decoder is available.
+    assert_eq!(
+        parse_stream_mode(None),
+        crate::UspStreamMode::HybridAdaptive
+    );
+    assert_eq!(
+        parse_stream_mode(Some("hybrid")),
+        crate::UspStreamMode::HybridAdaptive
+    );
+    assert_eq!(
+        parse_stream_mode(Some("video")),
+        crate::UspStreamMode::UltraLowLatencyVideo
+    );
     assert_eq!(
         parse_stream_mode(Some("sharp")),
         crate::UspStreamMode::SharpDesktop
@@ -1269,6 +1281,14 @@ fn mobile_punctuation_key_parsing_and_stream_mode_coercion() {
         crate::UspStreamMode::SharpDesktop
     );
     assert_eq!(
+        coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::HybridAdaptive, true),
+        crate::UspStreamMode::HybridAdaptive
+    );
+    assert_eq!(
+        coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::UltraLowLatencyVideo, true),
+        crate::UspStreamMode::UltraLowLatencyVideo
+    );
+    assert_eq!(
         coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::HybridAdaptive, false),
         crate::UspStreamMode::SharpDesktop
     );
@@ -1276,7 +1296,78 @@ fn mobile_punctuation_key_parsing_and_stream_mode_coercion() {
         coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::UltraLowLatencyVideo, false),
         crate::UspStreamMode::SharpDesktop
     );
-    assert!(!mobile_audio_playback_supported());
+    assert_eq!(
+        mobile_audio_playback_supported(),
+        cfg!(any(target_os = "ios", target_os = "android"))
+            || unbezel_stream_hw::hardware_capabilities().low_latency_audio
+    );
+    // Default USP request negotiates audio when supported, while starting muted by default.
+    let (default_req, default_muted) = build_usp_request(None, None, None, None, None);
+    assert_eq!(default_req.enable_audio, mobile_audio_playback_supported());
+    assert!(default_muted);
+}
+
+#[tokio::test]
+async fn mobile_space_gpu_surface_lifecycle_vsync_and_token_relative_lock() {
+    let mut phone = Phone::new("gpu-phone", Platform::Ios);
+    let mut desktop = Phone::new_desktop("gpu-mac", Platform::MacOs);
+    phone.pair(&mut desktop).await;
+    let route = phone.route(&desktop).await;
+    let token = phone
+        .client
+        .route_token_for(&route)
+        .expect("online route must have token");
+
+    assert!(!phone.client.is_video_surface_attached());
+    phone
+        .client
+        .attach_video_surface(
+            MobileNativeSurface::IosMetalLayer { layer_ptr: 0x1000 },
+            1179,
+            2556,
+            3.0,
+        )
+        .expect("attach headless mobile GPU surface");
+    assert!(phone.client.is_video_surface_attached());
+
+    phone
+        .client
+        .resize_video_surface(2556, 1179, 3.0)
+        .expect("resize mobile GPU surface");
+    phone.client.set_viewport_transform(ViewportTransform {
+        zoom: 2.0,
+        pan_x: 0.25,
+        pan_y: 0.75,
+        magnifier_active: true,
+        magnifier_x: 0.5,
+        magnifier_y: 0.5,
+        magnifier_zoom: 2.2,
+    });
+    phone
+        .client
+        .report_vblank(unbezel_stream_hw::monotonic_now_us(), 8_333);
+    assert_eq!(phone.client.android_external_oes_texture_id(), 0);
+    phone
+        .client
+        .set_android_oes_transform_matrix(IDENTITY_MAT4_F32);
+
+    // Token-addressed relative pointer lock & active input text forwarding.
+    phone
+        .client
+        .set_remote_relative_pointer_lock_by_token(token, true)
+        .expect("engage relative pointer lock by token");
+    phone
+        .client
+        .send_remote_input_text_active("hello-gpu".to_owned())
+        .expect("send lease-governed InputText on active controlled route");
+    phone
+        .client
+        .set_remote_relative_pointer_lock_by_token(0, false)
+        .expect("release relative pointer lock");
+
+    // Synchronous detach enforces NoGpuSubmitAfterDetach before returning.
+    phone.client.detach_video_surface_sync();
+    assert!(!phone.client.is_video_surface_attached());
 }
 
 #[tokio::test]
