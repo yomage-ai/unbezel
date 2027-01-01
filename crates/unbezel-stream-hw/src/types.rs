@@ -509,6 +509,24 @@ pub enum NativeSurfaceHandle {
         /// Shared NT / DXGI resource handle value (`0` if unshared staging surface).
         shared_handle: usize,
     },
+    /// iOS in-process `IOSurface`-backed `CVPixelBuffer` (for zero-copy `CAMetalLayer` / Metal binding).
+    Ios {
+        /// In-process `IOSurfaceID` (`CVPixelBufferGetIOSurface`), or `0` on Simulator fallback.
+        iosurface_id: u32,
+        /// `true` when retained by an active `CVPixelBuffer`.
+        has_cv_pixel_buffer: bool,
+    },
+    /// Android `AMediaCodec` / `SurfaceTexture` external OES or `AHardwareBuffer` GPU surface.
+    AndroidHardwareBuffer {
+        /// Surface width in pixels.
+        width: u32,
+        /// Surface height in pixels.
+        height: u32,
+        /// Native Android color/buffer format code.
+        format: u32,
+        /// `true` when decoded directly into a `GL_TEXTURE_EXTERNAL_OES` target.
+        is_external_oes: bool,
+    },
 }
 
 /// Thread-safe handle to a captured or decoded frame surface.
@@ -529,10 +547,13 @@ pub trait FrameSurface: Send + Sync + fmt::Debug {
     /// Native zero-copy handle descriptor for renderer / encoder interop.
     fn native_handle(&self) -> NativeSurfaceHandle;
 
-    /// Returns the macOS `IOSurfaceID` when backed by a live `IOSurface`, if available.
+    /// Returns the macOS/iOS `IOSurfaceID` when backed by a live `IOSurface`, if available.
     fn iosurface_id(&self) -> Option<u32> {
         match self.native_handle() {
-            NativeSurfaceHandle::MacOs { iosurface_id, .. } if iosurface_id != 0 => {
+            NativeSurfaceHandle::MacOs { iosurface_id, .. }
+            | NativeSurfaceHandle::Ios { iosurface_id, .. }
+                if iosurface_id != 0 =>
+            {
                 Some(iosurface_id)
             }
             _ => None,
@@ -845,4 +866,352 @@ pub struct AudioChunkMeta {
     pub frame_samples: u16,
     /// Monotonic capture timestamp in microseconds.
     pub capture_ts_us: u64,
+}
+
+/// Minimum supported viewport zoom factor (`1.0x` = full desktop fitted inside viewport).
+pub const VIEWPORT_MIN_ZOOM: f32 = 1.0;
+
+/// Maximum supported viewport zoom factor (`4.0x`).
+pub const VIEWPORT_MAX_ZOOM: f32 = 4.0;
+
+/// Default magnification factor for the circular precision loupe (`2.2x`).
+pub const VIEWPORT_DEFAULT_MAGNIFIER_ZOOM: f32 = 2.2;
+
+/// Minimum magnification factor for the circular precision loupe.
+pub const VIEWPORT_MIN_MAGNIFIER_ZOOM: f32 = 1.0;
+
+/// Maximum magnification factor for the circular precision loupe.
+pub const VIEWPORT_MAX_MAGNIFIER_ZOOM: f32 = 6.0;
+
+/// GPU viewport zoom, pan, and circular precision loupe parameters applied directly in the
+/// final mobile Metal / GLES3 presentation pass with zero CPU pixel readback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportTransform {
+    /// Pinch-to-zoom factor clamped to `1.0..=4.0` (`1.0` = fit entire desktop).
+    pub zoom: f32,
+    /// Normalized horizontal pan offset in `0.0..=1.0` (`0.0` = left edge, `0.5` = center, `1.0` = right edge).
+    pub pan_x: f32,
+    /// Normalized vertical pan offset in `0.0..=1.0` (`0.0` = top edge, `0.5` = center, `1.0` = bottom edge).
+    pub pan_y: f32,
+    /// Whether the circular GPU precision loupe is currently active.
+    pub magnifier_active: bool,
+    /// Normalized loupe focal X coordinate in remote desktop space (`0.0..=1.0`).
+    pub magnifier_x: f32,
+    /// Normalized loupe focal Y coordinate in remote desktop space (`0.0..=1.0`).
+    pub magnifier_y: f32,
+    /// Loupe magnification factor clamped to `1.0..=6.0` (defaults to `2.2`).
+    pub magnifier_zoom: f32,
+}
+
+impl Default for ViewportTransform {
+    fn default() -> Self {
+        Self {
+            zoom: VIEWPORT_MIN_ZOOM,
+            pan_x: 0.5,
+            pan_y: 0.5,
+            magnifier_active: false,
+            magnifier_x: 0.5,
+            magnifier_y: 0.5,
+            magnifier_zoom: VIEWPORT_DEFAULT_MAGNIFIER_ZOOM,
+        }
+    }
+}
+
+/// Precomputed affine UV projection mapping normalized viewport coordinates `(sx, sy) in [0, 1]`
+/// into remote desktop texture coordinates `(su, sv) = (sx * u_scale + u_offset, sy * v_scale + v_offset)`.
+///
+/// Pixels whose mapped `(su, sv)` fall outside `[0.0, 1.0]` lie in the dark letterbox/pillarbox region.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportProjection {
+    pub u_scale: f32,
+    pub v_scale: f32,
+    pub u_offset: f32,
+    pub v_offset: f32,
+    pub visible_u_min: f32,
+    pub visible_v_min: f32,
+    pub visible_u_max: f32,
+    pub visible_v_max: f32,
+}
+
+impl ViewportProjection {
+    /// Maps normalized drawable coordinates `(sx, sy)` (`0.0..=1.0`, top-left origin) into remote
+    /// desktop normalized coordinates `(su, sv)` (`0.0..=1.0`), returning `None` if `(sx, sy)`
+    /// lands on the letterbox/pillarbox backdrop.
+    pub fn screen_to_source_uv(self, sx: f32, sy: f32) -> Option<(f32, f32)> {
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        let su = sx * self.u_scale + self.u_offset;
+        let sv = sy * self.v_scale + self.v_offset;
+        if (0.0..=1.0).contains(&su) && (0.0..=1.0).contains(&sv) {
+            Some((su, sv))
+        } else {
+            None
+        }
+    }
+
+    /// Projects a remote desktop normalized coordinate `(su, sv)` (`0.0..=1.0`) back into
+    /// normalized drawable coordinates `(sx, sy)`.
+    pub fn source_to_screen_uv(self, su: f32, sv: f32) -> (f32, f32) {
+        let sx = if self.u_scale.abs() > 1e-6 {
+            (su - self.u_offset) / self.u_scale
+        } else {
+            0.5
+        };
+        let sy = if self.v_scale.abs() > 1e-6 {
+            (sv - self.v_offset) / self.v_scale
+        } else {
+            0.5
+        };
+        (sx, sy)
+    }
+}
+
+impl ViewportTransform {
+    /// Clamps and sanitizes all fields (replacing `NaN`/`inf` with safe defaults).
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        let clamp_finite = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            zoom: clamp_finite(
+                self.zoom,
+                VIEWPORT_MIN_ZOOM,
+                VIEWPORT_MAX_ZOOM,
+                VIEWPORT_MIN_ZOOM,
+            ),
+            pan_x: clamp_finite(self.pan_x, 0.0, 1.0, 0.5),
+            pan_y: clamp_finite(self.pan_y, 0.0, 1.0, 0.5),
+            magnifier_active: self.magnifier_active,
+            magnifier_x: clamp_finite(self.magnifier_x, 0.0, 1.0, 0.5),
+            magnifier_y: clamp_finite(self.magnifier_y, 0.0, 1.0, 0.5),
+            magnifier_zoom: clamp_finite(
+                self.magnifier_zoom,
+                VIEWPORT_MIN_MAGNIFIER_ZOOM,
+                VIEWPORT_MAX_MAGNIFIER_ZOOM,
+                VIEWPORT_DEFAULT_MAGNIFIER_ZOOM,
+            ),
+        }
+    }
+
+    /// Returns `true` when no zoom (`zoom == 1.0`) and no magnifier overlay are active.
+    pub fn is_identity(self) -> bool {
+        let s = self.sanitized();
+        (s.zoom - VIEWPORT_MIN_ZOOM).abs() < 1e-4 && !s.magnifier_active
+    }
+
+    /// Computes aspect-ratio-preserving GPU UV projection parameters mapping drawable `[0, 1]^2`
+    /// onto source desktop `[0, 1]^2`.
+    ///
+    /// At `zoom == 1.0`, the full remote desktop fits centered inside the drawable with dark
+    /// letterbox/pillarbox margins. As `zoom` increases toward `4.0`, the desktop expands smoothly
+    /// to fill the available drawable before panning within `[0.0, 1.0]`.
+    pub fn compute_projection(
+        self,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+    ) -> ViewportProjection {
+        let s = self.sanitized();
+        let sw = src_width.max(1) as f32;
+        let sh = src_height.max(1) as f32;
+        let dw = dst_width.max(1) as f32;
+        let dh = dst_height.max(1) as f32;
+
+        let base_scale = (dw / sw).min(dh / sh);
+        let eff_scale = base_scale * s.zoom;
+        let u_scale = dw / (sw * eff_scale);
+        let v_scale = dh / (sh * eff_scale);
+
+        let u_offset = if u_scale >= 1.0 {
+            0.5 * (1.0 - u_scale)
+        } else {
+            s.pan_x * (1.0 - u_scale)
+        };
+        let v_offset = if v_scale >= 1.0 {
+            0.5 * (1.0 - v_scale)
+        } else {
+            s.pan_y * (1.0 - v_scale)
+        };
+
+        ViewportProjection {
+            u_scale,
+            v_scale,
+            u_offset,
+            v_offset,
+            visible_u_min: u_offset.clamp(0.0, 1.0),
+            visible_v_min: v_offset.clamp(0.0, 1.0),
+            visible_u_max: (u_offset + u_scale).clamp(0.0, 1.0),
+            visible_v_max: (v_offset + v_scale).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Decoupled 120 Hz remote hardware cursor overlay composited directly in the GPU presentation pass.
+///
+/// Callers should populate `rgba` (`Some(...)`) only when `shape_id` changes; high-frequency cursor
+/// moves keep `rgba: None` so 120 Hz motion incurs zero GPU texture uploads.
+#[derive(Clone, PartialEq)]
+pub struct HardwareCursorOverlay {
+    /// Whether the remote cursor should be drawn.
+    pub visible: bool,
+    /// Cursor hotspot X coordinate in remote desktop source pixels (`0.0..source_width`).
+    pub x: f32,
+    /// Cursor hotspot Y coordinate in remote desktop source pixels (`0.0..source_height`).
+    pub y: f32,
+    /// Monotonic or hash shape identifier (`0` when no bitmap shape is available).
+    pub shape_id: u64,
+    /// Hotspot X offset inside the cursor bitmap in pixels.
+    pub hotspot_x: i32,
+    /// Hotspot Y offset inside the cursor bitmap in pixels.
+    pub hotspot_y: i32,
+    /// Cursor bitmap width in pixels.
+    pub width: u32,
+    /// Cursor bitmap height in pixels.
+    pub height: u32,
+    /// Straight-alpha `RGBA8` bitmap pixels (`width * height * 4` bytes), populated only when
+    /// `shape_id` changes.
+    pub rgba: Option<Arc<[u8]>>,
+}
+
+impl Default for HardwareCursorOverlay {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            x: 0.0,
+            y: 0.0,
+            shape_id: 0,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            width: 0,
+            height: 0,
+            rgba: None,
+        }
+    }
+}
+
+impl fmt::Debug for HardwareCursorOverlay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HardwareCursorOverlay")
+            .field("visible", &self.visible)
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("shape_id", &self.shape_id)
+            .field("hotspot_x", &self.hotspot_x)
+            .field("hotspot_y", &self.hotspot_y)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("rgba_len", &self.rgba.as_ref().map(|b| b.len()))
+            .finish()
+    }
+}
+
+impl HardwareCursorOverlay {
+    /// Returns `true` when `rgba` carries a non-empty valid `width * height * 4` bitmap within
+    /// GPU cursor bounds (`1..=256` pixels per edge).
+    pub fn has_valid_rgba(&self) -> bool {
+        if self.width == 0 || self.height == 0 || self.width > 256 || self.height > 256 {
+            return false;
+        }
+        let Some(ref bytes) = self.rgba else {
+            return false;
+        };
+        let expected = (self.width as usize)
+            .saturating_mul(self.height as usize)
+            .saturating_mul(4);
+        bytes.len() == expected
+    }
+}
+
+/// Runtime hardware codec, GPU presentation, and low-latency audio capability report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwareCapabilities {
+    /// Human-readable backend description (e.g. `"iOS VideoToolbox + Metal"`).
+    pub backend_name: &'static str,
+    /// Dedicated hardware H.264 decoder available.
+    pub h264_decode: bool,
+    /// Dedicated hardware HEVC (Main 8-bit) decoder available.
+    pub hevc_decode: bool,
+    /// Hardware HEVC Main10 (`P010` 10-bit) decoder available.
+    pub hevc_main10_decode: bool,
+    /// Hardware HEVC Main444 (`4:4:4`) decoder available.
+    pub hevc_444_decode: bool,
+    /// Dedicated hardware H.264 encoder available.
+    pub h264_encode: bool,
+    /// Dedicated hardware HEVC encoder available.
+    pub hevc_encode: bool,
+    /// Hardware HEVC 4:4:4 encoder available.
+    pub hevc_444_encode: bool,
+    /// Native 48 kHz stereo low-latency audio output sink available.
+    pub low_latency_audio: bool,
+    /// Single-pass GPU hybrid `R8UI` tile mask + `FidelityFX` CAS composition available.
+    pub gpu_hybrid_cas: bool,
+    /// Hardware-composited 120 Hz remote cursor overlay available.
+    pub hardware_cursor_overlay: bool,
+    /// Maximum validated hardware decode width in pixels (`0` if unsupported).
+    pub max_decode_width: u32,
+    /// Maximum validated hardware decode height in pixels (`0` if unsupported).
+    pub max_decode_height: u32,
+    /// Primary display nominal refresh rate in Hz (`24..=240`).
+    pub display_refresh_hz: u32,
+}
+
+/// Single `VBlank` prediction sample anchored to [`monotonic_now_us`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsyncSample {
+    /// `true` when backed by a fresh native display `VSync` callback (`CVDisplayLink`,
+    /// `CADisplayLink`, or `AChoreographer`).
+    pub is_live: bool,
+    /// Predicted next display scanout `VBlank` timestamp in the [`monotonic_now_us`] epoch.
+    pub next_vblank_ts_us: u64,
+    /// Active display refresh period in microseconds (e.g. `8_333` for 120 Hz, `16_667` for 60 Hz).
+    pub period_us: u64,
+    /// Active display refresh rate in Hz (`24..=240`).
+    pub refresh_hz: u32,
+}
+
+/// Safe descriptor of a mobile OS native presentation surface passed across the FFI boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MobileNativeSurface {
+    /// iOS `CAMetalLayer *` raw pointer address (non-zero, e.g. from `Unmanaged.passUnretained(metalLayer).toOpaque()`).
+    IosMetalLayer {
+        /// Non-zero `CAMetalLayer *` address.
+        layer_ptr: usize,
+    },
+    /// Android `ANativeWindow *` raw pointer address (non-zero, from `ANativeWindow_fromSurface`).
+    AndroidNativeWindow {
+        /// Non-zero `ANativeWindow *` address.
+        window_ptr: usize,
+    },
+    /// Android `SurfaceView` display window paired with an optional `SurfaceTexture` external OES
+    /// texture ID (`GL_TEXTURE_EXTERNAL_OES`) bound to `AMediaCodec`.
+    AndroidExternalOesWindow {
+        /// Non-zero `ANativeWindow *` address for display swapchain presentation.
+        window_ptr: usize,
+        /// OpenGL ES `GL_TEXTURE_EXTERNAL_OES` texture object name (`0` if allocated internally).
+        external_tex_id: u32,
+    },
+}
+
+impl MobileNativeSurface {
+    /// Attempts to construct a [`MobileNativeSurface`] from a `raw-window-handle` 0.6 handle.
+    pub fn from_raw_window_handle(raw: raw_window_handle::RawWindowHandle) -> Option<Self> {
+        match raw {
+            raw_window_handle::RawWindowHandle::UiKit(uikit) => {
+                let ptr = uikit.ui_view.as_ptr() as usize;
+                (ptr != 0).then_some(Self::IosMetalLayer { layer_ptr: ptr })
+            }
+            raw_window_handle::RawWindowHandle::AndroidNdk(ndk) => {
+                let ptr = ndk.a_native_window.as_ptr() as usize;
+                (ptr != 0).then_some(Self::AndroidNativeWindow { window_ptr: ptr })
+            }
+            _ => None,
+        }
+    }
 }
