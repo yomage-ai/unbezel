@@ -149,4 +149,39 @@ object UnbezelNative {
     external fun nativeSendKey(route: String, code: String, down: Boolean)
     external fun nativeSendHotkey(route: String, modifiersCsv: String?, key: String)
     external fun nativeReleaseAllInput()
+
+    // Zero-copy GPU presentation, VSync PLL, token-addressed UU input, and lightweight cursor metadata.
+    external fun nativeAttachVideoSurface(
+        surface: Any?,
+        width: Int,
+        height: Int,
+        scale: Float,
+        externalTexId: Int,
+    ): Boolean
+
+    external fun nativeResizeVideoSurface(width: Int, height: Int, scale: Float)
+    external fun nativeDetachVideoSurface()
+    external fun nativeSetAndroidOesTransform(matrix: FloatArray)
+    external fun nativeSetViewportTransform(
+        zoom: Float,
+        panX: Float,
+        panY: Float,
+        magnifierActive: Boolean,
+        magnifierX: Float,
+        magnifierY: Float,
+        magnifierZoom: Float,
+    )
+
+    external fun nativeReportVblank(timestampUs: Long, periodUs: Long)
+    external fun nativeSetRelativeLock(routeToken: Long, locked: Boolean)
+    external fun nativeSendPointerDelta(routeToken: Long, dx: Float, dy: Float)
+    external fun nativeSendRelativeMouseButton(routeToken: Long, button: Int, down: Boolean)
+    external fun nativeSendRelativeScroll(routeToken: Long, dx: Float, dy: Float)
+    external fun nativeSendInputText(text: String)
+
+    /**
+     * Reads lightweight remote hardware cursor metadata (`[x, y, visible, shapeIdLo]`) into [outBuf]
+     * without copying any cursor bitmap. Returns true when an active stream has reported a cursor.
+     */
+    external fun nativeGetLatestCursor(outBuf: FloatArray): Boolean
 }

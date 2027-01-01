@@ -56,6 +56,14 @@ data class RemoteScreenshotFrame(
     val sessionId: Long = 0L,
 )
 
+/** Lightweight hardware cursor metadata queried via [UnbezelNative.nativeGetLatestCursor]. */
+data class RemoteCursorMeta(
+    val x: Float = 0f,
+    val y: Float = 0f,
+    val visible: Boolean = false,
+    val shapeIdLo: Long = 0L,
+)
+
 /**
  * Reactive state holder bridging Rust `MobileUiSnapshot` + Android native services to Jetpack Compose.
  */
@@ -74,6 +82,9 @@ object UnbezelState {
 
     private val _remoteScreenshot = MutableStateFlow<RemoteScreenshotFrame?>(null)
     val remoteScreenshot: StateFlow<RemoteScreenshotFrame?> = _remoteScreenshot.asStateFlow()
+
+    private val _videoSurfaceAttached = MutableStateFlow(false)
+    val videoSurfaceAttached: StateFlow<Boolean> = _videoSurfaceAttached.asStateFlow()
 
     private val _tablePreviews = MutableStateFlow<Map<String, Bitmap>>(emptyMap())
     val tablePreviews: StateFlow<Map<String, Bitmap>> = _tablePreviews.asStateFlow()
@@ -218,6 +229,10 @@ object UnbezelState {
 
     fun setRemoteScreenshot(frame: RemoteScreenshotFrame?) {
         _remoteScreenshot.value = frame
+    }
+
+    fun setVideoSurfaceAttached(attached: Boolean) {
+        _videoSurfaceAttached.value = attached
     }
 
     fun putTablePreview(key: String, bmp: Bitmap) {

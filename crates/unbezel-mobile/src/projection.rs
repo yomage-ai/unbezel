@@ -375,6 +375,31 @@ pub enum MobileAction {
         key: String,
     },
     RemoteReleaseAllInput,
+    SetRemotePrivacyCurtain {
+        mask_display: bool,
+        lock_on_disconnect: bool,
+    },
+    SetRemoteViewOnly {
+        view_only: bool,
+    },
+    SetRemoteAudioMuted {
+        muted: bool,
+    },
+    SetAppForeground {
+        foreground: bool,
+    },
+    NotifyNetworkChanged {
+        interface_epoch: u64,
+    },
+    SendWakeOnLan {
+        peer_id: String,
+    },
+    SetAwayDesktopNotifications {
+        enabled: bool,
+    },
+    SendRemoteInputText {
+        text: String,
+    },
     TableSelectCircle {
         circle_id: String,
     },
@@ -531,11 +556,11 @@ fn default_relay_status_label() -> String {
 }
 
 fn default_pointer_mode() -> String {
-    "direct".to_owned()
+    "trackpad".to_owned()
 }
 
 fn default_stream_mode() -> String {
-    "sharp".to_owned()
+    "hybrid".to_owned()
 }
 
 fn normalize_stream_mode_label(raw: &str) -> &'static str {
@@ -569,6 +594,8 @@ pub struct MobileUiSnapshot {
     pub relay: RelayUiSnapshot,
     #[serde(default)]
     pub workspace_switcher: Vec<WorkspaceSwitcherItemUi>,
+    #[serde(default)]
+    pub away_desktop_notifications_enabled: bool,
 }
 
 /// Connectivity probe result for a relay node (`TLS + auth + UDP RTT`).
@@ -746,6 +773,12 @@ pub struct PersonalMemberUi {
     pub streaming: bool,
     #[serde(default)]
     pub view_action_label: String,
+    #[serde(default)]
+    pub route_token: u64,
+    #[serde(default)]
+    pub screen_locked: bool,
+    #[serde(default)]
+    pub wol_supported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -814,6 +847,19 @@ pub struct ReceivedFileUi {
     pub time_text: String,
 }
 
+/// Remote display metadata projected from `RemoteDisplayInfo` (zero pixel payloads).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteDisplayUi {
+    pub index: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    pub is_primary: bool,
+    pub scale_factor: f32,
+}
+
 /// Live USP streaming & input telemetry for the active mobile remote viewer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -833,8 +879,10 @@ pub struct RemoteStreamUiSnapshot {
     pub mode: String,
     pub codec: String,
     pub display_index: u32,
+    #[serde(default = "default_true")]
     pub audio_supported: bool,
     pub audio_active: bool,
+    #[serde(default = "default_true")]
     pub audio_muted: bool,
     pub adaptive_resolution: bool,
     #[serde(default = "default_pointer_mode")]
@@ -858,7 +906,7 @@ impl Default for RemoteStreamUiSnapshot {
             mode: default_stream_mode(),
             codec: String::new(),
             display_index: 0,
-            audio_supported: false,
+            audio_supported: true,
             audio_active: false,
             audio_muted: true,
             adaptive_resolution: false,
@@ -890,6 +938,26 @@ pub struct RemoteUiSnapshot {
     pub target_screen_off: bool,
     #[serde(default = "default_one_usize")]
     pub monitor_count: usize,
+    #[serde(default)]
+    pub displays: Vec<RemoteDisplayUi>,
+    #[serde(default)]
+    pub route_token: u64,
+    #[serde(default)]
+    pub screen_locked: bool,
+    #[serde(default)]
+    pub privacy_curtain_active: bool,
+    #[serde(default)]
+    pub privacy_mask_display: bool,
+    #[serde(default)]
+    pub privacy_lock_on_disconnect: bool,
+    #[serde(default)]
+    pub privacy_curtain_supported: bool,
+    #[serde(default)]
+    pub user_view_only: bool,
+    #[serde(default)]
+    pub control_holder_label: Option<String>,
+    #[serde(default)]
+    pub input_feedback: Option<String>,
     #[serde(default)]
     pub stream: RemoteStreamUiSnapshot,
 }
@@ -1038,6 +1106,7 @@ struct RosterMemberState {
     paused: bool,
     input: bool,
     route: Option<String>,
+    route_token: u64,
     peer_id: Option<String>,
     connection_path: String,
     rtt_ms: Option<f64>,
@@ -1045,7 +1114,14 @@ struct RosterMemberState {
     wan_connecting: bool,
     wan_error: Option<String>,
     screen_off: bool,
+    screen_locked: bool,
     monitor_count: usize,
+    displays: Vec<RemoteDisplayUi>,
+    privacy_curtain_active: bool,
+    privacy_mask_display: bool,
+    privacy_lock_on_disconnect: bool,
+    privacy_curtain_supported: bool,
+    wol_supported: bool,
     streaming: bool,
 }
 
@@ -1131,6 +1207,12 @@ pub struct MobileUiStore {
     remote_frame_seq: u64,
     remote_confirmed_frame_seq: u64,
     pending_remote_frame: Option<PendingRemoteFrame>,
+    user_view_only: bool,
+    away_desktop_notifications_enabled: bool,
+    control_holder_label: Option<String>,
+    input_feedback: Option<String>,
+    privacy_mask_display_override: Option<bool>,
+    privacy_lock_on_disconnect_override: Option<bool>,
     stream: RemoteStreamUiSnapshot,
 
     // Cross-WAN Relay
@@ -1193,6 +1275,12 @@ impl MobileUiStore {
             remote_frame_seq: 0,
             remote_confirmed_frame_seq: 0,
             pending_remote_frame: None,
+            user_view_only: false,
+            away_desktop_notifications_enabled: false,
+            control_holder_label: None,
+            input_feedback: None,
+            privacy_mask_display_override: None,
+            privacy_lock_on_disconnect_override: None,
             stream: RemoteStreamUiSnapshot::default(),
             relay: RelayUiSnapshot::default(),
             offer_routes: HashMap::new(),
@@ -1260,7 +1348,7 @@ impl MobileUiStore {
             .collect()
     }
 
-    fn view_only(&self) -> bool {
+    fn host_view_only(&self) -> bool {
         let Some(target) = self.view_target.as_deref() else {
             return false;
         };
@@ -1268,6 +1356,10 @@ impl MobileUiStore {
             .members
             .iter()
             .any(|m| m.route.as_deref() == Some(target) && m.input)
+    }
+
+    fn view_only(&self) -> bool {
+        self.user_view_only || self.host_view_only()
     }
 
     fn clear_remote_preview(&mut self) {
@@ -1279,8 +1371,14 @@ impl MobileUiStore {
         self.remote_error = None;
         self.remote_logical_width = 0.0;
         self.remote_logical_height = 0.0;
+        self.control_holder_label = None;
+        self.input_feedback = None;
+        self.privacy_mask_display_override = None;
+        self.privacy_lock_on_disconnect_override = None;
         let pointer_mode = self.stream.pointer_mode.clone();
+        let audio_supported = self.stream.audio_supported;
         self.stream = RemoteStreamUiSnapshot {
+            audio_supported,
             pointer_mode,
             ..RemoteStreamUiSnapshot::default()
         };
@@ -1393,6 +1491,9 @@ impl MobileUiStore {
                     monitor_count: m.monitor_count.max(1),
                     streaming: m.streaming || (viewing_this && self.stream.active),
                     view_action_label: view_action_label.to_owned(),
+                    route_token: m.route_token,
+                    screen_locked: m.screen_locked,
+                    wol_supported: m.wol_supported,
                 }
             })
             .collect();
@@ -1525,8 +1626,31 @@ impl MobileUiStore {
             },
             |m| m.picker_label.clone(),
         );
+        let view_target_state = self
+            .view_target
+            .as_deref()
+            .and_then(|r| self.members.iter().find(|m| m.route.as_deref() == Some(r)))
+            .or_else(|| {
+                self.view_target_fingerprint.as_deref().and_then(|fp| {
+                    self.members
+                        .iter()
+                        .find(|m| m.fingerprint.eq_ignore_ascii_case(fp))
+                })
+            });
         let target_screen_off = view_target_member.is_some_and(|m| m.screen_off);
         let monitor_count = view_target_member.map_or(1, |m| m.monitor_count.max(1));
+        let displays = view_target_state.map_or_else(Vec::new, |m| m.displays.clone());
+        let route_token = view_target_state.map_or(0, |m| m.route_token);
+        let screen_locked = view_target_state.is_some_and(|m| m.screen_locked);
+        let privacy_curtain_active = view_target_state.is_some_and(|m| m.privacy_curtain_active);
+        let privacy_mask_display = self
+            .privacy_mask_display_override
+            .unwrap_or_else(|| view_target_state.is_some_and(|m| m.privacy_mask_display));
+        let privacy_lock_on_disconnect = self
+            .privacy_lock_on_disconnect_override
+            .unwrap_or_else(|| view_target_state.is_some_and(|m| m.privacy_lock_on_disconnect));
+        let privacy_curtain_supported =
+            view_target_state.is_some_and(|m| m.privacy_curtain_supported);
 
         let parked_items: Vec<ParkedShelfUi> = self
             .parked_items
@@ -1573,13 +1697,16 @@ impl MobileUiStore {
 
         let can_preview =
             self.view_target.is_some() || self.stream.connecting || self.stream.waking;
-        let view_only = self.view_only();
+        let host_view_only = self.host_view_only();
+        let view_only = self.user_view_only || host_view_only;
         let interactive = self.view_target.is_some()
             && !view_only
             && self.remote_has_frame
             && self.remote_confirmed_frame_seq > 0;
-        let access_hint = if view_only {
+        let access_hint = if host_view_only {
             "此设备仅支持查看画面。".to_owned()
+        } else if self.user_view_only {
+            "已切换为仅查看模式，可随时恢复远端操控。".to_owned()
         } else {
             "对方允许远端操控后，可轻点画面进行操作。".to_owned()
         };
@@ -1897,6 +2024,16 @@ impl MobileUiStore {
                 view_target_fingerprint: self.view_target_fingerprint.clone(),
                 target_screen_off,
                 monitor_count,
+                displays,
+                route_token,
+                screen_locked,
+                privacy_curtain_active,
+                privacy_mask_display,
+                privacy_lock_on_disconnect,
+                privacy_curtain_supported,
+                user_view_only: self.user_view_only,
+                control_holder_label: self.control_holder_label.clone(),
+                input_feedback: self.input_feedback.clone(),
                 stream: stream_snap,
             },
             table: CoffeeTableUiSnapshot {
@@ -1927,6 +2064,7 @@ impl MobileUiStore {
             },
             relay: self.relay.clone(),
             workspace_switcher,
+            away_desktop_notifications_enabled: self.away_desktop_notifications_enabled,
         }
     }
 
@@ -2348,7 +2486,7 @@ impl MobileUiStore {
                 self.stream.audio_supported = event
                     .get("audio_supported")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .unwrap_or(self.stream.audio_supported);
                 self.stream.audio_muted = if self.stream.audio_supported {
                     event
                         .get("audio_muted")
@@ -2466,7 +2604,9 @@ impl MobileUiStore {
                     .unwrap_or("")
                     .to_owned();
                 let pointer_mode = self.stream.pointer_mode.clone();
+                let audio_supported = self.stream.audio_supported;
                 self.stream = RemoteStreamUiSnapshot {
+                    audio_supported,
                     pointer_mode,
                     ..RemoteStreamUiSnapshot::default()
                 };
@@ -2487,6 +2627,17 @@ impl MobileUiStore {
                             .is_some_and(|v| fp.is_some_and(|f| v.eq_ignore_ascii_case(f))))
                     || self.stream.waking;
                 let ok = event.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(locked) = event.get("screen_locked").and_then(Value::as_bool)
+                    && let Some(member) = self.members.iter_mut().find(|m| {
+                        (route.is_some() && m.route.as_deref() == route)
+                            || fp.is_some_and(|f| m.fingerprint.eq_ignore_ascii_case(f))
+                    })
+                {
+                    member.screen_locked = locked;
+                    if ok {
+                        member.screen_off = false;
+                    }
+                }
                 let open_stream = event
                     .get("open_stream")
                     .and_then(Value::as_bool)
@@ -2579,6 +2730,164 @@ impl MobileUiStore {
                 }
                 (false, sidebands)
             }
+            "control_busy" => {
+                let holder = event
+                    .get("holder_label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| event.get("holder").and_then(Value::as_str))
+                    .map(str::to_owned);
+                let evicted_by_host = event
+                    .get("evicted_by_host")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.control_holder_label.clone_from(&holder);
+                let message = if evicted_by_host {
+                    "远端桌面已接管控制权".to_owned()
+                } else if let Some(label) = holder {
+                    format!("控制权正由 {label} 持有")
+                } else {
+                    "远端控制权已被其他设备接管".to_owned()
+                };
+                sidebands.push(MobileSidebandEvent::Notice {
+                    level: "info".to_owned(),
+                    message,
+                });
+                (true, sidebands)
+            }
+            "control_lease_changed" => {
+                let next_holder = if event.get("holder").is_some_and(Value::is_null) {
+                    None
+                } else {
+                    event
+                        .get("holder_label")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| {
+                            event
+                                .get("holder")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                        })
+                        .map(str::to_owned)
+                };
+                let changed = self.control_holder_label != next_holder;
+                self.control_holder_label = next_holder;
+                (changed, sidebands)
+            }
+            "privacy_curtain" => {
+                let route = event.get("route").and_then(Value::as_str);
+                let device_id = event.get("device_id").and_then(Value::as_str);
+                let state = event.get("state");
+                if let Some(st) = state {
+                    let active = st
+                        .get("curtain_active")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let lock_armed = st
+                        .get("lock_on_disconnect_armed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let supported = st
+                        .get("supported")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let dismissed = st
+                        .get("locally_dismissed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if let Some(member) = self.members.iter_mut().find(|m| {
+                        (route.is_some() && m.route.as_deref() == route)
+                            || (device_id.is_some() && m.peer_id.as_deref() == device_id)
+                    }) {
+                        member.privacy_curtain_active = active;
+                        member.privacy_mask_display = active;
+                        member.privacy_lock_on_disconnect = lock_armed;
+                        member.privacy_curtain_supported = supported;
+                    }
+                    if route.is_none() || route == self.view_target.as_deref() {
+                        self.privacy_mask_display_override = None;
+                        self.privacy_lock_on_disconnect_override = None;
+                    }
+                    if dismissed {
+                        sidebands.push(MobileSidebandEvent::Notice {
+                            level: "info".to_owned(),
+                            message: "远端用户已在物理屏幕解除隐私黑屏".to_owned(),
+                        });
+                    } else if let Some(err) = st
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        sidebands.push(MobileSidebandEvent::Notice {
+                            level: "warn".to_owned(),
+                            message: err.to_owned(),
+                        });
+                    }
+                    return (true, sidebands);
+                }
+                (false, sidebands)
+            }
+            "input_feedback" => {
+                let route = event.get("route").and_then(Value::as_str);
+                let msg = event
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let matches_viewer = route.is_none() || route == self.view_target.as_deref();
+                if matches_viewer {
+                    self.input_feedback.clone_from(&msg);
+                }
+                if let Some(message) = msg {
+                    sidebands.push(MobileSidebandEvent::Notice {
+                        level: "warn".to_owned(),
+                        message,
+                    });
+                }
+                (matches_viewer, sidebands)
+            }
+            "wol_result" => {
+                let ok = event.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let msg = event
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map_or_else(
+                        || {
+                            if ok {
+                                "已发送网络唤醒（Wake-on-LAN）指令".to_owned()
+                            } else {
+                                "网络唤醒发送失败，请检查设备网卡设置".to_owned()
+                            }
+                        },
+                        str::to_owned,
+                    );
+                sidebands.push(MobileSidebandEvent::Notice {
+                    level: if ok { "ok" } else { "warn" }.to_owned(),
+                    message: msg,
+                });
+                (false, sidebands)
+            }
+            "away_desktop_notification" => {
+                if self.away_desktop_notifications_enabled {
+                    let source_name = event
+                        .get("source_name")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| "桌面设备".to_owned(), peer_title);
+                    let app_name = event
+                        .get("app_name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("新提醒");
+                    sidebands.push(MobileSidebandEvent::Notice {
+                        level: "info".to_owned(),
+                        message: format!("{source_name} · {app_name}"),
+                    });
+                }
+                (false, sidebands)
+            }
             "error" => {
                 let msg = event
                     .get("message")
@@ -2650,6 +2959,10 @@ impl MobileUiStore {
                                 .get("route")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned),
+                            route_token: entry
+                                .get("route_token")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
                             peer_id: entry.get("id").and_then(Value::as_str).map(str::to_owned),
                             connection_path: entry
                                 .get("connection_path")
@@ -2673,11 +2986,50 @@ impl MobileUiStore {
                                 .get("screen_off")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
+                            screen_locked: entry
+                                .get("screen_locked")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
                             monitor_count: entry
                                 .get("monitor_count")
                                 .and_then(Value::as_u64)
                                 .unwrap_or(1)
                                 .max(1) as usize,
+                            displays: entry
+                                .get("displays")
+                                .and_then(Value::as_array)
+                                .map_or_default(|arr| {
+                                    arr.iter()
+                                        .filter_map(|d| {
+                                            serde_json::from_value::<RemoteDisplayUi>(d.clone())
+                                                .ok()
+                                        })
+                                        .collect()
+                                }),
+                            privacy_curtain_active: entry
+                                .get("privacy_curtain")
+                                .and_then(|pc| pc.get("curtain_active"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            privacy_mask_display: entry
+                                .get("privacy_curtain")
+                                .and_then(|pc| pc.get("curtain_active"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            privacy_lock_on_disconnect: entry
+                                .get("privacy_curtain")
+                                .and_then(|pc| pc.get("lock_on_disconnect_armed"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            privacy_curtain_supported: entry
+                                .get("privacy_curtain")
+                                .and_then(|pc| pc.get("supported"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                            wol_supported: entry
+                                .get("wol_mac_addrs")
+                                .and_then(Value::as_array)
+                                .is_some_and(|arr| !arr.is_empty()),
                             streaming: entry
                                 .get("streaming")
                                 .and_then(Value::as_bool)
@@ -2728,6 +3080,15 @@ impl MobileUiStore {
             })
         });
 
+        if let Some(view_only) = obj.get("view_only").and_then(Value::as_bool) {
+            self.user_view_only = view_only;
+        }
+        if let Some(away_notify) = obj
+            .get("away_desktop_notifications")
+            .and_then(Value::as_bool)
+        {
+            self.away_desktop_notifications_enabled = away_notify;
+        }
         if let Some(relay_val) = obj.get("relay") {
             self.apply_relay_value(relay_val);
         }
@@ -4121,7 +4482,9 @@ impl MobileUiStore {
             }
             MobileAction::StopRemoteStream => {
                 let pointer_mode = self.stream.pointer_mode.clone();
+                let audio_supported = self.stream.audio_supported;
                 self.stream = RemoteStreamUiSnapshot {
+                    audio_supported,
                     pointer_mode,
                     ..RemoteStreamUiSnapshot::default()
                 };
@@ -4129,7 +4492,8 @@ impl MobileUiStore {
                 out.snapshot_changed = true;
                 out.forward_request = Some(json!({ "action": "stop_remote_stream" }));
             }
-            MobileAction::SetStreamAudioMuted { muted } => {
+            MobileAction::SetStreamAudioMuted { muted }
+            | MobileAction::SetRemoteAudioMuted { muted } => {
                 if !self.stream.audio_supported {
                     self.stream.audio_muted = true;
                     out.sidebands.push(MobileSidebandEvent::Notice {
@@ -4377,6 +4741,114 @@ impl MobileUiStore {
             }
             MobileAction::RemoteReleaseAllInput => {
                 out.forward_request = Some(json!({ "action": "remote_release_all_input" }));
+            }
+            MobileAction::SetRemotePrivacyCurtain {
+                mask_display,
+                lock_on_disconnect,
+            } => {
+                let Some(target) = self.view_target.clone() else {
+                    let msg = "请先选择在线设备".to_owned();
+                    out.error = Some(msg.clone());
+                    out.sidebands.push(MobileSidebandEvent::Notice {
+                        level: "warn".to_owned(),
+                        message: msg,
+                    });
+                    return out;
+                };
+                self.privacy_mask_display_override = Some(mask_display);
+                self.privacy_lock_on_disconnect_override = Some(lock_on_disconnect);
+                out.snapshot_changed = true;
+                out.forward_request = Some(json!({
+                    "action": "set_privacy_curtain",
+                    "target": target,
+                    "mask_display": mask_display,
+                    "lock_on_disconnect": lock_on_disconnect,
+                }));
+            }
+            MobileAction::SetRemoteViewOnly { view_only } => {
+                if self.user_view_only != view_only {
+                    self.user_view_only = view_only;
+                    out.snapshot_changed = true;
+                }
+                out.forward_request = Some(json!({
+                    "action": "set_view_only",
+                    "view_only": view_only,
+                }));
+            }
+            MobileAction::SetAppForeground { foreground } => {
+                out.forward_request = Some(json!({
+                    "action": "set_app_foreground",
+                    "foreground": foreground,
+                }));
+            }
+            MobileAction::NotifyNetworkChanged { interface_epoch } => {
+                out.forward_request = Some(json!({
+                    "action": "network_changed",
+                    "interface_epoch": interface_epoch,
+                }));
+            }
+            MobileAction::SendWakeOnLan { peer_id } => {
+                let trimmed = peer_id.trim();
+                let resolved_fp = self
+                    .members
+                    .iter()
+                    .find(|m| {
+                        m.fingerprint.eq_ignore_ascii_case(trimmed)
+                            || m.peer_id.as_deref() == Some(trimmed)
+                            || m.route.as_deref() == Some(trimmed)
+                    })
+                    .map_or_else(|| trimmed.to_owned(), |m| m.fingerprint.clone());
+                if resolved_fp.is_empty() {
+                    let msg = "目标设备标识无效".to_owned();
+                    out.error = Some(msg.clone());
+                    out.sidebands.push(MobileSidebandEvent::Notice {
+                        level: "warn".to_owned(),
+                        message: msg,
+                    });
+                    return out;
+                }
+                out.forward_request = Some(json!({
+                    "action": "wake_on_lan",
+                    "target_fingerprint": resolved_fp,
+                }));
+            }
+            MobileAction::SetAwayDesktopNotifications { enabled } => {
+                if self.away_desktop_notifications_enabled != enabled {
+                    self.away_desktop_notifications_enabled = enabled;
+                    out.snapshot_changed = true;
+                }
+                out.forward_request = Some(json!({
+                    "action": "set_away_desktop_notifications",
+                    "enabled": enabled,
+                }));
+            }
+            MobileAction::SendRemoteInputText { text } => {
+                if text.is_empty() {
+                    return out;
+                }
+                let Some(target) = self.view_target.clone() else {
+                    let msg = "请先选择在线设备".to_owned();
+                    out.error = Some(msg.clone());
+                    out.sidebands.push(MobileSidebandEvent::Notice {
+                        level: "warn".to_owned(),
+                        message: msg,
+                    });
+                    return out;
+                };
+                if self.view_only() {
+                    let msg = "当前处于仅查看模式".to_owned();
+                    out.error = Some(msg.clone());
+                    out.sidebands.push(MobileSidebandEvent::Notice {
+                        level: "info".to_owned(),
+                        message: msg,
+                    });
+                    return out;
+                }
+                out.forward_request = Some(json!({
+                    "action": "text",
+                    "target": target,
+                    "text": text,
+                }));
             }
             MobileAction::ClearPersonalMessage => {
                 if !self.personal_message.is_empty() {
@@ -5654,7 +6126,13 @@ mod tests {
         let asleep_live = live.personal.members.iter().find(|m| m.fingerprint == "fp-asleep").unwrap();
         assert_eq!(asleep_live.view_action_label, "回到画面");
 
-        // Trackpad mode & hotkey actions.
+        // Pointer mode defaults to "trackpad" (UU-style) and switches cleanly to "direct" & back.
+        assert_eq!(store.snapshot().remote.stream.pointer_mode, "trackpad");
+        let direct = store.prepare_action(MobileAction::SetPointerMode {
+            mode: "direct".into(),
+        });
+        assert!(direct.snapshot_changed);
+        assert_eq!(store.snapshot().remote.stream.pointer_mode, "direct");
         let tp = store.prepare_action(MobileAction::SetPointerMode {
             mode: "trackpad".into(),
         });
@@ -5680,6 +6158,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn wake_remote_display_always_clears_spinner_and_audio_honesty_is_enforced() {
         let mut store = MobileUiStore::new(MobileUiConfig::android(), "SELF-FP".into());
         store.apply_runtime_event(&json!({
@@ -5708,10 +6187,12 @@ mod tests {
             }]
         }));
 
-        // Default stream mode must be "sharp" and audio_supported false.
+        // Default stream mode is "hybrid", pointer_mode is "trackpad", audio_supported is true,
+        // and audio_muted defaults to true until explicitly unmuted.
         let init = store.snapshot();
-        assert_eq!(init.remote.stream.mode, "sharp");
-        assert!(!init.remote.stream.audio_supported);
+        assert_eq!(init.remote.stream.mode, "hybrid");
+        assert_eq!(init.remote.stream.pointer_mode, "trackpad");
+        assert!(init.remote.stream.audio_supported);
         assert!(init.remote.stream.audio_muted);
 
         // Legacy "lossless" mode normalizes to "sharp".
@@ -5725,11 +6206,29 @@ mod tests {
         });
         let fwd = start.forward_request.unwrap();
         assert_eq!(fwd["mode"], "sharp");
-        assert_eq!(fwd["enable_audio"], false);
+        assert_eq!(fwd["enable_audio"], true);
         assert_eq!(store.snapshot().remote.stream.mode, "sharp");
+        assert!(!store.snapshot().remote.stream.audio_muted);
+
+        // Re-mute via new SetRemoteAudioMuted works when supported.
+        let mute_on = store.prepare_action(MobileAction::SetRemoteAudioMuted { muted: true });
+        assert_eq!(
+            mute_on.forward_request.unwrap()["action"],
+            "set_stream_audio_muted"
+        );
         assert!(store.snapshot().remote.stream.audio_muted);
 
-        // Toggling audio when audio_supported == false refuses cleanly and stays muted.
+        // When runtime reports audio_supported == false, unmuting refuses cleanly and stays muted.
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "stream_telemetry",
+            "route": "fp-sleep/1",
+            "session_id": 1,
+            "audio_supported": false,
+            "audio_active": false,
+            "audio_muted": true
+        }));
+        assert!(!store.snapshot().remote.stream.audio_supported);
         let mute_toggle = store.prepare_action(MobileAction::SetStreamAudioMuted { muted: false });
         assert!(mute_toggle.forward_request.is_none());
         assert!(store.snapshot().remote.stream.audio_muted);
@@ -5780,5 +6279,181 @@ mod tests {
         assert!(!after_ok.remote.stream.waking);
         assert!(!after_ok.remote.stream.connecting);
         assert!(!after_ok.remote.is_loading);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wave2_mobile_actions_snapshot_fields_and_size_latency_budget() {
+        let mut store = MobileUiStore::new(MobileUiConfig::ios(), "SELF-IOS".into());
+        assert_eq!(store.snapshot().remote.stream.pointer_mode, "trackpad");
+        assert!(!store.snapshot().away_desktop_notifications_enabled);
+
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "roster",
+            "joined": true,
+            "blocked": false,
+            "pairing": false,
+            "remaining": 0,
+            "pending": null,
+            "updates": null,
+            "view_only": false,
+            "away_desktop_notifications": false,
+            "members": [{
+                "fingerprint": "fp-desk",
+                "name": "Unbezel (Work Mac)",
+                "platform": "macos",
+                "code": "ABCD-1234",
+                "paused": false,
+                "input": true,
+                "route": "fp-desk/1",
+                "route_token": 77,
+                "id": "work-mac",
+                "connection_path": "lan",
+                "rtt_ms": 1.5,
+                "wan_reachable": true,
+                "screen_off": false,
+                "screen_locked": true,
+                "monitor_count": 2,
+                "wol_mac_addrs": ["02:11:22:33:44:55"],
+                "displays": [
+                    {
+                        "index": 0,
+                        "name": "Studio Display",
+                        "width": 5120,
+                        "height": 2880,
+                        "x": 0,
+                        "y": 0,
+                        "is_primary": true,
+                        "scale_factor": 2.0
+                    },
+                    {
+                        "index": 1,
+                        "name": "Side Monitor",
+                        "width": 1920,
+                        "height": 1080,
+                        "x": 5120,
+                        "y": 0,
+                        "is_primary": false,
+                        "scale_factor": 1.0
+                    }
+                ],
+                "privacy_curtain": {
+                    "curtain_active": true,
+                    "lock_on_disconnect_armed": true,
+                    "locally_dismissed": false,
+                    "supported": true,
+                    "error": null
+                }
+            }]
+        }));
+
+        store.prepare_action(MobileAction::SelectViewTarget {
+            route: Some("fp-desk/1".into()),
+        });
+        let snap = store.snapshot();
+        assert!(snap.personal.members[0].wol_supported);
+        assert_eq!(snap.personal.members[0].route_token, 77);
+        assert!(snap.personal.members[0].screen_locked);
+        assert_eq!(snap.remote.route_token, 77);
+        assert!(snap.remote.screen_locked);
+        assert_eq!(snap.remote.displays.len(), 2);
+        assert_eq!(snap.remote.displays[0].name, "Studio Display");
+        assert!(snap.remote.privacy_curtain_active);
+        assert!(snap.remote.privacy_mask_display);
+        assert!(snap.remote.privacy_lock_on_disconnect);
+        assert!(snap.remote.privacy_curtain_supported);
+
+        // Toggle user_view_only independently from host read-only.
+        let vo = store.prepare_action(MobileAction::SetRemoteViewOnly { view_only: true });
+        assert_eq!(vo.forward_request.unwrap()["action"], "set_view_only");
+        let vo_snap = store.snapshot();
+        assert!(vo_snap.remote.user_view_only);
+        assert!(vo_snap.remote.view_only);
+        let blocked_txt = store.prepare_action(MobileAction::SendRemoteInputText {
+            text: "blocked".into(),
+        });
+        assert!(blocked_txt.error.is_some());
+
+        // Restore control & verify SendRemoteInputText forwards lease-governed text.
+        store.prepare_action(MobileAction::SetRemoteViewOnly { view_only: false });
+        let txt = store.prepare_action(MobileAction::SendRemoteInputText {
+            text: "你好世界".into(),
+        });
+        let txt_fwd = txt.forward_request.unwrap();
+        assert_eq!(txt_fwd["action"], "text");
+        assert_eq!(txt_fwd["text"], "你好世界");
+
+        // Privacy curtain, foreground, network change, WoL, away notifications, pointer toggle.
+        let pc = store.prepare_action(MobileAction::SetRemotePrivacyCurtain {
+            mask_display: false,
+            lock_on_disconnect: true,
+        });
+        assert_eq!(pc.forward_request.unwrap()["action"], "set_privacy_curtain");
+        assert!(!store.snapshot().remote.privacy_mask_display);
+        assert!(store.snapshot().remote.privacy_lock_on_disconnect);
+
+        let fg = store.prepare_action(MobileAction::SetAppForeground { foreground: false });
+        assert_eq!(fg.forward_request.unwrap()["action"], "set_app_foreground");
+
+        let net = store.prepare_action(MobileAction::NotifyNetworkChanged { interface_epoch: 9 });
+        let net_fwd = net.forward_request.unwrap();
+        assert_eq!(net_fwd["action"], "network_changed");
+        assert_eq!(net_fwd["interface_epoch"], 9);
+
+        let wol = store.prepare_action(MobileAction::SendWakeOnLan {
+            peer_id: "work-mac".into(),
+        });
+        let wol_fwd = wol.forward_request.unwrap();
+        assert_eq!(wol_fwd["action"], "wake_on_lan");
+        assert_eq!(wol_fwd["target_fingerprint"], "fp-desk");
+
+        let away =
+            store.prepare_action(MobileAction::SetAwayDesktopNotifications { enabled: true });
+        assert_eq!(
+            away.forward_request.unwrap()["action"],
+            "set_away_desktop_notifications"
+        );
+        assert!(store.snapshot().away_desktop_notifications_enabled);
+
+        // One-tap switch back to direct touch mode works cleanly.
+        store.prepare_action(MobileAction::SetPointerMode {
+            mode: "direct".into(),
+        });
+        assert_eq!(store.snapshot().remote.stream.pointer_mode, "direct");
+
+        // Control busy & input feedback populate snapshot labels cleanly.
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "control_busy",
+            "route": "fp-desk/1",
+            "holder": "ipad-pro",
+            "holder_label": "iPad Pro",
+            "evicted_by_host": false
+        }));
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "input_feedback",
+            "route": "fp-desk/1",
+            "code": "sas_requires_helper",
+            "message": "请开启提权助手以发送 Ctrl+Alt+Del"
+        }));
+        let full = store.next_snapshot();
+        assert_eq!(
+            full.remote.control_holder_label.as_deref(),
+            Some("iPad Pro")
+        );
+        assert_eq!(
+            full.remote.input_feedback.as_deref(),
+            Some("请开启提权助手以发送 Ctrl+Alt+Del")
+        );
+
+        // Enforce perf budget: `mobile.snapshot_json_bytes <= 16384 B`.
+        let bytes = serde_json::to_vec(&full).expect("serialize full snapshot");
+        assert!(
+            bytes.len() <= 16_384,
+            "snapshot JSON exceeded 16 KiB budget: {} bytes",
+            bytes.len()
+        );
     }
 }

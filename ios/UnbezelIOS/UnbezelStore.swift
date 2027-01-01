@@ -19,6 +19,7 @@ struct MobileUiSnapshot: Decodable, Equatable {
     var table = CoffeeTableUiSnapshot()
     var relay = RelayUiSnapshot()
     var workspaceSwitcher: [WorkspaceSwitcherItemUi] = []
+    var awayDesktopNotificationsEnabled: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case engineId = "engine_id"
@@ -29,6 +30,7 @@ struct MobileUiSnapshot: Decodable, Equatable {
         case nearbyPeers = "nearby_peers"
         case clipboard, files, remote, table, relay
         case workspaceSwitcher = "workspace_switcher"
+        case awayDesktopNotificationsEnabled = "away_desktop_notifications_enabled"
     }
 
     init() {}
@@ -47,6 +49,8 @@ struct MobileUiSnapshot: Decodable, Equatable {
         table = try c.decodeIfPresent(CoffeeTableUiSnapshot.self, forKey: .table) ?? CoffeeTableUiSnapshot()
         relay = try c.decodeIfPresent(RelayUiSnapshot.self, forKey: .relay) ?? RelayUiSnapshot()
         workspaceSwitcher = try c.decodeIfPresent([WorkspaceSwitcherItemUi].self, forKey: .workspaceSwitcher) ?? []
+        awayDesktopNotificationsEnabled =
+            try c.decodeIfPresent(Bool.self, forKey: .awayDesktopNotificationsEnabled) ?? false
     }
 }
 
@@ -264,6 +268,9 @@ struct PersonalMemberUi: Decodable, Identifiable, Equatable {
     let monitorCount: Int
     let streaming: Bool
     let viewActionLabel: String
+    let routeToken: UInt64
+    let screenLocked: Bool
+    let wolSupported: Bool
 
     var id: String { fingerprint }
 
@@ -284,6 +291,9 @@ struct PersonalMemberUi: Decodable, Identifiable, Equatable {
         case screenOff = "screen_off"
         case monitorCount = "monitor_count"
         case viewActionLabel = "view_action_label"
+        case routeToken = "route_token"
+        case screenLocked = "screen_locked"
+        case wolSupported = "wol_supported"
     }
 
     init(from decoder: Decoder) throws {
@@ -313,6 +323,9 @@ struct PersonalMemberUi: Decodable, Identifiable, Equatable {
         monitorCount = max(1, try c.decodeIfPresent(Int.self, forKey: .monitorCount) ?? 1)
         streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
         viewActionLabel = try c.decodeIfPresent(String.self, forKey: .viewActionLabel) ?? "进入画面"
+        routeToken = try c.decodeIfPresent(UInt64.self, forKey: .routeToken) ?? 0
+        screenLocked = try c.decodeIfPresent(Bool.self, forKey: .screenLocked) ?? false
+        wolSupported = try c.decodeIfPresent(Bool.self, forKey: .wolSupported) ?? false
     }
 }
 
@@ -425,6 +438,37 @@ struct ReceivedFileUi: Decodable, Identifiable, Equatable {
     }
 }
 
+struct RemoteDisplayUi: Decodable, Identifiable, Equatable {
+    let index: UInt32
+    let name: String
+    let width: UInt32
+    let height: UInt32
+    let x: Int32
+    let y: Int32
+    let isPrimary: Bool
+    let scaleFactor: Float
+
+    var id: UInt32 { index }
+
+    enum CodingKeys: String, CodingKey {
+        case index, name, width, height, x, y
+        case isPrimary = "is_primary"
+        case scaleFactor = "scale_factor"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        index = try c.decodeIfPresent(UInt32.self, forKey: .index) ?? 0
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        width = try c.decodeIfPresent(UInt32.self, forKey: .width) ?? 0
+        height = try c.decodeIfPresent(UInt32.self, forKey: .height) ?? 0
+        x = try c.decodeIfPresent(Int32.self, forKey: .x) ?? 0
+        y = try c.decodeIfPresent(Int32.self, forKey: .y) ?? 0
+        isPrimary = try c.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
+        scaleFactor = try c.decodeIfPresent(Float.self, forKey: .scaleFactor) ?? 1.0
+    }
+}
+
 struct RemoteStreamUiSnapshot: Decodable, Equatable {
     var active: Bool = false
     var sessionId: UInt64 = 0
@@ -437,14 +481,14 @@ struct RemoteStreamUiSnapshot: Decodable, Equatable {
     var rttMs: Float = 0
     var bitrateKbps: UInt32 = 0
     var transport: String = ""
-    var mode: String = "sharp"
+    var mode: String = "hybrid"
     var codec: String = ""
     var displayIndex: UInt32 = 0
-    var audioSupported: Bool = false
+    var audioSupported: Bool = true
     var audioActive: Bool = false
     var audioMuted: Bool = true
     var adaptiveResolution: Bool = false
-    var pointerMode: String = "direct"
+    var pointerMode: String = "trackpad"
 
     enum CodingKeys: String, CodingKey {
         case active, connecting, waking, width, height, fps, transport, mode, codec
@@ -475,14 +519,14 @@ struct RemoteStreamUiSnapshot: Decodable, Equatable {
         rttMs = try c.decodeIfPresent(Float.self, forKey: .rttMs) ?? 0
         bitrateKbps = try c.decodeIfPresent(UInt32.self, forKey: .bitrateKbps) ?? 0
         transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? ""
-        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "sharp"
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "hybrid"
         codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? ""
         displayIndex = try c.decodeIfPresent(UInt32.self, forKey: .displayIndex) ?? 0
-        audioSupported = try c.decodeIfPresent(Bool.self, forKey: .audioSupported) ?? false
+        audioSupported = try c.decodeIfPresent(Bool.self, forKey: .audioSupported) ?? true
         audioActive = try c.decodeIfPresent(Bool.self, forKey: .audioActive) ?? false
         audioMuted = try c.decodeIfPresent(Bool.self, forKey: .audioMuted) ?? true
         adaptiveResolution = try c.decodeIfPresent(Bool.self, forKey: .adaptiveResolution) ?? false
-        pointerMode = try c.decodeIfPresent(String.self, forKey: .pointerMode) ?? "direct"
+        pointerMode = try c.decodeIfPresent(String.self, forKey: .pointerMode) ?? "trackpad"
     }
 }
 
@@ -504,10 +548,20 @@ struct RemoteUiSnapshot: Decodable, Equatable {
     var viewTargetFingerprint: String?
     var targetScreenOff: Bool = false
     var monitorCount: Int = 1
+    var displays: [RemoteDisplayUi] = []
+    var routeToken: UInt64 = 0
+    var screenLocked: Bool = false
+    var privacyCurtainActive: Bool = false
+    var privacyMaskDisplay: Bool = false
+    var privacyLockOnDisconnect: Bool = false
+    var privacyCurtainSupported: Bool = false
+    var userViewOnly: Bool = false
+    var controlHolderLabel: String?
+    var inputFeedback: String?
     var stream = RemoteStreamUiSnapshot()
 
     enum CodingKeys: String, CodingKey {
-        case interactive, error, stream
+        case interactive, error, stream, displays
         case viewTarget = "view_target"
         case viewTargetLabel = "view_target_label"
         case canPreview = "can_preview"
@@ -523,6 +577,15 @@ struct RemoteUiSnapshot: Decodable, Equatable {
         case viewTargetFingerprint = "view_target_fingerprint"
         case targetScreenOff = "target_screen_off"
         case monitorCount = "monitor_count"
+        case routeToken = "route_token"
+        case screenLocked = "screen_locked"
+        case privacyCurtainActive = "privacy_curtain_active"
+        case privacyMaskDisplay = "privacy_mask_display"
+        case privacyLockOnDisconnect = "privacy_lock_on_disconnect"
+        case privacyCurtainSupported = "privacy_curtain_supported"
+        case userViewOnly = "user_view_only"
+        case controlHolderLabel = "control_holder_label"
+        case inputFeedback = "input_feedback"
     }
 
     init() {}
@@ -546,6 +609,16 @@ struct RemoteUiSnapshot: Decodable, Equatable {
         viewTargetFingerprint = try c.decodeIfPresent(String.self, forKey: .viewTargetFingerprint)
         targetScreenOff = try c.decodeIfPresent(Bool.self, forKey: .targetScreenOff) ?? false
         monitorCount = max(1, try c.decodeIfPresent(Int.self, forKey: .monitorCount) ?? 1)
+        displays = try c.decodeIfPresent([RemoteDisplayUi].self, forKey: .displays) ?? []
+        routeToken = try c.decodeIfPresent(UInt64.self, forKey: .routeToken) ?? 0
+        screenLocked = try c.decodeIfPresent(Bool.self, forKey: .screenLocked) ?? false
+        privacyCurtainActive = try c.decodeIfPresent(Bool.self, forKey: .privacyCurtainActive) ?? false
+        privacyMaskDisplay = try c.decodeIfPresent(Bool.self, forKey: .privacyMaskDisplay) ?? false
+        privacyLockOnDisconnect = try c.decodeIfPresent(Bool.self, forKey: .privacyLockOnDisconnect) ?? false
+        privacyCurtainSupported = try c.decodeIfPresent(Bool.self, forKey: .privacyCurtainSupported) ?? false
+        userViewOnly = try c.decodeIfPresent(Bool.self, forKey: .userViewOnly) ?? false
+        controlHolderLabel = try c.decodeIfPresent(String.self, forKey: .controlHolderLabel)
+        inputFeedback = try c.decodeIfPresent(String.self, forKey: .inputFeedback)
         stream = try c.decodeIfPresent(RemoteStreamUiSnapshot.self, forKey: .stream) ?? RemoteStreamUiSnapshot()
     }
 }
@@ -1595,6 +1668,50 @@ final class UnbezelStore: ObservableObject {
     @discardableResult
     func setPointerMode(_ mode: String) -> Bool {
         dispatchAction("set_pointer_mode", ["mode": mode])
+    }
+
+    @discardableResult
+    func setRemotePrivacyCurtain(maskDisplay: Bool, lockOnDisconnect: Bool) -> Bool {
+        dispatchAction("set_remote_privacy_curtain", [
+            "mask_display": maskDisplay,
+            "lock_on_disconnect": lockOnDisconnect,
+        ])
+    }
+
+    @discardableResult
+    func setRemoteViewOnly(_ viewOnly: Bool) -> Bool {
+        dispatchAction("set_remote_view_only", ["view_only": viewOnly])
+    }
+
+    @discardableResult
+    func setRemoteAudioMuted(_ muted: Bool) -> Bool {
+        dispatchAction("set_remote_audio_muted", ["muted": muted])
+    }
+
+    @discardableResult
+    func setAppForeground(_ foreground: Bool) -> Bool {
+        dispatchAction("set_app_foreground", ["foreground": foreground])
+    }
+
+    @discardableResult
+    func notifyNetworkChanged(interfaceEpoch: UInt64) -> Bool {
+        dispatchAction("notify_network_changed", ["interface_epoch": interfaceEpoch])
+    }
+
+    @discardableResult
+    func sendWakeOnLan(peerId: String) -> Bool {
+        dispatchAction("send_wake_on_lan", ["peer_id": peerId])
+    }
+
+    @discardableResult
+    func setAwayDesktopNotifications(_ enabled: Bool) -> Bool {
+        dispatchAction("set_away_desktop_notifications", ["enabled": enabled])
+    }
+
+    @discardableResult
+    func sendRemoteInputText(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return dispatchAction("send_remote_input_text", ["text": text])
     }
 
     // MARK: - Hot-Path Remote Input Wrappers
