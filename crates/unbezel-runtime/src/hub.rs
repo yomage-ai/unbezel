@@ -260,6 +260,10 @@ pub(crate) const CLIPBOARD_INLINE_CAP_PROBE: &str = "__unbezel_cap_clip_inline_v
 pub(crate) const CLIPBOARD_INLINE_ACK_PREFIX: &str = "__unbezel_ack_clip_inline_v1__:";
 /// Default byte ceiling for seamless desktop auto-materialization of remote clipboard payloads (8 MiB).
 pub const DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Byte ceiling for automatic background clipboard materialization when a peer is currently
+/// routed through a bandwidth-limited WAN relay (256 KiB covers text/code/OTP while keeping
+/// multi-megabyte screenshots lazy/on-demand; direct LAN and P2P `DirectWan` keep the full 8 MiB).
+pub const DEFAULT_RELAY_AUTO_CLIPBOARD_MAX_BYTES: u64 = 256 * 1024;
 /// Default byte ceiling for seamless mobile auto-materialization of remote text clipboards (256 KiB).
 pub const DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES: u64 = 256 * 1024;
 /// Strict wire-size budget for 1-RTT inline clipboard pushes on the control lane.
@@ -2328,6 +2332,7 @@ enum PeerWireEvent {
         request: UspStreamRequest,
         reply: oneshot::Sender<Result<u64, String>>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
+        ubr3_endpoint: Option<RelayControlEndpoint>,
         ubr3_error: Option<String>,
     },
     RelayedSenderMediaReady {
@@ -2337,7 +2342,13 @@ enum PeerWireEvent {
         udp_port: u16,
         offer_bytes: Vec<u8>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
+        ubr3_endpoint: Option<RelayControlEndpoint>,
         ubr3_error: Option<String>,
+    },
+    Ubr3MediaCircuitRenewed {
+        session_id: u64,
+        circuit_id: u64,
+        result: Result<Option<u32>, ()>,
     },
     LocalDisplayWakeFinished {
         peer_id: DeviceId,
@@ -2599,6 +2610,19 @@ struct PendingRelayViewer {
     request_id: u64,
 }
 
+struct ActiveUbr3MediaLease {
+    peer_id: DeviceId,
+    circuit_id: u64,
+    endpoint: RelayControlEndpoint,
+    installed_at: Instant,
+    expires_at: Instant,
+    ttl_secs: u32,
+    is_viewer: bool,
+    renew_in_flight: bool,
+    last_renew_attempt: Option<Instant>,
+    server_lacks_renew: bool,
+}
+
 struct PendingUspCapStart {
     peer_id: DeviceId,
     conn_gen: u64,
@@ -2700,6 +2724,7 @@ pub struct DeskHubRuntime {
     usp_streams: UspStreamManager,
     last_local_cursor_px: Option<(f32, f32)>,
     active_usp_viewers: HashMap<DeviceId, ActiveUspViewerEntry>,
+    active_ubr3_media_leases: HashMap<u64, ActiveUbr3MediaLease>,
     relayed_offer_nonce: u64,
     in_flight_relayed_offers: HashMap<DeviceId, PendingRelayViewer>,
     usp_prewarm_pending_nonces: HashMap<DeviceId, u64>,
@@ -2971,6 +2996,7 @@ impl DeskHubRuntime {
             },
             last_local_cursor_px: None,
             active_usp_viewers: HashMap::new(),
+            active_ubr3_media_leases: HashMap::new(),
             relayed_offer_nonce: 0,
             in_flight_relayed_offers: HashMap::new(),
             usp_prewarm_pending_nonces: HashMap::new(),
@@ -3813,6 +3839,8 @@ impl DeskHubRuntime {
             self.fail_pending_rpcs_for_peer(peer_id, reason);
             self.interrupt_relay_viewer_setup(peer_id, reason);
             self.usp_streams.stop_all_for_peer(peer_id, reason);
+            self.active_ubr3_media_leases
+                .retain(|_, lease| lease.peer_id != *peer_id);
             self.clear_usp_viewer_for_peer(peer_id);
             if release_inputs {
                 self.fail_pending_usp_cap_start_for_peer(peer_id, reason);
@@ -4053,6 +4081,8 @@ impl DeskHubRuntime {
         self.fail_pending_usp_cap_start_for_peer(peer_id, reason);
         self.fail_pending_wake_for_peer(peer_id, "device_offline: 目标设备已断开连接");
         self.usp_streams.stop_all_for_peer(peer_id, reason);
+        self.active_ubr3_media_leases
+            .retain(|_, lease| lease.peer_id != *peer_id);
         self.clear_usp_viewer_for_peer(peer_id);
         self.restore_display_profiles_for_peer(Some(peer_id));
         self.teardown_privacy_curtain_for_peer(Some(peer_id), true);
@@ -4434,6 +4464,7 @@ impl DeskHubRuntime {
                 request,
                 reply,
                 prebound_ubr3,
+                ubr3_endpoint,
                 ubr3_error,
             } => {
                 self.finish_relayed_viewer_offer(
@@ -4443,6 +4474,7 @@ impl DeskHubRuntime {
                     request,
                     reply,
                     prebound_ubr3,
+                    ubr3_endpoint,
                     ubr3_error,
                 );
             }
@@ -4453,6 +4485,7 @@ impl DeskHubRuntime {
                 udp_port,
                 offer_bytes,
                 prebound_ubr3,
+                ubr3_endpoint,
                 ubr3_error,
             } => {
                 self.finish_relayed_sender_offer(
@@ -4462,8 +4495,31 @@ impl DeskHubRuntime {
                     udp_port,
                     offer_bytes,
                     prebound_ubr3,
+                    ubr3_endpoint,
                     ubr3_error,
                 );
+            }
+            PeerWireEvent::Ubr3MediaCircuitRenewed {
+                session_id,
+                circuit_id,
+                result,
+            } => {
+                if let Some(lease) = self.active_ubr3_media_leases.get_mut(&session_id)
+                    && lease.circuit_id == circuit_id
+                {
+                    lease.renew_in_flight = false;
+                    match result {
+                        Ok(Some(new_ttl)) => {
+                            lease.ttl_secs = new_ttl;
+                            lease.expires_at =
+                                Instant::now() + Duration::from_secs(u64::from(new_ttl));
+                        }
+                        Ok(None) => {
+                            lease.server_lacks_renew = true;
+                        }
+                        Err(()) => {}
+                    }
+                }
             }
             PeerWireEvent::LocalDisplayWakeFinished {
                 peer_id,
@@ -6695,9 +6751,10 @@ impl DeskHubRuntime {
                     .notify_tx
                     .send(HubNotification::ClipboardOfferReceived(offer.clone()));
                 let offer_id = offer.id;
-                let auto_mime = if self.config.auto_materialize_clipboard_max_bytes > 0
+                let effective_auto_max = self.effective_auto_clipboard_max_bytes(peer_id);
+                let auto_mime = if effective_auto_max > 0
                     && offer.total_bytes > 0
-                    && offer.total_bytes <= self.config.auto_materialize_clipboard_max_bytes
+                    && offer.total_bytes <= effective_auto_max
                 {
                     match &offer.kind {
                         PayloadKind::Clipboard { mime_types } => {
@@ -7498,6 +7555,20 @@ impl DeskHubRuntime {
         }
     }
 
+    fn effective_auto_clipboard_max_bytes(&self, peer_id: &DeviceId) -> u64 {
+        let peer_is_relayed = self
+            .peers
+            .get(peer_id)
+            .is_some_and(|p| p.session.connection_path().is_relay());
+        if peer_is_relayed {
+            self.config
+                .auto_materialize_clipboard_max_bytes
+                .min(DEFAULT_RELAY_AUTO_CLIPBOARD_MAX_BYTES)
+        } else {
+            self.config.auto_materialize_clipboard_max_bytes
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_received_bulk(&mut self, peer_id: &DeviceId, conn_gen: u64, bulk: ReceivedBulkPayload) {
         let now_ms = self.now_ms();
@@ -7531,7 +7602,7 @@ impl DeskHubRuntime {
                 ));
                 match fetch_origin {
                     Some(ClipboardFetchOrigin::Auto) => {
-                        let max_bytes = self.config.auto_materialize_clipboard_max_bytes;
+                        let max_bytes = self.effective_auto_clipboard_max_bytes(peer_id);
                         if max_bytes == 0 || (bytes.len() as u64) > max_bytes {
                             return;
                         }
@@ -8133,6 +8204,7 @@ impl DeskHubRuntime {
                         request,
                         reply,
                         prebound_ubr3,
+                        ubr3_endpoint: Some(endpoint),
                         ubr3_error,
                     });
                 });
@@ -8143,6 +8215,7 @@ impl DeskHubRuntime {
                     conn_gen,
                     request,
                     reply,
+                    None,
                     None,
                     None,
                 );
@@ -8266,6 +8339,7 @@ impl DeskHubRuntime {
         request: UspStreamRequest,
         reply: oneshot::Sender<Result<u64, String>>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
+        ubr3_endpoint: Option<RelayControlEndpoint>,
         ubr3_error: Option<String>,
     ) {
         let valid_nonce = self
@@ -8328,6 +8402,9 @@ impl DeskHubRuntime {
             build_peer_quic_fallback(peer.session.clone(), peer.quic_media_inbox.clone());
         let request_id = request.request_id;
         let display_index = request.display_index;
+        let ubr3_meta = prebound_ubr3.as_ref().and_then(|p| {
+            ubr3_endpoint.map(|ep| (p.lease.circuit.id, p.lease.expires_in_secs, ep))
+        });
 
         match self.usp_streams.start_remote_offer_for_relayed_peer(
             RemoteOfferParams {
@@ -8353,11 +8430,30 @@ impl DeskHubRuntime {
                 quic_fallback_only,
             }) => {
                 if let Some((prev_peer, prev_sid)) = prev_remote_stop {
+                    self.active_ubr3_media_leases.remove(&prev_sid);
                     let _ = self.enqueue_control(
                         &prev_peer,
                         ControlMessage::StreamStop {
                             session_id: prev_sid,
                             reason: Some("replaced by new stream".to_owned()),
+                        },
+                    );
+                }
+                if !quic_fallback_only && let Some((circuit_id, ttl_secs, endpoint)) = ubr3_meta {
+                    let now = Instant::now();
+                    self.active_ubr3_media_leases.insert(
+                        session_id,
+                        ActiveUbr3MediaLease {
+                            peer_id: peer_id.clone(),
+                            circuit_id,
+                            endpoint,
+                            installed_at: now,
+                            expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
+                            ttl_secs,
+                            is_viewer: true,
+                            renew_in_flight: false,
+                            last_renew_attempt: None,
+                            server_lacks_renew: false,
                         },
                     );
                 }
@@ -8475,6 +8571,7 @@ impl DeskHubRuntime {
                         udp_port,
                         offer_bytes,
                         prebound_ubr3,
+                        ubr3_endpoint: Some(endpoint),
                         ubr3_error,
                     });
                 });
@@ -8491,6 +8588,7 @@ impl DeskHubRuntime {
                     setup,
                     udp_port,
                     offer_bytes,
+                    None,
                     None,
                     None,
                 );
@@ -8543,6 +8641,7 @@ impl DeskHubRuntime {
         udp_port: u16,
         offer_bytes: Vec<u8>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
+        ubr3_endpoint: Option<RelayControlEndpoint>,
         ubr3_error: Option<String>,
     ) {
         let Some(peer) = self
@@ -8592,6 +8691,9 @@ impl DeskHubRuntime {
             .layout()
             .get(&self.local_device.id)
             .map_or_default(|p| p.monitors().to_vec());
+        let ubr3_meta = prebound_ubr3.as_ref().and_then(|p| {
+            ubr3_endpoint.map(|ep| (p.lease.circuit.id, p.lease.expires_in_secs, ep))
+        });
         self.usp_streams.handle_incoming_offer_for_relayed_peer(
             IncomingOfferParams {
                 viewer_peer: peer_id.clone(),
@@ -8610,6 +8712,24 @@ impl DeskHubRuntime {
             prebound_ubr3,
             quic_fallback,
         );
+        if let Some((circuit_id, ttl_secs, endpoint)) = ubr3_meta {
+            let now = Instant::now();
+            self.active_ubr3_media_leases.insert(
+                session_id,
+                ActiveUbr3MediaLease {
+                    peer_id: peer_id.clone(),
+                    circuit_id,
+                    endpoint,
+                    installed_at: now,
+                    expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
+                    ttl_secs,
+                    is_viewer: false,
+                    renew_in_flight: false,
+                    last_renew_attempt: None,
+                    server_lacks_renew: false,
+                },
+            );
+        }
         self.sync_host_control_status();
     }
 
@@ -8945,6 +9065,7 @@ impl DeskHubRuntime {
             self.sync_host_control_status();
         }
         self.sweep_expired_pending_wakes(now);
+        self.drive_ubr3_media_circuit_renewals(now);
 
         // Receiver-side dead-man's switch: if local injector holds synthetic keys/buttons and
         // the controlling peer has gone silent beyond heartbeat_timeout_ms, force-release all.
@@ -11859,8 +11980,66 @@ impl DeskHubRuntime {
         }
     }
 
+    fn drive_ubr3_media_circuit_renewals(&mut self, now: Instant) {
+        if self.active_ubr3_media_leases.is_empty() {
+            return;
+        }
+        let live_sessions: HashSet<u64> = self
+            .usp_streams
+            .diag()
+            .snapshot_streams()
+            .into_iter()
+            .map(|s| s.session_id)
+            .collect();
+        self.active_ubr3_media_leases.retain(|sid, lease| {
+            let peer_live = self.peers.contains_key(&lease.peer_id);
+            let grace = now.saturating_duration_since(lease.installed_at) < Duration::from_secs(10);
+            peer_live && (live_sessions.contains(sid) || grace)
+        });
+        let mut to_renew: Vec<(u64, u64, u32, RelayControlEndpoint)> = Vec::new();
+        for (&session_id, lease) in &mut self.active_ubr3_media_leases {
+            if lease.renew_in_flight || lease.server_lacks_renew {
+                continue;
+            }
+            let remaining = lease.expires_at.saturating_duration_since(now);
+            let lead = if lease.is_viewer {
+                Duration::from_secs(u64::from(lease.ttl_secs / 4).clamp(30, 900))
+            } else {
+                Duration::from_secs(u64::from(lease.ttl_secs / 8).clamp(15, 450))
+            };
+            let cooled_down = lease
+                .last_renew_attempt
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(60));
+            if remaining <= lead && cooled_down {
+                lease.renew_in_flight = true;
+                lease.last_renew_attempt = Some(now);
+                to_renew.push((
+                    session_id,
+                    lease.circuit_id,
+                    lease.ttl_secs.max(3600),
+                    lease.endpoint.clone(),
+                ));
+            }
+        }
+        for (session_id, circuit_id, ttl_secs, endpoint) in to_renew {
+            let wire_tx = self.wire_tx.clone();
+            tokio::spawn(async move {
+                let result =
+                    unbezel_transport::renew_relay_circuit(&endpoint, circuit_id, Some(ttl_secs))
+                        .await
+                        .map_err(|_| ());
+                let _ = wire_tx.send(PeerWireEvent::Ubr3MediaCircuitRenewed {
+                    session_id,
+                    circuit_id,
+                    result,
+                });
+            });
+        }
+    }
+
     fn shutdown_all_peers(&mut self) {
         self.active_usp_viewers.clear();
+        self.active_ubr3_media_leases.clear();
         self.in_flight_relayed_offers.clear();
         self.usp_prewarm_pending_nonces.clear();
         self.usp_prewarm_sessions.clear();
@@ -12569,6 +12748,7 @@ mod tests {
             1,
             UspStreamRequest::default(),
             reply,
+            None,
             None,
             None,
         );
@@ -17529,6 +17709,7 @@ mod tests {
             reply_tx,
             None,
             None,
+            None,
         );
         let replacement_sid = hub
             .usp_prewarm_sessions
@@ -18004,5 +18185,365 @@ mod tests {
         s_v3.close("done");
         node_v4.close("done");
         node_v3.close("done");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn relay_clipboard_auto_limit_enforces_256kib_on_offers_and_actual_payloads_while_preserving_manual_and_direct()
+     {
+        use unbezel_proto::{PayloadId, PayloadKind, PayloadOffer};
+        use unbezel_relay::{DynamicConfig, RelayServer, ServerConfig, TlsMode};
+        use unbezel_transport::{
+            NodeIdentity, QuicConfig, QuicNode, RelayControlEndpoint, TrustStore,
+        };
+
+        let server = RelayServer::start(ServerConfig {
+            udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            public_host: Some("127.0.0.1".to_owned()),
+            control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            metrics_listen: None,
+            workers: 1,
+            dynamic: DynamicConfig::default(),
+            default_ttl_secs: 120,
+            admin_token: Some("adm_clip_test".to_owned()),
+            account_tokens: vec![(1, "tok_clip_test".to_owned())],
+            tls: TlsMode::SelfSignedEphemeral {
+                sans: vec!["127.0.0.1".to_owned()],
+            },
+        })
+        .await
+        .unwrap();
+        let endpoint = RelayControlEndpoint {
+            control_addr: server.control_addr().to_string(),
+            bearer_token: "tok_clip_test".to_owned(),
+            tls_sha256_pin: server.tls_sha256_hex().to_owned(),
+        };
+
+        let dev_local = DeviceInfo::new(
+            DeviceId::new("clip-local"),
+            "clip-local",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let dev_relay = DeviceInfo::new(
+            DeviceId::new("clip-relay"),
+            "clip-relay",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let dev_direct = DeviceInfo::new(
+            DeviceId::new("clip-direct"),
+            "clip-direct",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+
+        let id_local = NodeIdentity::generate("clip-local").unwrap();
+        let id_relay = NodeIdentity::generate("clip-relay").unwrap();
+        let id_direct = NodeIdentity::generate("clip-direct").unwrap();
+        let fp_local = id_local.fingerprint();
+        let fp_relay = id_relay.fingerprint();
+
+        let trust_local = TrustStore::allow_pairing_tofu();
+        trust_local.sync_approved_codes([fp_relay.full_hex(), id_direct.fingerprint().full_hex()]);
+        let trust_relay = TrustStore::allow_pairing_tofu();
+        trust_relay.sync_approved_codes([fp_local.full_hex()]);
+
+        let mut relay_cfg = QuicConfig::app_listener();
+        relay_cfg.accept_personal_links = true;
+        relay_cfg.require_signed_links = true;
+        let node_local = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_local.clone(),
+            id_local,
+            trust_local,
+            relay_cfg.clone(),
+        )
+        .unwrap();
+        let node_relay = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_relay.clone(),
+            id_relay,
+            trust_relay,
+            relay_cfg,
+        )
+        .unwrap();
+        let node_direct_client = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_local.clone(),
+            NodeIdentity::generate("clip-local-direct").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let node_direct = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_direct.clone(),
+            id_direct,
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+
+        let ((sess_relay_local, _), (sess_relay_remote, _)) = tokio::try_join!(
+            node_local.resume_via_public_relay(
+                &endpoint,
+                fp_relay,
+                Some(60),
+                false,
+                Duration::from_secs(10),
+            ),
+            node_relay.resume_via_public_relay(
+                &endpoint,
+                fp_local,
+                Some(60),
+                false,
+                Duration::from_secs(10),
+            ),
+        )
+        .unwrap();
+        assert!(sess_relay_local.connection_path().is_relay());
+
+        let (sess_direct_local, sess_direct_remote) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    node_direct_client.connect(node_direct.local_addr().unwrap()),
+                    node_direct.accept()
+                )
+            })
+            .await
+            .expect("direct LAN test handshake timed out");
+        let sess_direct_local = sess_direct_local.unwrap();
+        let sess_direct_remote = sess_direct_remote.unwrap().unwrap();
+        assert!(!sess_direct_local.connection_path().is_relay());
+
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.auto_materialize_clipboard_max_bytes = DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES;
+        let (mut rt, _client, _cmd_rx, _wire_rx, mut notify_rx) =
+            DeskHubRuntime::build(dev_local, services, cfg).unwrap();
+
+        rt.add_peer(sess_relay_local, Some(Edge::Right), None);
+        rt.add_peer(sess_direct_local, Some(Edge::Left), None);
+        while notify_rx.try_recv().is_ok() {}
+
+        let relay_gen = rt.peers[&dev_relay.id].conn_gen;
+        let direct_gen = rt.peers[&dev_direct.id].conn_gen;
+        assert_eq!(
+            rt.effective_auto_clipboard_max_bytes(&dev_relay.id),
+            DEFAULT_RELAY_AUTO_CLIPBOARD_MAX_BYTES
+        );
+        assert_eq!(
+            rt.effective_auto_clipboard_max_bytes(&dev_direct.id),
+            DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES
+        );
+
+        let cap = DEFAULT_RELAY_AUTO_CLIPBOARD_MAX_BYTES;
+        let cap_usize = usize::try_from(cap).unwrap();
+        let make_offer = |id: u64, src: &DeviceId, total_bytes: u64| PayloadOffer {
+            id: PayloadId(id),
+            source: src.clone(),
+            kind: PayloadKind::Clipboard {
+                mime_types: vec!["text/plain".to_owned()],
+            },
+            total_bytes,
+            generation: id,
+            lazy: true,
+        };
+
+        // 1. Relayed offer at exact 256 KiB boundary triggers Auto fetch and materializes.
+        rt.handle_incoming_control(
+            &dev_relay.id,
+            relay_gen,
+            ControlMessage::ClipboardOffer(make_offer(101, &dev_relay.id, cap)),
+        )
+        .await;
+        assert!(
+            rt.pending_clipboard_fetches.contains_key(&(
+                dev_relay.id.clone(),
+                relay_gen,
+                PayloadId(101),
+                "text/plain".to_owned(),
+            )),
+            "relayed offer at exact 256 KiB must schedule auto fetch"
+        );
+        while notify_rx.try_recv().is_ok() {}
+        rt.handle_received_bulk(
+            &dev_relay.id,
+            relay_gen,
+            ReceivedBulkPayload::Clipboard {
+                offer_id: PayloadId(101),
+                mime_type: "text/plain".to_owned(),
+                bytes: vec![b'a'; cap_usize],
+                blake3_hex: "hash-101".to_owned(),
+                elapsed: Duration::from_millis(5),
+            },
+        );
+        let mut materialized_101 = false;
+        while let Ok(note) = notify_rx.try_recv() {
+            if matches!(
+                note,
+                HubNotification::ClipboardMaterialized {
+                    offer_id: PayloadId(101),
+                    ..
+                }
+            ) {
+                materialized_101 = true;
+            }
+        }
+        assert!(
+            materialized_101,
+            "exact 256 KiB relayed payload must auto-materialize"
+        );
+
+        // 2. Relayed offer at 256 KiB + 1 must NOT schedule auto fetch.
+        rt.handle_incoming_control(
+            &dev_relay.id,
+            relay_gen,
+            ControlMessage::ClipboardOffer(make_offer(102, &dev_relay.id, cap + 1)),
+        )
+        .await;
+        assert!(
+            !rt.pending_clipboard_fetches.contains_key(&(
+                dev_relay.id.clone(),
+                relay_gen,
+                PayloadId(102),
+                "text/plain".to_owned(),
+            )),
+            "relayed offer > 256 KiB must stay lazy/on-demand"
+        );
+
+        // 3. Spoofed small offer (100 B) that delivers 256 KiB + 1 bytes MUST be rejected on Auto.
+        rt.handle_incoming_control(
+            &dev_relay.id,
+            relay_gen,
+            ControlMessage::ClipboardOffer(make_offer(103, &dev_relay.id, 100)),
+        )
+        .await;
+        assert!(rt.pending_clipboard_fetches.contains_key(&(
+            dev_relay.id.clone(),
+            relay_gen,
+            PayloadId(103),
+            "text/plain".to_owned(),
+        )));
+        while notify_rx.try_recv().is_ok() {}
+        rt.handle_received_bulk(
+            &dev_relay.id,
+            relay_gen,
+            ReceivedBulkPayload::Clipboard {
+                offer_id: PayloadId(103),
+                mime_type: "text/plain".to_owned(),
+                bytes: vec![b'b'; cap_usize + 1],
+                blake3_hex: "hash-103-auto".to_owned(),
+                elapsed: Duration::from_millis(5),
+            },
+        );
+        while let Ok(note) = notify_rx.try_recv() {
+            assert!(
+                !matches!(
+                    note,
+                    HubNotification::ClipboardMaterialized {
+                        offer_id: PayloadId(103),
+                        ..
+                    }
+                ),
+                "oversized actual payload over relay must be rejected on Auto fetch"
+            );
+        }
+
+        // 4. Manual fetch of 256 KiB + 1 over Relay still succeeds cleanly.
+        rt.record_pending_clipboard_fetch(
+            dev_relay.id.clone(),
+            relay_gen,
+            PayloadId(103),
+            "text/plain".to_owned(),
+            ClipboardFetchOrigin::Manual,
+        );
+        rt.handle_received_bulk(
+            &dev_relay.id,
+            relay_gen,
+            ReceivedBulkPayload::Clipboard {
+                offer_id: PayloadId(103),
+                mime_type: "text/plain".to_owned(),
+                bytes: vec![b'c'; cap_usize + 1],
+                blake3_hex: "hash-103-manual".to_owned(),
+                elapsed: Duration::from_millis(5),
+            },
+        );
+        let mut materialized_manual = false;
+        while let Ok(note) = notify_rx.try_recv() {
+            if matches!(
+                note,
+                HubNotification::ClipboardMaterialized {
+                    offer_id: PayloadId(103),
+                    ..
+                }
+            ) {
+                materialized_manual = true;
+            }
+        }
+        assert!(
+            materialized_manual,
+            "manual fetch > 256 KiB over relay must remain allowed"
+        );
+
+        // 5. Direct LAN peer auto-materializes payloads > 256 KiB (up to 8 MiB).
+        rt.handle_incoming_control(
+            &dev_direct.id,
+            direct_gen,
+            ControlMessage::ClipboardOffer(make_offer(104, &dev_direct.id, cap + 1)),
+        )
+        .await;
+        assert!(rt.pending_clipboard_fetches.contains_key(&(
+            dev_direct.id.clone(),
+            direct_gen,
+            PayloadId(104),
+            "text/plain".to_owned(),
+        )));
+        while notify_rx.try_recv().is_ok() {}
+        rt.handle_received_bulk(
+            &dev_direct.id,
+            direct_gen,
+            ReceivedBulkPayload::Clipboard {
+                offer_id: PayloadId(104),
+                mime_type: "text/plain".to_owned(),
+                bytes: vec![b'd'; cap_usize + 1],
+                blake3_hex: "hash-104-direct".to_owned(),
+                elapsed: Duration::from_millis(5),
+            },
+        );
+        let mut materialized_direct = false;
+        while let Ok(note) = notify_rx.try_recv() {
+            if matches!(
+                note,
+                HubNotification::ClipboardMaterialized {
+                    offer_id: PayloadId(104),
+                    ..
+                }
+            ) {
+                materialized_direct = true;
+            }
+        }
+        assert!(
+            materialized_direct,
+            "direct peer must keep full 8 MiB auto-clipboard limit"
+        );
+
+        rt.shutdown_all_peers();
+        sess_relay_remote.close("done");
+        sess_direct_remote.close("done");
+        node_local.close("done");
+        node_relay.close("done");
+        node_direct_client.close("done");
+        node_direct.close("done");
+        let _ = server.shutdown().await;
     }
 }

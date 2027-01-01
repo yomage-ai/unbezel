@@ -89,7 +89,7 @@ impl Default for RelayConfig {
             control_addr: String::new(),
             tls_sha256_pin: String::new(),
             node_name: String::new(),
-            on_demand_only: true,
+            on_demand_only: false,
             sync_clipboard_over_wan: true,
             auto_upgrade_lan: true,
             enable_p2p: true,
@@ -271,6 +271,10 @@ pub(crate) struct AppConfig {
     pub(crate) adaptive_resolution_peers: Vec<String>,
     /// WAN relay connection settings (secret bearer token is stored separately in `relay-secret.json`).
     pub(crate) relay: RelayConfig,
+    /// One-time migration marker transitioning legacy desktop configs from `on_demand_only: true`
+    /// to lightweight persistent WAN links (`false`) while preserving subsequent user opt-in.
+    #[serde(default)]
+    pub(crate) relay_always_on_migrated: bool,
 }
 
 impl Default for AppConfig {
@@ -316,6 +320,7 @@ impl Default for AppConfig {
             lock_on_remote_disconnect: false,
             adaptive_resolution_peers: Vec::new(),
             relay: RelayConfig::default(),
+            relay_always_on_migrated: true,
         }
     }
 }
@@ -390,6 +395,13 @@ impl AppConfig {
             }
         }
         let mut cfg: Self = serde_json::from_value(data)?;
+        if !cfg.relay_always_on_migrated {
+            cfg.relay_always_on_migrated = true;
+            if cfg.relay.on_demand_only {
+                cfg.relay.on_demand_only = false;
+            }
+            changed = true;
+        }
         cfg.normalize_drawer();
         cfg.relay.normalize();
         cfg.normalize_notify_muted_apps();
@@ -856,10 +868,39 @@ mod tests {
         let def = RelayConfig::default();
         assert!(!def.enabled);
         assert_eq!(def.mode, "custom");
-        assert!(def.on_demand_only);
+        assert!(!def.on_demand_only);
         assert!(def.sync_clipboard_over_wan);
         assert!(def.auto_upgrade_lan);
         assert!(def.enable_p2p);
+    }
+
+    #[test]
+    fn relay_always_on_migration_runs_once_and_preserves_explicit_opt_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-config.json");
+        let space = dir.path().join("space.json");
+
+        // Legacy desktop config without `relay_always_on_migrated` and with `on_demand_only: true`
+        // migrates once to lightweight persistent WAN (`on_demand_only: false`).
+        let legacy = serde_json::json!({
+            "device_id": "studio-mac",
+            "relay": {
+                "enabled": true,
+                "on_demand_only": true
+            }
+        });
+        fs::write(&path, legacy.to_string()).unwrap();
+
+        let mut migrated = AppConfig::load_from(&path, &space).unwrap();
+        assert!(migrated.relay_always_on_migrated);
+        assert!(!migrated.relay.on_demand_only);
+
+        // Once migrated, an explicit user toggle back to `on_demand_only: true` is preserved across restarts.
+        migrated.relay.on_demand_only = true;
+        migrated.save_to(&path).unwrap();
+        let reloaded = AppConfig::load_from(&path, &space).unwrap();
+        assert!(reloaded.relay_always_on_migrated);
+        assert!(reloaded.relay.on_demand_only);
     }
 
     #[test]

@@ -180,6 +180,10 @@ pub fn load_token_file(path: &Path) -> io::Result<TokenFile> {
     parse_token_file_str(&raw)
 }
 
+/// Maximum age during which two simultaneous `replace = false` dials from opposite sides may
+/// coalesce onto the same freshly allocated circuit before a new generation is allocated.
+const RENDEZVOUS_COALESCE_WINDOW: Duration = Duration::from_secs(15);
+
 #[derive(Clone)]
 struct ActivePair {
     circuit_id: u64,
@@ -187,7 +191,9 @@ struct ActivePair {
     shard: usize,
     secrets: [[u8; 32]; 2],
     ttl_secs: u32,
+    created_at: Instant,
     expires_at: Instant,
+    served_sides: [bool; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -449,11 +455,25 @@ impl ControlState {
                 .pairs
                 .lock()
                 .map_err(|_| (500, "control state lock error"))?;
+            let side_idx = usize::from(side);
             let mut generation = 1_u32;
-            if let Some(existing) = pairs.get(&pair_key) {
+            let mut reuse_result = None;
+            let mut rotate_old = None;
+
+            if let Some(existing) = pairs.get_mut(&pair_key) {
                 let remaining = existing.expires_at.saturating_duration_since(now).as_secs();
                 let min_remaining = u64::from((existing.ttl_secs / 4).clamp(5, 60));
-                if !req.replace && remaining > min_remaining {
+                let within_coalesce_window = now.saturating_duration_since(existing.created_at)
+                    <= RENDEZVOUS_COALESCE_WINDOW;
+                let reusable = !req.replace
+                    && remaining > min_remaining
+                    && within_coalesce_window
+                    && !existing.served_sides[side_idx]
+                    && self.workers[existing.shard]
+                        .is_circuit_reusable(existing.circuit_id, side_idx)
+                        .unwrap_or(false);
+                if reusable {
+                    existing.served_sides[side_idx] = true;
                     let udp_addr = self.udp_addr_for_shard(existing.shard);
                     let expires_in_secs = remaining as u32;
                     let peer_event = format_incoming_rendezvous_event(
@@ -471,38 +491,27 @@ impl ControlState {
                         circuit_id: existing.circuit_id,
                         generation: existing.generation,
                         side,
-                        secret_b64: BASE64.encode(existing.secrets[usize::from(side)]),
+                        secret_b64: BASE64.encode(existing.secrets[side_idx]),
                         udp_addr,
                         expires_in_secs,
                         peer_observed_ip,
                     };
-                    (resp, peer_event)
+                    reuse_result = Some((resp, peer_event));
                 } else {
                     generation = existing.generation.saturating_add(1).max(1);
-                    let old_id = existing.circuit_id;
-                    let old_shard = existing.shard;
+                    rotate_old = Some((existing.circuit_id, existing.shard));
+                }
+            }
+
+            if let Some(reused) = reuse_result {
+                reused
+            } else {
+                if let Some((old_id, old_shard)) = rotate_old {
                     let _ = self.workers[old_shard].revoke_circuit(old_id);
                     if let Ok(mut owners) = self.circuit_owners.lock() {
                         owners.remove(&old_id);
                     }
-                    self.allocate_pair_locked(
-                        &mut pairs,
-                        account_id,
-                        pair_key,
-                        fp0,
-                        fp1,
-                        local_fp,
-                        purpose,
-                        side,
-                        peer_side,
-                        generation,
-                        ttl_secs,
-                        now,
-                        requester_ip,
-                        peer_observed_ip,
-                    )?
                 }
-            } else {
                 self.allocate_pair_locked(
                     &mut pairs,
                     account_id,
@@ -581,7 +590,9 @@ impl ControlState {
                 shard,
                 secrets,
                 ttl_secs,
+                created_at: now,
                 expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
+                served_sides: [side == 0, side == 1],
             },
         );
         if let Ok(mut owners) = self.circuit_owners.lock() {
@@ -713,6 +724,49 @@ impl ControlState {
             peer_a_secret_b64: BASE64.encode(secrets[0]),
             peer_b_secret_b64: BASE64.encode(secrets[1]),
         })
+    }
+
+    fn renew_circuit_by_id(
+        &self,
+        account_id: u64,
+        circuit_id: u64,
+        requested_ttl_secs: Option<u32>,
+    ) -> Result<(bool, u32), (u16, &'static str)> {
+        if !self.check_rendezvous_rate(account_id) {
+            return Err((429, "renew rate limit exceeded"));
+        }
+        let ttl_secs = requested_ttl_secs
+            .unwrap_or(self.default_ttl_secs)
+            .clamp(30, 86_400);
+        let owner = self
+            .circuit_owners
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&circuit_id).copied());
+        let Some((owner_acc, shard)) = owner else {
+            return Ok((false, 0));
+        };
+        if owner_acc != account_id {
+            return Ok((false, 0));
+        }
+        let Some(effective_ttl) = self.workers[shard]
+            .renew_circuit(circuit_id, ttl_secs)
+            .ok()
+            .flatten()
+        else {
+            return Ok((false, 0));
+        };
+        let now = Instant::now();
+        let next_expires = now + Duration::from_secs(u64::from(effective_ttl));
+        if let Ok(mut pairs) = self.pairs.lock() {
+            for active in pairs.values_mut() {
+                if active.circuit_id == circuit_id {
+                    active.expires_at = active.expires_at.max(next_expires);
+                    active.ttl_secs = active.ttl_secs.max(effective_ttl);
+                }
+            }
+        }
+        Ok((true, effective_ttl))
     }
 
     fn revoke_circuit_by_id(&self, circuit_id: u64, required_account: Option<u64>) -> bool {
@@ -953,6 +1007,14 @@ struct RevokeRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RenewRequest {
+    circuit_id: u64,
+    #[serde(default)]
+    ttl_secs: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AdminGrantRequest {
     account: u64,
     peer_a_fingerprint: String,
@@ -1075,7 +1137,7 @@ impl RelayServer {
                 .map(|(id, tok)| (id, tok.into_bytes()))
                 .collect(),
             workers,
-            next_circuit_id: AtomicU64::new(1),
+            next_circuit_id: AtomicU64::new(initial_circuit_id()),
             next_conn_id: AtomicU64::new(1),
             pairs: Mutex::new(HashMap::new()),
             circuit_owners: Mutex::new(HashMap::new()),
@@ -1530,6 +1592,38 @@ fn dispatch_control_request(
                 serde_json::json!({ "revoked": revoked }).to_string(),
             )
         }
+        ("POST", "/v1/renew") => {
+            let Some(account_id) = state.authenticate_account(token) else {
+                return (
+                    401,
+                    "application/json",
+                    r#"{"error":"unauthorized"}"#.to_owned(),
+                );
+            };
+            let Ok(parsed) = serde_json::from_slice::<RenewRequest>(&req.body) else {
+                return (
+                    400,
+                    "application/json",
+                    r#"{"error":"invalid renew JSON"}"#.to_owned(),
+                );
+            };
+            match state.renew_circuit_by_id(account_id, parsed.circuit_id, parsed.ttl_secs) {
+                Ok((renewed, expires_in_secs)) => (
+                    200,
+                    "application/json",
+                    serde_json::json!({
+                        "renewed": renewed,
+                        "expires_in_secs": expires_in_secs,
+                    })
+                    .to_string(),
+                ),
+                Err((code, msg)) => (
+                    code,
+                    "application/json",
+                    serde_json::json!({ "error": msg }).to_string(),
+                ),
+            }
+        }
         ("POST", "/v1/grants") => {
             if !state.verify_admin(token) {
                 return (
@@ -1867,6 +1961,34 @@ fn random_secret() -> Result<[u8; 32], &'static str> {
         .fill(&mut secret)
         .map_err(|_| "system entropy unavailable")?;
     Ok(secret)
+}
+
+/// Allocates a restart-unique starting circuit ID (`bits 28..52` non-zero boot epoch,
+/// `bits 0..28` per-boot counter, always `< 2^53` for JS-safe JSON) so delayed `/v1/revoke` or
+/// `/v1/renew` requests from an earlier server lifetime cannot collide with newly created circuits.
+fn initial_circuit_id() -> u64 {
+    static BOOT_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = BOOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0_u64, |d| {
+            u64::try_from(d.as_nanos() & 0xFFFF_FFFF_FFFF_FFFF).unwrap_or(0)
+        });
+    let pid = u64::from(std::process::id());
+    let rand_mix = random_secret().map_or(0_u64, |raw| {
+        (u64::from(raw[0]) << 16) | (u64::from(raw[1]) << 8) | u64::from(raw[2])
+    });
+    // Mix monotonic in-process boot sequence with OS entropy, timestamp, and PID so consecutive
+    // starts within a process never collide even if entropy is unavailable.
+    let mixed = (rand_mix ^ (nanos >> 8) ^ pid.wrapping_mul(0x9E37))
+        .wrapping_add(seq.wrapping_mul(0x1_0003))
+        & 0x00FF_FFFF;
+    let non_zero_epoch = if mixed == 0 {
+        (seq & 0x00FF_FFFE) | 1
+    } else {
+        mixed
+    };
+    (non_zero_epoch << 28) | 1
 }
 
 #[allow(clippy::too_many_arguments)]

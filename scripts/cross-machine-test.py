@@ -165,6 +165,7 @@ def start(
         mod.SAFE_CONFIG,
         device_id=name,
         personal_space_migrated=True,
+        relay_always_on_migrated=True,
         owner_label="verify",
         auto_listen=True,
         allow_agent=True,

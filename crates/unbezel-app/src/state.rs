@@ -298,7 +298,7 @@ impl Default for RelaySettingsSnapshot {
             tls_sha256_pin: String::new(),
             node_name: String::new(),
             has_token: false,
-            on_demand_only: true,
+            on_demand_only: false,
             sync_clipboard_over_wan: true,
             auto_upgrade_lan: true,
             enable_p2p: true,

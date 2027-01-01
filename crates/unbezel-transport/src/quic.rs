@@ -24,8 +24,8 @@ pub use port_map::{DEFAULT_PORT_MAP_LIFETIME_SECS, PortMappingLease, try_map_udp
 pub use relay_client::{
     RelayConnectionInfo, RelayControlEndpoint, RelayLease, RelayPathStatus, RelayPresenceClient,
     RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport, RelayProfileUri,
-    probe_relay_endpoint, rendezvous_via_relay, rendezvous_via_relay_purpose, revoke_relay_circuit,
-    validate_relay_path,
+    probe_relay_endpoint, rendezvous_via_relay, rendezvous_via_relay_purpose, renew_relay_circuit,
+    revoke_relay_circuit, validate_relay_path,
 };
 
 use std::{

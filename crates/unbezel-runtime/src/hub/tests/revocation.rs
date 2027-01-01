@@ -14,10 +14,10 @@ async fn regrant_does_not_resurrect_a_relay_offer() {
             .await;
     }
     let bytes = crate::usp_stream::revocation::offer_bytes();
-    hub.finish_relayed_sender_offer(id, conn, old, 0, bytes.clone(), None, None);
+    hub.finish_relayed_sender_offer(id, conn, old, 0, bytes.clone(), None, None, None);
     let stale = hub.usp_streams.active_outgoing_viewers();
     let fresh = hub.peers.get_mut(id).unwrap().relay_offers.begin(7);
-    hub.finish_relayed_sender_offer(id, conn, fresh, 0, bytes, None, None);
+    hub.finish_relayed_sender_offer(id, conn, fresh, 0, bytes, None, None, None);
     let current = hub.usp_streams.active_outgoing_viewers();
     hub.usp_streams.shutdown_all();
     assert!(stale.is_empty(), "old offer installed sender {stale:?}");
@@ -71,6 +71,7 @@ async fn permission_path(fixture: &mut Fixture, [path, allowed, pending, start]:
                     task.take().unwrap(),
                     0,
                     crate::usp_stream::revocation::offer_bytes(),
+                    None,
                     None,
                     None,
                 );

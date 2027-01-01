@@ -143,6 +143,11 @@ pub(crate) struct Window {
 
 impl Window {
     #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.highest == 0 && self.seen[0] == 0 && self.seen[1] == 0
+    }
+
+    #[inline]
     pub(crate) fn accept(&mut self, seq: u64) -> bool {
         let mut seen = u128::from(self.seen[0]) | (u128::from(self.seen[1]) << 64);
         if seq > self.highest {

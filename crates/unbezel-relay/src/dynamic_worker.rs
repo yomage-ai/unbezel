@@ -68,6 +68,16 @@ pub enum WorkerCmd {
         account_id: u64,
         reply: mpsc::SyncSender<u64>,
     },
+    IsCircuitReusable {
+        circuit_id: u64,
+        side: usize,
+        reply: mpsc::SyncSender<bool>,
+    },
+    RenewCircuit {
+        circuit_id: u64,
+        ttl_secs: u32,
+        reply: mpsc::SyncSender<Option<u32>>,
+    },
     Snapshot {
         reply: mpsc::SyncSender<DynamicStats>,
     },
@@ -138,6 +148,30 @@ impl WorkerHandle {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send_cmd(WorkerCmd::RevokeAccount {
             account_id,
+            reply: tx,
+        })?;
+        rx.recv().map_err(|_| "worker stopped before reply")
+    }
+
+    pub fn is_circuit_reusable(&self, circuit_id: u64, side: usize) -> Result<bool, &'static str> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_cmd(WorkerCmd::IsCircuitReusable {
+            circuit_id,
+            side,
+            reply: tx,
+        })?;
+        rx.recv().map_err(|_| "worker stopped before reply")
+    }
+
+    pub fn renew_circuit(
+        &self,
+        circuit_id: u64,
+        ttl_secs: u32,
+    ) -> Result<Option<u32>, &'static str> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.send_cmd(WorkerCmd::RenewCircuit {
+            circuit_id,
+            ttl_secs,
             reply: tx,
         })?;
         rx.recv().map_err(|_| "worker stopped before reply")
@@ -338,6 +372,20 @@ fn drain_commands(
             }
             Ok(WorkerCmd::RevokeAccount { account_id, reply }) => {
                 let _ = reply.send(router.revoke_account(account_id));
+            }
+            Ok(WorkerCmd::IsCircuitReusable {
+                circuit_id,
+                side,
+                reply,
+            }) => {
+                let _ = reply.send(router.is_circuit_reusable(now_ns, circuit_id, side));
+            }
+            Ok(WorkerCmd::RenewCircuit {
+                circuit_id,
+                ttl_secs,
+                reply,
+            }) => {
+                let _ = reply.send(router.renew_circuit(now_ns, circuit_id, ttl_secs));
             }
             Ok(WorkerCmd::Snapshot { reply }) => {
                 let mut snap = router.stats.clone();

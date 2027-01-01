@@ -31,7 +31,8 @@ use unbezel_runtime::{
 use unbezel_transport::{
     ConnectionPath, NodeIdentity, PeerFingerprint, PeerSession, PersonalLink, QuicConfig, QuicNode,
     RelayControlEndpoint, RelayPresenceClient, RelayPresenceEvent, TrustStore,
-    probe_relay_endpoint, rendezvous_via_relay_purpose, revoke_relay_circuit, validate_relay_path,
+    probe_relay_endpoint, rendezvous_via_relay_purpose, renew_relay_circuit, revoke_relay_circuit,
+    validate_relay_path,
 };
 
 struct TestDevice {
@@ -615,10 +616,9 @@ async fn run_sse_presence_and_probe_e2e() {
     assert_eq!(sb.recv_datagram().await.unwrap(), ping);
 
     // 4. Concurrent `"control"` + `"media"` circuits for the same pair + reject unknown purpose.
-    let ctrl_lease =
-        rendezvous_via_relay_purpose(&ep_acc1, fp1a, fp1b, "control", Some(120), false)
-            .await
-            .unwrap();
+    // Note: `"control"` already completed a 2-sided session on `info_a.circuit`, so requesting a
+    // `"media"` circuit must coexist cleanly without disturbing `"control"`, and `"media"`'s two
+    // opposite-side initial dials with `replace = false` must still coalesce.
     let media_lease_a =
         rendezvous_via_relay_purpose(&ep_acc1, fp1a, fp1b, "media", Some(120), false)
             .await
@@ -628,13 +628,37 @@ async fn run_sse_presence_and_probe_e2e() {
             .await
             .unwrap();
 
-    assert_eq!(ctrl_lease.circuit, info_a.circuit);
     assert_ne!(
-        media_lease_a.circuit.id, ctrl_lease.circuit.id,
+        media_lease_a.circuit.id, info_a.circuit.id,
         "media and control circuits must coexist independently for the same pair"
     );
     assert_eq!(media_lease_a.circuit, media_lease_b.circuit);
     assert_ne!(media_lease_a.side, media_lease_b.side);
+
+    // 4a. In-place TTL renewal (`POST /v1/renew`): cross-account renewal is rejected while owner
+    //     renewal extends the live control circuit without dropping packets.
+    assert_eq!(
+        renew_relay_circuit(&ep_acc2, info_a.circuit.id, Some(300))
+            .await
+            .unwrap(),
+        None,
+        "Account 2 must never renew Account 1's circuit"
+    );
+    assert_eq!(
+        renew_relay_circuit(&ep_acc1, info_a.circuit.id, Some(300))
+            .await
+            .unwrap(),
+        Some(300),
+        "Account 1 must renew its own active circuit in place"
+    );
+    let shorter_rem = renew_relay_circuit(&ep_acc1, info_a.circuit.id, Some(60))
+        .await
+        .unwrap()
+        .expect("shorter renewal must preserve longer remaining deadline");
+    assert!(
+        shorter_rem >= 250,
+        "shorter renewal must report effective remaining TTL (~300s), got {shorter_rem}s"
+    );
 
     // Unknown purpose must be rejected with HTTP 400.
     let bad_purpose =
@@ -676,16 +700,17 @@ async fn run_sse_presence_and_probe_e2e() {
     sb.send_datagram(&ping_after).unwrap();
     assert_eq!(sa.recv_datagram().await.unwrap(), ping_after);
 
-    // 4b. Reverse initiator direction over SSE: `pair1[1]` initiates (`replace = true`),
-    // `pair1[0]` receives `incoming_rendezvous` and answers via `resume_via_relay_lease`,
-    // proving BOTH `side == 0` and `side == 1` initiator roles work deterministically.
+    // 4b. Reconnecting after a prior session closed WITHOUT `/v1/revoke` — even with
+    //     `replace = false` (simulating an older client or background reconnect) — MUST NOT reuse
+    //     the spent replay window; the server rotates to a fresh `generation + 1` circuit so the
+    //     new `RelaySocket` (`seq = 0`) handshakes cleanly in reverse initiator direction (`side = 1`).
     sa.close("rotate");
     sb.close("rotate");
     let rev_dial_fut = pair1[1].node.resume_via_public_relay(
         &ep_acc1,
         fp1a,
         Some(120),
-        true,
+        false,
         Duration::from_secs(10),
     );
     let rev_answer_fut = async {
@@ -730,4 +755,48 @@ async fn run_sse_presence_and_probe_e2e() {
     h1a.stop();
     h2a.stop();
     let _ = server.shutdown().await;
+
+    // 6. Restart-unique circuit IDs: a fresh RelayServer instance allocates a distinct epoch
+    //    prefix so a delayed `/v1/revoke` from the prior server lifetime cannot revoke a new circuit.
+    let server2 = RelayServer::start(ServerConfig {
+        udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        public_host: Some("127.0.0.1".to_owned()),
+        control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_listen: None,
+        workers: 1,
+        dynamic: DynamicConfig::default(),
+        default_ttl_secs: 300,
+        admin_token: Some("adm_sse_2".to_owned()),
+        account_tokens: vec![(1, "tok_sse_acc1".to_owned())],
+        tls: TlsMode::SelfSignedEphemeral {
+            sans: vec!["127.0.0.1".to_owned()],
+        },
+    })
+    .await
+    .unwrap();
+    let ep2 = RelayControlEndpoint {
+        control_addr: server2.control_addr().to_string(),
+        bearer_token: "tok_sse_acc1".to_owned(),
+        tls_sha256_pin: server2.tls_sha256_hex().to_owned(),
+    };
+    let lease_after_restart =
+        rendezvous_via_relay_purpose(&ep2, fp1a, fp1b, "control", Some(120), false)
+            .await
+            .unwrap();
+    assert_ne!(
+        lease_after_restart.circuit.id, info_a.circuit.id,
+        "circuit IDs after relay restart must not collide with prior boot"
+    );
+    assert!(
+        !revoke_relay_circuit(&ep2, info_a.circuit.id).await.unwrap(),
+        "stale revoke from prior relay server boot must not match newly allocated circuit"
+    );
+    assert!(
+        renew_relay_circuit(&ep2, lease_after_restart.circuit.id, Some(180))
+            .await
+            .unwrap()
+            .is_some(),
+        "live circuit on restarted server must remain intact after stale revoke"
+    );
+    let _ = server2.shutdown().await;
 }

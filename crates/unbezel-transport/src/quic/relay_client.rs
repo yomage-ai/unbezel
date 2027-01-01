@@ -580,6 +580,48 @@ pub async fn revoke_relay_circuit(
         .unwrap_or(false))
 }
 
+/// Extends an active account-owned relay circuit's TTL in place over pinned TLS 1.3 (`POST /v1/renew`)
+/// without interrupting the live QUIC session or resetting replay state.
+///
+/// Returns `Ok(Some(new_expires_in_secs))` when renewed, or `Ok(None)` when the relay node does not
+/// support `/v1/renew` (HTTP 404/405) or the circuit is no longer active.
+pub async fn renew_relay_circuit(
+    endpoint: &RelayControlEndpoint,
+    circuit_id: u64,
+    ttl_secs: Option<u32>,
+) -> Result<Option<u32>, TransportError> {
+    let body = serde_json::json!({
+        "circuit_id": circuit_id,
+        "ttl_secs": ttl_secs,
+    })
+    .to_string();
+    let (status, resp_body) =
+        send_pinned_https_request(endpoint, "POST", "/v1/renew", Some(&body)).await?;
+    if status == 404 || status == 405 {
+        return Ok(None);
+    }
+    if status != 200 {
+        return Err(TransportError::Handshake(format!(
+            "relay renew failed (HTTP {status}): {resp_body}"
+        )));
+    }
+    let v: serde_json::Value = serde_json::from_str(&resp_body)
+        .map_err(|e| TransportError::Handshake(format!("invalid renew response: {e}")))?;
+    let renewed = v
+        .get("renewed")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    if !renewed {
+        return Ok(None);
+    }
+    let expires = v
+        .get("expires_in_secs")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| ttl_secs.unwrap_or(3600));
+    Ok(Some(expires))
+}
+
 /// Completes the 1-RTT `UBRC` return-routability UDP address validation on `socket`.
 ///
 /// The caller retains ownership of `socket` (unconnected) so it can immediately be

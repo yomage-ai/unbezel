@@ -1625,7 +1625,16 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
     assert_eq!(secret_a, secret_b, "both relay peers must derive identical TLS 1.3 P2P v2 secrets");
     let relay_udp_addr = server.udp_addrs()[0];
 
-    // Notify P2P readiness and bridge P2pSignalOutbound between Alice and Bob -> DirectWan upgrade!
+    // Confirm relayed session installation (mirrors Hub PeerConnected -> mark_peer_connected),
+    // then notify P2P readiness and bridge P2pSignalOutbound between Alice and Bob -> DirectWan upgrade!
+    relay_a
+        .client
+        .mark_peer_connected(bob_fp.clone(), sess_a.connection_path())
+        .unwrap();
+    relay_b
+        .client
+        .mark_peer_connected(alice_fp.clone(), sess_b.connection_path())
+        .unwrap();
     relay_a
         .client
         .notify_p2p_ready(bob.device.id.clone(), bob_fp.clone(), relay_udp_addr)

@@ -53,11 +53,11 @@ use unbezel_proto::{
     WakeDisplayResult, truncate_utf8_bytes,
 };
 use unbezel_runtime::{
-    AppIpcRequest, CrossingMode, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState,
-    DeskHubClient, DeskHubRuntime, DiagnosticBundleInput, DiagnosticsSnapshot, HubCommand,
-    HubConfig, HubNotification, HubPeerSnapshot, IpcCommand, IpcServerGuard, PeerBundleSection,
-    RuntimeTrafficSnapshot, StreamTelemetrySnapshot, TraceStatus, UnbezelLogStore, UspStreamMode,
-    UspStreamRequest,
+    AppIpcRequest, CrossingMode, DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES,
+    DEFAULT_RELAY_AUTO_CLIPBOARD_MAX_BYTES, DaemonControlState, DeskHubClient, DeskHubRuntime,
+    DiagnosticBundleInput, DiagnosticsSnapshot, HubCommand, HubConfig, HubNotification,
+    HubPeerSnapshot, IpcCommand, IpcServerGuard, PeerBundleSection, RuntimeTrafficSnapshot,
+    StreamTelemetrySnapshot, TraceStatus, UnbezelLogStore, UspStreamMode, UspStreamRequest,
     WorkspaceMode, collect_net_doctor_json, default_alignment_for_edge, default_control_path,
     default_diag_bundle_filename, default_log_file_path, execute_agent_action, list_ssh_hosts,
     run_ssh_command, split_platform_bundle, start_ipc_server, stream_mode_label, strip_ssh_prefix,
@@ -1105,11 +1105,26 @@ enum InternalEvent {
         presence_gen: u64,
         event: unbezel_transport::RelayPresenceEvent,
     },
+    RelayDialLeaseAllocated {
+        session_gen: u64,
+        dial_id: u64,
+        fp: String,
+        circuit_id: u64,
+        generation: u32,
+    },
     RelayDialFinished {
         session_gen: u64,
+        dial_id: u64,
         fp: String,
         manual: bool,
+        lease_meta: Option<(u64, u32, unbezel_transport::RelayControlEndpoint)>,
         result: Result<PeerSession, String>,
+    },
+    RelayCircuitRenewed {
+        session_gen: u64,
+        fp: String,
+        circuit_id: u64,
+        result: Result<Option<u32>, String>,
     },
     RelayProbeFinished {
         probe_presence_gen: u64,
@@ -3195,6 +3210,11 @@ impl BackendState {
             self.relay.metadata_sync_sessions.remove(&fp_lower);
             self.relay.deferred_tea_sessions.remove(&fp_lower);
             self.relay.inbound_on_demand_fps.remove(&fp_lower);
+            if let unbezel_transport::ConnectionPath::Relay { circuit_id, .. } =
+                session.connection_path()
+            {
+                self.revoke_pending_relay_circuit_if_matches(&fp_lower, circuit_id);
+            }
             session.close("identity changed or personal admission required");
             return;
         }
@@ -6978,10 +6998,21 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
             GlobalShortcutId::Custom(_) => {}
         },
+        InternalEvent::RelayDialLeaseAllocated {
+            session_gen,
+            dial_id,
+            fp,
+            circuit_id,
+            generation,
+        } => {
+            st.handle_relay_dial_lease_allocated(session_gen, dial_id, &fp, circuit_id, generation);
+        }
         InternalEvent::RelayDialFinished {
             session_gen,
+            dial_id,
             fp,
             manual,
+            lease_meta,
             result,
         } => {
             if session_gen != st.session_gen {
@@ -6990,9 +7021,26 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 }
                 return;
             }
+            let fp_lower = fp.trim().to_ascii_lowercase();
+            let is_current = st
+                .relay
+                .in_flight_dials
+                .get(&fp_lower)
+                .is_some_and(|cur| cur.dial_id == dial_id);
+            if !is_current {
+                // Always discard superseded dial completions (both Ok and Err) without modifying
+                // the active replacement dial or pending viewer/slide requests.
+                if let Ok(session) = result {
+                    session.close("superseded relay dial");
+                }
+                return;
+            }
+            let finished_dial = st.relay.in_flight_dials.remove(&fp_lower);
+            let was_rotation = finished_dial.as_ref().is_some_and(|d| d.rotation);
+            let buffered_inbound = finished_dial.and_then(|d| d.pending_inbound_lease);
             match result {
                 Ok(session) => {
-                    st.finish_relay_dial_success(&fp);
+                    st.finish_relay_dial_success(&fp_lower, lease_meta);
                     Box::pin(handle_internal_event(
                         st,
                         InternalEvent::PersonalReady {
@@ -7006,11 +7054,25 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     .await;
                 }
                 Err(err) => {
-                    let fp_lower = fp.trim().to_ascii_lowercase();
-                    let dev_id = st
-                        .pending_wan_slide
-                        .remove(&fp_lower)
-                        .map(|(id, _, _)| id)
+                    if let Some(inbound_lease) = buffered_inbound
+                        && !st.is_peer_connected_by_fp(&fp_lower)
+                        && st.hub_client.is_some()
+                    {
+                        st.spawn_inbound_relay_lease_dial(fp_lower, inbound_lease);
+                        return;
+                    }
+                    if was_rotation && st.is_peer_connected_by_fp(&fp_lower) {
+                        st.relay.silent_rotation_fps.remove(&fp_lower);
+                        return;
+                    }
+                    let safe = crate::config::redact_secret(&err, &st.relay.secret.bearer_token);
+                    let friendly = relay::format_relay_error(&safe);
+                    let was_silent_sync = st.relay.metadata_sync_in_flight.contains(&fp_lower);
+                    let pending_slide = st.pending_wan_slide.remove(&fp_lower);
+                    let had_pending_files = st.pending_wan_files.remove(&fp_lower).is_some();
+                    let dev_id = pending_slide
+                        .as_ref()
+                        .map(|(id, _, _)| id.clone())
                         .or_else(|| {
                             st.personal
                                 .devices()
@@ -7019,23 +7081,28 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                                 .map(|d| d.name)
                         })
                         .unwrap_or_else(|| fp_lower.clone());
-                    if st.pending_wan_files.remove(&fp_lower).is_some() {
-                        st.push_toast(
-                            "error",
-                            &format!("发送给「{dev_id}」失败"),
-                            &err,
-                            None,
-                        );
+                    if had_pending_files {
+                        st.push_toast("error", &format!("发送给「{dev_id}」失败"), &friendly, None);
                     }
-                    let _ = st.proxy.send_event(UiPushEvent::OnDemandDialFailed {
-                        device_id: dev_id,
-                        fingerprint: fp_lower,
-                        error: err.clone(),
-                    });
-                    st.finish_relay_dial_error(&fp, manual, &err);
+                    if !was_silent_sync || manual || pending_slide.is_some() || had_pending_files {
+                        let _ = st.proxy.send_event(UiPushEvent::OnDemandDialFailed {
+                            device_id: dev_id,
+                            fingerprint: fp_lower.clone(),
+                            error: friendly,
+                        });
+                    }
+                    st.finish_relay_dial_error(&fp_lower, manual, &err);
                     st.sync_reachable_peers_to_hub();
                 }
             }
+        }
+        InternalEvent::RelayCircuitRenewed {
+            session_gen,
+            fp,
+            circuit_id,
+            result,
+        } => {
+            st.handle_relay_circuit_renewed(session_gen, &fp, circuit_id, result);
         }
         InternalEvent::RelayProbeFinished {
             probe_presence_gen,
@@ -7081,6 +7148,20 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
             match result {
                 Ok((session, strategy)) => {
+                    if st.is_fp_user_busy(&fp, Some(peer_id.as_str())) {
+                        // Mirror mobile `wan_relay`: defer adopting a completed P2P session if the
+                        // peer became busy (active stream, focus, or file transfer) mid-punch so
+                        // the working Relay session is never disrupted.
+                        st.relay.p2p_in_flight.remove(&fp);
+                        st.relay.p2p_pending_offers.remove(&fp);
+                        session.close("deferred p2p upgrade while peer is busy");
+                        st.push_diag_log(
+                            "info",
+                            "p2p",
+                            &format!("「{peer_id}」正在进行画面/控制/传输，已延后 P2P 直连切换"),
+                        );
+                        return;
+                    }
                     let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
                     st.handle_p2p_upgrade_finished(
                         &fp,
@@ -7132,16 +7213,20 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         // A direct LAN session is never a silent WAN metadata-sync circuit.
                         st.promote_metadata_sync_session(&fp_lower);
                     }
+                    st.confirm_hub_peer_path(&fp_lower, snap.generation, &snap.connection_path);
                     // Keep any outbound `PendingActivation` lease pending until `LayoutChanged`
                     // atomically installs the authoritative connected snapshot into
                     // `st.connected_peers`, so a 500ms tick between notifications never drops it.
                 }
                 st.sync_peer_slide_mode(snap.device.id.as_str(), Some(snap.fingerprint.as_str()));
-                let is_silent = !fp_lower.is_empty()
-                    && snap.connection_path.is_wan()
-                    && (st.relay.metadata_sync_sessions.contains_key(&fp_lower)
-                        || st.relay.metadata_sync_in_flight.contains(&fp_lower)
-                        || st.relay.inbound_on_demand_fps.contains(&fp_lower));
+                let was_silent_rotation =
+                    !fp_lower.is_empty() && st.relay.silent_rotation_fps.remove(&fp_lower);
+                let is_silent = was_silent_rotation
+                    || (!fp_lower.is_empty()
+                        && snap.connection_path.is_wan()
+                        && (st.relay.metadata_sync_sessions.contains_key(&fp_lower)
+                            || st.relay.metadata_sync_in_flight.contains(&fp_lower)
+                            || st.relay.inbound_on_demand_fps.contains(&fp_lower)));
                 st.push_log(
                     "ok",
                     &format!(
@@ -7184,6 +7269,13 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     .map(|fp| fp.to_ascii_lowercase());
                 let is_silent = disconnected_fp.as_deref().is_some_and(|fp| {
                     st.relay.deferred_tea_sessions.remove(fp);
+                    st.relay.silent_rotation_fps.remove(fp);
+                    st.revoke_confirmed_relay_circuit_for_gen(fp, disconnected_gen);
+                    if st.relay.online_fps.contains(fp) {
+                        st.relay
+                            .peer_ready_at
+                            .insert(fp.to_owned(), time::Instant::now());
+                    }
                     let was_sleep = disconnected_gen.is_some_and(|conn_gen| {
                         st.relay.silent_disconnect_fps.get(fp) == Some(&conn_gen)
                     });
@@ -7293,6 +7385,30 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                             && p.fingerprint.eq_ignore_ascii_case(fp)
                     })
                 });
+                let connected_paths: Vec<(String, u64, unbezel_transport::ConnectionPath)> = st
+                    .connected_peers
+                    .iter()
+                    .filter_map(|p| {
+                        if !p.connected {
+                            return None;
+                        }
+                        let fp = p.fingerprint.trim().to_ascii_lowercase();
+                        (!fp.is_empty()).then_some((fp, p.generation, p.connection_path.clone()))
+                    })
+                    .collect();
+                let mut live_relay_circuits: HashMap<String, u64> = HashMap::new();
+                for (fp, conn_gen, path) in &connected_paths {
+                    st.confirm_hub_peer_path(fp, *conn_gen, path);
+                    if let unbezel_transport::ConnectionPath::Relay { circuit_id, .. } = *path {
+                        live_relay_circuits.insert(fp.clone(), circuit_id);
+                    }
+                }
+                let tracked_fps: Vec<String> =
+                    st.relay.active_relay_circuits.keys().cloned().collect();
+                for fp in tracked_fps {
+                    let keep = live_relay_circuits.get(&fp).copied();
+                    st.revoke_tracked_relay_circuit(&fp, keep);
+                }
                 st.relay.p2p_capable_fps.retain(|fp| {
                     st.connected_peers
                         .iter()
@@ -7525,10 +7641,21 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     retained_inline: false,
                     expires_at_ms: None,
                 };
+                let source_via_relay = st.connected_peers.iter().any(|p| {
+                    p.connected
+                        && p.device.id.as_str() == dto.source
+                        && p.connection_path.is_relay()
+                });
+                let effective_auto_max = if source_via_relay {
+                    DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES
+                        .min(DEFAULT_RELAY_AUTO_CLIPBOARD_MAX_BYTES)
+                } else {
+                    DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES
+                };
                 let will_auto = st.config.auto_sync_clipboard
                     && !offer.id.is_clipboard_files()
                     && dto.total_bytes > 0
-                    && dto.total_bytes <= DEFAULT_DESKTOP_AUTO_CLIPBOARD_MAX_BYTES;
+                    && dto.total_bytes <= effective_auto_max;
                 st.push_log(
                     "info",
                     &format!(

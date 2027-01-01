@@ -227,6 +227,7 @@ struct DynamicRoute {
     id: u64,
     generation: u32,
     account_slot: u16,
+    both_sides_ever_bound: bool,
     expires_ns: u64,
     sources: [CompactAddr; 2],
     replays: [Window; 2],
@@ -460,6 +461,7 @@ impl DynamicRouter {
             id: grant.id,
             generation: grant.generation,
             account_slot,
+            both_sides_ever_bound: sources[0].is_bound() && sources[1].is_bound(),
             expires_ns,
             sources,
             replays: [Window::default(), Window::default()],
@@ -580,6 +582,47 @@ impl DynamicRouter {
             self.stats.circuits_revoked += removed;
         }
         removed
+    }
+
+    /// Returns `true` only when `circuit_id` is still active and has NEVER been bound or used
+    /// by `side` (and never completed a two-sided session), making it safe for a fresh
+    /// `RelaySocket` (`seq = 0`) from `side` to coalesce onto it without hitting stale replay
+    /// windows.
+    pub fn is_circuit_reusable(&self, now_ns: u64, circuit_id: u64, side: usize) -> bool {
+        if side > 1 {
+            return false;
+        }
+        let Some(slot) = self.table.get(circuit_id) else {
+            return false;
+        };
+        let Some(route) = self.routes[usize::from(slot)].as_ref() else {
+            return false;
+        };
+        now_ns < route.expires_ns
+            && !route.both_sides_ever_bound
+            && !route.sources[side].is_bound()
+            && route.control_replays[side].is_empty()
+            && route.replays[side].is_empty()
+    }
+
+    /// Extends the expiration deadline of an active circuit in place (zero disruption to ongoing
+    /// QUIC sessions or replay windows), returning the effective remaining lifetime in seconds.
+    pub fn renew_circuit(&mut self, now_ns: u64, circuit_id: u64, ttl_secs: u32) -> Option<u32> {
+        if ttl_secs == 0 {
+            return None;
+        }
+        let slot = self.table.get(circuit_id)?;
+        let route = self.routes[usize::from(slot)].as_mut()?;
+        if now_ns >= route.expires_ns {
+            return None;
+        }
+        let next_expires = now_ns.saturating_add(u64::from(ttl_secs).saturating_mul(SECOND));
+        route.expires_ns = route.expires_ns.max(next_expires);
+        let remaining_ns = route.expires_ns.saturating_sub(now_ns);
+        let remaining_secs = u32::try_from(remaining_ns.div_ceil(SECOND))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        Some(remaining_secs)
     }
 
     /// Incremental bounded expiration sweep (zero stop-the-world pauses).
@@ -753,6 +796,9 @@ impl DynamicRouter {
                     self.stats.bindings_completed += 1;
                 }
                 route.sources[side] = src_compact;
+                if route.sources[0].is_bound() && route.sources[1].is_bound() {
+                    route.both_sides_ever_bound = true;
+                }
                 let resp = ControlFrame {
                     op: ControlOp::BindAck,
                     side: side as u8,
@@ -1170,5 +1216,43 @@ mod tests {
                 assert!(router.is_circuit_ready(id));
             }
         }
+    }
+
+    #[test]
+    fn circuit_reusability_blocks_spent_replay_windows_and_renew_extends_ttl() {
+        let now = Instant::now();
+        let mut router = DynamicRouter::new(DynamicConfig::default(), now).unwrap();
+        let g = make_grant(77, 1, 10);
+        let ticket_a = Ticket::new(g.circuit(), &g.peers[0].secret);
+        let ticket_b = Ticket::new(g.circuit(), &g.peers[1].secret);
+        router.install_grant(&g, 0).unwrap();
+
+        // Fresh circuit is reusable for both unbound sides.
+        assert!(router.is_circuit_reusable(SECOND, 77, 0));
+        assert!(router.is_circuit_reusable(SECOND, 77, 1));
+
+        // Once side 0 binds, side 0 is no longer reusable, while unbound side 1 can still coalesce.
+        let addr_a = SocketAddr::from((Ipv4Addr::LOCALHOST, 41_001));
+        let addr_b = SocketAddr::from((Ipv4Addr::LOCALHOST, 41_002));
+        let _ = bind_side(&mut router, SECOND, addr_a, &ticket_a, 0, 1);
+        assert!(!router.is_circuit_reusable(SECOND, 77, 0));
+        assert!(router.is_circuit_reusable(SECOND, 77, 1));
+
+        // Once side 1 also binds (completing a 2-sided session), neither side may reuse it.
+        let _ = bind_side(&mut router, 2 * SECOND, addr_b, &ticket_b, 1, 1);
+        assert!(!router.is_circuit_reusable(2 * SECOND, 77, 0));
+        assert!(!router.is_circuit_reusable(2 * SECOND, 77, 1));
+
+        // In-place TTL renewal keeps the live circuit alive well past its original 10s deadline.
+        assert_eq!(router.renew_circuit(8 * SECOND, 77, 60), Some(60));
+        // Requesting a shorter TTL than the remaining deadline preserves the longer expiry and
+        // reports the true effective remaining lifetime instead of the smaller request.
+        assert_eq!(router.renew_circuit(10 * SECOND, 77, 15), Some(58));
+        let full_scan = router.routes.len();
+        assert_eq!(router.expire_stale(12 * SECOND, full_scan), 0);
+        assert!(router.is_circuit_ready(77));
+        assert_eq!(router.renew_circuit(70 * SECOND, 77, 60), None);
+        assert_eq!(router.expire_stale(70 * SECOND, full_scan), 1);
+        assert!(!router.is_circuit_ready(77));
     }
 }

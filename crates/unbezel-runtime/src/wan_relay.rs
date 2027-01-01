@@ -30,8 +30,9 @@ use unbezel_proto::{DeviceId, DeviceInfo, WanP2pSignal};
 use unbezel_transport::{
     ConnectionPath, NodeIdentity, P2pDiscoveryOptions, P2pPathBundle, P2pPunchOptions, P2pV2Secret,
     PeerFingerprint, PeerSession, PunchRole, QuicConfig, QuicNode, RelayControlEndpoint,
-    RelayPresenceClient, RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport,
+    RelayLease, RelayPresenceClient, RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport,
     RelayProfileUri, TrustStore, generate_p2p_punch_token, probe_relay_endpoint,
+    rendezvous_via_relay, renew_relay_circuit, revoke_relay_circuit,
     storage::{data_dir, write_atomic, write_atomic_with},
 };
 
@@ -47,7 +48,19 @@ const P2P_STUN_TIMEOUT: Duration = Duration::from_millis(2500);
 const P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(4);
 const P2P_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const P2P_PENDING_OFFER_TTL: Duration = Duration::from_secs(8);
-const P2P_MAX_AUTO_FAILURES: u32 = 3;
+const P2P_MAX_FAST_FAILURES: u32 = 3;
+/// Long cool-down retry once fast P2P retries are exhausted (recovers when NAT/network improves).
+const P2P_LONG_RETRY_SECS: u64 = 600;
+/// Age after which a manual dial or fresh inbound rendezvous may preempt a stuck in-flight dial.
+const RELAY_DIAL_PREEMPT_AGE: Duration = Duration::from_secs(3);
+/// Minimum spacing between in-place TTL renewal attempts for the same circuit.
+const RELAY_RENEW_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+/// Lead time before circuit expiry for idle rotation fallback on legacy relay servers lacking `/v1/renew`.
+const RELAY_FALLBACK_ROTATE_LEAD: Duration = Duration::from_secs(180);
+/// Short stagger for the higher-fingerprint peer during background auto-dial to prevent simultaneous glare.
+const RELAY_SECONDARY_AUTO_DIAL_STAGGER: Duration = Duration::from_secs(3);
+/// Maximum wait for a newly established relay circuit to be confirmed by Hub before pruning it.
+const PENDING_RELAY_CIRCUIT_TTL: Duration = Duration::from_secs(30);
 const DRIVE_TICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Non-secret cross-WAN relay settings safe to persist in regular JSON config files.
@@ -333,6 +346,10 @@ pub fn format_relay_error(raw: &str) -> String {
         "UDP 路径验证超时，当前网络可能限制了 UDP 出站".to_owned()
     } else if lower.contains("badsignature") || lower.contains("certificate") {
         "中继节点 TLS 证书指纹不匹配".to_owned()
+    } else if lower.contains("relay quic handshake timed out")
+        || lower.contains("relay handshake timed out")
+    {
+        "中继 QUIC 握手超时（对端未完成握手或旧电路已失效），将切换新通道重试".to_owned()
     } else if lower.contains("timed out") {
         "连接中继节点超时，请检查网络或节点地址".to_owned()
     } else if lower.contains("trusted peer") {
@@ -513,11 +530,26 @@ enum InternalMsg {
         presence_gen: u64,
         event: RelayPresenceEvent,
     },
+    DialLeaseAllocated {
+        dial_gen: u64,
+        dial_id: u64,
+        fp: String,
+        circuit_id: u64,
+        generation: u32,
+    },
     DialFinished {
         dial_gen: u64,
+        dial_id: u64,
         fp: String,
         manual: bool,
+        lease_meta: Option<(u64, u32, RelayControlEndpoint)>,
         result: Result<PeerSession, String>,
+    },
+    CircuitRenewed {
+        dial_gen: u64,
+        fp: String,
+        circuit_id: u64,
+        result: Result<Option<u32>, String>,
     },
     ProbeFinished {
         presence_gen: u64,
@@ -545,6 +577,30 @@ enum InternalMsg {
 struct RetryBackoff {
     next: Option<Instant>,
     failures: u32,
+}
+
+struct InFlightDial {
+    dial_id: u64,
+    started_at: Instant,
+    manual: bool,
+    replace: bool,
+    rotation: bool,
+    circuit_id: Option<u64>,
+    generation: Option<u32>,
+    endpoint: Option<RelayControlEndpoint>,
+    pending_inbound_lease: Option<RelayLease>,
+    abort_handle: Option<tokio::task::AbortHandle>,
+}
+
+struct ActiveRelayCircuit {
+    circuit_id: u64,
+    endpoint: RelayControlEndpoint,
+    installed_at: Instant,
+    expires_at: Instant,
+    ttl_secs: u32,
+    renew_in_flight: bool,
+    last_renew_attempt: Option<Instant>,
+    server_lacks_renew: bool,
 }
 
 struct PendingP2pOffer {
@@ -770,7 +826,14 @@ struct WanRelayActor {
     online_fps: HashSet<String>,
     connected_paths: HashMap<String, ConnectionPath>,
     wan_peers: HashMap<String, WanPeerReachability>,
-    in_flight_dials: HashSet<String>,
+    in_flight_dials: HashMap<String, InFlightDial>,
+    next_dial_id: u64,
+    ever_relayed_fps: HashSet<String>,
+    /// Newly established relay circuits waiting for Hub `MarkPeerConnected` confirmation.
+    pending_relay_circuits: HashMap<String, ActiveRelayCircuit>,
+    /// Relay circuits confirmed active in Hub (revoked only when replaced or disconnected).
+    active_relay_circuits: HashMap<String, ActiveRelayCircuit>,
+    peer_ready_at: HashMap<String, Instant>,
     auto_dial_attempts: HashMap<String, RetryBackoff>,
     p2p_ready_peers: HashMap<String, (DeviceId, SocketAddr)>,
     p2p_in_flight: HashSet<String>,
@@ -812,7 +875,12 @@ impl WanRelayActor {
             online_fps: HashSet::new(),
             connected_paths: HashMap::new(),
             wan_peers: HashMap::new(),
-            in_flight_dials: HashSet::new(),
+            in_flight_dials: HashMap::new(),
+            next_dial_id: 1,
+            ever_relayed_fps: HashSet::new(),
+            pending_relay_circuits: HashMap::new(),
+            active_relay_circuits: HashMap::new(),
+            peer_ready_at: HashMap::new(),
             auto_dial_attempts: HashMap::new(),
             p2p_ready_peers: HashMap::new(),
             p2p_in_flight: HashSet::new(),
@@ -852,6 +920,14 @@ impl WanRelayActor {
             }
         }
 
+        for (_, dial) in self.in_flight_dials.drain() {
+            if let Some(handle) = dial.abort_handle {
+                handle.abort();
+            }
+            if let (Some(cid), Some(ep)) = (dial.circuit_id, dial.endpoint) {
+                spawn_revoke_circuit(ep, cid);
+            }
+        }
         if let Some(handle) = self.presence_handle.take() {
             handle.stop();
         }
@@ -910,6 +986,7 @@ impl WanRelayActor {
             .send(WanRelayEvent::ReachabilityChanged(list));
     }
 
+    #[allow(clippy::too_many_lines)]
     fn reconcile_presence(&mut self) {
         if let Some(handle) = self.presence_handle.take() {
             handle.stop();
@@ -918,7 +995,35 @@ impl WanRelayActor {
         self.dial_gen = self.dial_gen.saturating_add(1);
         self.presence_connected = false;
         self.online_fps.clear();
-        self.in_flight_dials.clear();
+        for (_, dial) in self.in_flight_dials.drain() {
+            if let Some(handle) = dial.abort_handle {
+                handle.abort();
+            }
+            if let (Some(cid), Some(ep)) = (dial.circuit_id, dial.endpoint) {
+                spawn_revoke_circuit(ep, cid);
+            }
+        }
+        for (_, pending) in self.pending_relay_circuits.drain() {
+            spawn_revoke_circuit(pending.endpoint, pending.circuit_id);
+        }
+        let stale_active: Vec<String> = self
+            .active_relay_circuits
+            .keys()
+            .filter(|fp| {
+                !self
+                    .connected_paths
+                    .get(*fp)
+                    .is_some_and(ConnectionPath::is_relay)
+            })
+            .cloned()
+            .collect();
+        for fp in stale_active {
+            self.revoke_tracked_circuit_if_different(&fp, None);
+        }
+        for lease in self.active_relay_circuits.values_mut() {
+            lease.renew_in_flight = false;
+        }
+        self.peer_ready_at.clear();
         self.auto_dial_attempts.clear();
         self.p2p_ready_peers.clear();
         self.p2p_in_flight.clear();
@@ -1017,7 +1122,8 @@ impl WanRelayActor {
 
     fn recompute_wan_peers(&mut self) {
         let allowed_fps = self.allowed_personal_fps();
-        self.in_flight_dials.retain(|fp| allowed_fps.contains(fp));
+        self.in_flight_dials
+            .retain(|fp, _| allowed_fps.contains(fp));
         self.auto_dial_attempts
             .retain(|fp, _| allowed_fps.contains(fp));
 
@@ -1028,7 +1134,7 @@ impl WanRelayActor {
             if is_online {
                 online_personal += 1;
             }
-            if self.in_flight_dials.contains(fp) {
+            if self.in_flight_dials.contains_key(fp) {
                 next.insert(
                     fp.clone(),
                     WanPeerReachability {
@@ -1142,7 +1248,37 @@ impl WanRelayActor {
                 let fp = fingerprint.trim().to_ascii_lowercase();
                 if !fp.is_empty() {
                     let is_relay = path.is_relay();
+                    let relay_circuit_id = match path {
+                        ConnectionPath::Relay { circuit_id, .. } => Some(circuit_id),
+                        _ => None,
+                    };
                     self.connected_paths.insert(fp.clone(), path);
+                    if let Some(circuit_id) = relay_circuit_id {
+                        self.ever_relayed_fps.insert(fp.clone());
+                        // Confirm pending lease if it matches this live circuit, then revoke any
+                        // previously confirmed circuit on a different ID.
+                        let promoted = self
+                            .pending_relay_circuits
+                            .get(&fp)
+                            .is_some_and(|p| p.circuit_id == circuit_id)
+                            .then(|| self.pending_relay_circuits.remove(&fp))
+                            .flatten();
+                        self.revoke_tracked_circuit_if_different(&fp, Some(circuit_id));
+                        if let Some(lease) = promoted {
+                            self.active_relay_circuits.insert(fp.clone(), lease);
+                        }
+                    } else {
+                        // Hub confirmed a direct path (LAN or P2P DirectWan): now safe to revoke
+                        // the superseded relay circuit and clear P2P upgrade state.
+                        self.revoke_tracked_circuit_if_different(&fp, None);
+                        if let Some(pending) = self.pending_relay_circuits.remove(&fp) {
+                            spawn_revoke_circuit(pending.endpoint, pending.circuit_id);
+                        }
+                        self.p2p_attempts.remove(&fp);
+                        self.p2p_ready_peers.remove(&fp);
+                        self.p2p_in_flight.remove(&fp);
+                        self.p2p_pending_offers.remove(&fp);
+                    }
                     if !is_relay {
                         self.p2p_ready_peers.remove(&fp);
                         self.p2p_in_flight.remove(&fp);
@@ -1158,6 +1294,10 @@ impl WanRelayActor {
                     self.p2p_ready_peers.remove(&fp);
                     self.p2p_in_flight.remove(&fp);
                     self.p2p_pending_offers.remove(&fp);
+                    if self.online_fps.contains(&fp) {
+                        self.peer_ready_at.insert(fp.clone(), Instant::now());
+                    }
+                    self.revoke_tracked_circuit_if_different(&fp, None);
                 }
             }
             RelayCmd::SetPeerBusy { fingerprint, busy } => {
@@ -1234,10 +1374,39 @@ impl WanRelayActor {
                 }
                 self.handle_presence_event(event);
             }
+            InternalMsg::DialLeaseAllocated {
+                dial_gen,
+                dial_id,
+                fp,
+                circuit_id,
+                generation,
+            } => {
+                if dial_gen != self.dial_gen {
+                    return;
+                }
+                let buffered_winner = {
+                    let Some(cur) = self.in_flight_dials.get_mut(&fp) else {
+                        return;
+                    };
+                    if cur.dial_id != dial_id {
+                        return;
+                    }
+                    cur.circuit_id = Some(circuit_id);
+                    cur.generation = Some(generation);
+                    cur.pending_inbound_lease
+                        .take()
+                        .filter(|inbound| should_inbound_preempt_dial(cur, inbound, Instant::now()))
+                };
+                if let Some(inbound_lease) = buffered_winner {
+                    self.spawn_inbound_lease_dial(fp, inbound_lease);
+                }
+            }
             InternalMsg::DialFinished {
                 dial_gen,
+                dial_id,
                 fp,
                 manual,
+                lease_meta,
                 result,
             } => {
                 if dial_gen != self.dial_gen {
@@ -1246,25 +1415,38 @@ impl WanRelayActor {
                     }
                     return;
                 }
-                self.in_flight_dials.remove(&fp);
+                let is_current = self
+                    .in_flight_dials
+                    .get(&fp)
+                    .is_some_and(|cur| cur.dial_id == dial_id);
+                if !is_current {
+                    // Always discard superseded dial results (both Ok and Err) without touching
+                    // the active replacement dial or pending requests; the replacement may have
+                    // already revoked the older circuit on the server.
+                    if let Ok(session) = result {
+                        session.close("superseded wan relay dial");
+                    }
+                    return;
+                }
+                let finished_dial = self.in_flight_dials.remove(&fp);
+                let was_rotation = finished_dial.as_ref().is_some_and(|d| d.rotation);
+                let buffered_inbound = finished_dial.and_then(|d| d.pending_inbound_lease);
                 match result {
                     Ok(session) => {
-                        self.auto_dial_attempts.remove(&fp);
-                        self.connected_paths
-                            .insert(fp.clone(), session.connection_path());
-                        if let Some(entry) = self.wan_peers.get_mut(&fp) {
-                            entry.status = WanPeerStatus::Reachable;
-                            entry.detail = None;
-                        }
-                        self.emit_reachability();
-                        let _ = self.event_tx.send(WanRelayEvent::SessionEstablished {
-                            fingerprint: fp,
-                            session: Box::new(session),
-                            via_p2p: false,
-                            manual,
-                        });
+                        self.record_established_relay_session(fp, manual, lease_meta, session);
                     }
                     Err(err) => {
+                        if let Some(inbound_lease) = buffered_inbound
+                            && !self.connected_paths.contains_key(&fp)
+                        {
+                            self.spawn_inbound_lease_dial(fp, inbound_lease);
+                            return;
+                        }
+                        if was_rotation && self.connected_paths.contains_key(&fp) {
+                            // Proactive idle circuit rotation failed while the existing session is
+                            // still live; do not disrupt peer status or emit a dial failure.
+                            return;
+                        }
                         let safe = redact_relay_secret(&err, self.secret.token());
                         let friendly = format_relay_error(&safe);
                         let retry = self
@@ -1292,6 +1474,33 @@ impl WanRelayActor {
                             error: friendly,
                         });
                     }
+                }
+            }
+            InternalMsg::CircuitRenewed {
+                dial_gen,
+                fp,
+                circuit_id,
+                result,
+            } => {
+                if dial_gen != self.dial_gen {
+                    return;
+                }
+                let Some(lease) = self.active_relay_circuits.get_mut(&fp) else {
+                    return;
+                };
+                if lease.circuit_id != circuit_id {
+                    return;
+                }
+                lease.renew_in_flight = false;
+                match result {
+                    Ok(Some(new_ttl)) => {
+                        lease.ttl_secs = new_ttl;
+                        lease.expires_at = Instant::now() + Duration::from_secs(u64::from(new_ttl));
+                    }
+                    Ok(None) => {
+                        lease.server_lacks_renew = true;
+                    }
+                    Err(_) => {}
                 }
             }
             InternalMsg::ProbeFinished {
@@ -1409,10 +1618,10 @@ impl WanRelayActor {
                             session.close("deferred p2p upgrade while peer is busy");
                             return;
                         }
-                        self.p2p_attempts.remove(&fp);
-                        self.p2p_ready_peers.remove(&fp);
-                        self.connected_paths
-                            .insert(fp.clone(), session.connection_path());
+                        // Defer revoking the existing relay circuit and committing `connected_paths`
+                        // until the consumer installs this P2P session and Hub confirms via
+                        // `MarkPeerConnected(DirectWan)`. If the consumer defers/rejects P2P due to
+                        // an active stream, the working relay circuit remains completely intact.
                         let _ = self
                             .event_tx
                             .send(WanRelayEvent::P2pAttemptRecorded(record));
@@ -1447,15 +1656,24 @@ impl WanRelayActor {
                 self.status.state = WanRelayConnectionState::Ready;
                 self.status.tls_rtt_ms = Some(tls_rtt.as_secs_f64() * 1000.0);
                 self.status.error = None;
+                // Reconnecting presence (e.g. after sleep/wake or network switch) clears old P2P
+                // backoffs so persistent peers immediately re-attempt direct P2P upgrade.
+                self.p2p_attempts.clear();
                 self.emit_status();
             }
             RelayPresenceEvent::OnlinePeers(fps) => {
                 let local_hex = self.identity.fingerprint().full_hex();
+                let now = Instant::now();
                 self.online_fps = fps
                     .into_iter()
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| s.len() == 64 && !s.eq_ignore_ascii_case(&local_hex))
                     .collect();
+                self.peer_ready_at
+                    .retain(|fp, _| self.online_fps.contains(fp));
+                for fp in &self.online_fps {
+                    self.peer_ready_at.entry(fp.clone()).or_insert(now);
+                }
                 self.recompute_wan_peers();
             }
             RelayPresenceEvent::IncomingRendezvous {
@@ -1474,53 +1692,47 @@ impl WanRelayActor {
                     .connected_paths
                     .get(&fp)
                     .is_some_and(|p| *p == ConnectionPath::DirectLan)
-                    || self.in_flight_dials.contains(&fp)
                 {
                     return;
                 }
-                let Some(expected_fp) = PeerFingerprint::from_hex(&fp) else {
+                // Ignore duplicate SSE deliveries for a circuit we already confirmed or have pending.
+                if self
+                    .active_relay_circuits
+                    .get(&fp)
+                    .is_some_and(|c| c.circuit_id == lease.circuit.id)
+                    || self
+                        .pending_relay_circuits
+                        .get(&fp)
+                        .is_some_and(|c| c.circuit_id == lease.circuit.id)
+                {
                     return;
-                };
-                let Ok(node) = self.ensure_relay_node() else {
-                    return;
-                };
-                self.in_flight_dials.insert(fp.clone());
-                self.wan_peers.insert(
-                    fp.clone(),
-                    WanPeerReachability {
-                        fingerprint: fp.clone(),
-                        status: WanPeerStatus::Connecting,
-                        detail: None,
-                    },
-                );
-                self.emit_reachability();
-
-                let space = self.space.clone();
-                let device = self.local_device.clone();
-                let tx = self.internal_tx.clone();
-                let dial_gen = self.dial_gen;
-                let secret_tok = self.secret.token().to_owned();
-                tokio::spawn(async move {
-                    let result = async {
-                        let (session, _info) = node
-                            .resume_via_relay_lease(&lease, expected_fp, RELAY_DIAL_TIMEOUT)
-                            .await
-                            .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
-                        if session.remote_device().id == device.id {
-                            session.close("duplicate device name");
-                            return Err("两台设备同名，请先修改其中一台的设备名".to_owned());
-                        }
-                        space.admit(&session, &device).await?;
-                        Ok(session)
+                }
+                let now = Instant::now();
+                if let Some(existing) = self.in_flight_dials.get_mut(&fp) {
+                    if existing.circuit_id == Some(lease.circuit.id) {
+                        return;
                     }
-                    .await;
-                    let _ = tx.send(InternalMsg::DialFinished {
-                        dial_gen,
-                        fp,
-                        manual: false,
-                        result,
-                    });
-                });
+                    if existing.circuit_id.is_none()
+                        && now.saturating_duration_since(existing.started_at)
+                            < RELAY_DIAL_PREEMPT_AGE
+                    {
+                        // Outbound HTTP `/v1/rendezvous` has not yet returned its `(circuit_id,
+                        // generation)`: buffer the newest inbound lease so `DialLeaseAllocated`
+                        // can deterministically pick the higher generation without deadlock.
+                        let should_store = existing
+                            .pending_inbound_lease
+                            .as_ref()
+                            .is_none_or(|prev| prev.circuit.generation <= lease.circuit.generation);
+                        if should_store {
+                            existing.pending_inbound_lease = Some(lease);
+                        }
+                        return;
+                    }
+                    if !should_inbound_preempt_dial(existing, &lease, now) {
+                        return;
+                    }
+                }
+                self.spawn_inbound_lease_dial(fp, lease);
             }
             RelayPresenceEvent::Disconnected(reason) => {
                 let safe = redact_relay_secret(&reason, self.secret.token());
@@ -1558,12 +1770,14 @@ impl WanRelayActor {
                 self.status.tls_rtt_ms = None;
                 self.status.error = Some(friendly);
                 self.online_fps.clear();
+                self.peer_ready_at.clear();
                 self.recompute_wan_peers();
                 self.emit_status();
             }
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start_outbound_dial(&mut self, fingerprint: &str, manual: bool) {
         let fp = fingerprint.trim().to_ascii_lowercase();
         if fp.is_empty() {
@@ -1579,8 +1793,24 @@ impl WanRelayActor {
             }
             return;
         }
-        if self.connected_paths.contains_key(&fp) || self.in_flight_dials.contains(&fp) {
+        if self.connected_paths.contains_key(&fp) {
             return;
+        }
+        // Do not start a replacement dial while a just-succeeded relay session is awaiting Hub
+        // `MarkPeerConnected` confirmation.
+        if let Some(pending) = self.pending_relay_circuits.get(&fp)
+            && (!manual || pending.installed_at.elapsed() < RELAY_DIAL_PREEMPT_AGE)
+        {
+            return;
+        }
+        if let Some(existing) = self.in_flight_dials.get(&fp) {
+            let allow_preempt = manual
+                && (!existing.replace
+                    || !existing.manual
+                    || existing.started_at.elapsed() >= RELAY_DIAL_PREEMPT_AGE);
+            if !allow_preempt {
+                return;
+            }
         }
         let Some(endpoint) = self.build_active_endpoint() else {
             if manual {
@@ -1616,7 +1846,93 @@ impl WanRelayActor {
             }
         };
 
-        self.in_flight_dials.insert(fp.clone());
+        let had_prior_failure = self
+            .auto_dial_attempts
+            .get(&fp)
+            .is_some_and(|r| r.failures > 0);
+        let replace = manual || had_prior_failure || self.ever_relayed_fps.contains(&fp);
+        let dial_id = self.allocate_dial_id();
+        let space = self.space.clone();
+        let device = self.local_device.clone();
+        let tx = self.internal_tx.clone();
+        let dial_gen = self.dial_gen;
+        let secret_tok = self.secret.token().to_owned();
+        let local_fp = self.identity.fingerprint();
+        let ep_for_meta = endpoint.clone();
+        let ep_for_dial = endpoint.clone();
+        let fp_task = fp.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = async {
+                let lease = rendezvous_via_relay(
+                    &endpoint,
+                    local_fp,
+                    expected_fp,
+                    Some(RELAY_LEASE_TTL_SECS),
+                    replace,
+                )
+                .await
+                .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                let allocated_cid = lease.circuit.id;
+                let _ = tx.send(InternalMsg::DialLeaseAllocated {
+                    dial_gen,
+                    dial_id,
+                    fp: fp_task.clone(),
+                    circuit_id: allocated_cid,
+                    generation: lease.circuit.generation,
+                });
+                let res = async {
+                    let (session, info) = node
+                        .resume_via_relay_lease(&lease, expected_fp, RELAY_DIAL_TIMEOUT)
+                        .await
+                        .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                    if session.remote_device().id == device.id {
+                        session.close("duplicate device name");
+                        return Err("两台设备同名，请先修改其中一台的设备名".to_owned());
+                    }
+                    space.admit(&session, &device).await?;
+                    Ok((
+                        session,
+                        (info.circuit.id, info.expires_in_secs, ep_for_meta),
+                    ))
+                }
+                .await;
+                if res.is_err() {
+                    let _ = revoke_relay_circuit(&endpoint, allocated_cid).await;
+                }
+                res
+            }
+            .await;
+            let (lease_meta, result) = match outcome {
+                Ok((session, meta)) => (Some(meta), Ok(session)),
+                Err(err) => (None, Err(err)),
+            };
+            let _ = tx.send(InternalMsg::DialFinished {
+                dial_gen,
+                dial_id,
+                fp: fp_task,
+                manual,
+                lease_meta,
+                result,
+            });
+        });
+        if let Some(prev) = self.in_flight_dials.insert(
+            fp.clone(),
+            InFlightDial {
+                dial_id,
+                started_at: Instant::now(),
+                manual,
+                replace,
+                rotation: false,
+                circuit_id: None,
+                generation: None,
+                endpoint: Some(ep_for_dial),
+                pending_inbound_lease: None,
+                abort_handle: Some(handle.abort_handle()),
+            },
+        ) && let Some(abort) = prev.abort_handle
+        {
+            abort.abort();
+        }
         self.wan_peers.insert(
             fp.clone(),
             WanPeerReachability {
@@ -1626,23 +1942,33 @@ impl WanRelayActor {
             },
         );
         self.emit_reachability();
+    }
 
+    fn spawn_inbound_lease_dial(&mut self, fp: String, lease: RelayLease) {
+        let Some(expected_fp) = PeerFingerprint::from_hex(&fp) else {
+            return;
+        };
+        let Ok(node) = self.ensure_relay_node() else {
+            return;
+        };
+        let endpoint = self.build_active_endpoint();
+        let dial_id = self.allocate_dial_id();
+        let circuit_id = lease.circuit.id;
+        let generation = lease.circuit.generation;
         let space = self.space.clone();
         let device = self.local_device.clone();
         let tx = self.internal_tx.clone();
         let dial_gen = self.dial_gen;
         let secret_tok = self.secret.token().to_owned();
-        let replace = manual;
-        tokio::spawn(async move {
+        let lease_meta = endpoint
+            .clone()
+            .map(|ep| (lease.circuit.id, lease.expires_in_secs, ep));
+        let ep_for_dial = endpoint;
+        let fp_task = fp.clone();
+        let handle = tokio::spawn(async move {
             let result = async {
                 let (session, _info) = node
-                    .resume_via_public_relay(
-                        &endpoint,
-                        expected_fp,
-                        Some(RELAY_LEASE_TTL_SECS),
-                        replace,
-                        RELAY_DIAL_TIMEOUT,
-                    )
+                    .resume_via_relay_lease(&lease, expected_fp, RELAY_DIAL_TIMEOUT)
                     .await
                     .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
                 if session.remote_device().id == device.id {
@@ -1655,11 +1981,42 @@ impl WanRelayActor {
             .await;
             let _ = tx.send(InternalMsg::DialFinished {
                 dial_gen,
-                fp,
-                manual,
+                dial_id,
+                fp: fp_task,
+                manual: false,
+                lease_meta,
                 result,
             });
         });
+        if let Some(prev) = self.in_flight_dials.insert(
+            fp.clone(),
+            InFlightDial {
+                dial_id,
+                started_at: Instant::now(),
+                manual: false,
+                replace: false,
+                rotation: false,
+                circuit_id: Some(circuit_id),
+                generation: Some(generation),
+                endpoint: ep_for_dial,
+                pending_inbound_lease: None,
+                abort_handle: Some(handle.abort_handle()),
+            },
+        ) && let Some(abort) = prev.abort_handle
+        {
+            abort.abort();
+        }
+        if !self.connected_paths.contains_key(&fp) {
+            self.wan_peers.insert(
+                fp.clone(),
+                WanPeerReachability {
+                    fingerprint: fp,
+                    status: WanPeerStatus::Connecting,
+                    detail: None,
+                },
+            );
+            self.emit_reachability();
+        }
     }
 
     fn drive_periodic(&mut self) {
@@ -1676,13 +2033,21 @@ impl WanRelayActor {
 
         // 1. Background auto-dial when `on_demand_only == false`.
         if !self.config.on_demand_only && self.build_active_endpoint().is_some() {
+            let local_fp = self.identity.fingerprint().full_hex().to_ascii_lowercase();
             let candidates: Vec<String> = self
                 .allowed_personal_fps()
                 .into_iter()
                 .filter(|fp| {
+                    let stagger_ready = local_fp.as_str() < fp.as_str()
+                        || self.peer_ready_at.get(fp).is_some_and(|since| {
+                            now.saturating_duration_since(*since)
+                                >= RELAY_SECONDARY_AUTO_DIAL_STAGGER
+                        });
                     self.online_fps.contains(fp)
                         && !self.connected_paths.contains_key(fp)
-                        && !self.in_flight_dials.contains(fp)
+                        && !self.in_flight_dials.contains_key(fp)
+                        && !self.pending_relay_circuits.contains_key(fp)
+                        && stagger_ready
                         && self
                             .auto_dial_attempts
                             .get(fp)
@@ -1742,8 +2107,7 @@ impl WanRelayActor {
                         return None;
                     }
                     if let Some(retry) = self.p2p_attempts.get(fp)
-                        && (retry.failures >= P2P_MAX_AUTO_FAILURES
-                            || retry.next.is_none_or(|next| next > now))
+                        && retry.next.is_none_or(|next| next > now)
                     {
                         return None;
                     }
@@ -1753,6 +2117,249 @@ impl WanRelayActor {
             for (peer_id, fp, relay_udp_addr) in targets {
                 self.start_p2p_offer(peer_id, fp, relay_udp_addr);
             }
+        }
+
+        // 3. In-place TTL renewal for long-lived relayed connections (falls back to idle circuit
+        //    rotation on older relay servers that do not expose `/v1/renew`).
+        self.drive_relay_circuit_renewals(now);
+    }
+
+    fn allocate_dial_id(&mut self) -> u64 {
+        let id = self.next_dial_id;
+        self.next_dial_id = self.next_dial_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn record_established_relay_session(
+        &mut self,
+        fp: String,
+        manual: bool,
+        lease_meta: Option<(u64, u32, RelayControlEndpoint)>,
+        session: PeerSession,
+    ) {
+        self.auto_dial_attempts.remove(&fp);
+        self.ever_relayed_fps.insert(fp.clone());
+        let is_relay = session.connection_path().is_relay();
+        // Stage the new lease in `pending_relay_circuits` without revoking any active circuit or
+        // overwriting `connected_paths`; `MarkPeerConnected` promotes it once Hub confirms install.
+        if let Some((circuit_id, ttl_secs, endpoint)) = lease_meta
+            && is_relay
+        {
+            let now = Instant::now();
+            self.pending_relay_circuits.insert(
+                fp.clone(),
+                ActiveRelayCircuit {
+                    circuit_id,
+                    endpoint,
+                    installed_at: now,
+                    expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
+                    ttl_secs,
+                    renew_in_flight: false,
+                    last_renew_attempt: None,
+                    server_lacks_renew: false,
+                },
+            );
+        }
+        if let Some(entry) = self.wan_peers.get_mut(&fp) {
+            entry.status = WanPeerStatus::Reachable;
+            entry.detail = None;
+        }
+        self.emit_reachability();
+        let _ = self.event_tx.send(WanRelayEvent::SessionEstablished {
+            fingerprint: fp,
+            session: Box::new(session),
+            via_p2p: false,
+            manual,
+        });
+    }
+
+    fn revoke_tracked_circuit_if_different(&mut self, fp: &str, keep_circuit_id: Option<u64>) {
+        let should_revoke = self
+            .active_relay_circuits
+            .get(fp)
+            .is_some_and(|c| Some(c.circuit_id) != keep_circuit_id);
+        if !should_revoke {
+            return;
+        }
+        let Some(old) = self.active_relay_circuits.remove(fp) else {
+            return;
+        };
+        spawn_revoke_circuit(old.endpoint, old.circuit_id);
+    }
+
+    fn drive_relay_circuit_renewals(&mut self, now: Instant) {
+        // Expire any staged pending relay leases that were never confirmed by Hub.
+        let expired_pending: Vec<String> = self
+            .pending_relay_circuits
+            .iter()
+            .filter(|(_, lease)| {
+                now.saturating_duration_since(lease.installed_at) >= PENDING_RELAY_CIRCUIT_TTL
+            })
+            .map(|(fp, _)| fp.clone())
+            .collect();
+        for fp in expired_pending {
+            if let Some(stale) = self.pending_relay_circuits.remove(&fp) {
+                spawn_revoke_circuit(stale.endpoint, stale.circuit_id);
+            }
+        }
+
+        let Some(active_endpoint) = self.build_active_endpoint() else {
+            return;
+        };
+        let local_fp = self.identity.fingerprint();
+        let mut to_renew: Vec<(String, u64, RelayControlEndpoint)> = Vec::new();
+        let mut to_rotate: Vec<String> = Vec::new();
+        for (fp, lease) in &mut self.active_relay_circuits {
+            let still_same_circuit = matches!(
+                self.connected_paths.get(fp),
+                Some(ConnectionPath::Relay { circuit_id, .. }) if *circuit_id == lease.circuit_id
+            );
+            if !still_same_circuit || lease.renew_in_flight || lease.endpoint != active_endpoint {
+                continue;
+            }
+            let remaining = lease.expires_at.saturating_duration_since(now);
+            let is_primary = PeerFingerprint::from_hex(fp).is_some_and(|r| local_fp.0 < r.0);
+            let cooled_down = lease.last_renew_attempt.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= RELAY_RENEW_RETRY_INTERVAL
+            });
+            if lease.server_lacks_renew {
+                let rotate_lead = if is_primary {
+                    RELAY_FALLBACK_ROTATE_LEAD
+                } else {
+                    RELAY_FALLBACK_ROTATE_LEAD / 2
+                };
+                if remaining <= rotate_lead
+                    && cooled_down
+                    && !self.busy_peers.contains(fp)
+                    && !self.in_flight_dials.contains_key(fp)
+                {
+                    lease.last_renew_attempt = Some(now);
+                    to_rotate.push(fp.clone());
+                }
+                continue;
+            }
+            let renew_lead = Duration::from_secs(u64::from(lease.ttl_secs / 4).clamp(60, 900));
+            let due = if is_primary {
+                remaining <= renew_lead
+            } else {
+                remaining <= renew_lead / 2
+            };
+            if due && cooled_down {
+                lease.renew_in_flight = true;
+                lease.last_renew_attempt = Some(now);
+                to_renew.push((fp.clone(), lease.circuit_id, lease.endpoint.clone()));
+            }
+        }
+        for (fp, circuit_id, ep) in to_renew {
+            let tx = self.internal_tx.clone();
+            let dial_gen = self.dial_gen;
+            let secret_tok = ep.bearer_token.clone();
+            tokio::spawn(async move {
+                let result = renew_relay_circuit(&ep, circuit_id, Some(RELAY_LEASE_TTL_SECS))
+                    .await
+                    .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok));
+                let _ = tx.send(InternalMsg::CircuitRenewed {
+                    dial_gen,
+                    fp,
+                    circuit_id,
+                    result,
+                });
+            });
+        }
+        for fp in to_rotate {
+            self.start_relay_circuit_rotation(&fp, &active_endpoint);
+        }
+    }
+
+    fn start_relay_circuit_rotation(&mut self, fp: &str, endpoint: &RelayControlEndpoint) {
+        let Some(expected_fp) = PeerFingerprint::from_hex(fp) else {
+            return;
+        };
+        let Ok(node) = self.ensure_relay_node() else {
+            return;
+        };
+        let dial_id = self.allocate_dial_id();
+        let space = self.space.clone();
+        let device = self.local_device.clone();
+        let tx = self.internal_tx.clone();
+        let dial_gen = self.dial_gen;
+        let secret_tok = endpoint.bearer_token.clone();
+        let local_fp = self.identity.fingerprint();
+        let ep = endpoint.clone();
+        let ep_for_meta = endpoint.clone();
+        let ep_for_dial = endpoint.clone();
+        let fp_owned = fp.to_owned();
+        let handle = tokio::spawn(async move {
+            let outcome = async {
+                let lease = rendezvous_via_relay(
+                    &ep,
+                    local_fp,
+                    expected_fp,
+                    Some(RELAY_LEASE_TTL_SECS),
+                    true,
+                )
+                .await
+                .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                let allocated_cid = lease.circuit.id;
+                let _ = tx.send(InternalMsg::DialLeaseAllocated {
+                    dial_gen,
+                    dial_id,
+                    fp: fp_owned.clone(),
+                    circuit_id: allocated_cid,
+                    generation: lease.circuit.generation,
+                });
+                let res = async {
+                    let (session, info) = node
+                        .resume_via_relay_lease(&lease, expected_fp, RELAY_DIAL_TIMEOUT)
+                        .await
+                        .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                    if session.remote_device().id == device.id {
+                        session.close("duplicate device name");
+                        return Err("两台设备同名，请先修改其中一台的设备名".to_owned());
+                    }
+                    space.admit(&session, &device).await?;
+                    Ok((
+                        session,
+                        (info.circuit.id, info.expires_in_secs, ep_for_meta),
+                    ))
+                }
+                .await;
+                if res.is_err() {
+                    let _ = revoke_relay_circuit(&ep, allocated_cid).await;
+                }
+                res
+            }
+            .await;
+            let (lease_meta, result) = match outcome {
+                Ok((session, meta)) => (Some(meta), Ok(session)),
+                Err(err) => (None, Err(err)),
+            };
+            let _ = tx.send(InternalMsg::DialFinished {
+                dial_gen,
+                dial_id,
+                fp: fp_owned,
+                manual: false,
+                lease_meta,
+                result,
+            });
+        });
+        if let Some(prev) = self.in_flight_dials.insert(
+            fp.to_owned(),
+            InFlightDial {
+                dial_id,
+                started_at: Instant::now(),
+                manual: false,
+                replace: true,
+                rotation: true,
+                circuit_id: None,
+                generation: None,
+                endpoint: Some(ep_for_dial),
+                pending_inbound_lease: None,
+                abort_handle: Some(handle.abort_handle()),
+            },
+        ) && let Some(abort) = prev.abort_handle
+        {
+            abort.abort();
         }
     }
 
@@ -1767,7 +2374,8 @@ impl WanRelayActor {
         let delay = match entry.failures {
             0 => 45,
             1 => 120,
-            _ => 300,
+            n if n < P2P_MAX_FAST_FAILURES => 300,
+            _ => P2P_LONG_RETRY_SECS,
         };
         entry.failures = entry.failures.saturating_add(1);
         entry.next = Some(now + Duration::from_secs(delay));
@@ -2110,6 +2718,33 @@ impl WanRelayActor {
     }
 }
 
+fn spawn_revoke_circuit(endpoint: RelayControlEndpoint, circuit_id: u64) {
+    tokio::spawn(async move {
+        let _ = revoke_relay_circuit(&endpoint, circuit_id).await;
+    });
+}
+
+fn should_inbound_preempt_dial(
+    existing: &InFlightDial,
+    inbound: &RelayLease,
+    now: Instant,
+) -> bool {
+    if existing.circuit_id == Some(inbound.circuit.id) {
+        return false;
+    }
+    if let Some(cur_gen) = existing.generation {
+        if inbound.circuit.generation > cur_gen {
+            return true;
+        }
+        if inbound.circuit.generation < cur_gen {
+            return false;
+        }
+        return !existing.manual
+            || now.saturating_duration_since(existing.started_at) >= RELAY_DIAL_PREEMPT_AGE;
+    }
+    now.saturating_duration_since(existing.started_at) >= RELAY_DIAL_PREEMPT_AGE
+}
+
 fn apply_probe_to_status(
     status: &mut WanRelayStatus,
     presence_connected: bool,
@@ -2341,5 +2976,465 @@ mod tests {
         );
         assert!(actor.p2p_in_flight.is_empty());
         assert!(actor.p2p_pending_offers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wan_relay_stale_dial_error_is_ignored_after_preemption_and_p2p_recovers_on_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = NodeIdentity::generate("relay-preempt").unwrap();
+        let space = PersonalSpace::open(dir.path().join("roster.json"), identity.clone()).unwrap();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let mut actor = WanRelayActor::new(
+            test_device("relay-preempt"),
+            identity,
+            space,
+            WanRelayConfig {
+                enabled: true,
+                mode: "custom".to_owned(),
+                control_addr: "127.0.0.1:44781".to_owned(),
+                tls_sha256_pin: "a".repeat(64),
+                ..WanRelayConfig::default()
+            },
+            WanRelaySecret::new("tok-preempt").unwrap(),
+            event_tx,
+        );
+
+        let peer_fp = "b".repeat(64);
+        let dial_gen = actor.dial_gen;
+        // Simulate a newer manual dial (dial_id=2) that preempted a stuck background dial (dial_id=1).
+        actor.in_flight_dials.insert(
+            peer_fp.clone(),
+            InFlightDial {
+                dial_id: 2,
+                started_at: Instant::now(),
+                manual: true,
+                replace: true,
+                rotation: false,
+                circuit_id: Some(200),
+                generation: Some(2),
+                endpoint: None,
+                pending_inbound_lease: None,
+                abort_handle: None,
+            },
+        );
+        actor.wan_peers.insert(
+            peer_fp.clone(),
+            WanPeerReachability {
+                fingerprint: peer_fp.clone(),
+                status: WanPeerStatus::Connecting,
+                detail: None,
+            },
+        );
+
+        // Stale failure from preempted dial_id=1 must NOT clear dial_id=2 or emit DialFailed.
+        actor.handle_internal(InternalMsg::DialFinished {
+            dial_gen,
+            dial_id: 1,
+            fp: peer_fp.clone(),
+            manual: false,
+            lease_meta: None,
+            result: Err("relay QUIC handshake timed out".to_owned()),
+        });
+        assert_eq!(
+            actor.in_flight_dials.get(&peer_fp).map(|d| d.dial_id),
+            Some(2),
+            "preempted stale dial error must not remove active newer dial"
+        );
+        assert_eq!(
+            actor.wan_peers.get(&peer_fp).map(|w| w.status),
+            Some(WanPeerStatus::Connecting)
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "stale dial error must not emit DialFailed"
+        );
+
+        // P2P backoff caps at P2P_LONG_RETRY_SECS instead of giving up permanently, and resets
+        // cleanly when presence reconnects (e.g. after sleep/wake or network switch).
+        let now = Instant::now();
+        for _ in 0..5 {
+            actor.record_p2p_failure(&peer_fp, now);
+        }
+        let retry = actor.p2p_attempts.get(&peer_fp).expect("retry recorded");
+        assert!(retry.failures >= 5);
+        assert_eq!(
+            retry.next.unwrap().saturating_duration_since(now),
+            Duration::from_secs(P2P_LONG_RETRY_SECS)
+        );
+        actor.handle_presence_event(RelayPresenceEvent::Connected {
+            tls_rtt: Duration::from_millis(12),
+        });
+        assert!(
+            actor.p2p_attempts.is_empty(),
+            "presence reconnect must clear stale P2P backoff"
+        );
+
+        // Error formatting clearly distinguishes relay QUIC handshake timeout.
+        assert!(format_relay_error("relay QUIC handshake timed out").contains("QUIC 握手超时"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn wan_relay_superseded_ok_dial_is_closed_inbound_preempts_newer_gen_and_busy_blocks_legacy_rotation()
+     {
+        use unbezel_relay_proto::Circuit;
+
+        let dir = tempfile::tempdir().unwrap();
+        let id_a = NodeIdentity::generate("relay-guard-a").unwrap();
+        let id_b = NodeIdentity::generate("relay-guard-b").unwrap();
+        let (local_id, remote_id) = if id_a.fingerprint().0 < id_b.fingerprint().0 {
+            (id_a, id_b)
+        } else {
+            (id_b, id_a)
+        };
+        let remote_fp = remote_id.fingerprint().full_hex();
+        let local_dev = test_device("relay-guard-local");
+        let remote_dev = test_device("relay-guard-remote");
+
+        let space = PersonalSpace::open(dir.path().join("roster.json"), local_id.clone()).unwrap();
+        let rdir = tempfile::tempdir().unwrap();
+        let rspace =
+            PersonalSpace::open(rdir.path().join("roster.json"), remote_id.clone()).unwrap();
+        let local_fp = local_id.fingerprint();
+        let remote_peer_fp = remote_id.fingerprint();
+        let trust_l = TrustStore::allow_pairing_tofu();
+        trust_l.sync_approved_codes([remote_peer_fp.full_hex()]);
+        let trust_r = TrustStore::allow_pairing_tofu();
+        trust_r.sync_approved_codes([local_fp.full_hex()]);
+        let node_l = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            local_dev.clone(),
+            local_id.clone(),
+            trust_l,
+            QuicConfig::app_listener(),
+        )
+        .unwrap();
+        let node_r = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            remote_dev.clone(),
+            remote_id.clone(),
+            trust_r,
+            QuicConfig::app_listener(),
+        )
+        .unwrap();
+        let (s_r, s_l) = tokio::join!(
+            node_r.connect_personal(
+                node_l.local_addr().unwrap(),
+                unbezel_transport::PersonalLink::Pair,
+            ),
+            node_l.accept()
+        );
+        let s_r = s_r.unwrap();
+        let s_l = s_l.unwrap().unwrap();
+        let (al, ar) = tokio::join!(
+            space.admit(&s_l, &local_dev),
+            rspace.admit(&s_r, &remote_dev)
+        );
+        al.unwrap();
+        ar.unwrap();
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let ep = RelayControlEndpoint {
+            control_addr: "127.0.0.1:44781".to_owned(),
+            bearer_token: "tok-guard".to_owned(),
+            tls_sha256_pin: "a".repeat(64),
+        };
+        let mut actor = WanRelayActor::new(
+            local_dev,
+            local_id,
+            space,
+            WanRelayConfig {
+                enabled: true,
+                mode: "custom".to_owned(),
+                control_addr: ep.control_addr.clone(),
+                tls_sha256_pin: ep.tls_sha256_pin.clone(),
+                ..WanRelayConfig::default()
+            },
+            WanRelaySecret::new(&ep.bearer_token).unwrap(),
+            event_tx,
+        );
+        let dial_gen = actor.dial_gen;
+
+        // 1. Blocker #1: A superseded Ok(session) MUST be closed without clearing the replacement dial.
+        actor.in_flight_dials.insert(
+            remote_fp.clone(),
+            InFlightDial {
+                dial_id: 2,
+                started_at: Instant::now(),
+                manual: true,
+                replace: true,
+                rotation: false,
+                circuit_id: Some(200),
+                generation: Some(2),
+                endpoint: None,
+                pending_inbound_lease: None,
+                abort_handle: None,
+            },
+        );
+        actor.handle_internal(InternalMsg::DialFinished {
+            dial_gen,
+            dial_id: 1,
+            fp: remote_fp.clone(),
+            manual: false,
+            lease_meta: Some((100, 3600, ep.clone())),
+            result: Ok(s_l.clone()),
+        });
+        assert!(
+            s_l.is_closed(),
+            "superseded Ok(session) must be closed immediately"
+        );
+        assert_eq!(
+            actor.in_flight_dials.get(&remote_fp).map(|d| d.dial_id),
+            Some(2),
+            "superseded Ok(session) must not remove the replacement dial"
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "superseded Ok(session) must not emit SessionEstablished"
+        );
+
+        // 1b. Second completion order (with a real relayed session): replacement dial (dial_id=2)
+        //     succeeds first, stages its pending relay circuit, blocks duplicate periodic/manual
+        //     auto-dials while awaiting Hub confirmation, and rejects a later superseded dial_id=1
+        //     without disturbing the staged pending lease.
+        let relay_srv = unbezel_relay::RelayServer::start(unbezel_relay::ServerConfig {
+            udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            public_host: Some("127.0.0.1".to_owned()),
+            control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            metrics_listen: None,
+            workers: 1,
+            dynamic: unbezel_relay::DynamicConfig::default(),
+            default_ttl_secs: 120,
+            admin_token: Some("adm_order_test".to_owned()),
+            account_tokens: vec![(1, "tok_order_test".to_owned())],
+            tls: unbezel_relay::TlsMode::SelfSignedEphemeral {
+                sans: vec!["127.0.0.1".to_owned()],
+            },
+        })
+        .await
+        .unwrap();
+        let real_ep = RelayControlEndpoint {
+            control_addr: relay_srv.control_addr().to_string(),
+            bearer_token: "tok_order_test".to_owned(),
+            tls_sha256_pin: relay_srv.tls_sha256_hex().to_owned(),
+        };
+        let ((s_l_cur, info_cur), (s_r_cur, _)) = tokio::try_join!(
+            node_l.resume_via_public_relay(
+                &real_ep,
+                remote_peer_fp,
+                Some(120),
+                false,
+                Duration::from_secs(10),
+            ),
+            node_r.resume_via_public_relay(
+                &real_ep,
+                local_fp,
+                Some(120),
+                false,
+                Duration::from_secs(10),
+            ),
+        )
+        .unwrap();
+        assert!(s_l_cur.connection_path().is_relay());
+        let (s_r_late, s_l_late) = tokio::join!(
+            node_r.connect_personal(
+                node_l.local_addr().unwrap(),
+                unbezel_transport::PersonalLink::Resume,
+            ),
+            node_l.accept()
+        );
+        let s_r_late = s_r_late.unwrap();
+        let s_l_late = s_l_late.unwrap().unwrap();
+        actor.handle_internal(InternalMsg::DialFinished {
+            dial_gen,
+            dial_id: 2,
+            fp: remote_fp.clone(),
+            manual: true,
+            lease_meta: Some((
+                info_cur.circuit.id,
+                info_cur.expires_in_secs,
+                real_ep.clone(),
+            )),
+            result: Ok(s_l_cur.clone()),
+        });
+        let mut saw_current_established = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if matches!(ev, WanRelayEvent::SessionEstablished { .. }) {
+                saw_current_established = true;
+            }
+        }
+        assert!(
+            saw_current_established,
+            "current replacement dial must emit SessionEstablished"
+        );
+        assert_eq!(
+            actor
+                .pending_relay_circuits
+                .get(&remote_fp)
+                .map(|c| c.circuit_id),
+            Some(info_cur.circuit.id),
+            "established relayed session must stage its circuit in pending_relay_circuits"
+        );
+        // Blocker #1 (R2): Neither automatic nor immediate manual dial may start a replacement
+        // while the newly established circuit is awaiting Hub confirmation.
+        actor.start_outbound_dial(&remote_fp, false);
+        actor.start_outbound_dial(&remote_fp, true);
+        assert!(
+            !actor.in_flight_dials.contains_key(&remote_fp),
+            "pending Hub confirmation must block duplicate replacement dials"
+        );
+        actor.handle_internal(InternalMsg::DialFinished {
+            dial_gen,
+            dial_id: 1,
+            fp: remote_fp.clone(),
+            manual: false,
+            lease_meta: Some((100, 3600, real_ep)),
+            result: Ok(s_l_late.clone()),
+        });
+        assert!(
+            s_l_late.is_closed(),
+            "late superseded Ok(session) after current dial finished must be closed"
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "late superseded Ok(session) must not emit a second SessionEstablished"
+        );
+        assert_eq!(
+            actor
+                .pending_relay_circuits
+                .get(&remote_fp)
+                .map(|c| c.circuit_id),
+            Some(info_cur.circuit.id),
+            "late superseded completion must preserve the staged replacement relay circuit"
+        );
+        assert!(!s_l_cur.is_closed());
+        actor.pending_relay_circuits.remove(&remote_fp);
+        s_r_cur.close("done");
+        s_l_cur.close("done");
+        s_r_late.close("done");
+        let _ = relay_srv.shutdown().await;
+
+        // 2. Blocker #2: Inbound lease with generation + 1 immediately preempts a <3s outbound dial,
+        //    while duplicate circuit_id or lower generation is ignored.
+        let now = Instant::now();
+        let fresh_outbound = InFlightDial {
+            dial_id: 10,
+            started_at: now,
+            manual: false,
+            replace: false,
+            rotation: false,
+            circuit_id: Some(500),
+            generation: Some(1),
+            endpoint: None,
+            pending_inbound_lease: None,
+            abort_handle: None,
+        };
+        let make_lease = |id: u64, generation: u32| RelayLease {
+            circuit: Circuit { id, generation },
+            side: 1,
+            secret: [0x22; 32],
+            udp_addr: "127.0.0.1:44780".parse().unwrap(),
+            expires_in_secs: 3600,
+            rendezvous_rtt: Duration::from_millis(10),
+            peer_observed_ip: None,
+        };
+        assert!(
+            !should_inbound_preempt_dial(&fresh_outbound, &make_lease(500, 1), now),
+            "same circuit_id must be deduplicated"
+        );
+        assert!(
+            should_inbound_preempt_dial(&fresh_outbound, &make_lease(501, 2), now),
+            "higher generation must immediately preempt <3s outbound dial"
+        );
+        assert!(
+            !should_inbound_preempt_dial(
+                &InFlightDial {
+                    generation: Some(3),
+                    circuit_id: Some(502),
+                    ..fresh_outbound
+                },
+                &make_lease(501, 2),
+                now
+            ),
+            "stale lower generation SSE must be ignored"
+        );
+
+        // 3. Blocker #4: P2pUpgradeFinished(Ok) must NOT revoke the active relay circuit or
+        //    overwrite connected_paths until MarkPeerConnected confirms Hub installed P2P.
+        let relay_path = ConnectionPath::Relay {
+            udp_addr: "127.0.0.1:44780".parse().unwrap(),
+            circuit_id: 777,
+        };
+        actor
+            .connected_paths
+            .insert(remote_fp.clone(), relay_path.clone());
+        actor.active_relay_circuits.insert(
+            remote_fp.clone(),
+            ActiveRelayCircuit {
+                circuit_id: 777,
+                endpoint: ep.clone(),
+                installed_at: now,
+                expires_at: now + Duration::from_secs(60),
+                ttl_secs: 3600,
+                renew_in_flight: false,
+                last_renew_attempt: None,
+                server_lacks_renew: true,
+            },
+        );
+        let (s_r2, s_l2) = tokio::join!(
+            node_r.connect_personal(
+                node_l.local_addr().unwrap(),
+                unbezel_transport::PersonalLink::Resume,
+            ),
+            node_l.accept()
+        );
+        let s_r2 = s_r2.unwrap();
+        let s_l2 = s_l2.unwrap().unwrap();
+        actor.handle_internal(InternalMsg::P2pUpgradeFinished {
+            dial_gen,
+            fp: remote_fp.clone(),
+            peer_id: remote_dev.id.clone(),
+            record: Box::new(P2pAttemptRecord::default()),
+            result: Ok(s_l2.clone()),
+        });
+        assert_eq!(
+            actor.connected_paths.get(&remote_fp),
+            Some(&relay_path),
+            "connected_paths must stay Relay until MarkPeerConnected confirms P2P installation"
+        );
+        assert!(
+            actor.active_relay_circuits.contains_key(&remote_fp),
+            "active relay circuit must not be revoked before Hub confirms P2P takeover"
+        );
+
+        // 4. Blocker #5: Legacy rotation (`server_lacks_renew = true`) is blocked while peer is
+        //    marked busy, and only triggers once busy clears.
+        actor.in_flight_dials.clear();
+        actor.busy_peers.insert(remote_fp.clone());
+        actor.drive_relay_circuit_renewals(now);
+        assert!(
+            !actor.in_flight_dials.contains_key(&remote_fp),
+            "busy mobile peer must never trigger legacy replace=true circuit rotation"
+        );
+        actor.busy_peers.remove(&remote_fp);
+        actor.drive_relay_circuit_renewals(now);
+        assert!(
+            actor
+                .in_flight_dials
+                .get(&remote_fp)
+                .is_some_and(|d| d.rotation),
+            "idle peer near legacy expiry must start rotation once busy clears"
+        );
+        for (_, dial) in actor.in_flight_dials.drain() {
+            if let Some(h) = dial.abort_handle {
+                h.abort();
+            }
+        }
+
+        s_r.close("done");
+        s_r2.close("done");
+        s_l2.close("done");
+        node_l.close("done");
+        node_r.close("done");
     }
 }

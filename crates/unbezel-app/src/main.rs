@@ -6396,8 +6396,8 @@ impl UnbezelApp {
                 let mut on_demand = cfg.on_demand_only;
                 if render_pref_switch(
                     ui,
-                    "仅在需要时建立跨网连接",
-                    "空闲时仅维持轻量在线心跳，点击「进入画面」或推边滑入时自动按需建连；关闭后会自动保持跨网个人设备长连。",
+                    "仅在需要时建立跨网连接（省流量）",
+                    "默认在后台维持轻量跨网长连（空闲 15 秒心跳、零视频流）并自动升级 P2P 直连，切屏时秒开画面；开启后空闲时不保持连接，仅在点击或推边时临时建连。",
                     &mut on_demand,
                 ) {
                     self.snap.relay.on_demand_only = on_demand;
@@ -6421,7 +6421,7 @@ impl UnbezelApp {
                 if render_pref_switch(
                     ui,
                     "跨网时允许自动同步剪贴板",
-                    "关闭后，经跨网连接的设备不再自动同步剪贴板（保留手动拉取）；不影响局域网直连设备。",
+                    "开启后自动同步文本与小图（经中继转发时自动上限 256 KB，大图按需拉取；P2P 直连与局域网保持 8 MB）；关闭后跨网仅保留手动拉取。",
                     &mut wan_clip,
                 ) {
                     self.snap.relay.sync_clipboard_over_wan = wan_clip;
@@ -11972,7 +11972,11 @@ mod tests {
             assert!(relay_texts.iter().any(|l| l == "鉴权通过"));
             assert!(relay_texts.iter().any(|l| l.contains("TLS · 24")));
             assert!(relay_texts.iter().any(|l| l.contains("UDP · 38")));
-            assert!(relay_texts.iter().any(|l| l == "仅在需要时建立跨网连接"));
+            assert!(
+                relay_texts
+                    .iter()
+                    .any(|l| l == "仅在需要时建立跨网连接（省流量）")
+            );
             assert!(relay_texts.iter().any(|l| l == "跨网时允许自动同步剪贴板"));
             assert!(relay_texts.iter().any(|l| l == "回到局域网时自动切回直连"));
 

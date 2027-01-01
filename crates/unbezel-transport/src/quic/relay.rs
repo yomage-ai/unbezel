@@ -27,6 +27,9 @@ use super::{
 
 /// Maximum QUIC datagrams Quinn may pack into a single `Transmit` for `RelaySocket::try_send`.
 const MAX_RELAY_TRANSMIT_SEGMENTS: usize = 16;
+/// Upper bound for completing the relayed 1-RTT QUIC handshake once both peers bind on UDP.
+/// Kept separate from the steady-state `idle_timeout` (45 s) so stalled handshakes fail fast.
+const RELAY_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Debug)]
 struct RelaySocket {
@@ -225,12 +228,13 @@ impl QuicNode {
         if !self.inner.config.accept_personal_links {
             return Err(TransportError::Handshake("personal links disabled".into()));
         }
+        let handshake_timeout = self.inner.config.idle_timeout.min(RELAY_HANDSHAKE_TIMEOUT);
         tokio::time::timeout(
-            self.inner.config.idle_timeout,
+            handshake_timeout,
             self.handshake_relay(socket, relay, ticket, expected),
         )
         .await
-        .map_err(|_| TransportError::Handshake("relay handshake timed out".into()))?
+        .map_err(|_| TransportError::Handshake("relay QUIC handshake timed out".into()))?
     }
 
     async fn handshake_relay(

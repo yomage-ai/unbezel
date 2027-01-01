@@ -515,6 +515,8 @@ impl MobileSpace {
             pending_stream: None,
             pending_wake: None,
             deferred_p2p_ready: HashMap::new(),
+            relay_busy_fps: HashSet::new(),
+            active_file_transfer_fps: HashMap::new(),
             active_adaptive_display: None,
             latest_frame: Arc::clone(&latest_frame),
             latest_cursor: Arc::clone(&latest_cursor),
@@ -873,6 +875,7 @@ enum Job {
     Reply {
         route: String,
         value: Value,
+        file_transfer_fp: Option<String>,
     },
 }
 struct Actor {
@@ -913,6 +916,8 @@ struct Actor {
     pending_stream: Option<PendingStreamConnect>,
     pending_wake: Option<PendingWake>,
     deferred_p2p_ready: HashMap<String, (DeviceId, SocketAddr)>,
+    relay_busy_fps: HashSet<String>,
+    active_file_transfer_fps: HashMap<String, usize>,
     active_adaptive_display: Option<ActiveAdaptiveDisplay>,
     latest_frame: Arc<OrderedMutex<Option<LatestUspFrame>>>,
     latest_cursor: Arc<OrderedMutex<LatestUspCursor>>,
@@ -1107,6 +1112,7 @@ impl Actor {
         self.retries.clear();
         self.lan_upgrade_retries.clear();
         self.stop_active_stream("network resumed");
+        self.active_file_transfer_fps.clear();
         for (fp, route) in self.peers.drain() {
             let _ = self.relay.client.mark_peer_disconnected(fp);
             let _ = self.hub.send(HubCommand::RemovePeer {
@@ -1512,6 +1518,7 @@ impl Actor {
                         }
                         self.active_stream = None;
                         self.clear_latest_frame();
+                        self.sync_relay_busy_peers();
                         self.flush_deferred_p2p_upgrades();
                         let still_online = self.route(&route).is_ok();
                         (self.emit)(json!({
@@ -1528,7 +1535,20 @@ impl Actor {
                     }
                 }
             }
-            Job::Reply { route, value } => {
+            Job::Reply {
+                route,
+                value,
+                file_transfer_fp,
+            } => {
+                if let Some(fp) = file_transfer_fp {
+                    if let Some(count) = self.active_file_transfer_fps.get_mut(&fp) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.active_file_transfer_fps.remove(&fp);
+                        }
+                    }
+                    self.sync_relay_busy_peers();
+                }
                 if self.route(&route).is_ok() {
                     if value["event"] == "screen" && value["ok"] == true {
                         let lw = value["logical_width"].as_f64().unwrap_or(0.0) as f32;
@@ -1628,6 +1648,7 @@ impl Actor {
                     .wake_remote_display(device_id, open_stream);
             }
         }
+        self.sync_relay_busy_peers();
         if !self.deferred_p2p_ready.is_empty() {
             self.flush_deferred_p2p_upgrades();
         }
@@ -1841,6 +1862,33 @@ impl Actor {
         streaming || controlling
     }
 
+    fn sync_relay_busy_peers(&mut self) {
+        let mut next_busy: HashSet<String> = HashSet::new();
+        for fp in self.peers.keys() {
+            if self.peer_has_active_session(fp) {
+                next_busy.insert(fp.to_ascii_lowercase());
+            }
+        }
+        if let Some(ref stream) = self.active_stream {
+            next_busy.insert(stream.fingerprint.to_ascii_lowercase());
+        }
+        if let Some(ref pending) = self.pending_stream {
+            next_busy.insert(pending.fingerprint.to_ascii_lowercase());
+        }
+        for (fp, &count) in &self.active_file_transfer_fps {
+            if count > 0 {
+                next_busy.insert(fp.clone());
+            }
+        }
+        for fp in next_busy.difference(&self.relay_busy_fps) {
+            let _ = self.relay.client.set_peer_busy(fp.clone(), true);
+        }
+        for fp in self.relay_busy_fps.difference(&next_busy) {
+            let _ = self.relay.client.set_peer_busy(fp.clone(), false);
+        }
+        self.relay_busy_fps = next_busy;
+    }
+
     fn flush_deferred_p2p_upgrades(&mut self) {
         let candidates: Vec<(String, DeviceId, SocketAddr)> = self
             .deferred_p2p_ready
@@ -1897,6 +1945,7 @@ impl Actor {
         if self.pending_wake.as_ref().is_some_and(|w| w.open_stream) {
             self.pending_wake = None;
         }
+        self.sync_relay_busy_peers();
         self.flush_deferred_p2p_upgrades();
     }
 
@@ -1944,6 +1993,7 @@ impl Actor {
             first_frame_seen: false,
             last_dims: (0, 0, 0, 0),
         });
+        self.sync_relay_busy_peers();
 
         (self.emit)(json!({
             "type": "personal",
@@ -2033,6 +2083,7 @@ impl Actor {
                     .iter()
                     .any(|(k, _)| k.eq_ignore_ascii_case(&fp));
                 if via_p2p && already_connected && self.peer_has_active_session(&fp) {
+                    self.sync_relay_busy_peers();
                     if let Some((_, route)) = self
                         .peers
                         .iter()
@@ -2305,6 +2356,7 @@ impl Actor {
                 self.peers.retain(|_, r| r.id != device_id);
                 for fp in removed_fps {
                     self.deferred_p2p_ready.remove(&fp);
+                    self.active_file_transfer_fps.remove(&fp);
                     let _ = self.relay.client.mark_peer_disconnected(fp);
                 }
                 if self
@@ -2321,6 +2373,7 @@ impl Actor {
                 {
                     self.active_adaptive_display = None;
                 }
+                self.sync_relay_busy_peers();
                 self.prune();
             }
             HubNotification::LayoutChanged(peers) => {
@@ -2584,6 +2637,7 @@ impl Actor {
                 self.fast_input.release_all();
                 self.restore_adaptive_display_if_active();
                 self.clear_latest_frame();
+                self.sync_relay_busy_peers();
                 self.flush_deferred_p2p_upgrades();
                 let still_online = self.route(&stream.route).is_ok();
                 (self.emit)(json!({
@@ -3572,10 +3626,25 @@ impl Actor {
             return Err("目标设备仅支持查看画面".into());
         }
         let id = route.id.clone();
-        let client = self
-            .hub
-            .client()
-            .for_connection(id.clone(), route.generation);
+        let generation = route.generation;
+        let file_transfer_fp = if matches!(request, Request::File { .. }) {
+            let fp = self
+                .peers
+                .iter()
+                .find(|(_, r)| r.key == key)
+                .map(|(fp, _)| fp.to_ascii_lowercase());
+            if let Some(ref fp_lower) = fp {
+                *self
+                    .active_file_transfer_fps
+                    .entry(fp_lower.clone())
+                    .or_insert(0) += 1;
+                self.sync_relay_busy_peers();
+            }
+            fp
+        } else {
+            None
+        };
+        let client = self.hub.client().for_connection(id.clone(), generation);
         self.jobs.spawn(async move {
             let mut value = match request {
                 Request::File { path, .. } => {
@@ -3617,7 +3686,11 @@ impl Actor {
             };
             value["type"] = json!("personal");
             value["route"] = json!(key);
-            Job::Reply { route: key, value }
+            Job::Reply {
+                route: key,
+                value,
+                file_transfer_fp,
+            }
         });
         Ok(())
     }
