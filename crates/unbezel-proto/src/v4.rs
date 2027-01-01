@@ -119,8 +119,12 @@ impl ControlCapabilities {
     /// Replaces `\0unbezel/mobile-table/1` (opt-in only for single-peer mobile table clients).
     pub const MOBILE_TABLE: Self = Self(1 << 17);
 
+    /// Authenticated Phase-2 symmetric NAT traversal (`UBH2` directional keyed challenge-response).
+    /// Mutually required before enabling bounded Phase-2 port spraying against a relay-attested IPv4.
+    pub const WAN_P2P_SYMMETRIC_V2: Self = Self(1 << 18);
+
     /// Mask of all capability bits currently assigned in Control Protocol v4.
-    const ALL_KNOWN_BITS: u128 = (1 << 18) - 1;
+    const ALL_KNOWN_BITS: u128 = (1 << 19) - 1;
 
     /// Constructs a capability bitmask from raw `u128` bits, preserving unknown future bits.
     #[must_use]
@@ -199,6 +203,7 @@ impl ControlCapabilities {
                 | Self::USP_STREAM.0
                 | Self::MULTI_MONITOR.0
                 | Self::WAN_P2P.0
+                | Self::WAN_P2P_SYMMETRIC_V2.0
                 | Self::TABLE_METADATA.0,
         )
     }
@@ -227,7 +232,7 @@ impl ControlCapabilities {
     /// - [`HandshakeMode::PersonalPair`] and [`HandshakeMode::PersonalResume`] clear legacy
     ///   [`Self::SPACE_SYNC`] (signed personal links use the dedicated roster stream).
     /// - Non-personal links (`Standard`, `CircleInvite`, `SpaceAttest`) clear
-    ///   [`Self::MULTI_MONITOR`] and [`Self::WAN_P2P`].
+    ///   [`Self::MULTI_MONITOR`], [`Self::WAN_P2P`], and [`Self::WAN_P2P_SYMMETRIC_V2`].
     #[must_use]
     pub const fn scoped_for_mode(self, mode: HandshakeMode) -> Self {
         match mode {
@@ -236,7 +241,9 @@ impl ControlCapabilities {
                 self.without(Self::SPACE_SYNC)
             }
             HandshakeMode::Standard | HandshakeMode::CircleInvite | HandshakeMode::SpaceAttest => {
-                self.without(Self(Self::MULTI_MONITOR.0 | Self::WAN_P2P.0))
+                self.without(Self(
+                    Self::MULTI_MONITOR.0 | Self::WAN_P2P.0 | Self::WAN_P2P_SYMMETRIC_V2.0,
+                ))
             }
         }
     }

@@ -2040,7 +2040,8 @@ impl Actor {
                         && let ConnectionPath::Relay { udp_addr, .. } = route.connection_path
                     {
                         self.deferred_p2p_ready
-                            .insert(fp.clone(), (route.id.clone(), udp_addr));
+                            .entry(fp.clone())
+                            .or_insert((route.id.clone(), udp_addr));
                     }
                     self.logs.record(
                         "info",
@@ -2130,6 +2131,9 @@ impl Actor {
                     "wan_relay",
                     format!("P2P 直连升级未成功，保持中继连接 ({fingerprint}): {error}"),
                 );
+            }
+            WanRelayEvent::P2pAttemptRecorded(record) => {
+                let _ = self.hub.client().record_p2p_attempt(*record);
             }
             WanRelayEvent::ProbeFinished {
                 matches_active,
@@ -2366,6 +2370,9 @@ impl Actor {
                 from,
                 full_fingerprint_hex,
                 relay_udp_addr,
+                supports_symmetric_v2,
+                peer_observed_ip,
+                symmetric_v2_secret,
                 signal,
             } => {
                 let fp = full_fingerprint_hex.to_ascii_lowercase();
@@ -2373,7 +2380,8 @@ impl Actor {
                     && self.peer_has_active_session(&fp)
                 {
                     if let Some(udp_addr) = relay_udp_addr {
-                        self.deferred_p2p_ready.insert(fp, (from.clone(), udp_addr));
+                        self.deferred_p2p_ready
+                            .insert(fp, (from.clone(), udp_addr));
                     }
                     let _ = self.hub.client().send_wan_p2p_signal(
                         from,
@@ -2388,6 +2396,9 @@ impl Actor {
                     from,
                     full_fingerprint_hex,
                     relay_udp_addr,
+                    supports_symmetric_v2,
+                    peer_observed_ip,
+                    symmetric_v2_secret,
                     *signal,
                 );
                 return;

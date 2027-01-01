@@ -73,7 +73,8 @@ use crate::{
     table_drop::{DropReply, TableDrops},
     telemetry::{
         ActivePeerRttInput, DiagnosticsSnapshot, FlightEventKind, FlightRecorder,
-        RuntimeTrafficSnapshot, TraceAnomalySnapshot, TraceEventKind, TraceSample, TraceStatus,
+        P2pAttemptRecord, RuntimeTrafficSnapshot, TraceAnomalySnapshot, TraceEventKind,
+        TraceSample, TraceStatus,
     },
     usp_stream::{
         IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PeerQuicMediaInbox,
@@ -903,6 +904,9 @@ pub enum HubCommand {
         target: DeviceId,
         signal: Box<WanP2pSignal>,
     },
+    /// Records a privacy-safe cross-WAN P2P upgrade attempt into [`DiagnosticsSnapshot::p2p`]
+    /// and the flight recorder so both local and remote diagnostic bundles capture it.
+    RecordP2pAttempt(Box<P2pAttemptRecord>),
     /// Switches the host-level spatial mode (`WorkspaceMode::Desk` vs `WorkspaceMode::Portable`)
     /// without mutating saved per-peer crossing modes.
     SetWorkspaceMode(WorkspaceMode),
@@ -1230,7 +1234,8 @@ pub enum HubNotification {
         from: DeviceId,
         payload: Box<DeskLayoutSync>,
     },
-    /// Peer advertised `WAN_P2P_CAP_PROBE`; caller may now exchange `WanP2pSignal` messages.
+    /// Peer advertised `WAN_P2P_CAP_PROBE` or Control Protocol v4 `WAN_P2P`; caller may now
+    /// exchange `WanP2pSignal` messages.
     WanP2pReady {
         peer_id: DeviceId,
         full_fingerprint_hex: String,
@@ -1240,6 +1245,9 @@ pub enum HubNotification {
         from: DeviceId,
         full_fingerprint_hex: String,
         relay_udp_addr: Option<std::net::SocketAddr>,
+        supports_symmetric_v2: bool,
+        peer_observed_ip: Option<std::net::IpAddr>,
+        symmetric_v2_secret: Option<unbezel_transport::P2pV2Secret>,
         signal: Box<WanP2pSignal>,
     },
     /// Emitted (throttled) when Windows UIPI blocks injected input (`SendInput == 0`) while the
@@ -1538,6 +1546,11 @@ impl DeskHubClient {
             target,
             signal: Box::new(signal),
         })
+    }
+
+    /// Records a privacy-safe cross-WAN P2P upgrade attempt into runtime diagnostics.
+    pub fn record_p2p_attempt(&self, record: P2pAttemptRecord) -> Result<(), String> {
+        self.send(HubCommand::RecordP2pAttempt(Box::new(record)))
     }
 
     pub fn set_remote_window_relative_lock(
@@ -2380,6 +2393,7 @@ struct ConnectedPeer {
     supports_monitors: bool,
     supports_usp_stream: bool,
     supports_wan_p2p: bool,
+    supports_wan_p2p_symmetric_v2: bool,
     supports_workspace_v1: bool,
     supports_device_notify: bool,
     echoed_inline_cap_probe: bool,
@@ -3387,6 +3401,9 @@ impl DeskHubRuntime {
             is_v4 && is_personal_link && remote_caps.contains(ControlCapabilities::MULTI_MONITOR);
         let v4_supports_wan_p2p =
             is_v4 && is_personal_link && remote_caps.contains(ControlCapabilities::WAN_P2P);
+        let v4_supports_wan_p2p_symmetric_v2 = is_v4
+            && is_personal_link
+            && negotiated_caps.contains(ControlCapabilities::WAN_P2P_SYMMETRIC_V2);
         let v4_supports_space_sync =
             is_v4 && !is_personal_link && remote_caps.contains(ControlCapabilities::SPACE_SYNC);
         let v4_supports_layout_sync =
@@ -3424,6 +3441,7 @@ impl DeskHubRuntime {
                 supports_monitors: false,
                 supports_usp_stream: v4_supports_usp_stream,
                 supports_wan_p2p: v4_supports_wan_p2p,
+                supports_wan_p2p_symmetric_v2: v4_supports_wan_p2p_symmetric_v2,
                 supports_workspace_v1: v4_supports_workspace_v1,
                 supports_device_notify: is_v4
                     && remote_caps.contains(ControlCapabilities::DEVICE_NOTIFY),
@@ -6304,6 +6322,9 @@ impl DeskHubRuntime {
                     let _ = self.enqueue_control(&target, ControlMessage::WanP2pSignal(signal));
                 }
             }
+            HubCommand::RecordP2pAttempt(record) => {
+                self.flight.record_p2p_attempt(*record);
+            }
             HubCommand::SetWorkspaceMode(mode) => {
                 self.set_workspace_mode(mode);
             }
@@ -6855,10 +6876,22 @@ impl DeskHubRuntime {
                         ConnectionPath::Relay { udp_addr, .. } => Some(udp_addr),
                         _ => None,
                     };
+                    let supports_symmetric_v2 = peer.supports_wan_p2p_symmetric_v2;
+                    let peer_observed_ip = peer.session.relay_peer_observed_ip();
+                    let symmetric_v2_secret = if supports_symmetric_v2 {
+                        peer.session
+                            .export_p2p_v2_secret()
+                            .map(unbezel_transport::P2pV2Secret::new)
+                    } else {
+                        None
+                    };
                     let _ = self.notify_tx.send(HubNotification::WanP2pSignalReceived {
                         from: peer_id.clone(),
                         full_fingerprint_hex,
                         relay_udp_addr,
+                        supports_symmetric_v2,
+                        peer_observed_ip,
+                        symmetric_v2_secret,
                         signal,
                     });
                 }
@@ -7862,26 +7895,47 @@ impl DeskHubRuntime {
     }
 
     fn build_diagnostics_snapshot(&self) -> DiagnosticsSnapshot {
-        let owned: Vec<(String, String, bool, f64)> = self
+        struct OwnedPeerDiagRow {
+            id: String,
+            addr: String,
+            is_outbound: bool,
+            rtt_ms: f64,
+            path_kind: unbezel_transport::TransportPathKind,
+            supports_symmetric_v2: bool,
+            relay_peer_observed_ip: Option<String>,
+            port_map_protocol: Option<unbezel_transport::PortMapProtocol>,
+        }
+        let owned: Vec<OwnedPeerDiagRow> = self
             .peers
             .iter()
             .map(|(id, entry)| {
                 let _ = entry.connected_at;
-                (
-                    id.as_str().to_owned(),
-                    entry.session.remote_addr().to_string(),
-                    entry.is_outbound,
-                    entry.session.rtt().as_secs_f64() * 1000.0,
-                )
+                OwnedPeerDiagRow {
+                    id: id.as_str().to_owned(),
+                    addr: entry.session.remote_addr().to_string(),
+                    is_outbound: entry.is_outbound,
+                    rtt_ms: entry.session.rtt().as_secs_f64() * 1000.0,
+                    path_kind: entry.session.transport_path_kind(),
+                    supports_symmetric_v2: entry.supports_wan_p2p_symmetric_v2,
+                    relay_peer_observed_ip: entry
+                        .session
+                        .relay_peer_observed_ip()
+                        .map(|ip| ip.to_string()),
+                    port_map_protocol: entry.session.port_mapping().map(|lease| lease.protocol),
+                }
             })
             .collect();
         let inputs: Vec<ActivePeerRttInput<'_>> = owned
             .iter()
-            .map(|(id, addr, is_out, rtt_ms)| ActivePeerRttInput {
-                peer_id: id.as_str(),
-                remote_addr: addr.as_str(),
-                is_outbound: *is_out,
-                current_rtt_ms: *rtt_ms,
+            .map(|row| ActivePeerRttInput {
+                peer_id: row.id.as_str(),
+                remote_addr: row.addr.as_str(),
+                is_outbound: row.is_outbound,
+                current_rtt_ms: row.rtt_ms,
+                path_kind: Some(row.path_kind),
+                supports_symmetric_v2: row.supports_symmetric_v2,
+                relay_peer_observed_ip: row.relay_peer_observed_ip.as_deref(),
+                port_map_protocol: row.port_map_protocol,
             })
             .collect();
         let mut snap = self.flight.snapshot(

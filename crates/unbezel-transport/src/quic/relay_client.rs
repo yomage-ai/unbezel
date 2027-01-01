@@ -5,7 +5,7 @@
 use std::{
     fmt,
     fmt::Write as _,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
@@ -74,6 +74,8 @@ pub struct RelayLease {
     pub udp_addr: SocketAddr,
     pub expires_in_secs: u32,
     pub rendezvous_rtt: Duration,
+    /// Relay-observed control-plane IP of the remote peer (when provided by the relay server).
+    pub peer_observed_ip: Option<IpAddr>,
 }
 
 impl fmt::Debug for RelayLease {
@@ -105,6 +107,7 @@ pub struct RelayConnectionInfo {
     pub rendezvous_rtt: Duration,
     pub bind_rtt: Duration,
     pub peer_bound: bool,
+    pub peer_observed_ip: Option<IpAddr>,
 }
 
 #[derive(Deserialize)]
@@ -115,6 +118,8 @@ struct RendezvousApiResponse {
     secret_b64: String,
     udp_addr: String,
     expires_in_secs: u32,
+    #[serde(default)]
+    peer_observed_ip: Option<IpAddr>,
 }
 
 #[derive(Deserialize)]
@@ -144,6 +149,8 @@ struct IncomingRendezvousApiPayload {
     secret_b64: String,
     udp_addr: String,
     expires_in_secs: u32,
+    #[serde(default)]
+    peer_observed_ip: Option<IpAddr>,
 }
 
 /// End-to-end health probe report for a production relay endpoint.
@@ -395,6 +402,7 @@ pub async fn rendezvous_via_relay_purpose(
         &parsed.udp_addr,
         parsed.expires_in_secs,
         started.elapsed(),
+        parsed.peer_observed_ip,
         CONTROL_IO_TIMEOUT,
     )
     .await
@@ -824,6 +832,7 @@ impl QuicNode {
         let session = self
             .resume_via_relay(socket, lease.udp_addr, ticket, peer_fp)
             .await?;
+        session.set_relay_peer_observed_ip(lease.peer_observed_ip);
         Ok((
             session,
             RelayConnectionInfo {
@@ -834,6 +843,7 @@ impl QuicNode {
                 rendezvous_rtt: lease.rendezvous_rtt,
                 bind_rtt: status.bind_rtt,
                 peer_bound: status.peer_bound,
+                peer_observed_ip: lease.peer_observed_ip,
             },
         ))
     }
@@ -1043,6 +1053,7 @@ async fn parse_lease_fields(
     udp_addr_raw: &str,
     expires_in_secs: u32,
     rendezvous_rtt: Duration,
+    peer_observed_ip: Option<IpAddr>,
     io_timeout: Duration,
 ) -> Result<RelayLease, TransportError> {
     if side > 1 {
@@ -1060,6 +1071,7 @@ async fn parse_lease_fields(
         udp_addr,
         expires_in_secs,
         rendezvous_rtt,
+        peer_observed_ip,
     })
 }
 
@@ -1403,6 +1415,7 @@ async fn parse_sse_event(event_type: &str, data: &str) -> Option<RelayPresenceEv
                 &payload.udp_addr,
                 payload.expires_in_secs,
                 Duration::ZERO,
+                payload.peer_observed_ip,
                 CONTROL_IO_TIMEOUT,
             )
             .await

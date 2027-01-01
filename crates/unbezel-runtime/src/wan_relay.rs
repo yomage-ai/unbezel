@@ -15,7 +15,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     io::Write,
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -28,21 +28,23 @@ use tokio::{
 };
 use unbezel_proto::{DeviceId, DeviceInfo, WanP2pSignal};
 use unbezel_transport::{
-    ConnectionPath, NodeIdentity, PeerFingerprint, PeerSession, QuicConfig, QuicNode,
-    RelayControlEndpoint, RelayPresenceClient, RelayPresenceEvent, RelayPresenceHandle,
-    RelayProbeReport, RelayProfileUri, TrustStore, bind_p2p_udp_socket,
-    discover_wan_udp_candidates, generate_p2p_punch_token, probe_relay_endpoint,
-    punch_udp_hole_async,
+    ConnectionPath, NodeIdentity, P2pDiscoveryOptions, P2pPathBundle, P2pPunchOptions, P2pV2Secret,
+    PeerFingerprint, PeerSession, PunchRole, QuicConfig, QuicNode, RelayControlEndpoint,
+    RelayPresenceClient, RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport,
+    RelayProfileUri, TrustStore, generate_p2p_punch_token, probe_relay_endpoint,
     storage::{data_dir, write_atomic, write_atomic_with},
 };
 
-use crate::personal::PersonalSpace;
+use crate::{
+    personal::PersonalSpace,
+    telemetry::{P2pAttemptOutcome, P2pAttemptRecord},
+};
 
 const RELAY_DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const RELAY_LEASE_TTL_SECS: u32 = 3600;
 const P2P_STUN_TIMEOUT: Duration = Duration::from_millis(2500);
-const P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(3);
+const P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(4);
 const P2P_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const P2P_PENDING_OFFER_TTL: Duration = Duration::from_secs(8);
 const P2P_MAX_AUTO_FAILURES: u32 = 3;
@@ -448,6 +450,9 @@ pub enum WanRelayEvent {
         fingerprint: String,
         error: String,
     },
+    /// Privacy-safe telemetry record for a completed, failed, rejected, expired, or deferred P2P
+    /// upgrade attempt (forwarded to `DeskHubClient::record_p2p_attempt` for diagnostic bundles).
+    P2pAttemptRecorded(Box<P2pAttemptRecord>),
     /// Result of an on-demand TLS + bearer auth + UDP relay connectivity probe.
     ProbeFinished {
         matches_active: bool,
@@ -488,6 +493,9 @@ enum RelayCmd {
         from: DeviceId,
         fingerprint: String,
         relay_udp_addr: Option<SocketAddr>,
+        supports_symmetric_v2: bool,
+        peer_observed_ip: Option<IpAddr>,
+        symmetric_v2_secret: Option<P2pV2Secret>,
         signal: WanP2pSignal,
     },
     SetPaused(bool),
@@ -522,12 +530,14 @@ enum InternalMsg {
         peer_id: DeviceId,
         attempt_id: u64,
         stun_addr: SocketAddr,
-        result: Result<(UdpSocket, [u8; 16], Vec<SocketAddr>), String>,
+        duration_ms: u64,
+        result: Result<Box<P2pPathBundle>, String>,
     },
     P2pUpgradeFinished {
         dial_gen: u64,
         fp: String,
         peer_id: DeviceId,
+        record: Box<P2pAttemptRecord>,
         result: Result<PeerSession, String>,
     },
 }
@@ -540,8 +550,7 @@ struct RetryBackoff {
 struct PendingP2pOffer {
     attempt_id: u64,
     peer_id: DeviceId,
-    socket: UdpSocket,
-    punch_token: [u8; 16],
+    bundle: P2pPathBundle,
     created_at: Instant,
 }
 
@@ -669,7 +678,8 @@ impl WanRelayClient {
             .map_err(|_| "wan relay actor closed".to_owned())
     }
 
-    /// Notifies that a relayed peer advertised `WAN_P2P_CAP_PROBE` and is eligible for P2P upgrade.
+    /// Notifies that a relayed peer advertised `WAN_P2P_CAP_PROBE` / v4 `WAN_P2P` and is eligible
+    /// for P2P upgrade.
     pub fn notify_p2p_ready(
         &self,
         peer_id: DeviceId,
@@ -686,11 +696,15 @@ impl WanRelayClient {
     }
 
     /// Feeds an incoming `WanP2pSignal` received over the authenticated mTLS QUIC control stream.
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_p2p_signal(
         &self,
         from: DeviceId,
         fingerprint: String,
         relay_udp_addr: Option<SocketAddr>,
+        supports_symmetric_v2: bool,
+        peer_observed_ip: Option<IpAddr>,
+        symmetric_v2_secret: Option<P2pV2Secret>,
         signal: WanP2pSignal,
     ) -> Result<(), String> {
         self.cmd_tx
@@ -698,6 +712,9 @@ impl WanRelayClient {
                 from,
                 fingerprint,
                 relay_udp_addr,
+                supports_symmetric_v2,
+                peer_observed_ip,
+                symmetric_v2_secret,
                 signal,
             })
             .map_err(|_| "wan relay actor closed".to_owned())
@@ -903,6 +920,7 @@ impl WanRelayActor {
         self.online_fps.clear();
         self.in_flight_dials.clear();
         self.auto_dial_attempts.clear();
+        self.p2p_ready_peers.clear();
         self.p2p_in_flight.clear();
         self.p2p_pending_offers.clear();
 
@@ -1168,9 +1186,20 @@ impl WanRelayActor {
                 from,
                 fingerprint,
                 relay_udp_addr,
+                supports_symmetric_v2,
+                peer_observed_ip,
+                symmetric_v2_secret,
                 signal,
             } => {
-                self.handle_incoming_p2p_signal(from, &fingerprint, relay_udp_addr, signal);
+                self.handle_incoming_p2p_signal(
+                    from,
+                    &fingerprint,
+                    relay_udp_addr,
+                    supports_symmetric_v2,
+                    peer_observed_ip,
+                    symmetric_v2_secret,
+                    signal,
+                );
             }
             RelayCmd::SetPaused(paused) => {
                 self.paused = paused;
@@ -1288,16 +1317,28 @@ impl WanRelayActor {
                 peer_id,
                 attempt_id,
                 stun_addr,
+                duration_ms,
                 result,
             } => {
                 if dial_gen != self.dial_gen {
                     return;
                 }
-                let (socket, punch_token, candidates) = match result {
-                    Ok(parts) => parts,
+                let bundle = match result {
+                    Ok(bundle) => *bundle,
                     Err(err) => {
                         self.p2p_in_flight.remove(&fp);
                         self.record_p2p_failure(&fp, Instant::now());
+                        let _ = self.event_tx.send(WanRelayEvent::P2pAttemptRecorded(Box::new(
+                            P2pAttemptRecord {
+                                peer_id: peer_id.as_str().to_owned(),
+                                role: "initiator".to_owned(),
+                                attempt_id,
+                                outcome: P2pAttemptOutcome::Failed,
+                                duration_ms,
+                                detail: Some(err.clone()),
+                                ..P2pAttemptRecord::default()
+                            },
+                        )));
                         let _ = self.event_tx.send(WanRelayEvent::P2pUpgradeFailed {
                             peer_id,
                             fingerprint: fp,
@@ -1318,13 +1359,14 @@ impl WanRelayActor {
                     self.p2p_in_flight.remove(&fp);
                     return;
                 }
+                let candidates = bundle.wire_candidates();
+                let punch_token = bundle.punch_token;
                 self.p2p_pending_offers.insert(
                     fp,
                     PendingP2pOffer {
                         attempt_id,
                         peer_id: peer_id.clone(),
-                        socket,
-                        punch_token,
+                        bundle,
                         created_at: Instant::now(),
                     },
                 );
@@ -1342,6 +1384,7 @@ impl WanRelayActor {
                 dial_gen,
                 fp,
                 peer_id,
+                mut record,
                 result,
             } => {
                 if dial_gen != self.dial_gen {
@@ -1357,6 +1400,12 @@ impl WanRelayActor {
                         if self.busy_peers.contains(&fp) {
                             // Never interrupt an active USP stream or remote control session mid-flight;
                             // keep `p2p_ready_peers` intact so upgrade resumes once peer becomes idle.
+                            record.outcome = P2pAttemptOutcome::Deferred;
+                            record.detail =
+                                Some("deferred p2p upgrade while peer is busy".to_owned());
+                            let _ = self
+                                .event_tx
+                                .send(WanRelayEvent::P2pAttemptRecorded(record));
                             session.close("deferred p2p upgrade while peer is busy");
                             return;
                         }
@@ -1364,6 +1413,9 @@ impl WanRelayActor {
                         self.p2p_ready_peers.remove(&fp);
                         self.connected_paths
                             .insert(fp.clone(), session.connection_path());
+                        let _ = self
+                            .event_tx
+                            .send(WanRelayEvent::P2pAttemptRecorded(record));
                         let _ = self.event_tx.send(WanRelayEvent::SessionEstablished {
                             fingerprint: fp,
                             session: Box::new(session),
@@ -1373,6 +1425,9 @@ impl WanRelayActor {
                     }
                     Err(err) => {
                         self.record_p2p_failure(&fp, Instant::now());
+                        let _ = self
+                            .event_tx
+                            .send(WanRelayEvent::P2pAttemptRecorded(record));
                         let _ = self.event_tx.send(WanRelayEvent::P2pUpgradeFailed {
                             peer_id,
                             fingerprint: fp,
@@ -1647,7 +1702,22 @@ impl WanRelayActor {
             .map(|(fp, _)| fp.clone())
             .collect();
         for fp in expired {
-            self.p2p_pending_offers.remove(&fp);
+            if let Some(offer) = self.p2p_pending_offers.remove(&fp) {
+                let mut rec = P2pAttemptRecord {
+                    peer_id: offer.peer_id.as_str().to_owned(),
+                    role: "initiator".to_owned(),
+                    attempt_id: offer.attempt_id,
+                    outcome: P2pAttemptOutcome::Expired,
+                    duration_ms: u64::try_from(now.saturating_duration_since(offer.created_at).as_millis())
+                        .unwrap_or(u64::MAX),
+                    detail: Some("offer timed out waiting for Answer".to_owned()),
+                    ..P2pAttemptRecord::default()
+                };
+                rec.apply_bundle_telemetry(&offer.bundle.telemetry_summary());
+                let _ = self
+                    .event_tx
+                    .send(WanRelayEvent::P2pAttemptRecorded(Box::new(rec)));
+            }
             self.p2p_in_flight.remove(&fp);
             self.record_p2p_failure(&fp, now);
         }
@@ -1709,34 +1779,43 @@ impl WanRelayActor {
         self.p2p_in_flight.insert(fp.clone());
         let tx = self.internal_tx.clone();
         let dial_gen = self.dial_gen;
+        let secret_tok = self.secret.token().to_owned();
         tokio::spawn(async move {
+            let started = Instant::now();
             let result = async {
-                let socket = bind_p2p_udp_socket(relay_udp_addr).map_err(|e| e.to_string())?;
-                let discovered =
-                    discover_wan_udp_candidates(&socket, relay_udp_addr, P2P_STUN_TIMEOUT)
-                        .await
-                        .map_err(|e| e.to_string())?;
                 let punch_token = generate_p2p_punch_token().map_err(|e| e.to_string())?;
-                Ok::<_, String>((socket, punch_token, discovered.candidates))
+                let opts = P2pDiscoveryOptions {
+                    stun_timeout: P2P_STUN_TIMEOUT,
+                    ..P2pDiscoveryOptions::default()
+                };
+                let bundle = P2pPathBundle::prepare(relay_udp_addr, punch_token, &opts)
+                    .await
+                    .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                Ok::<_, String>(Box::new(bundle))
             }
             .await;
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let _ = tx.send(InternalMsg::P2pOfferReady {
                 dial_gen,
                 fp,
                 peer_id,
                 attempt_id,
                 stun_addr: relay_udp_addr,
+                duration_ms,
                 result,
             });
         });
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn handle_incoming_p2p_signal(
         &mut self,
         from: DeviceId,
         fingerprint: &str,
         relay_udp_addr: Option<SocketAddr>,
+        supports_symmetric_v2: bool,
+        peer_observed_ip: Option<IpAddr>,
+        symmetric_v2_secret: Option<P2pV2Secret>,
         signal: WanP2pSignal,
     ) {
         let fp = fingerprint.trim().to_ascii_lowercase();
@@ -1757,6 +1836,8 @@ impl WanRelayActor {
             }
             return;
         }
+        // Use ONLY the authoritative live signaling session's capability, relay-attested peer IP,
+        // and TLS-1.3-exporter-derived Phase-2 secret — never backfill from cached readiness maps.
         let Some(expected_fp) = PeerFingerprint::from_hex(&fp) else {
             return;
         };
@@ -1799,35 +1880,60 @@ impl WanRelayActor {
                 let event_tx = self.event_tx.clone();
                 let dial_gen = self.dial_gen;
                 let secret_tok = self.secret.token().to_owned();
+                let verified_peer_ipv4 = peer_observed_ip.and_then(|ip| match ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                });
                 tokio::spawn(async move {
+                    let started = Instant::now();
+                    let remote_v6 = candidates.iter().filter(|a| a.is_ipv6()).count();
+                    let remote_v4 = candidates.len().saturating_sub(remote_v6);
+                    let mut record = P2pAttemptRecord {
+                        peer_id: from.as_str().to_owned(),
+                        role: "responder".to_owned(),
+                        attempt_id,
+                        outcome: P2pAttemptOutcome::Failed,
+                        remote_v6_candidates: remote_v6,
+                        remote_v4_candidates: remote_v4,
+                        peer_supports_symmetric_v2: supports_symmetric_v2,
+                        has_verified_peer_ipv4: verified_peer_ipv4.is_some(),
+                        has_symmetric_v2_secret: symmetric_v2_secret.is_some(),
+                        ..P2pAttemptRecord::default()
+                    };
                     let result = async {
-                        let socket = bind_p2p_udp_socket(effective_stun)
+                        let disc_opts = P2pDiscoveryOptions {
+                            stun_timeout: P2P_STUN_TIMEOUT,
+                            ..P2pDiscoveryOptions::default()
+                        };
+                        let bundle = P2pPathBundle::prepare(effective_stun, punch_token, &disc_opts)
+                            .await
                             .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
-                        let discovered =
-                            discover_wan_udp_candidates(&socket, effective_stun, P2P_STUN_TIMEOUT)
-                                .await
-                                .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                        record.apply_bundle_telemetry(&bundle.telemetry_summary());
+                        let local_candidates = bundle.wire_candidates();
                         let _ = event_tx.send(WanRelayEvent::P2pSignalOutbound {
                             peer_id: from.clone(),
                             signal: WanP2pSignal::Answer {
                                 attempt_id,
-                                candidates: discovered.candidates,
+                                candidates: local_candidates,
                             },
                         });
-                        let peer_addr = punch_udp_hole_async(
-                            &socket,
-                            &candidates,
-                            punch_token,
-                            P2P_PUNCH_TIMEOUT,
-                        )
-                        .await
-                        .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
-                        let session = node
-                            .resume_via_punched_udp(
-                                socket,
-                                peer_addr,
-                                punch_token,
+                        let punch_opts = P2pPunchOptions {
+                            overall_timeout: P2P_PUNCH_TIMEOUT,
+                            attempt_id,
+                            peer_supports_symmetric_v2: supports_symmetric_v2,
+                            verified_peer_ipv4,
+                            symmetric_v2_secret,
+                            ..P2pPunchOptions::default()
+                        };
+                        record.symmetric_v2_eligible =
+                            bundle.is_symmetric_v2_eligible(&candidates, &punch_opts);
+                        let (session, strategy, path_kind) = node
+                            .establish_direct_p2p(
+                                bundle,
+                                &candidates,
+                                PunchRole::Responder,
                                 expected_fp,
+                                &punch_opts,
                                 P2P_HANDSHAKE_TIMEOUT,
                             )
                             .await
@@ -1837,13 +1943,28 @@ impl WanRelayActor {
                             return Err("两台设备同名".to_owned());
                         }
                         space.admit(&session, &local_device).await?;
+                        record.strategy = Some(strategy);
+                        record.path_kind = Some(path_kind);
+                        record.established_rtt_ms = Some(session.rtt().as_secs_f64() * 1000.0);
                         Ok(session)
                     }
                     .await;
+                    record.duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    match &result {
+                        Ok(_) => {
+                            record.outcome = P2pAttemptOutcome::Succeeded;
+                        }
+                        Err(err) => {
+                            record.outcome = P2pAttemptOutcome::Failed;
+                            record.detail = Some(err.clone());
+                        }
+                    }
                     let _ = tx.send(InternalMsg::P2pUpgradeFinished {
                         dial_gen,
                         fp,
                         peer_id: from,
+                        record: Box::new(record),
                         result,
                     });
                 });
@@ -1868,22 +1989,45 @@ impl WanRelayActor {
                 let tx = self.internal_tx.clone();
                 let dial_gen = self.dial_gen;
                 let secret_tok = self.secret.token().to_owned();
+                let verified_peer_ipv4 = peer_observed_ip.and_then(|ip| match ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                });
                 tokio::spawn(async move {
+                    let started = offer.created_at;
+                    let remote_v6 = candidates.iter().filter(|a| a.is_ipv6()).count();
+                    let remote_v4 = candidates.len().saturating_sub(remote_v6);
+                    let mut record = P2pAttemptRecord {
+                        peer_id: from.as_str().to_owned(),
+                        role: "initiator".to_owned(),
+                        attempt_id,
+                        outcome: P2pAttemptOutcome::Failed,
+                        remote_v6_candidates: remote_v6,
+                        remote_v4_candidates: remote_v4,
+                        peer_supports_symmetric_v2: supports_symmetric_v2,
+                        has_verified_peer_ipv4: verified_peer_ipv4.is_some(),
+                        has_symmetric_v2_secret: symmetric_v2_secret.is_some(),
+                        ..P2pAttemptRecord::default()
+                    };
+                    record.apply_bundle_telemetry(&offer.bundle.telemetry_summary());
                     let result = async {
-                        let peer_addr = punch_udp_hole_async(
-                            &offer.socket,
-                            &candidates,
-                            offer.punch_token,
-                            P2P_PUNCH_TIMEOUT,
-                        )
-                        .await
-                        .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
-                        let session = node
-                            .resume_via_punched_udp(
-                                offer.socket,
-                                peer_addr,
-                                offer.punch_token,
+                        let punch_opts = P2pPunchOptions {
+                            overall_timeout: P2P_PUNCH_TIMEOUT,
+                            attempt_id,
+                            peer_supports_symmetric_v2: supports_symmetric_v2,
+                            verified_peer_ipv4,
+                            symmetric_v2_secret,
+                            ..P2pPunchOptions::default()
+                        };
+                        record.symmetric_v2_eligible =
+                            offer.bundle.is_symmetric_v2_eligible(&candidates, &punch_opts);
+                        let (session, strategy, path_kind) = node
+                            .establish_direct_p2p(
+                                offer.bundle,
+                                &candidates,
+                                PunchRole::Initiator,
                                 expected_fp,
+                                &punch_opts,
                                 P2P_HANDSHAKE_TIMEOUT,
                             )
                             .await
@@ -1893,13 +2037,28 @@ impl WanRelayActor {
                             return Err("两台设备同名".to_owned());
                         }
                         space.admit(&session, &local_device).await?;
+                        record.strategy = Some(strategy);
+                        record.path_kind = Some(path_kind);
+                        record.established_rtt_ms = Some(session.rtt().as_secs_f64() * 1000.0);
                         Ok(session)
                     }
                     .await;
+                    record.duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    match &result {
+                        Ok(_) => {
+                            record.outcome = P2pAttemptOutcome::Succeeded;
+                        }
+                        Err(err) => {
+                            record.outcome = P2pAttemptOutcome::Failed;
+                            record.detail = Some(err.clone());
+                        }
+                    }
                     let _ = tx.send(InternalMsg::P2pUpgradeFinished {
                         dial_gen,
                         fp,
                         peer_id: from,
+                        record: Box::new(record),
                         result,
                     });
                 });
@@ -1910,8 +2069,25 @@ impl WanRelayActor {
                     .get(&fp)
                     .is_some_and(|o| o.attempt_id == attempt_id)
                 {
-                    self.p2p_pending_offers.remove(&fp);
+                    let offer = self.p2p_pending_offers.remove(&fp);
                     self.p2p_in_flight.remove(&fp);
+                    let mut rec = P2pAttemptRecord {
+                        peer_id: from.as_str().to_owned(),
+                        role: "initiator".to_owned(),
+                        attempt_id,
+                        outcome: P2pAttemptOutcome::Rejected,
+                        duration_ms: offer.as_ref().map_or(0, |o| {
+                            u64::try_from(o.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+                        }),
+                        detail: Some(reason.clone()),
+                        ..P2pAttemptRecord::default()
+                    };
+                    if let Some(ref o) = offer {
+                        rec.apply_bundle_telemetry(&o.bundle.telemetry_summary());
+                    }
+                    let _ = self
+                        .event_tx
+                        .send(WanRelayEvent::P2pAttemptRecorded(Box::new(rec)));
                     if reason.eq_ignore_ascii_case("peer busy") {
                         // Remote peer is actively streaming/controlled: defer briefly without
                         // burning the permanent NAT auto-failure retry budget.
@@ -2094,6 +2270,9 @@ mod tests {
                 DeviceId::new("relay-peer"),
                 remote_fp.clone(),
                 Some(relay_udp),
+                true,
+                None,
+                None,
                 WanP2pSignal::Offer {
                     attempt_id: 99,
                     stun_addr: relay_udp,
@@ -2124,5 +2303,43 @@ mod tests {
         );
 
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wan_relay_reconcile_presence_clears_p2p_ready_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = NodeIdentity::generate("relay-reconcile").unwrap();
+        let space =
+            PersonalSpace::open(dir.path().join("roster.json"), identity.clone()).unwrap();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let mut actor = WanRelayActor::new(
+            test_device("relay-reconcile"),
+            identity,
+            space,
+            WanRelayConfig {
+                enabled: false,
+                ..WanRelayConfig::default()
+            },
+            WanRelaySecret::default(),
+            event_tx,
+        );
+        let peer_fp = "a".repeat(64);
+        actor.p2p_ready_peers.insert(
+            peer_fp.clone(),
+            (
+                DeviceId::new("old-peer"),
+                "127.0.0.1:44782".parse().unwrap(),
+            ),
+        );
+        actor.p2p_in_flight.insert(peer_fp);
+
+        actor.reconcile_presence();
+
+        assert!(
+            actor.p2p_ready_peers.is_empty(),
+            "reconcile_presence must clear cached p2p_ready_peers on presence/config reset"
+        );
+        assert!(actor.p2p_in_flight.is_empty());
+        assert!(actor.p2p_pending_offers.is_empty());
     }
 }

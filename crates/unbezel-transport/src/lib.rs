@@ -26,7 +26,8 @@ pub use bulk::{
 
 pub use discovery::{
     DiscoveredPeer, DiscoveryEvent, DiscoveryService, NetworkDiagnostic, UNBEZEL_BEACON_PORT,
-    UNBEZEL_MDNS_SERVICE_TYPE, detect_all_candidate_ipv4s, detect_local_lan_ipv4,
+    UNBEZEL_MDNS_SERVICE_TYPE, detect_all_candidate_ipv4s, detect_all_candidate_ipv6s,
+    detect_local_lan_ipv4, detect_preferred_global_ipv6, is_global_unicast_ipv6,
     run_network_doctor,
 };
 pub use error::TransportError;
@@ -35,13 +36,18 @@ pub use identity::{
     NodeIdentity, PeerFingerprint, TrustMode, TrustStore, default_identity_path,
 };
 pub use quic::{
-    ConnectionPath, MAX_P2P_CANDIDATES, PeerSession, PersonalLink, QuicConfig, QuicNode,
-    RelayConnectionInfo, RelayControlEndpoint, RelayLease, RelayPathStatus, RelayPresenceClient,
-    RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport, RelayProfileUri, UNBEZEL_ALPN,
-    UNBEZEL_BULK_ALPN, UNBEZEL_V2_ALPN, WanP2pCandidates, bind_and_discover_wan_udp_candidates,
-    bind_p2p_udp_socket, discover_wan_udp_candidates, generate_p2p_punch_token,
+    CandidateOrigin, ConnectionPath, DEFAULT_PORT_MAP_LIFETIME_SECS, MAX_P2P_CANDIDATES,
+    MAX_P2P_WIRE_CANDIDATES, NatMappingBehavior, NatProfile, P2pBundleTelemetry, P2pCandidate,
+    P2pDiscoveryOptions, P2pPathBundle, P2pPunchOptions, P2pV2Secret, PathQualitySample,
+    PathSwitchDecision, PathSwitchPolicy,
+    PeerSession, PersonalLink, PortMapProtocol, PortMappingLease, PunchRole, PunchStrategy,
+    PunchedPath, QuicConfig, QuicNode, RelayConnectionInfo, RelayControlEndpoint, RelayLease,
+    RelayPathStatus, RelayPresenceClient, RelayPresenceEvent, RelayPresenceHandle,
+    RelayProbeReport, RelayProfileUri, TransportPathKind, UNBEZEL_ALPN, UNBEZEL_BULK_ALPN,
+    UNBEZEL_V2_ALPN, WanP2pCandidates, bind_and_discover_wan_udp_candidates, bind_p2p_udp_socket,
+    classify_ipv4_nat_behavior, discover_wan_udp_candidates, generate_p2p_punch_token,
     probe_relay_endpoint, punch_udp_hole_async, rendezvous_via_relay, rendezvous_via_relay_purpose,
-    revoke_relay_circuit, sanitize_p2p_candidates, validate_relay_path,
+    revoke_relay_circuit, sanitize_p2p_candidates, try_map_udp_port, validate_relay_path,
 };
 pub use reconnect::{LinkEvent, ManagedPeerLink, ReconnectPolicy};
 pub use space::{

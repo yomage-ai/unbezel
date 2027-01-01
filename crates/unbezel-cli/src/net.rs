@@ -63,6 +63,9 @@ fn cmd_doctor() {
     println!("=== unbezel Network Doctor ===");
     println!("  Primary LAN IP : {:?}", diag.local_lan_ipv4);
     println!("  All LAN IPv4s  : {:?}", diag.all_lan_ipv4s);
+    println!("  Global IPv6    : {:?}", diag.preferred_global_ipv6);
+    println!("  All IPv6s      : {:?}", diag.all_candidate_ipv6s);
+    println!("  Default GW IPv4: {:?}", diag.default_gateway_ipv4);
     println!(
         "  TUN Proxy NIC  : {}",
         if diag.detected_tun_proxy {
@@ -74,6 +77,10 @@ fn cmd_doctor() {
     println!(
         "  UDP Socket Bind: {}",
         if diag.udp_bind_ok { "OK" } else { "FAIL" }
+    );
+    println!(
+        "  UDP v6 Bind    : {}",
+        if diag.udp_v6_bind_ok { "OK" } else { "FAIL" }
     );
     println!(
         "  mDNS Daemon    : {}",

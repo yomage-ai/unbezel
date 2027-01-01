@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -89,8 +89,12 @@ pub enum DiscoveryEvent {
 pub struct NetworkDiagnostic {
     pub local_lan_ipv4: Option<Ipv4Addr>,
     pub all_lan_ipv4s: Vec<Ipv4Addr>,
+    pub preferred_global_ipv6: Option<Ipv6Addr>,
+    pub all_candidate_ipv6s: Vec<Ipv6Addr>,
+    pub default_gateway_ipv4: Option<Ipv4Addr>,
     pub detected_tun_proxy: bool,
     pub udp_bind_ok: bool,
+    pub udp_v6_bind_ok: bool,
     pub mdns_daemon_ok: bool,
     pub notes: Vec<String>,
 }
@@ -568,11 +572,23 @@ fn run_udp_beacon_listener(
     }
 }
 
-/// Runs a quick local diagnostic checking LAN IPv4 routing, UDP socket binding, and mDNS.
+/// Runs a quick local diagnostic checking LAN IPv4 routing, global IPv6 availability, default
+/// gateway presence, UDP IPv4/IPv6 socket binding, and mDNS.
 pub fn run_network_doctor() -> NetworkDiagnostic {
     let (all_lan_ipv4s, detected_tun_proxy) = collect_lan_ipv4s();
     let local_lan_ipv4 = all_lan_ipv4s.first().copied();
+    let all_candidate_ipv6s = detect_all_candidate_ipv6s();
+    let preferred_global_ipv6 = detect_preferred_global_ipv6()
+        .filter(|ip| all_candidate_ipv6s.contains(ip))
+        .or_else(|| {
+            all_candidate_ipv6s
+                .iter()
+                .copied()
+                .find(|ip| is_global_unicast_ipv6(*ip))
+        });
+    let default_gateway_ipv4 = crate::quic::detect_default_gateway_ipv4_sync();
     let udp_bind_ok = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).is_ok();
+    let udp_v6_bind_ok = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).is_ok();
     let mdns_daemon_ok = ServiceDaemon::new().is_ok_and(|d| {
         let _ = d.shutdown();
         true
@@ -585,8 +601,18 @@ pub fn run_network_doctor() -> NetworkDiagnostic {
     if local_lan_ipv4.is_none() {
         notes.push("未检测到可用局域网 IPv4，请检查 Wi-Fi / 有线网卡是否已连接。".to_owned());
     }
+    if let Some(v6) = preferred_global_ipv6 {
+        notes.push(format!(
+            "已检测到公网全局 IPv6（{v6}），跨网 P2P 将优先尝试 IPv6 直连。"
+        ));
+    } else {
+        notes.push("未检测到公网全局 IPv6，跨网 P2P 将使用 IPv4 端口映射 / NAT 打洞。".to_owned());
+    }
     if !udp_bind_ok {
         notes.push("UDP 端口绑定失败，请检查防火墙或安全软件拦截。".to_owned());
+    }
+    if !udp_v6_bind_ok {
+        notes.push("IPv6 UDP 套接字绑定失败（本机可能已禁用 IPv6 协议栈）。".to_owned());
     }
     if !mdns_daemon_ok {
         notes.push("mDNS 守护进程初始化失败（UDP 5353 可能被占用或策略拦截），仍可通过 `net connect <ip:port>` 直连。".to_owned());
@@ -598,8 +624,12 @@ pub fn run_network_doctor() -> NetworkDiagnostic {
     NetworkDiagnostic {
         local_lan_ipv4,
         all_lan_ipv4s,
+        preferred_global_ipv6,
+        all_candidate_ipv6s,
+        default_gateway_ipv4,
         detected_tun_proxy,
         udp_bind_ok,
+        udp_v6_bind_ok,
         mdns_daemon_ok,
         notes,
     }
@@ -696,6 +726,90 @@ pub fn detect_local_lan_ipv4() -> Option<Ipv4Addr> {
 /// link-local on `bridge*`/`en*`, and Tailscale/WireGuard CGNAT `100.64.0.0/10`).
 pub fn detect_all_candidate_ipv4s() -> Vec<Ipv4Addr> {
     collect_lan_ipv4s().0
+}
+
+/// Returns `true` when `ip` is a routable global unicast IPv6 address (`2000::/3`), excluding
+/// Teredo (`2001:0::/32`), 6to4 (`2002::/16`), documentation (`2001:db8::/32`), and IPv4-mapped.
+pub const fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
+    let segs = ip.segments();
+    let is_2000_slash_3 = (segs[0] & 0xE000) == 0x2000;
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+    let is_doc = segs[0] == 0x2001 && segs[1] == 0x0DB8;
+    let is_6to4 = segs[0] == 0x2002;
+    is_2000_slash_3 && !is_teredo && !is_doc && !is_6to4
+}
+
+/// Performs a zero-packet OS routing table lookup to identify the host's preferred active global
+/// unicast IPv6 egress address (or `None` when the host has no IPv6 default route).
+pub fn detect_preferred_global_ipv6() -> Option<Ipv6Addr> {
+    const PROBE_TARGETS: &[Ipv6Addr] = &[
+        Ipv6Addr::new(0x2400, 0x3200, 0, 0, 0, 0, 0, 1), // Aliyun public IPv6 DNS
+        Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888), // Google public IPv6 DNS
+    ];
+    for &target in PROBE_TARGETS {
+        if let Ok(sock) = UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)))
+            && sock.connect(SocketAddr::from((target, 53))).is_ok()
+            && let Ok(SocketAddr::V6(local)) = sock.local_addr()
+            && is_global_unicast_ipv6(*local.ip())
+        {
+            return Some(*local.ip());
+        }
+    }
+    None
+}
+
+/// Returns ranked routable local IPv6 candidate addresses on physical interfaces, preferring the
+/// OS-selected default-route global unicast IPv6 first, followed by other global unicast (`2000::/3`)
+/// addresses and finally Unique Local Addresses (`fc00::/7`).
+pub fn detect_all_candidate_ipv6s() -> Vec<Ipv6Addr> {
+    let preferred = detect_preferred_global_ipv6();
+    let mut raw_ifaces: Vec<(String, Ipv6Addr)> = Vec::new();
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        for iface in ifaces {
+            if let IpAddr::V6(v6) = iface.ip() {
+                raw_ifaces.push((iface.name, v6));
+            }
+        }
+    }
+    rank_candidate_ipv6s(&raw_ifaces, preferred)
+}
+
+fn rank_candidate_ipv6s(
+    ifaces: &[(String, Ipv6Addr)],
+    preferred_egress: Option<Ipv6Addr>,
+) -> Vec<Ipv6Addr> {
+    let mut ranked: Vec<(u8, Ipv6Addr)> = Vec::new();
+
+    for (iface_name, ip) in ifaces {
+        let v6 = *ip;
+        if v6.is_loopback()
+            || v6.is_unspecified()
+            || v6.is_multicast()
+            || v6.is_unicast_link_local()
+            || v6.to_ipv4_mapped().is_some()
+            || is_excluded_interface(iface_name)
+            || is_virtual_wan_bypass_interface(iface_name)
+        {
+            continue;
+        }
+        let rank = if Some(v6) == preferred_egress && is_global_unicast_ipv6(v6) {
+            0
+        } else if is_global_unicast_ipv6(v6) {
+            1
+        } else if v6.is_unique_local() {
+            2
+        } else {
+            continue;
+        };
+        if let Some(existing) = ranked.iter_mut().find(|(_, existing_ip)| *existing_ip == v6) {
+            existing.0 = existing.0.min(rank);
+        } else {
+            ranked.push((rank, v6));
+        }
+    }
+
+    ranked.sort_by_key(|(rank, ip)| (*rank, ip.octets()));
+    ranked.into_iter().map(|(_, ip)| ip).collect()
 }
 
 fn collect_lan_ipv4s() -> (Vec<Ipv4Addr>, bool) {
@@ -927,5 +1041,35 @@ mod tests {
             ("utun4".to_owned(), Ipv4Addr::new(100, 88, 1, 2)),
         ];
         assert_eq!(detect_physical_wan_ipv4_from_ifaces(&only_virtual), None);
+    }
+
+    #[test]
+    fn ipv6_candidate_ranking_prefers_default_egress_global_unicast_and_filters_link_local_and_virtual()
+    {
+        let pref = Ipv6Addr::new(0x240e, 0x390, 0x100, 0x1, 0, 0, 0, 0x42);
+        let alt_global = Ipv6Addr::new(0x2409, 0x8a00, 0x200, 0x2, 0, 0, 0, 0x11);
+        let ula = Ipv6Addr::new(0xfd12, 0x3456, 0x789a, 1, 0, 0, 0, 1);
+        let ifaces = vec![
+            ("lo0".to_owned(), Ipv6Addr::LOCALHOST),
+            ("en0".to_owned(), Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4)),
+            ("utun3".to_owned(), Ipv6Addr::new(0x240e, 0x999, 0, 0, 0, 0, 0, 9)),
+            ("en0".to_owned(), Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)), // RFC 3849 doc
+            ("en0".to_owned(), Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0, 1)), // Teredo
+            ("en0".to_owned(), ula),
+            ("en0".to_owned(), alt_global),
+            ("en0".to_owned(), pref),
+        ];
+        assert_eq!(
+            rank_candidate_ipv6s(&ifaces, Some(pref)),
+            vec![pref, alt_global, ula]
+        );
+
+        // Preferred egress owned by a VPN/virtual `utun` interface must be excluded rather than
+        // promoted ahead of eligible physical interfaces.
+        let vpn_pref = Ipv6Addr::new(0x240e, 0x999, 0, 0, 0, 0, 0, 9);
+        assert_eq!(
+            rank_candidate_ipv6s(&ifaces, Some(vpn_pref)),
+            vec![alt_global, pref, ula]
+        );
     }
 }

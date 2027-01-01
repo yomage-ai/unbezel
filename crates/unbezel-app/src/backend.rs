@@ -1122,13 +1122,15 @@ enum InternalEvent {
         peer_id: DeviceId,
         attempt_id: u64,
         stun_addr: std::net::SocketAddr,
-        result: Result<(std::net::UdpSocket, [u8; 16], Vec<std::net::SocketAddr>), String>,
+        duration_ms: u64,
+        result: Result<Box<unbezel_transport::P2pPathBundle>, String>,
     },
     P2pUpgradeFinished {
         session_gen: u64,
         fp: String,
         peer_id: DeviceId,
-        result: Result<PeerSession, String>,
+        record: Box<unbezel_runtime::P2pAttemptRecord>,
+        result: Result<(PeerSession, unbezel_transport::PunchStrategy), String>,
     },
     GlobalShortcut(GlobalShortcutEvent),
     LocalAppAlert(LocalAppAlertEvent),
@@ -3572,8 +3574,13 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     &json!({
                         "primary_ip": primary,
                         "all_ips": d.all_lan_ipv4s.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "preferred_global_ipv6": d.preferred_global_ipv6.map(|ip| ip.to_string()),
+                        "all_ipv6s": d.all_candidate_ipv6s.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        "ipv6_global_ready": d.preferred_global_ipv6.is_some(),
+                        "default_gateway_ipv4": d.default_gateway_ipv4.map(|ip| ip.to_string()),
                         "tun_proxy": d.detected_tun_proxy,
                         "udp_bind_ok": d.udp_bind_ok,
+                        "udp_v6_bind_ok": d.udp_v6_bind_ok,
                         "mdns_ok": d.mdns_daemon_ok,
                         "notes": d.notes,
                     }),
@@ -3634,7 +3641,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 let dest_path = handle.path().to_path_buf();
 
                 let (
-                    local_diagnostics,
+                    mut local_diagnostics,
                     mut local_logs,
                     trace_status,
                     trace_samples,
@@ -3671,6 +3678,15 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     for entry in &mut local_logs {
                         entry.message =
                             crate::config::redact_secret(&entry.message, &relay_secret_for_scrub);
+                    }
+                    for attempt in &mut local_diagnostics.p2p.recent_attempts {
+                        if let Some(ref mut detail) = attempt.detail {
+                            *detail = crate::config::redact_secret(detail, &relay_secret_for_scrub);
+                        }
+                    }
+                    for event in &mut local_diagnostics.recent_events {
+                        event.detail =
+                            crate::config::redact_secret(&event.detail, &relay_secret_for_scrub);
                     }
                 }
 
@@ -7034,26 +7050,46 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             peer_id,
             attempt_id,
             stun_addr,
+            duration_ms,
             result,
         } => {
-            st.handle_p2p_offer_ready(session_gen, &fp, peer_id, attempt_id, stun_addr, result);
+            st.handle_p2p_offer_ready(
+                session_gen,
+                &fp,
+                peer_id,
+                attempt_id,
+                stun_addr,
+                duration_ms,
+                result,
+            );
         }
         InternalEvent::P2pUpgradeFinished {
             session_gen,
             fp,
             peer_id,
+            record,
             result,
         } => {
             if session_gen != st.session_gen {
-                if let Ok(session) = result {
+                if let Ok((session, _)) = result {
                     session.close("stale p2p session");
                 }
                 return;
             }
+            if let Some(ref hub) = st.hub_client {
+                let _ = hub.record_p2p_attempt(*record);
+            }
             match result {
-                Ok(session) => {
+                Ok((session, strategy)) => {
                     let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
-                    st.handle_p2p_upgrade_finished(&fp, &peer_id, true, Some(rtt_ms), None);
+                    st.handle_p2p_upgrade_finished(
+                        &fp,
+                        &peer_id,
+                        true,
+                        Some(rtt_ms),
+                        Some(strategy),
+                        None,
+                    );
                     Box::pin(handle_internal_event(
                         st,
                         InternalEvent::PersonalReady {
@@ -7067,7 +7103,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     .await;
                 }
                 Err(err) => {
-                    st.handle_p2p_upgrade_finished(&fp, &peer_id, false, None, Some(&err));
+                    st.handle_p2p_upgrade_finished(&fp, &peer_id, false, None, None, Some(&err));
                 }
             }
         }
@@ -7872,9 +7908,20 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 from,
                 full_fingerprint_hex,
                 relay_udp_addr,
+                supports_symmetric_v2,
+                peer_observed_ip,
+                symmetric_v2_secret,
                 signal,
             } => {
-                st.handle_wan_p2p_signal(from, &full_fingerprint_hex, relay_udp_addr, *signal);
+                st.handle_wan_p2p_signal(
+                    from,
+                    &full_fingerprint_hex,
+                    relay_udp_addr,
+                    supports_symmetric_v2,
+                    peer_observed_ip,
+                    symmetric_v2_secret,
+                    *signal,
+                );
             }
             HubNotification::UipiBlocked { count } => {
                 st.push_diag_log(

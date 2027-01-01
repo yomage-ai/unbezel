@@ -1601,6 +1601,28 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
 
     assert!(sess_a.via_relay());
     assert!(sess_b.via_relay());
+    assert!(
+        sess_a.relay_peer_observed_ip().is_some(),
+        "initiator relay lease must include relay-attested peer observed IP"
+    );
+    assert!(
+        sess_b.relay_peer_observed_ip().is_some(),
+        "responder incoming_rendezvous SSE must include relay-attested peer observed IP"
+    );
+    let sym_v2_a = sess_a
+        .negotiated_capabilities()
+        .contains(unbezel_proto::ControlCapabilities::WAN_P2P_SYMMETRIC_V2);
+    let sym_v2_b = sess_b
+        .negotiated_capabilities()
+        .contains(unbezel_proto::ControlCapabilities::WAN_P2P_SYMMETRIC_V2);
+    assert!(sym_v2_a && sym_v2_b, "both relay peers must negotiate WAN_P2P_SYMMETRIC_V2");
+    let secret_a = sess_a
+        .export_p2p_v2_secret()
+        .expect("relay session A must export TLS 1.3 P2P v2 secret");
+    let secret_b = sess_b
+        .export_p2p_v2_secret()
+        .expect("relay session B must export TLS 1.3 P2P v2 secret");
+    assert_eq!(secret_a, secret_b, "both relay peers must derive identical TLS 1.3 P2P v2 secrets");
     let relay_udp_addr = server.udp_addrs()[0];
 
     // Notify P2P readiness and bridge P2pSignalOutbound between Alice and Bob -> DirectWan upgrade!
@@ -1613,10 +1635,12 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
         .notify_p2p_ready(alice.device.id.clone(), alice_fp.clone(), relay_udp_addr)
         .unwrap();
 
-    let (p2p_a, p2p_b) = timeout(Duration::from_secs(15), async {
+    let (p2p_a, p2p_b, rec_a, rec_b) = timeout(Duration::from_secs(15), async {
         let mut got_a: Option<PeerSession> = None;
         let mut got_b: Option<PeerSession> = None;
-        while got_a.is_none() || got_b.is_none() {
+        let mut rec_a: Option<unbezel_runtime::P2pAttemptRecord> = None;
+        let mut rec_b: Option<unbezel_runtime::P2pAttemptRecord> = None;
+        while got_a.is_none() || got_b.is_none() || rec_a.is_none() || rec_b.is_none() {
             tokio::select! {
                 Some(ev) = relay_a.events.recv() => {
                     match ev {
@@ -1627,9 +1651,15 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
                                     alice.device.id.clone(),
                                     alice_fp.clone(),
                                     Some(relay_udp_addr),
+                                    sym_v2_b,
+                                    sess_b.relay_peer_observed_ip(),
+                                    sym_v2_b.then(|| unbezel_transport::P2pV2Secret::new(secret_b)),
                                     signal,
                                 )
                                 .unwrap();
+                        }
+                        WanRelayEvent::P2pAttemptRecorded(rec) => {
+                            rec_a = Some(*rec);
                         }
                         WanRelayEvent::SessionEstablished { session, via_p2p: true, .. } => {
                             got_a = Some(*session);
@@ -1646,9 +1676,15 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
                                     bob.device.id.clone(),
                                     bob_fp.clone(),
                                     Some(relay_udp_addr),
+                                    sym_v2_a,
+                                    sess_a.relay_peer_observed_ip(),
+                                    sym_v2_a.then(|| unbezel_transport::P2pV2Secret::new(secret_a)),
                                     signal,
                                 )
                                 .unwrap();
+                        }
+                        WanRelayEvent::P2pAttemptRecorded(rec) => {
+                            rec_b = Some(*rec);
                         }
                         WanRelayEvent::SessionEstablished { session, via_p2p: true, .. } => {
                             got_b = Some(*session);
@@ -1658,13 +1694,22 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
                 }
             }
         }
-        (got_a.unwrap(), got_b.unwrap())
+        (got_a.unwrap(), got_b.unwrap(), rec_a.unwrap(), rec_b.unwrap())
     })
     .await
     .expect("timed out waiting for DirectWan P2P upgrade");
 
     assert_eq!(p2p_a.connection_path(), ConnectionPath::DirectWan);
     assert_eq!(p2p_b.connection_path(), ConnectionPath::DirectWan);
+    for rec in [&rec_a, &rec_b] {
+        assert_eq!(rec.outcome, unbezel_runtime::P2pAttemptOutcome::Succeeded);
+        assert!(rec.strategy.is_some());
+        assert!(rec.path_kind.is_some());
+        assert!(rec.peer_supports_symmetric_v2);
+        assert!(rec.has_verified_peer_ipv4);
+        assert!(rec.has_symmetric_v2_secret);
+        assert!(rec.local_v4_candidates > 0 || rec.local_v6_candidates > 0);
+    }
 
     p2p_a.close("done");
     p2p_b.close("done");

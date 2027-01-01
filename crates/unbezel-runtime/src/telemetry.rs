@@ -17,6 +17,10 @@ use serde::{Deserialize, Serialize};
 use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_platform::{CaptureDiagnostics, InjectorDiagnostics, WindowsElevatedInputStatus};
 use unbezel_proto::{APP_VERSION, DisplaySpec};
+use unbezel_transport::{
+    CandidateOrigin, NatMappingBehavior, NatProfile, P2pBundleTelemetry, PortMapProtocol,
+    PunchStrategy, TransportPathKind,
+};
 
 /// Default bounded event ring buffer size for [`FlightRecorder`].
 pub const DEFAULT_FLIGHT_RING_CAPACITY: usize = 256;
@@ -24,6 +28,8 @@ pub const DEFAULT_FLIGHT_RING_CAPACITY: usize = 256;
 pub const USP_HISTORY_RING_CAPACITY: usize = 60;
 /// Maximum concurrent/recent USP stream records retained in [`UspDiagnosticsRegistry`].
 pub const MAX_USP_STREAM_DIAG_ENTRIES: usize = 8;
+/// Maximum recent cross-WAN P2P upgrade attempts retained in [`P2pDiagnosticsSummary`].
+pub const MAX_P2P_DIAG_ATTEMPTS: usize = 24;
 /// Maximum distinct per-peer buckets retained before folding oldest/smallest inactive peers into
 /// [`UspTrafficSummary::overflow`]. Active peers are always prioritized.
 pub const MAX_USP_TRAFFIC_PEERS: usize = 256;
@@ -66,6 +72,7 @@ pub enum FlightEventKind {
     Warning,
     StallDetected,
     EdgeApproach,
+    P2pUpgrade,
 }
 
 /// Single timestamped entry stored in the bounded [`FlightRecorder`] ring buffer.
@@ -110,8 +117,9 @@ pub struct TelemetryCounters {
     pub edge_glow_reopens: u64,
 }
 
-/// Per-peer QUIC RTT summary included in [`DiagnosticsSnapshot`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Per-peer QUIC RTT & active transport path summary included in [`DiagnosticsSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PeerRttStats {
     pub peer_id: String,
     pub remote_addr: String,
@@ -120,6 +128,216 @@ pub struct PeerRttStats {
     pub min_rtt_ms: f64,
     pub max_rtt_ms: f64,
     pub samples: u64,
+    /// Fine-grained live transport path (`direct_lan`, `direct_wan_ipv6`, `direct_wan_ipv4`, `relay`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_kind: Option<TransportPathKind>,
+    /// Whether Control Protocol v4 `WAN_P2P_SYMMETRIC_V2` was negotiated on this session.
+    pub supports_symmetric_v2: bool,
+    /// Relay-attested remote IP observed on the relay control plane (present on relayed sessions).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_peer_observed_ip: Option<String>,
+    /// Active gateway port-mapping protocol attached to this session, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_map_protocol: Option<PortMapProtocol>,
+}
+
+/// Serializable snapshot of the local NAT & dual-stack profile discovered during P2P preparation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NatProfileSnapshot {
+    pub observed_at_ms: u64,
+    pub ipv4_behavior: NatMappingBehavior,
+    pub ipv6_available: bool,
+    pub port_mapped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port_map_protocol: Option<PortMapProtocol>,
+    pub bypassed_tun: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_stun_rtt_ms: Option<u64>,
+}
+
+impl NatProfileSnapshot {
+    /// Converts a runtime [`NatProfile`] into a JSON-serializable diagnostics snapshot.
+    #[must_use]
+    pub fn from_profile(profile: &NatProfile, observed_at_ms: u64) -> Self {
+        Self {
+            observed_at_ms,
+            ipv4_behavior: profile.ipv4_behavior,
+            ipv6_available: profile.ipv6_available,
+            port_mapped: profile.port_mapped,
+            port_map_protocol: profile.port_map_protocol,
+            bypassed_tun: profile.bypassed_tun,
+            primary_stun_rtt_ms: profile
+                .primary_stun_rtt
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
+}
+
+/// Outcome of a single cross-WAN P2P upgrade attempt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum P2pAttemptOutcome {
+    Succeeded,
+    #[default]
+    Failed,
+    Rejected,
+    Expired,
+    Deferred,
+}
+
+impl P2pAttemptOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Rejected => "rejected",
+            Self::Expired => "expired",
+            Self::Deferred => "deferred",
+        }
+    }
+}
+
+/// Count of successful P2P upgrades broken down by winning traversal strategy.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct P2pStrategyCounts {
+    pub direct_ipv6: u64,
+    pub port_mapped_ipv4: u64,
+    pub simultaneous_ipv4: u64,
+    pub symmetric_birthday_ipv4: u64,
+}
+
+impl P2pStrategyCounts {
+    pub fn record(&mut self, strategy: PunchStrategy) {
+        match strategy {
+            PunchStrategy::DirectIpv6 => {
+                self.direct_ipv6 = self.direct_ipv6.saturating_add(1);
+            }
+            PunchStrategy::PortMappedIpv4 => {
+                self.port_mapped_ipv4 = self.port_mapped_ipv4.saturating_add(1);
+            }
+            PunchStrategy::SimultaneousIpv4 => {
+                self.simultaneous_ipv4 = self.simultaneous_ipv4.saturating_add(1);
+            }
+            PunchStrategy::SymmetricBirthdayIpv4 => {
+                self.symmetric_birthday_ipv4 = self.symmetric_birthday_ipv4.saturating_add(1);
+            }
+        }
+    }
+}
+
+/// Privacy-safe structured record of one cross-WAN P2P hole-punching / upgrade attempt.
+///
+/// Privacy invariant: NEVER stores bearer tokens, Phase-1 `punch_token`, or Phase-2 TLS exporter
+/// secrets — only NAT classification, candidate counts/origins, protocol flags, timing, and
+/// redacted error summaries.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct P2pAttemptRecord {
+    pub ts_ms: u64,
+    pub peer_id: String,
+    /// `"initiator"` or `"responder"`.
+    pub role: String,
+    pub attempt_id: u64,
+    pub outcome: P2pAttemptOutcome,
+    pub duration_ms: u64,
+    pub local_nat_behavior: NatMappingBehavior,
+    pub local_ipv6_available: bool,
+    pub local_bypassed_tun: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_port_map_protocol: Option<PortMapProtocol>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_stun_rtt_ms: Option<u64>,
+    pub local_v6_candidates: usize,
+    pub local_v4_candidates: usize,
+    pub remote_v6_candidates: usize,
+    pub remote_v4_candidates: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_candidate_origins: Vec<CandidateOrigin>,
+    pub peer_supports_symmetric_v2: bool,
+    pub has_verified_peer_ipv4: bool,
+    pub has_symmetric_v2_secret: bool,
+    pub symmetric_v2_eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<PunchStrategy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path_kind: Option<TransportPathKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub established_rtt_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl P2pAttemptRecord {
+    /// Applies pre-punch [`P2pBundleTelemetry`] fields onto this record.
+    pub fn apply_bundle_telemetry(&mut self, summary: &P2pBundleTelemetry) {
+        self.local_nat_behavior = summary.nat_profile.ipv4_behavior;
+        self.local_ipv6_available = summary.nat_profile.ipv6_available;
+        self.local_bypassed_tun = summary.nat_profile.bypassed_tun;
+        self.local_port_map_protocol = summary.nat_profile.port_map_protocol;
+        self.primary_stun_rtt_ms = summary
+            .nat_profile
+            .primary_stun_rtt
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        self.local_v6_candidates = summary.local_v6_candidates;
+        self.local_v4_candidates = summary.local_v4_candidates;
+        self.local_candidate_origins
+            .clone_from(&summary.local_candidate_origins);
+    }
+
+    /// Returns `true` when this attempt captured a real local NAT / dual-stack preparation probe.
+    #[must_use]
+    pub const fn has_observed_nat_profile(&self) -> bool {
+        self.local_v6_candidates > 0
+            || self.local_v4_candidates > 0
+            || !matches!(self.local_nat_behavior, NatMappingBehavior::Unknown)
+            || self.local_ipv6_available
+            || self.local_port_map_protocol.is_some()
+    }
+
+    /// Extracts a [`NatProfileSnapshot`] from this record when local probe data is present.
+    #[must_use]
+    pub fn nat_profile_snapshot(&self) -> Option<NatProfileSnapshot> {
+        self.has_observed_nat_profile()
+            .then_some(NatProfileSnapshot {
+                observed_at_ms: self.ts_ms,
+                ipv4_behavior: self.local_nat_behavior,
+                ipv6_available: self.local_ipv6_available,
+                port_mapped: self.local_port_map_protocol.is_some(),
+                port_map_protocol: self.local_port_map_protocol,
+                bypassed_tun: self.local_bypassed_tun,
+                primary_stun_rtt_ms: self.primary_stun_rtt_ms,
+            })
+    }
+}
+
+/// Bounded lifetime cross-WAN P2P upgrade & NAT traversal diagnostics included in
+/// [`DiagnosticsSnapshot`] and exported diagnostic bundles.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct P2pDiagnosticsSummary {
+    pub total_attempts: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub rejected: u64,
+    pub expired: u64,
+    pub deferred: u64,
+    pub by_strategy: P2pStrategyCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_nat_profile: Option<NatProfileSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_attempts: Vec<P2pAttemptRecord>,
+}
+
+impl P2pDiagnosticsSummary {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.total_attempts == 0
+            && self.latest_nat_profile.is_none()
+            && self.recent_attempts.is_empty()
+    }
 }
 
 /// One 1-second rolling telemetry bucket for an active USP sender or receiver stream.
@@ -1418,6 +1636,8 @@ pub struct DiagnosticsSnapshot {
     pub usp_streams: Vec<UspStreamDiagnostics>,
     #[serde(default)]
     pub usp_traffic: UspTrafficSummary,
+    #[serde(default, skip_serializing_if = "P2pDiagnosticsSummary::is_empty")]
+    pub p2p: P2pDiagnosticsSummary,
     pub trace_status: TraceStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trace_anomalies: Vec<TraceAnomalySummary>,
@@ -1449,6 +1669,7 @@ impl DiagnosticsSnapshot {
             peer_rtt: Vec::new(),
             usp_streams: Vec::new(),
             usp_traffic: UspTrafficSummary::default(),
+            p2p: P2pDiagnosticsSummary::default(),
             trace_status: TraceStatus::default(),
             trace_anomalies: Vec::new(),
             recent_events: Vec::new(),
@@ -1492,6 +1713,10 @@ pub struct ActivePeerRttInput<'a> {
     pub remote_addr: &'a str,
     pub is_outbound: bool,
     pub current_rtt_ms: f64,
+    pub path_kind: Option<TransportPathKind>,
+    pub supports_symmetric_v2: bool,
+    pub relay_peer_observed_ip: Option<&'a str>,
+    pub port_map_protocol: Option<PortMapProtocol>,
 }
 
 /// Fixed-capacity in-process telemetry ring buffer + runtime counters.
@@ -1505,6 +1730,8 @@ pub struct FlightRecorder {
     bulk_bytes_rx_atomic: Arc<AtomicU64>,
     bulk_bytes_tx_atomic: Arc<AtomicU64>,
     rtt_stats: HashMap<String, RttAccumulator>,
+    p2p_summary: P2pDiagnosticsSummary,
+    p2p_recent: VecDeque<P2pAttemptRecord>,
 }
 
 impl Default for FlightRecorder {
@@ -1530,7 +1757,77 @@ impl FlightRecorder {
             bulk_bytes_rx_atomic: Arc::new(AtomicU64::new(0)),
             bulk_bytes_tx_atomic: Arc::new(AtomicU64::new(0)),
             rtt_stats: HashMap::new(),
+            p2p_summary: P2pDiagnosticsSummary::default(),
+            p2p_recent: VecDeque::with_capacity(MAX_P2P_DIAG_ATTEMPTS),
         }
+    }
+
+    /// Records a bounded cross-WAN P2P upgrade attempt into both lifetime P2P diagnostics and the
+    /// flight-recorder event ring.
+    pub fn record_p2p_attempt(&mut self, mut record: P2pAttemptRecord) {
+        if record.ts_ms == 0 {
+            record.ts_ms = now_epoch_ms();
+        }
+        if let Some(ref mut detail) = record.detail {
+            truncate_utf8_in_place(detail, 240);
+        }
+        self.p2p_summary.total_attempts = self.p2p_summary.total_attempts.saturating_add(1);
+        match record.outcome {
+            P2pAttemptOutcome::Succeeded => {
+                self.p2p_summary.succeeded = self.p2p_summary.succeeded.saturating_add(1);
+                if let Some(strategy) = record.strategy {
+                    self.p2p_summary.by_strategy.record(strategy);
+                }
+            }
+            P2pAttemptOutcome::Failed => {
+                self.p2p_summary.failed = self.p2p_summary.failed.saturating_add(1);
+            }
+            P2pAttemptOutcome::Rejected => {
+                self.p2p_summary.rejected = self.p2p_summary.rejected.saturating_add(1);
+            }
+            P2pAttemptOutcome::Expired => {
+                self.p2p_summary.expired = self.p2p_summary.expired.saturating_add(1);
+            }
+            P2pAttemptOutcome::Deferred => {
+                self.p2p_summary.deferred = self.p2p_summary.deferred.saturating_add(1);
+            }
+        }
+        if let Some(nat_snap) = record.nat_profile_snapshot() {
+            self.p2p_summary.latest_nat_profile = Some(nat_snap);
+        }
+        let summary_detail = format!(
+            "role={} attempt={} outcome={} nat={} v6={} port_map={} cands=v6:{}/{} v4:{}/{} sym_v2={} strategy={} path={} dur={}ms{}",
+            record.role,
+            record.attempt_id,
+            record.outcome.as_str(),
+            record.local_nat_behavior.label_zh(),
+            record.local_ipv6_available,
+            record
+                .local_port_map_protocol
+                .map_or("none", PortMapProtocol::label),
+            record.local_v6_candidates,
+            record.remote_v6_candidates,
+            record.local_v4_candidates,
+            record.remote_v4_candidates,
+            record.symmetric_v2_eligible,
+            record.strategy.map_or("-", PunchStrategy::label_zh),
+            record.path_kind.map_or("-", TransportPathKind::label_zh),
+            record.duration_ms,
+            record
+                .detail
+                .as_deref()
+                .map_or_else(String::new, |d| format!(" detail={d}")),
+        );
+        self.record_event(
+            record.ts_ms,
+            FlightEventKind::P2pUpgrade,
+            (!record.peer_id.is_empty()).then_some(record.peer_id.as_str()),
+            summary_detail,
+        );
+        while self.p2p_recent.len() >= MAX_P2P_DIAG_ATTEMPTS {
+            self.p2p_recent.pop_front();
+        }
+        self.p2p_recent.push_back(record);
     }
 
     /// Returns a shared atomic counter incremented by spawned async bulk receive tasks (e.g.
@@ -1868,6 +2165,10 @@ impl FlightRecorder {
                         min_rtt_ms: acc.min_ms.min(p.current_rtt_ms),
                         max_rtt_ms: acc.max_ms.max(p.current_rtt_ms),
                         samples: acc.samples,
+                        path_kind: p.path_kind,
+                        supports_symmetric_v2: p.supports_symmetric_v2,
+                        relay_peer_observed_ip: p.relay_peer_observed_ip.map(ToOwned::to_owned),
+                        port_map_protocol: p.port_map_protocol,
                     }
                 } else {
                     PeerRttStats {
@@ -1878,11 +2179,18 @@ impl FlightRecorder {
                         min_rtt_ms: p.current_rtt_ms,
                         max_rtt_ms: p.current_rtt_ms,
                         samples: 1,
+                        path_kind: p.path_kind,
+                        supports_symmetric_v2: p.supports_symmetric_v2,
+                        relay_peer_observed_ip: p.relay_peer_observed_ip.map(ToOwned::to_owned),
+                        port_map_protocol: p.port_map_protocol,
                     }
                 }
             })
             .collect();
         peer_rtt.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+
+        let mut p2p = self.p2p_summary.clone();
+        p2p.recent_attempts = self.p2p_recent.iter().cloned().collect();
 
         DiagnosticsSnapshot {
             local_device_id: local_device_id.to_owned(),
@@ -1900,10 +2208,21 @@ impl FlightRecorder {
             peer_rtt,
             usp_streams: Vec::new(),
             usp_traffic: UspTrafficSummary::default(),
+            p2p,
             trace_status: TraceStatus::default(),
             trace_anomalies: Vec::new(),
             recent_events: self.events.iter().cloned().collect(),
         }
+    }
+}
+
+fn truncate_utf8_in_place(s: &mut String, max_chars: usize) {
+    if s.chars().count() <= max_chars {
+        return;
+    }
+    if let Some((byte_idx, _)) = s.char_indices().nth(max_chars) {
+        s.truncate(byte_idx);
+        s.push('…');
     }
 }
 
@@ -1971,6 +2290,10 @@ mod tests {
                 remote_addr: "192.168.1.20:54466",
                 is_outbound: true,
                 current_rtt_ms: 2.0,
+                path_kind: Some(TransportPathKind::DirectLan),
+                supports_symmetric_v2: true,
+                relay_peer_observed_ip: None,
+                port_map_protocol: None,
             }],
         );
         assert_eq!(snap.counters.datagrams_tx, 2);
@@ -2586,5 +2909,133 @@ mod tests {
             after_stop.total.tx_bytes,
             conc_tx + after_stop.overflow.tx_bytes
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn flight_recorder_p2p_diagnostics_bounds_ring_preserves_nat_profile_and_roundtrips() {
+        let mut rec = FlightRecorder::with_default_capacity();
+        // Record 30 attempts (> MAX_P2P_DIAG_ATTEMPTS = 24) covering every outcome & strategy.
+        for i in 1..=30u64 {
+            let (outcome, strategy, path_kind, nat_behavior, port_map, ipv6) = match i % 5 {
+                0 => (
+                    P2pAttemptOutcome::Succeeded,
+                    Some(PunchStrategy::DirectIpv6),
+                    Some(TransportPathKind::DirectWanIpv6),
+                    NatMappingBehavior::EndpointIndependent,
+                    Some(PortMapProtocol::UpnpIgd),
+                    true,
+                ),
+                1 => (
+                    P2pAttemptOutcome::Succeeded,
+                    Some(PunchStrategy::SymmetricBirthdayIpv4),
+                    Some(TransportPathKind::DirectWanIpv4),
+                    NatMappingBehavior::SequentialSymmetric { stride: 2 },
+                    None,
+                    false,
+                ),
+                2 => (
+                    P2pAttemptOutcome::Failed,
+                    None,
+                    None,
+                    NatMappingBehavior::RandomSymmetric,
+                    None,
+                    false,
+                ),
+                3 => (
+                    P2pAttemptOutcome::Rejected,
+                    None,
+                    None,
+                    NatMappingBehavior::Unknown,
+                    None,
+                    false,
+                ),
+                _ => (
+                    P2pAttemptOutcome::Expired,
+                    None,
+                    None,
+                    NatMappingBehavior::Unknown,
+                    None,
+                    false,
+                ),
+            };
+            rec.record_p2p_attempt(P2pAttemptRecord {
+                ts_ms: 1_700_000_000_000 + i * 1_000,
+                peer_id: format!("peer-{i}"),
+                role: if i % 2 == 0 {
+                    "initiator".to_owned()
+                } else {
+                    "responder".to_owned()
+                },
+                attempt_id: i,
+                outcome,
+                duration_ms: 150 + i,
+                local_nat_behavior: nat_behavior,
+                local_ipv6_available: ipv6,
+                local_port_map_protocol: port_map,
+                local_v6_candidates: usize::from(ipv6),
+                local_v4_candidates: usize::from(nat_behavior != NatMappingBehavior::Unknown),
+                strategy,
+                path_kind,
+                detail: (outcome != P2pAttemptOutcome::Succeeded)
+                    .then(|| "x".repeat(300)),
+                ..P2pAttemptRecord::default()
+            });
+        }
+        // An early rejection with no observed NAT probe must NOT erase latest_nat_profile.
+        rec.record_p2p_attempt(P2pAttemptRecord {
+            ts_ms: 1_700_000_050_000,
+            peer_id: "peer-busy".to_owned(),
+            role: "initiator".to_owned(),
+            attempt_id: 99,
+            outcome: P2pAttemptOutcome::Deferred,
+            detail: Some("peer busy".to_owned()),
+            ..P2pAttemptRecord::default()
+        });
+
+        let snap = rec.snapshot("mac-local", 999, &[]);
+        assert_eq!(snap.p2p.total_attempts, 31);
+        assert_eq!(snap.p2p.succeeded, 12);
+        assert_eq!(snap.p2p.failed, 6);
+        assert_eq!(snap.p2p.rejected, 6);
+        assert_eq!(snap.p2p.expired, 6);
+        assert_eq!(snap.p2p.deferred, 1);
+        assert_eq!(snap.p2p.by_strategy.direct_ipv6, 6);
+        assert_eq!(snap.p2p.by_strategy.symmetric_birthday_ipv4, 6);
+        assert_eq!(snap.p2p.recent_attempts.len(), MAX_P2P_DIAG_ATTEMPTS);
+        assert_eq!(snap.p2p.recent_attempts.last().unwrap().attempt_id, 99);
+        let nat = snap
+            .p2p
+            .latest_nat_profile
+            .as_ref()
+            .expect("latest_nat_profile must be preserved across empty deferred record");
+        assert!(nat.ipv6_available);
+        assert_eq!(nat.port_map_protocol, Some(PortMapProtocol::UpnpIgd));
+        assert!(
+            snap.p2p
+                .recent_attempts
+                .iter()
+                .filter_map(|a| a.detail.as_deref())
+                .all(|d| d.chars().count() <= 241),
+            "overlong failure details must be bounded"
+        );
+        assert!(
+            snap.recent_events
+                .iter()
+                .any(|e| e.kind == FlightEventKind::P2pUpgrade),
+            "flight events must include P2pUpgrade breadcrumbs"
+        );
+
+        let raw = serde_json::to_string(&snap).expect("serialize snapshot");
+        let parsed: DiagnosticsSnapshot =
+            serde_json::from_str(&raw).expect("deserialize snapshot");
+        assert_eq!(parsed.p2p, snap.p2p);
+
+        // Verify backward compatibility with legacy DiagnosticsSnapshot JSON lacking `p2p` / `path_kind`.
+        let legacy_json = r#"{"local_device_id":"old-mac","os":"macos","app_version":"0.3.13","uptime_ms":1,"connected_peers":1,"ring_capacity":256,"total_events_recorded":0,"counters":{},"capture":{},"injector":{},"windows_elevated":{},"log_file_path":null,"peer_rtt":[{"peer_id":"win","remote_addr":"192.168.1.5:54466","is_outbound":true,"rtt_ms":2.0,"min_rtt_ms":1.0,"max_rtt_ms":3.0,"samples":4}],"usp_streams":[],"trace_status":{},"recent_events":[]}"#;
+        let legacy: DiagnosticsSnapshot =
+            serde_json::from_str(legacy_json).expect("deserialize legacy snapshot");
+        assert!(legacy.p2p.is_empty());
+        assert_eq!(legacy.peer_rtt[0].path_kind, None);
     }
 }

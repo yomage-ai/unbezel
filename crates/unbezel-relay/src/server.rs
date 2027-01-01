@@ -221,7 +221,18 @@ impl CircuitPurpose {
 
 struct PresenceEntry {
     conn_id: u64,
+    observed_ip: Option<IpAddr>,
     tx: mpsc::Sender<String>,
+}
+
+const fn normalize_observed_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
 }
 
 type PairKey = (u64, [u8; 32], [u8; 32], CircuitPurpose);
@@ -313,6 +324,7 @@ impl ControlState {
         &self,
         account_id: u64,
         fp: [u8; 32],
+        observed_ip: Option<IpAddr>,
     ) -> Option<(u64, mpsc::Receiver<String>, String)> {
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
@@ -323,7 +335,14 @@ impl ControlState {
             let account_map = map.entry(account_id).or_default();
             // Replacing an older connection drops its `Sender`, terminating that SSE stream.
             let replaced = account_map
-                .insert(fp, PresenceEntry { conn_id, tx })
+                .insert(
+                    fp,
+                    PresenceEntry {
+                        conn_id,
+                        observed_ip,
+                        tx,
+                    },
+                )
                 .is_some();
             let initial = Self::format_presence_event(account_map, &fp);
             let mut notify = Vec::new();
@@ -385,10 +404,18 @@ impl ControlState {
         }
     }
 
+    fn peer_observed_ip(&self, account_id: u64, peer_fp: [u8; 32]) -> Option<IpAddr> {
+        self.presence
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&account_id)?.get(&peer_fp)?.observed_ip)
+    }
+
     #[allow(clippy::too_many_lines)]
     fn handle_rendezvous(
         &self,
         account_id: u64,
+        requester_ip: Option<IpAddr>,
         req: &RendezvousRequest,
     ) -> Result<RendezvousResponse, (u16, &'static str)> {
         if !self.check_rendezvous_rate(account_id) {
@@ -415,6 +442,7 @@ impl ControlState {
         let peer_side = 1 - side;
         let pair_key = (account_id, fp0, fp1, purpose);
         let now = Instant::now();
+        let peer_observed_ip = self.peer_observed_ip(account_id, peer_fp);
 
         let (resp, peer_event) = {
             let mut pairs = self
@@ -437,6 +465,7 @@ impl ControlState {
                         &existing.secrets[usize::from(peer_side)],
                         &udp_addr,
                         expires_in_secs,
+                        requester_ip,
                     );
                     let resp = RendezvousResponse {
                         circuit_id: existing.circuit_id,
@@ -445,6 +474,7 @@ impl ControlState {
                         secret_b64: BASE64.encode(existing.secrets[usize::from(side)]),
                         udp_addr,
                         expires_in_secs,
+                        peer_observed_ip,
                     };
                     (resp, peer_event)
                 } else {
@@ -468,6 +498,8 @@ impl ControlState {
                         generation,
                         ttl_secs,
                         now,
+                        requester_ip,
+                        peer_observed_ip,
                     )?
                 }
             } else {
@@ -484,6 +516,8 @@ impl ControlState {
                     generation,
                     ttl_secs,
                     now,
+                    requester_ip,
+                    peer_observed_ip,
                 )?
             }
         };
@@ -507,6 +541,8 @@ impl ControlState {
         generation: u32,
         ttl_secs: u32,
         now: Instant,
+        requester_ip: Option<IpAddr>,
+        peer_observed_ip: Option<IpAddr>,
     ) -> Result<(RendezvousResponse, String), (u16, &'static str)> {
         let shard = self.shard_for_account(account_id);
         let circuit_id = self.next_circuit_id.fetch_add(1, Ordering::Relaxed);
@@ -562,6 +598,7 @@ impl ControlState {
             &secrets[usize::from(peer_side)],
             &udp_addr,
             ttl_secs,
+            requester_ip,
         );
         let resp = RendezvousResponse {
             circuit_id,
@@ -570,6 +607,7 @@ impl ControlState {
             secret_b64: BASE64.encode(secrets[usize::from(side)]),
             udp_addr,
             expires_in_secs: ttl_secs,
+            peer_observed_ip,
         };
         Ok((resp, peer_event))
     }
@@ -890,6 +928,9 @@ pub struct RendezvousResponse {
     pub secret_b64: String,
     pub udp_addr: String,
     pub expires_in_secs: u32,
+    /// Relay-observed control-plane IP of the remote peer (for attested P2P target verification).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_observed_ip: Option<IpAddr>,
 }
 
 /// Response payload for `POST /v1/probe` (short-lived single-side UDP path verification circuit).
@@ -1058,7 +1099,7 @@ impl RelayServer {
                         break;
                     }
                     accepted = control_listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
+                        let Ok((stream, peer)) = accepted else {
                             continue;
                         };
                         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
@@ -1067,13 +1108,14 @@ impl RelayServer {
                         };
                         let acceptor = acceptor.clone();
                         let st = Arc::clone(&state_ctl);
+                        let peer_ip = normalize_observed_ip(peer.ip());
                         tokio::spawn(async move {
                             let _permit = permit;
                             let _ = stream.set_nodelay(true);
                             if let Ok(Ok(tls_stream)) =
                                 timeout(HTTP_IO_TIMEOUT, acceptor.accept(stream)).await
                             {
-                                serve_http_connection(tls_stream, &st, false).await;
+                                serve_http_connection(tls_stream, Some(peer_ip), &st, false).await;
                             }
                         });
                     }
@@ -1100,7 +1142,7 @@ impl RelayServer {
                             let st = Arc::clone(&st);
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                serve_http_connection(stream, &st, true).await;
+                                serve_http_connection(stream, None, &st, true).await;
                             });
                         }
                     }
@@ -1164,8 +1206,12 @@ impl RelayServer {
     }
 }
 
-async fn serve_http_connection<S>(mut stream: S, state: &ControlState, metrics_only: bool)
-where
+async fn serve_http_connection<S>(
+    mut stream: S,
+    peer_ip: Option<IpAddr>,
+    state: &ControlState,
+    metrics_only: bool,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let Ok(Ok(req)) = timeout(HTTP_IO_TIMEOUT, read_http_request(&mut stream)).await else {
@@ -1173,7 +1219,7 @@ where
     };
 
     if !metrics_only && req.method == "GET" && req.path == "/v1/events" {
-        serve_sse_events(stream, state, &req).await;
+        serve_sse_events(stream, peer_ip, state, &req).await;
         return;
     }
 
@@ -1200,7 +1246,7 @@ where
             _ => (404, "application/json", r#"{"error":"not found"}"#.to_owned()),
         }
     } else {
-        dispatch_control_request(state, &req)
+        dispatch_control_request(state, peer_ip, &req)
     };
 
     write_http_response(&mut stream, status, content_type, &body).await;
@@ -1251,8 +1297,12 @@ async fn write_sse_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) ->
 }
 
 #[allow(clippy::too_many_lines)]
-async fn serve_sse_events<S>(mut stream: S, state: &ControlState, req: &HttpRequest)
-where
+async fn serve_sse_events<S>(
+    mut stream: S,
+    peer_ip: Option<IpAddr>,
+    state: &ControlState,
+    req: &HttpRequest,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let Some(token) = req.bearer_token.as_deref() else {
@@ -1312,7 +1362,8 @@ where
         return;
     }
 
-    let Some((conn_id, mut rx, initial_event)) = state.register_presence(account_id, fp) else {
+    let Some((conn_id, mut rx, initial_event)) = state.register_presence(account_id, fp, peer_ip)
+    else {
         write_http_response(
             &mut stream,
             500,
@@ -1380,7 +1431,11 @@ where
 }
 
 #[allow(clippy::too_many_lines)]
-fn dispatch_control_request(state: &ControlState, req: &HttpRequest) -> (u16, &'static str, String) {
+fn dispatch_control_request(
+    state: &ControlState,
+    peer_ip: Option<IpAddr>,
+    req: &HttpRequest,
+) -> (u16, &'static str, String) {
     if req.method == "GET" && (req.path == "/healthz" || req.path == "/v1/health") {
         let st = state.collect_stats();
         return (
@@ -1419,7 +1474,7 @@ fn dispatch_control_request(state: &ControlState, req: &HttpRequest) -> (u16, &'
                     r#"{"error":"invalid rendezvous JSON"}"#.to_owned(),
                 );
             };
-            match state.handle_rendezvous(account_id, &parsed) {
+            match state.handle_rendezvous(account_id, peer_ip, &parsed) {
                 Ok(resp) => (
                     200,
                     "application/json",
@@ -1824,8 +1879,9 @@ fn format_incoming_rendezvous_event(
     peer_secret: &[u8; 32],
     udp_addr: &str,
     expires_in_secs: u32,
+    peer_observed_ip: Option<IpAddr>,
 ) -> String {
-    let data = serde_json::json!({
+    let mut data = serde_json::json!({
         "peer_fp": encode_hex_32(requester_fp),
         "purpose": purpose.as_str(),
         "circuit_id": circuit_id,
@@ -1835,6 +1891,11 @@ fn format_incoming_rendezvous_event(
         "udp_addr": udp_addr,
         "expires_in_secs": expires_in_secs,
     });
+    if let Some(ip) = peer_observed_ip
+        && let Some(obj) = data.as_object_mut()
+    {
+        obj.insert("peer_observed_ip".to_owned(), serde_json::json!(ip));
+    }
     format!("event: incoming_rendezvous\ndata: {data}\n\n")
 }
 

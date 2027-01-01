@@ -9,19 +9,21 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
 use serde_json::json;
 use tokio::time;
 use unbezel_proto::{ClipboardIsolation, DeviceId, PeerAccessPolicy, PeerRelation, WanP2pSignal};
-use unbezel_runtime::{CrossingMode, HubCommand, HubPeerSnapshot};
+use unbezel_runtime::{
+    CrossingMode, HubCommand, HubPeerSnapshot, P2pAttemptOutcome, P2pAttemptRecord,
+};
 use unbezel_transport::{
-    ConnectionPath, PeerFingerprint, PeerSession, PersonalLink, RelayControlEndpoint,
+    ConnectionPath, P2pDiscoveryOptions, P2pPathBundle, P2pPunchOptions, P2pV2Secret,
+    PeerFingerprint, PeerSession, PersonalLink, PunchRole, PunchStrategy, RelayControlEndpoint,
     RelayPresenceClient, RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport,
-    RelayProfileUri, bind_and_discover_wan_udp_candidates, generate_p2p_punch_token,
-    probe_relay_endpoint, punch_udp_hole_async,
+    RelayProfileUri, generate_p2p_punch_token, probe_relay_endpoint,
 };
 
 use crate::{
@@ -36,7 +38,7 @@ const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const RELAY_LEASE_TTL_SECS: u32 = 3600;
 const PENDING_VIEWER_TTL: Duration = Duration::from_secs(30);
 const P2P_STUN_TIMEOUT: Duration = Duration::from_millis(2500);
-const P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(3);
+const P2P_PUNCH_TIMEOUT: Duration = Duration::from_secs(4);
 const P2P_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const P2P_PENDING_OFFER_TTL: Duration = Duration::from_secs(8);
 const P2P_MAX_AUTO_FAILURES: u32 = 3;
@@ -92,8 +94,7 @@ pub(super) enum MetadataSyncLease {
 pub(super) struct PendingP2pOffer {
     pub(super) attempt_id: u64,
     pub(super) peer_id: DeviceId,
-    pub(super) socket: UdpSocket,
-    pub(super) punch_token: [u8; 16],
+    pub(super) bundle: P2pPathBundle,
     pub(super) created_at: time::Instant,
 }
 
@@ -113,7 +114,7 @@ pub(super) struct RelayState {
     /// Tracks active peer fingerprints connected via relay (normalized lowercase full hex).
     /// Also synchronized with authoritative `HubPeerSnapshot::connection_path` once available.
     pub(super) relayed_fps: HashSet<String>,
-    /// Currently connected personal peers that advertised `WAN_P2P_CAP_PROBE` (lowercase 64-hex).
+    /// Currently connected personal peers that advertised `WAN_P2P_CAP_PROBE` / v4 `WAN_P2P`.
     pub(super) p2p_capable_fps: HashSet<String>,
     /// Fingerprints with an active P2P STUN / UDP hole-punch / QUIC upgrade task in flight.
     pub(super) p2p_in_flight: HashSet<String>,
@@ -1447,7 +1448,24 @@ impl BackendState {
             .map(|(fp, _)| fp.clone())
             .collect();
         for fp in expired_offers {
-            self.relay.p2p_pending_offers.remove(&fp);
+            if let Some(offer) = self.relay.p2p_pending_offers.remove(&fp)
+                && let Some(ref hub) = self.hub_client
+            {
+                let mut rec = P2pAttemptRecord {
+                    peer_id: offer.peer_id.as_str().to_owned(),
+                    role: "initiator".to_owned(),
+                    attempt_id: offer.attempt_id,
+                    outcome: P2pAttemptOutcome::Expired,
+                    duration_ms: u64::try_from(
+                        now.saturating_duration_since(offer.created_at).as_millis(),
+                    )
+                    .unwrap_or(u64::MAX),
+                    detail: Some("offer timed out waiting for Answer".to_owned()),
+                    ..P2pAttemptRecord::default()
+                };
+                rec.apply_bundle_telemetry(&offer.bundle.telemetry_summary());
+                let _ = hub.record_p2p_attempt(rec);
+            }
             self.relay.p2p_in_flight.remove(&fp);
             self.record_p2p_failure(&fp, now);
         }
@@ -1869,29 +1887,37 @@ impl BackendState {
         self.relay.p2p_in_flight.insert(fp_lower.clone());
         let tx = self.internal_tx.clone();
         let session_gen = self.session_gen;
+        let secret_token = self.relay.secret.bearer_token.clone();
 
         tokio::spawn(async move {
+            let started = time::Instant::now();
             let result = async {
-                let (socket, discovered) =
-                    bind_and_discover_wan_udp_candidates(relay_udp_addr, P2P_STUN_TIMEOUT)
-                        .await
-                        .map_err(|e| e.to_string())?;
                 let punch_token = generate_p2p_punch_token().map_err(|e| e.to_string())?;
-                Ok::<_, String>((socket, punch_token, discovered.candidates))
+                let opts = P2pDiscoveryOptions {
+                    stun_timeout: P2P_STUN_TIMEOUT,
+                    ..P2pDiscoveryOptions::default()
+                };
+                let bundle = P2pPathBundle::prepare(relay_udp_addr, punch_token, &opts)
+                    .await
+                    .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                Ok::<_, String>(Box::new(bundle))
             }
             .await;
 
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let _ = tx.send(InternalEvent::P2pOfferReady {
                 session_gen,
                 fp: fp_lower,
                 peer_id,
                 attempt_id,
                 stun_addr: relay_udp_addr,
+                duration_ms,
                 result,
             });
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_p2p_offer_ready(
         &mut self,
         session_gen: u64,
@@ -1899,20 +1925,32 @@ impl BackendState {
         peer_id: DeviceId,
         attempt_id: u64,
         stun_addr: SocketAddr,
-        result: Result<(UdpSocket, [u8; 16], Vec<SocketAddr>), String>,
+        duration_ms: u64,
+        result: Result<Box<P2pPathBundle>, String>,
     ) {
         if session_gen != self.session_gen {
             return;
         }
-        let (socket, punch_token, candidates) = match result {
-            Ok(parts) => parts,
+        let bundle = match result {
+            Ok(bundle) => *bundle,
             Err(err) => {
                 self.relay.p2p_in_flight.remove(fp_lower);
                 self.record_p2p_failure(fp_lower, time::Instant::now());
+                if let Some(ref hub) = self.hub_client {
+                    let _ = hub.record_p2p_attempt(P2pAttemptRecord {
+                        peer_id: peer_id.as_str().to_owned(),
+                        role: "initiator".to_owned(),
+                        attempt_id,
+                        outcome: P2pAttemptOutcome::Failed,
+                        duration_ms,
+                        detail: Some(err.clone()),
+                        ..P2pAttemptRecord::default()
+                    });
+                }
                 self.push_diag_log(
                     "info",
                     "p2p",
-                    &format!("「{peer_id}」P2P STUN 探测未就绪（{err}），继续保持中继转发"),
+                    &format!("「{peer_id}」P2P 候选探测未就绪（{err}），继续保持中继转发"),
                 );
                 return;
             }
@@ -1932,20 +1970,24 @@ impl BackendState {
             return;
         }
 
-        let local_port = socket.local_addr().map_or(0, |a| a.port());
+        let ports = bundle.local_ports_summary();
+        let nat_desc = bundle.nat_profile.summary_zh();
+        let candidates = bundle.wire_candidates();
+        let punch_token = bundle.punch_token;
         let cand_count = candidates.len();
         self.push_diag_log(
             "info",
             "p2p",
-            &format!("正在向「{peer_id}」发起 P2P 直连打洞（本地 UDP {local_port}，候选 {cand_count} 个）…"),
+            &format!(
+                "正在向「{peer_id}」发起 P2P 双栈打洞（本地 UDP {ports}，候选 {cand_count} 个，{nat_desc}）…"
+            ),
         );
         self.relay.p2p_pending_offers.insert(
             fp_lower.to_owned(),
             PendingP2pOffer {
                 attempt_id,
                 peer_id: peer_id.clone(),
-                socket,
-                punch_token,
+                bundle,
                 created_at: time::Instant::now(),
             },
         );
@@ -1960,12 +2002,15 @@ impl BackendState {
         );
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(super) fn handle_wan_p2p_signal(
         &mut self,
         from: DeviceId,
         full_fingerprint_hex: &str,
         relay_udp_addr: Option<SocketAddr>,
+        supports_symmetric_v2: bool,
+        peer_observed_ip: Option<IpAddr>,
+        symmetric_v2_secret: Option<P2pV2Secret>,
         signal: WanP2pSignal,
     ) {
         let fp_lower = full_fingerprint_hex.trim().to_ascii_lowercase();
@@ -1989,6 +2034,8 @@ impl BackendState {
             }
             return;
         }
+        // Use ONLY the authoritative live signaling session's capability, relay-attested peer IP,
+        // and TLS-1.3-exporter-derived Phase-2 secret — never backfill from cached readiness maps.
         let not_paused = self
             .personal
             .devices()
@@ -2062,36 +2109,63 @@ impl BackendState {
                 let session_gen = self.session_gen;
                 let secret_token = self.relay.secret.bearer_token.clone();
 
+                let verified_peer_ipv4 = peer_observed_ip.and_then(|ip| match ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                });
+
                 tokio::spawn(async move {
+                    let started = time::Instant::now();
+                    let remote_v6 = candidates.iter().filter(|a| a.is_ipv6()).count();
+                    let remote_v4 = candidates.len().saturating_sub(remote_v6);
+                    let mut record = P2pAttemptRecord {
+                        peer_id: from.as_str().to_owned(),
+                        role: "responder".to_owned(),
+                        attempt_id,
+                        outcome: P2pAttemptOutcome::Failed,
+                        remote_v6_candidates: remote_v6,
+                        remote_v4_candidates: remote_v4,
+                        peer_supports_symmetric_v2: supports_symmetric_v2,
+                        has_verified_peer_ipv4: verified_peer_ipv4.is_some(),
+                        has_symmetric_v2_secret: symmetric_v2_secret.is_some(),
+                        ..P2pAttemptRecord::default()
+                    };
                     let result = async {
-                        let (socket, discovered) =
-                            bind_and_discover_wan_udp_candidates(effective_stun, P2P_STUN_TIMEOUT)
-                                .await
-                                .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                        let disc_opts = P2pDiscoveryOptions {
+                            stun_timeout: P2P_STUN_TIMEOUT,
+                            ..P2pDiscoveryOptions::default()
+                        };
+                        let bundle = P2pPathBundle::prepare(effective_stun, punch_token, &disc_opts)
+                            .await
+                            .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                        record.apply_bundle_telemetry(&bundle.telemetry_summary());
+                        let local_candidates = bundle.wire_candidates();
 
                         let _ = hub.send_wan_p2p_signal(
                             from.clone(),
                             WanP2pSignal::Answer {
                                 attempt_id,
-                                candidates: discovered.candidates,
+                                candidates: local_candidates,
                             },
                         );
 
-                        let peer_addr = punch_udp_hole_async(
-                            &socket,
-                            &candidates,
-                            punch_token,
-                            P2P_PUNCH_TIMEOUT,
-                        )
-                        .await
-                        .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
-
-                        let session = node
-                            .resume_via_punched_udp(
-                                socket,
-                                peer_addr,
-                                punch_token,
+                        let punch_opts = P2pPunchOptions {
+                            overall_timeout: P2P_PUNCH_TIMEOUT,
+                            attempt_id,
+                            peer_supports_symmetric_v2: supports_symmetric_v2,
+                            verified_peer_ipv4,
+                            symmetric_v2_secret,
+                            ..P2pPunchOptions::default()
+                        };
+                        record.symmetric_v2_eligible =
+                            bundle.is_symmetric_v2_eligible(&candidates, &punch_opts);
+                        let (session, strategy, path_kind) = node
+                            .establish_direct_p2p(
+                                bundle,
+                                &candidates,
+                                PunchRole::Responder,
                                 expected_fp,
+                                &punch_opts,
                                 P2P_HANDSHAKE_TIMEOUT,
                             )
                             .await
@@ -2101,13 +2175,28 @@ impl BackendState {
                             return Err("两台设备同名".to_owned());
                         }
                         space.admit(&session, &local_device).await?;
-                        Ok(session)
+                        record.strategy = Some(strategy);
+                        record.path_kind = Some(path_kind);
+                        record.established_rtt_ms = Some(session.rtt().as_secs_f64() * 1000.0);
+                        Ok((session, strategy))
                     }
                     .await;
+                    record.duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    match &result {
+                        Ok(_) => {
+                            record.outcome = P2pAttemptOutcome::Succeeded;
+                        }
+                        Err(err) => {
+                            record.outcome = P2pAttemptOutcome::Failed;
+                            record.detail = Some(err.clone());
+                        }
+                    }
                     let _ = tx.send(InternalEvent::P2pUpgradeFinished {
                         session_gen,
                         fp: fp_lower,
                         peer_id: from,
+                        record: Box::new(record),
                         result,
                     });
                 });
@@ -2138,23 +2227,46 @@ impl BackendState {
                 let session_gen = self.session_gen;
                 let secret_token = self.relay.secret.bearer_token.clone();
 
-                tokio::spawn(async move {
-                    let result = async {
-                        let peer_addr = punch_udp_hole_async(
-                            &offer.socket,
-                            &candidates,
-                            offer.punch_token,
-                            P2P_PUNCH_TIMEOUT,
-                        )
-                        .await
-                        .map_err(|e| redact_secret(&e.to_string(), &secret_token))?;
+                let verified_peer_ipv4 = peer_observed_ip.and_then(|ip| match ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                });
 
-                        let session = node
-                            .resume_via_punched_udp(
-                                offer.socket,
-                                peer_addr,
-                                offer.punch_token,
+                tokio::spawn(async move {
+                    let started = offer.created_at;
+                    let remote_v6 = candidates.iter().filter(|a| a.is_ipv6()).count();
+                    let remote_v4 = candidates.len().saturating_sub(remote_v6);
+                    let mut record = P2pAttemptRecord {
+                        peer_id: from.as_str().to_owned(),
+                        role: "initiator".to_owned(),
+                        attempt_id,
+                        outcome: P2pAttemptOutcome::Failed,
+                        remote_v6_candidates: remote_v6,
+                        remote_v4_candidates: remote_v4,
+                        peer_supports_symmetric_v2: supports_symmetric_v2,
+                        has_verified_peer_ipv4: verified_peer_ipv4.is_some(),
+                        has_symmetric_v2_secret: symmetric_v2_secret.is_some(),
+                        ..P2pAttemptRecord::default()
+                    };
+                    record.apply_bundle_telemetry(&offer.bundle.telemetry_summary());
+                    let result = async {
+                        let punch_opts = P2pPunchOptions {
+                            overall_timeout: P2P_PUNCH_TIMEOUT,
+                            attempt_id,
+                            peer_supports_symmetric_v2: supports_symmetric_v2,
+                            verified_peer_ipv4,
+                            symmetric_v2_secret,
+                            ..P2pPunchOptions::default()
+                        };
+                        record.symmetric_v2_eligible =
+                            offer.bundle.is_symmetric_v2_eligible(&candidates, &punch_opts);
+                        let (session, strategy, path_kind) = node
+                            .establish_direct_p2p(
+                                offer.bundle,
+                                &candidates,
+                                PunchRole::Initiator,
                                 expected_fp,
+                                &punch_opts,
                                 P2P_HANDSHAKE_TIMEOUT,
                             )
                             .await
@@ -2164,13 +2276,28 @@ impl BackendState {
                             return Err("两台设备同名".to_owned());
                         }
                         space.admit(&session, &local_device).await?;
-                        Ok(session)
+                        record.strategy = Some(strategy);
+                        record.path_kind = Some(path_kind);
+                        record.established_rtt_ms = Some(session.rtt().as_secs_f64() * 1000.0);
+                        Ok((session, strategy))
                     }
                     .await;
+                    record.duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    match &result {
+                        Ok(_) => {
+                            record.outcome = P2pAttemptOutcome::Succeeded;
+                        }
+                        Err(err) => {
+                            record.outcome = P2pAttemptOutcome::Failed;
+                            record.detail = Some(err.clone());
+                        }
+                    }
                     let _ = tx.send(InternalEvent::P2pUpgradeFinished {
                         session_gen,
                         fp: fp_lower,
                         peer_id: from,
+                        record: Box::new(record),
                         result,
                     });
                 });
@@ -2182,8 +2309,26 @@ impl BackendState {
                     .get(&fp_lower)
                     .is_some_and(|o| o.attempt_id == attempt_id)
                 {
-                    self.relay.p2p_pending_offers.remove(&fp_lower);
+                    let offer = self.relay.p2p_pending_offers.remove(&fp_lower);
                     self.relay.p2p_in_flight.remove(&fp_lower);
+                    if let Some(ref hub) = self.hub_client {
+                        let mut rec = P2pAttemptRecord {
+                            peer_id: from.as_str().to_owned(),
+                            role: "initiator".to_owned(),
+                            attempt_id,
+                            outcome: P2pAttemptOutcome::Rejected,
+                            duration_ms: offer.as_ref().map_or(0, |o| {
+                                u64::try_from(o.created_at.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX)
+                            }),
+                            detail: Some(reason.clone()),
+                            ..P2pAttemptRecord::default()
+                        };
+                        if let Some(ref o) = offer {
+                            rec.apply_bundle_telemetry(&o.bundle.telemetry_summary());
+                        }
+                        let _ = hub.record_p2p_attempt(rec);
+                    }
                     self.record_p2p_failure(&fp_lower, time::Instant::now());
                     self.push_diag_log(
                         "info",
@@ -2201,6 +2346,7 @@ impl BackendState {
         peer_id: &DeviceId,
         ok: bool,
         rtt_ms: Option<f64>,
+        strategy: Option<PunchStrategy>,
         err: Option<&str>,
     ) {
         self.relay.p2p_in_flight.remove(fp_lower);
@@ -2209,10 +2355,11 @@ impl BackendState {
             self.relay.relayed_fps.remove(fp_lower);
             self.relay.p2p_attempts.remove(fp_lower);
             let rtt_str = rtt_ms.map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} ms"));
+            let via = strategy.map_or("P2P 直连", PunchStrategy::label_zh);
             self.push_diag_log(
                 "ok",
                 "p2p",
-                &format!("已将「{peer_id}」无感升级为跨网 P2P 直连（延迟 {rtt_str}）"),
+                &format!("已将「{peer_id}」无感升级为跨网 P2P 直连（{via} · 延迟 {rtt_str}）"),
             );
         } else {
             self.record_p2p_failure(fp_lower, time::Instant::now());
@@ -2610,6 +2757,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn relay_server_shared_udp_stun_enables_p2p_direct_wan_upgrade() {
         use std::net::{Ipv4Addr, SocketAddr};
 
@@ -2673,20 +2821,41 @@ mod tests {
         )
         .unwrap();
 
-        let (res_a, res_b) = tokio::join!(
-            bind_and_discover_wan_udp_candidates(relay_udp, P2P_STUN_TIMEOUT),
-            bind_and_discover_wan_udp_candidates(relay_udp, P2P_STUN_TIMEOUT),
-        );
-        let (sock_a, cand_a) = res_a.expect("STUN A via relay UDP");
-        let (sock_b, cand_b) = res_b.expect("STUN B via relay UDP");
         let token = generate_p2p_punch_token().unwrap();
-        let (peer_a, peer_b) = tokio::join!(
-            punch_udp_hole_async(&sock_a, &cand_b.candidates, token, P2P_PUNCH_TIMEOUT),
-            punch_udp_hole_async(&sock_b, &cand_a.candidates, token, P2P_PUNCH_TIMEOUT),
+        let disc_opts = P2pDiscoveryOptions {
+            stun_timeout: P2P_STUN_TIMEOUT,
+            ..P2pDiscoveryOptions::default()
+        };
+        let (res_a, res_b) = tokio::join!(
+            P2pPathBundle::prepare(relay_udp, token, &disc_opts),
+            P2pPathBundle::prepare(relay_udp, token, &disc_opts),
         );
+        let bundle_a = res_a.expect("STUN A via relay UDP");
+        let bundle_b = res_b.expect("STUN B via relay UDP");
+        let wire_a = bundle_a.wire_candidates();
+        let wire_b = bundle_b.wire_candidates();
+        let (role_a, role_b) = if fp_a.0 < fp_b.0 {
+            (PunchRole::Initiator, PunchRole::Responder)
+        } else {
+            (PunchRole::Responder, PunchRole::Initiator)
+        };
+        let punch_opts = P2pPunchOptions {
+            overall_timeout: P2P_PUNCH_TIMEOUT,
+            ..P2pPunchOptions::default()
+        };
         let (sess_a, sess_b) = tokio::join!(
-            node_a.resume_via_punched_udp(sock_a, peer_a.unwrap(), token, fp_b, P2P_HANDSHAKE_TIMEOUT),
-            node_b.resume_via_punched_udp(sock_b, peer_b.unwrap(), token, fp_a, P2P_HANDSHAKE_TIMEOUT),
+            async {
+                let punched = bundle_a.race_punch(&wire_b, role_a, &punch_opts).await?;
+                node_a
+                    .resume_via_punched_path(punched, fp_b, P2P_HANDSHAKE_TIMEOUT)
+                    .await
+            },
+            async {
+                let punched = bundle_b.race_punch(&wire_a, role_b, &punch_opts).await?;
+                node_b
+                    .resume_via_punched_path(punched, fp_a, P2P_HANDSHAKE_TIMEOUT)
+                    .await
+            },
         );
         let sess_a = sess_a.expect("P2P QUIC A");
         let sess_b = sess_b.expect("P2P QUIC B");

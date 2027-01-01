@@ -74,11 +74,13 @@ pub use ssh::{
 pub use telemetry::{
     ALWAYS_ON_INPUT_GAP_US, ANOMALY_COOLDOWN_MS, ANOMALY_POST_WINDOW_MS, ANOMALY_PRE_WINDOW_MS,
     DEFAULT_FLIGHT_RING_CAPACITY, DiagnosticsSnapshot, FlightEvent, FlightEventKind,
-    FlightRecorder, MAX_INPUT_TRACE_SAMPLES, MAX_TRACE_ANOMALY_SNAPSHOTS, MAX_TRACE_SAMPLES,
-    MAX_USP_TRAFFIC_PEERS, PeerRttStats, PeerUspTrafficStats, RuntimeTrafficSnapshot,
-    StreamTraceRecorder, TelemetryCounters, TraceAnomalySnapshot, TraceAnomalySummary,
-    TraceEventKind, TraceSample, TraceStatus, USP_HISTORY_RING_CAPACITY, UspDiagnosticsRegistry,
-    UspSecondSample, UspStartupTiming, UspStreamDiagnostics, UspTrafficBucket, UspTrafficSummary,
+    FlightRecorder, MAX_INPUT_TRACE_SAMPLES, MAX_P2P_DIAG_ATTEMPTS, MAX_TRACE_ANOMALY_SNAPSHOTS,
+    MAX_TRACE_SAMPLES, MAX_USP_TRAFFIC_PEERS, NatProfileSnapshot, P2pAttemptOutcome,
+    P2pAttemptRecord, P2pDiagnosticsSummary, P2pStrategyCounts, PeerRttStats, PeerUspTrafficStats,
+    RuntimeTrafficSnapshot, StreamTraceRecorder, TelemetryCounters, TraceAnomalySnapshot,
+    TraceAnomalySummary, TraceEventKind, TraceSample, TraceStatus, USP_HISTORY_RING_CAPACITY,
+    UspDiagnosticsRegistry, UspSecondSample, UspStartupTiming, UspStreamDiagnostics,
+    UspTrafficBucket, UspTrafficSummary,
 };
 pub use unbezel_core::{
     Alignment, CrossingMode, EdgeApproachClearDiag, EdgeApproachClearReason, ExtractedOtp,
@@ -101,6 +103,12 @@ pub use unbezel_stream_hw::{
 pub use unbezel_stream_transport::{
     RelayServerConfig, RelayServerStats, StunResponder, UdpRelayServer, discover_reflexive_addr,
     punch_udp_hole,
+};
+pub use unbezel_transport::{
+    CandidateOrigin, NatMappingBehavior, NatProfile, P2pBundleTelemetry, P2pCandidate,
+    P2pDiscoveryOptions, P2pPathBundle, P2pPunchOptions, P2pV2Secret, PathQualitySample,
+    PathSwitchDecision, PathSwitchPolicy, PortMapProtocol, PortMappingLease, PunchRole,
+    PunchStrategy, PunchedPath, TransportPathKind,
 };
 pub use usp_stream::{
     RgbaScaleScratch, StreamTelemetrySnapshot, UspCaptureMode, UspCursorShapeRgba, UspCursorUpdate,

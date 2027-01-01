@@ -1,15 +1,26 @@
 #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
 mod ios_udp;
 mod p2p;
+mod path;
+mod port_map;
 mod relay;
 mod relay_client;
 
 pub use p2p::{
-    MAX_P2P_CANDIDATES, PUNCH_MAGIC, PUNCH_OP_ACK, PUNCH_OP_PROBE, PUNCH_PACKET_LEN,
+    MAX_P2P_CANDIDATES, MAX_P2P_WIRE_CANDIDATES, P2pBundleTelemetry, P2pDiscoveryOptions,
+    P2pPathBundle, P2pPunchOptions, P2pV2Secret, PUNCH_MAGIC, PUNCH_OP_ACK, PUNCH_OP_PROBE,
+    PUNCH_PACKET_LEN, PUNCH_V2_MAGIC, PUNCH_V2_PACKET_LEN, PunchRole, PunchedPath,
     WanP2pCandidates, bind_and_discover_wan_udp_candidates, bind_p2p_udp_socket,
     decode_p2p_punch_packet, discover_wan_udp_candidates, encode_p2p_punch_packet,
     generate_p2p_punch_token, parse_dns_a_response, punch_udp_hole_async, sanitize_p2p_candidates,
 };
+pub use path::{
+    CandidateOrigin, NatMappingBehavior, NatProfile, P2pCandidate, PathQualitySample,
+    PathSwitchDecision, PathSwitchPolicy, PortMapProtocol, PunchStrategy, TransportPathKind,
+    classify_ipv4_nat_behavior,
+};
+pub(crate) use port_map::detect_default_gateway_ipv4_sync;
+pub use port_map::{DEFAULT_PORT_MAP_LIFETIME_SECS, PortMappingLease, try_map_udp_port};
 pub use relay_client::{
     RelayConnectionInfo, RelayControlEndpoint, RelayLease, RelayPathStatus, RelayPresenceClient,
     RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport, RelayProfileUri,
@@ -19,11 +30,11 @@ pub use relay_client::{
 
 use std::{
     collections::{HashMap, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::{
         Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -41,7 +52,7 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{Mutex, Notify, mpsc, oneshot},
+    sync::{Mutex, Notify, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -2456,6 +2467,50 @@ async fn accept_any_lane_uni(lanes: &[Connection]) -> (usize, Result<RecvStream,
     }
 }
 
+const PATH_KIND_UNSET: u8 = 0;
+const PATH_KIND_DIRECT_LAN: u8 = 1;
+const PATH_KIND_DIRECT_WAN_IPV6: u8 = 2;
+const PATH_KIND_DIRECT_WAN_IPV4: u8 = 3;
+const PATH_KIND_RELAY: u8 = 4;
+
+const fn encode_path_kind(kind: TransportPathKind) -> u8 {
+    match kind {
+        TransportPathKind::DirectLan => PATH_KIND_DIRECT_LAN,
+        TransportPathKind::DirectWanIpv6 => PATH_KIND_DIRECT_WAN_IPV6,
+        TransportPathKind::DirectWanIpv4 => PATH_KIND_DIRECT_WAN_IPV4,
+        TransportPathKind::Relay => PATH_KIND_RELAY,
+    }
+}
+
+const fn decode_path_kind(raw: u8) -> Option<TransportPathKind> {
+    match raw {
+        PATH_KIND_DIRECT_LAN => Some(TransportPathKind::DirectLan),
+        PATH_KIND_DIRECT_WAN_IPV6 => Some(TransportPathKind::DirectWanIpv6),
+        PATH_KIND_DIRECT_WAN_IPV4 => Some(TransportPathKind::DirectWanIpv4),
+        PATH_KIND_RELAY => Some(TransportPathKind::Relay),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+struct PeerSessionExtras {
+    initial_circle_invite: StdMutex<Option<CircleInviteOffer>>,
+    initial_space_attestation: StdMutex<Option<SpaceAttestation>>,
+    port_mapping: StdMutex<Option<PortMappingLease>>,
+    transport_path_kind: AtomicU8,
+    relay_peer_observed_ip: StdMutex<Option<IpAddr>>,
+    /// Lock-free shutdown signal for background port-mapping lease renewal. Fired on both
+    /// `PeerSession::close()` and `Drop` of the last `Arc<PeerSessionExtras>` clone so the
+    /// renewal task never holds a strong `quinn::Connection` clone alive.
+    lease_stop: watch::Sender<bool>,
+}
+
+impl Drop for PeerSessionExtras {
+    fn drop(&mut self) {
+        let _ = self.lease_stop.send(true);
+    }
+}
+
 /// Active authenticated QUIC session with isolated Datagram, High-Priority Control, and Bulk lanes.
 ///
 /// When connected to a dual-connection peer, Lane 3 bulk streams run on dedicated companion QUIC
@@ -2480,8 +2535,7 @@ pub struct PeerSession {
     used_zero_rtt: bool,
     stripe_coordinator: Arc<StripeCoordinator>,
     pending_bulk_handles: Arc<Mutex<VecDeque<IncomingBulkStream>>>,
-    initial_circle_invite: Arc<StdMutex<Option<CircleInviteOffer>>>,
-    initial_space_attestation: Arc<StdMutex<Option<SpaceAttestation>>>,
+    extras: Arc<PeerSessionExtras>,
     protocol: NegotiatedProtocol,
 }
 
@@ -2525,8 +2579,14 @@ impl PeerSession {
             used_zero_rtt,
             stripe_coordinator: Arc::new(StripeCoordinator::default()),
             pending_bulk_handles: Arc::new(Mutex::new(VecDeque::new())),
-            initial_circle_invite: Arc::new(StdMutex::new(initial_circle_invite)),
-            initial_space_attestation: Arc::new(StdMutex::new(initial_space_attestation)),
+            extras: Arc::new(PeerSessionExtras {
+                initial_circle_invite: StdMutex::new(initial_circle_invite),
+                initial_space_attestation: StdMutex::new(initial_space_attestation),
+                port_mapping: StdMutex::new(None),
+                transport_path_kind: AtomicU8::new(PATH_KIND_UNSET),
+                relay_peer_observed_ip: StdMutex::new(None),
+                lease_stop: watch::channel(false).0,
+            }),
             protocol,
         }
     }
@@ -2581,7 +2641,8 @@ impl PeerSession {
 
     /// Takes the initial [`CircleInviteOffer`] delivered atomically in the handshake, if any.
     pub fn take_initial_circle_invite(&self) -> Option<CircleInviteOffer> {
-        self.initial_circle_invite
+        self.extras
+            .initial_circle_invite
             .lock()
             .ok()
             .and_then(|mut guard| guard.take())
@@ -2590,7 +2651,8 @@ impl PeerSession {
     /// Takes the remote peer's [`SpaceAttestation`] exchanged atomically during a space-attested
     /// circle handshake, if any.
     pub fn take_initial_space_attestation(&self) -> Option<SpaceAttestation> {
-        self.initial_space_attestation
+        self.extras
+            .initial_space_attestation
             .lock()
             .ok()
             .and_then(|mut guard| guard.take())
@@ -2653,6 +2715,158 @@ impl PeerSession {
     /// Returns the active network path (direct LAN/WAN or relayed circuit).
     pub fn connection_path(&self) -> ConnectionPath {
         self.connection_path.clone()
+    }
+
+    /// Returns the fine-grained transport path kind (`DirectLan`, `DirectWanIpv6`,
+    /// `DirectWanIpv4`, or `Relay`) for telemetry and future seamless path switching.
+    pub fn transport_path_kind(&self) -> TransportPathKind {
+        decode_path_kind(self.extras.transport_path_kind.load(Ordering::Acquire)).unwrap_or_else(
+            || TransportPathKind::from_connection_path(&self.connection_path, self.remote_addr()),
+        )
+    }
+
+    pub(super) fn set_transport_path_kind(&self, kind: TransportPathKind) {
+        self.extras
+            .transport_path_kind
+            .store(encode_path_kind(kind), Ordering::Release);
+    }
+
+    /// Returns the relay-attested remote peer IPv4/IPv6 observed on the relay control plane, if any.
+    pub fn relay_peer_observed_ip(&self) -> Option<IpAddr> {
+        self.extras
+            .relay_peer_observed_ip
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+    }
+
+    pub(super) fn set_relay_peer_observed_ip(&self, ip: Option<IpAddr>) {
+        if let Ok(mut guard) = self.extras.relay_peer_observed_ip.lock() {
+            *guard = ip;
+        }
+    }
+
+    /// Exports a 32-byte RFC 8446 §7.5 TLS 1.3 session-bound keying material secret for Phase-2
+    /// `UBH2` symmetric NAT traversal.
+    ///
+    /// Both endpoints of the active mTLS 1.3 QUIC session derive the exact same secret without
+    /// transmitting it on the wire, keeping Phase-2 authentication cryptographically independent
+    /// of the Phase-1 `UBHP` `punch_token`.
+    #[must_use]
+    pub fn export_p2p_v2_secret(&self) -> Option<[u8; 32]> {
+        let mut out = [0u8; 32];
+        self.connection
+            .export_keying_material(
+                &mut out,
+                b"EXPORTER-unbezel-p2p-v2",
+                b"unbezel-wan-p2p-symmetric-v2",
+            )
+            .ok()?;
+        Some(out)
+    }
+
+    /// Returns the active (non-expired) gateway `UPnP`/PCP/NAT-PMP port-mapping lease if this
+    /// session was established using an automatically mapped IPv4 port.
+    pub fn port_mapping(&self) -> Option<PortMappingLease> {
+        self.extras
+            .port_mapping
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+            .filter(|lease| !lease.is_expired(Instant::now()))
+    }
+
+    /// Attaches a uniquely owned gateway [`port_map::OwnedPortMapping`] to this session and spawns
+    /// a background renewal/cleanup task bound to application session ownership (`Weak<PeerSessionExtras>`
+    /// + `lease_stop` watch channel) so it never keeps an abandoned `quinn::Connection` alive.
+    pub(super) fn attach_port_mapping(&self, mut owned: port_map::OwnedPortMapping) {
+        let Some(initial_lease) = owned.lease().cloned() else {
+            return;
+        };
+        if self.closed.load(Ordering::Acquire) || self.connection.close_reason().is_some() {
+            drop(owned);
+            return;
+        }
+        if let Ok(mut guard) = self.extras.port_mapping.lock() {
+            *guard = Some(initial_lease);
+        }
+        let weak_extras = Arc::downgrade(&self.extras);
+        let mut stop_rx = self.extras.lease_stop.subscribe();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut consecutive_renew_failures: u32 = 0;
+                loop {
+                    if *stop_rx.borrow() || weak_extras.strong_count() == 0 {
+                        break;
+                    }
+                    let Some(active) = owned.lease().cloned() else {
+                        break;
+                    };
+                    let now = Instant::now();
+                    if active.is_expired(now) {
+                        if let Some(extras) = weak_extras.upgrade()
+                            && let Ok(mut guard) = extras.port_mapping.lock()
+                        {
+                            *guard = None;
+                        }
+                        break;
+                    }
+                    let half_life = active.lifetime / 2;
+                    let remaining = active
+                        .lifetime
+                        .saturating_sub(now.saturating_duration_since(active.acquired_at));
+                    let wait = if consecutive_renew_failures == 0 {
+                        let elapsed = now.saturating_duration_since(active.acquired_at);
+                        let min_wait = Duration::from_millis(50).min(half_life.max(Duration::from_millis(1)));
+                        half_life.saturating_sub(elapsed).max(min_wait)
+                    } else {
+                        // Retry before actual expiry on transient renewal failure.
+                        (remaining / 2)
+                            .max(Duration::from_millis(50))
+                            .min(Duration::from_secs(5))
+                            .min(remaining)
+                    };
+                    tokio::select! {
+                        biased;
+                        changed = stop_rx.changed() => {
+                            if changed.is_err() || *stop_rx.borrow() {
+                                break;
+                            }
+                        }
+                        () = tokio::time::sleep(wait) => {
+                            if *stop_rx.borrow() || weak_extras.strong_count() == 0 {
+                                break;
+                            }
+                            if let Some(renewed) = active.renew(Duration::from_millis(800)).await {
+                                consecutive_renew_failures = 0;
+                                owned.replace(renewed.clone());
+                                if let Some(extras) = weak_extras.upgrade()
+                                    && let Ok(mut guard) = extras.port_mapping.lock()
+                                {
+                                    *guard = Some(renewed);
+                                }
+                            } else {
+                                consecutive_renew_failures = consecutive_renew_failures.saturating_add(1);
+                                if active.is_expired(Instant::now()) {
+                                    if let Some(extras) = weak_extras.upgrade()
+                                        && let Ok(mut guard) = extras.port_mapping.lock()
+                                    {
+                                        *guard = None;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(extras) = weak_extras.upgrade()
+                    && let Ok(mut guard) = extras.port_mapping.lock()
+                {
+                    *guard = None;
+                }
+                let _ = owned.release_now(Duration::from_millis(400)).await;
+            });
+        }
     }
 
     /// A relayed connection's address belongs to the relay, not a direct media peer.
@@ -3161,6 +3375,7 @@ impl PeerSession {
     /// Closes the primary interactive connection and all companion bulk connections cleanly.
     pub fn close(&self, reason: &str) {
         self.closed.store(true, Ordering::Release);
+        let _ = self.extras.lease_stop.send(true);
         self.stripe_coordinator.abort_all();
         let bytes = reason.as_bytes();
         self.connection.close(VarInt::from_u32(0), bytes);

@@ -18,13 +18,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use unbezel_proto::UnbezelLogEntry;
-use unbezel_transport::{run_network_doctor, storage};
+use unbezel_transport::{PortMapProtocol, TransportPathKind, run_network_doctor, storage};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use crate::{
     crash::{CrashReport, load_recent_crash_reports},
     telemetry::{
-        DiagnosticsSnapshot, TraceAnomalySnapshot, TraceAnomalySummary, TraceSample, TraceStatus,
+        DiagnosticsSnapshot, P2pAttemptOutcome, P2pDiagnosticsSummary, TraceAnomalySnapshot,
+        TraceAnomalySummary, TraceSample, TraceStatus,
     },
 };
 
@@ -90,8 +91,13 @@ pub fn collect_net_doctor_json() -> Value {
     json!({
         "primary_ip": d.local_lan_ipv4.map(|ip| ip.to_string()),
         "all_ips": d.all_lan_ipv4s.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "preferred_global_ipv6": d.preferred_global_ipv6.map(|ip| ip.to_string()),
+        "all_ipv6s": d.all_candidate_ipv6s.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "ipv6_global_ready": d.preferred_global_ipv6.is_some(),
+        "default_gateway_ipv4": d.default_gateway_ipv4.map(|ip| ip.to_string()),
         "tun_proxy": d.detected_tun_proxy,
         "udp_bind_ok": d.udp_bind_ok,
+        "udp_v6_bind_ok": d.udp_v6_bind_ok,
         "mdns_ok": d.mdns_daemon_ok,
         "notes": d.notes,
     })
@@ -115,7 +121,16 @@ pub fn analyze_bundle_hints(input: &DiagnosticBundleInput) -> Vec<String> {
         {
             hints.push("本机 UDP 套接字绑定失败，USP 实时串流将被迫回退".to_owned());
         }
+        if !nd
+            .get("udp_v6_bind_ok")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            hints.push("本机 IPv6 UDP 套接字绑定失败，跨网 P2P 将无法尝试 IPv6 直连".to_owned());
+        }
     }
+
+    inspect_p2p_hints("本机", &input.local_diagnostics.p2p, &mut hints);
 
     for stream in &input.local_diagnostics.usp_streams {
         inspect_stream_hints(
@@ -130,6 +145,7 @@ pub fn analyze_bundle_hints(input: &DiagnosticBundleInput) -> Vec<String> {
         if let Some(ref raw) = peer.diagnostics_json
             && let Ok(snap) = serde_json::from_str::<DiagnosticsSnapshot>(raw)
         {
+            inspect_p2p_hints(&format!("对端({})", peer.peer_id), &snap.p2p, &mut hints);
             for stream in &snap.usp_streams {
                 inspect_stream_hints(
                     &format!("对端({})", peer.peer_id),
@@ -295,16 +311,97 @@ fn inspect_stream_hints(
     }
 }
 
+fn inspect_p2p_hints(side: &str, p2p: &P2pDiagnosticsSummary, hints: &mut Vec<String>) {
+    if p2p.failed == 0 || p2p.succeeded > 0 {
+        return;
+    }
+    let last_fail = p2p
+        .recent_attempts
+        .iter()
+        .rev()
+        .find(|a| a.outcome == P2pAttemptOutcome::Failed);
+    let nat_label = last_fail
+        .map(|a| a.local_nat_behavior.label_zh())
+        .or_else(|| {
+            p2p.latest_nat_profile
+                .as_ref()
+                .map(|n| n.ipv4_behavior.label_zh())
+        })
+        .unwrap_or_else(|| "未知".to_owned());
+    let has_v6 = last_fail
+        .map(|a| a.local_ipv6_available)
+        .or_else(|| p2p.latest_nat_profile.as_ref().map(|n| n.ipv6_available))
+        .unwrap_or(false);
+    let port_map = last_fail
+        .and_then(|a| a.local_port_map_protocol)
+        .or_else(|| {
+            p2p.latest_nat_profile
+                .as_ref()
+                .and_then(|n| n.port_map_protocol)
+        })
+        .map_or("无", PortMapProtocol::label);
+    let reason = last_fail
+        .and_then(|a| a.detail.as_deref())
+        .unwrap_or("未知原因");
+    hints.push(format!(
+        "{side} 跨网 P2P 直连尚未打通（失败 {} 次，NAT={nat_label}，IPv6={}，端口映射={port_map}，最近原因：{reason}）",
+        p2p.failed,
+        if has_v6 { "可用" } else { "不可用" },
+    ));
+
+    if let Some(fail) = last_fail {
+        if fail.local_ipv6_available
+            && fail.remote_v6_candidates == 0
+            && fail.remote_v4_candidates > 0
+        {
+            hints.push(format!(
+                "{side} 具备公网 IPv6，但对端未上报 IPv6 候选（对端网络可能未开启 IPv6）"
+            ));
+        }
+        if fail.local_nat_behavior.is_symmetric()
+            && fail.local_port_map_protocol.is_none()
+            && !fail.local_ipv6_available
+        {
+            hints.push(format!(
+                "{side} 处于对称 NAT 且无公网 IPv6/网关端口映射（PCP/NAT-PMP/UPnP），建议在路由器开启 IPv6 或 UPnP"
+            ));
+        }
+        if fail.local_nat_behavior.is_symmetric()
+            && !fail.peer_supports_symmetric_v2
+            && (fail.remote_v4_candidates > 0 || fail.remote_v6_candidates > 0)
+        {
+            hints.push(format!(
+                "{side} 处于对称 NAT，但对端未协商 WAN_P2P_SYMMETRIC_V2 能力，建议升级对端版本"
+            ));
+        }
+        if fail.local_nat_behavior.is_symmetric()
+            && fail.peer_supports_symmetric_v2
+            && !fail.has_verified_peer_ipv4
+            && fail.remote_v4_candidates > 0
+        {
+            hints.push(format!(
+                "{side} 处于对称 NAT，但中继节点未返回对端观测 IP（peer_observed_ip），Phase-2 穿透未启用，建议升级中继服务端"
+            ));
+        }
+    }
+}
+
 /// Returns `true` when `peer_id` is connected directly over a public WAN IPv4/IPv6 peer-to-peer
 /// path, where USP intentionally rides RFC 9221 unreliable QUIC datagrams over the punched P2P
 /// socket (zero relay hops) rather than being a degraded LAN fallback.
 fn is_direct_wan_p2p_peer(peer_id: &str, peer_rtts: &[crate::telemetry::PeerRttStats]) -> bool {
     peer_rtts.iter().any(|entry| {
-        entry.peer_id == peer_id
-            && entry
+        if entry.peer_id != peer_id {
+            return false;
+        }
+        match entry.path_kind {
+            Some(TransportPathKind::DirectWanIpv6 | TransportPathKind::DirectWanIpv4) => true,
+            Some(TransportPathKind::DirectLan | TransportPathKind::Relay) => false,
+            None => entry
                 .remote_addr
                 .parse::<SocketAddr>()
-                .is_ok_and(|addr| is_public_wan_ip(addr.ip()))
+                .is_ok_and(|addr| is_public_wan_ip(addr.ip())),
+        }
     })
 }
 
@@ -365,6 +462,50 @@ pub fn build_diagnostic_zip_bytes_with_crashes(
         .map(TraceAnomalySnapshot::to_summary)
         .collect();
 
+    let peer_paths: Vec<Value> = input
+        .local_diagnostics
+        .peer_rtt
+        .iter()
+        .map(|p| {
+            json!({
+                "peer_id": p.peer_id,
+                "path_kind": p.path_kind,
+                "remote_addr": p.remote_addr,
+                "is_outbound": p.is_outbound,
+                "rtt_ms": p.rtt_ms,
+                "min_rtt_ms": p.min_rtt_ms,
+                "max_rtt_ms": p.max_rtt_ms,
+                "supports_symmetric_v2": p.supports_symmetric_v2,
+                "relay_peer_observed_ip": p.relay_peer_observed_ip,
+                "port_map_protocol": p.port_map_protocol,
+            })
+        })
+        .collect();
+
+    let peer_p2p_diagnostics: Vec<Value> = input
+        .peers
+        .iter()
+        .filter_map(|p| {
+            let raw = p.diagnostics_json.as_deref()?;
+            let snap = serde_json::from_str::<DiagnosticsSnapshot>(raw).ok()?;
+            if snap.p2p.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "peer_id": p.peer_id,
+                "total_attempts": snap.p2p.total_attempts,
+                "succeeded": snap.p2p.succeeded,
+                "failed": snap.p2p.failed,
+                "rejected": snap.p2p.rejected,
+                "expired": snap.p2p.expired,
+                "deferred": snap.p2p.deferred,
+                "by_strategy": snap.p2p.by_strategy,
+                "latest_nat_profile": snap.p2p.latest_nat_profile,
+                "last_attempt": snap.p2p.recent_attempts.last(),
+            }))
+        })
+        .collect();
+
     let summary = json!({
         "schema_version": 1,
         "exported_at_ms": input.exported_at_ms,
@@ -373,6 +514,9 @@ pub fn build_diagnostic_zip_bytes_with_crashes(
         "app_version": input.local_diagnostics.app_version,
         "connected_peers": input.local_diagnostics.connected_peers,
         "net_doctor": input.net_doctor,
+        "peer_paths": peer_paths,
+        "p2p_diagnostics": input.local_diagnostics.p2p,
+        "peer_p2p_diagnostics": peer_p2p_diagnostics,
         "usp_streams_count": input.local_diagnostics.usp_streams.len(),
         "local_usp_streams": input.local_diagnostics.usp_streams.iter().map(|s| json!({
             "role": s.role,
@@ -953,6 +1097,7 @@ mod tests {
             min_rtt_ms: 9.6,
             max_rtt_ms: 20.0,
             samples: 100,
+            ..PeerRttStats::default()
         });
         local_diag.peer_rtt.push(PeerRttStats {
             peer_id: "小米".to_owned(),
@@ -962,6 +1107,7 @@ mod tests {
             min_rtt_ms: 3.1,
             max_rtt_ms: 8.0,
             samples: 50,
+            ..PeerRttStats::default()
         });
         // DirectWan P2P QUIC stream -> should NOT trigger degraded fallback hint.
         local_diag.usp_streams.push(UspStreamDiagnostics {
@@ -998,6 +1144,7 @@ mod tests {
             min_rtt_ms: 10.0,
             max_rtt_ms: 21.0,
             samples: 80,
+            ..PeerRttStats::default()
         });
         peer_a_diag.usp_streams.push(UspStreamDiagnostics {
             role: "sender".to_owned(),
@@ -1157,5 +1304,192 @@ mod tests {
         assert_eq!(summary["usp_traffic"]["total"]["relay_bytes"], 40_000_000);
         assert!((summary["usp_traffic"]["direct_ratio_pct"].as_f64().unwrap() - 80.0).abs() < 0.01);
         assert_eq!(summary["bulk_traffic"]["tx_bytes"], 5_908_590);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn diagnostic_bundle_records_dual_side_p2p_ipv6_nat_summary_and_triage_hints() {
+        use std::io::Read as _;
+        use crate::telemetry::{
+            NatProfileSnapshot, P2pAttemptOutcome, P2pAttemptRecord, P2pDiagnosticsSummary,
+            PeerRttStats,
+        };
+        use unbezel_transport::{CandidateOrigin, NatMappingBehavior, PortMapProtocol};
+
+        let mut local_diag = DiagnosticsSnapshot::idle("mac-home", 1);
+        local_diag.peer_rtt.push(PeerRttStats {
+            peer_id: "win-office".to_owned(),
+            remote_addr: "203.0.113.10:44782".to_owned(),
+            is_outbound: true,
+            rtt_ms: 28.5,
+            min_rtt_ms: 25.0,
+            max_rtt_ms: 42.0,
+            samples: 12,
+            path_kind: Some(TransportPathKind::Relay),
+            supports_symmetric_v2: true,
+            relay_peer_observed_ip: Some("198.51.100.7".to_owned()),
+            port_map_protocol: None,
+        });
+        local_diag.p2p = P2pDiagnosticsSummary {
+            total_attempts: 2,
+            succeeded: 0,
+            failed: 2,
+            latest_nat_profile: Some(NatProfileSnapshot {
+                observed_at_ms: 1_700_000_500_000,
+                ipv4_behavior: NatMappingBehavior::EndpointIndependent,
+                ipv6_available: true,
+                port_mapped: true,
+                port_map_protocol: Some(PortMapProtocol::UpnpIgd),
+                bypassed_tun: false,
+                primary_stun_rtt_ms: Some(14),
+            }),
+            recent_attempts: vec![P2pAttemptRecord {
+                ts_ms: 1_700_000_500_000,
+                peer_id: "win-office".to_owned(),
+                role: "initiator".to_owned(),
+                attempt_id: 2,
+                outcome: P2pAttemptOutcome::Failed,
+                duration_ms: 4_012,
+                local_nat_behavior: NatMappingBehavior::EndpointIndependent,
+                local_ipv6_available: true,
+                local_port_map_protocol: Some(PortMapProtocol::UpnpIgd),
+                primary_stun_rtt_ms: Some(14),
+                local_v6_candidates: 2,
+                local_v4_candidates: 2,
+                remote_v6_candidates: 0,
+                remote_v4_candidates: 2,
+                local_candidate_origins: vec![
+                    CandidateOrigin::HostIpv6,
+                    CandidateOrigin::PortMappedIpv4,
+                ],
+                peer_supports_symmetric_v2: true,
+                has_verified_peer_ipv4: true,
+                has_symmetric_v2_secret: true,
+                symmetric_v2_eligible: false,
+                detail: Some("dual-stack P2P UDP hole-punching timed out".to_owned()),
+                ..P2pAttemptRecord::default()
+            }],
+            ..P2pDiagnosticsSummary::default()
+        };
+
+        let mut peer_diag = DiagnosticsSnapshot::idle("win-office", 1);
+        peer_diag.p2p = P2pDiagnosticsSummary {
+            total_attempts: 2,
+            succeeded: 0,
+            failed: 2,
+            latest_nat_profile: Some(NatProfileSnapshot {
+                observed_at_ms: 1_700_000_500_100,
+                ipv4_behavior: NatMappingBehavior::RandomSymmetric,
+                ipv6_available: false,
+                port_mapped: false,
+                port_map_protocol: None,
+                bypassed_tun: true,
+                primary_stun_rtt_ms: Some(22),
+            }),
+            recent_attempts: vec![P2pAttemptRecord {
+                ts_ms: 1_700_000_500_100,
+                peer_id: "mac-home".to_owned(),
+                role: "responder".to_owned(),
+                attempt_id: 2,
+                outcome: P2pAttemptOutcome::Failed,
+                duration_ms: 4_050,
+                local_nat_behavior: NatMappingBehavior::RandomSymmetric,
+                local_ipv6_available: false,
+                local_bypassed_tun: true,
+                local_v6_candidates: 0,
+                local_v4_candidates: 2,
+                remote_v6_candidates: 2,
+                remote_v4_candidates: 2,
+                peer_supports_symmetric_v2: true,
+                has_verified_peer_ipv4: false,
+                has_symmetric_v2_secret: true,
+                symmetric_v2_eligible: false,
+                detail: Some("P2P UDP hole-punching timed out".to_owned()),
+                ..P2pAttemptRecord::default()
+            }],
+            ..P2pDiagnosticsSummary::default()
+        };
+
+        let input = DiagnosticBundleInput {
+            exported_at_ms: 1_700_000_510_000,
+            local_diagnostics: local_diag,
+            local_logs: Vec::new(),
+            net_doctor: Some(json!({
+                "primary_ip": "192.168.1.20",
+                "all_ips": ["192.168.1.20"],
+                "preferred_global_ipv6": "2409:8a00::1234",
+                "all_ipv6s": ["2409:8a00::1234"],
+                "ipv6_global_ready": true,
+                "default_gateway_ipv4": "192.168.1.1",
+                "tun_proxy": false,
+                "udp_bind_ok": true,
+                "udp_v6_bind_ok": false,
+                "mdns_ok": true,
+                "notes": [],
+            })),
+            peers: vec![PeerBundleSection {
+                peer_id: "win-office".to_owned(),
+                diagnostics_json: Some(serde_json::to_string(&peer_diag).unwrap()),
+                logs: Vec::new(),
+                error: None,
+            }],
+            trace_status: TraceStatus::default(),
+            trace_samples: Vec::new(),
+            trace_anomalies: Vec::new(),
+        };
+
+        let hints = analyze_bundle_hints(&input);
+        assert!(
+            hints.iter().any(|h| h.contains("IPv6 UDP 套接字绑定失败")),
+            "expected IPv6 UDP bind hint: {hints:?}"
+        );
+        assert!(
+            hints.iter().any(|h| h.contains("本机 具备公网 IPv6，但对端未上报 IPv6 候选")),
+            "expected asymmetric IPv6 availability hint: {hints:?}"
+        );
+        assert!(
+            hints.iter().any(|h| h.contains("对端(win-office) 处于对称 NAT 且无公网 IPv6/网关端口映射")),
+            "expected remote symmetric NAT hint: {hints:?}"
+        );
+        assert!(
+            hints.iter().any(|h| h.contains("对端(win-office) 处于对称 NAT，但中继节点未返回对端观测 IP")),
+            "expected missing peer_observed_ip hint: {hints:?}"
+        );
+
+        let zip_bytes = build_diagnostic_zip_bytes_with_crashes(&input, &[]).expect("zip");
+        let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes)).expect("open zip");
+        let mut summary_raw = String::new();
+        archive
+            .by_name("summary.json")
+            .expect("summary.json")
+            .read_to_string(&mut summary_raw)
+            .expect("read summary");
+        let summary: Value = serde_json::from_str(&summary_raw).expect("parse summary");
+        assert_eq!(summary["net_doctor"]["ipv6_global_ready"], true);
+        assert_eq!(summary["net_doctor"]["default_gateway_ipv4"], "192.168.1.1");
+        assert_eq!(summary["peer_paths"][0]["path_kind"], "relay");
+        assert_eq!(summary["peer_paths"][0]["supports_symmetric_v2"], true);
+        assert_eq!(summary["peer_paths"][0]["relay_peer_observed_ip"], "198.51.100.7");
+        assert_eq!(summary["p2p_diagnostics"]["failed"], 2);
+        assert_eq!(
+            summary["p2p_diagnostics"]["latest_nat_profile"]["port_map_protocol"],
+            "upnp_igd"
+        );
+        assert_eq!(summary["peer_p2p_diagnostics"][0]["peer_id"], "win-office");
+        assert_eq!(
+            summary["peer_p2p_diagnostics"][0]["latest_nat_profile"]["ipv4_behavior"]["kind"],
+            "random_symmetric"
+        );
+        assert_eq!(
+            summary["peer_p2p_diagnostics"][0]["last_attempt"]["has_verified_peer_ipv4"],
+            false
+        );
+
+        // Also verify live collect_net_doctor_json includes the new IPv6 & gateway keys.
+        let live_nd = collect_net_doctor_json();
+        assert!(live_nd.get("ipv6_global_ready").is_some());
+        assert!(live_nd.get("all_ipv6s").is_some());
+        assert!(live_nd.get("udp_v6_bind_ok").is_some());
+        assert!(live_nd.get("default_gateway_ipv4").is_some());
     }
 }
