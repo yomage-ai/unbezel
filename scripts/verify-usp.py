@@ -85,6 +85,7 @@ MODELS = {
     "HybridRoi": (8, {"early": "FrameBound", "late": "FrameBound", "sticky": "FrameBound",
                       "gap": "FrameBound", "switch": "Canvas", "partial": "FrameBound"}),
     "EncoderRecovery": (5, {"skip": "CleanSkip", "unsafe": "Reference", "spiral": "Recovery"}),
+    "VideoRecovery": (3, {"multi": "Escalate", "deaf": "Recovery"}),
     "PriorityReorder": (4, {"eager": "NoFalseLoss", "forever": "Expiry"}),
     "ClockDomain": (4, {"raw": "SameEpoch", "unbounded": "BoundedAge"}),
     "CongestionLoop": (5, {"fixedCap": "BoundedQueue", "poison": "LocalOnly",
@@ -115,6 +116,7 @@ EXTENDED_MODES = {
 # A shared table can have independent consumers at both sides of a crate boundary.
 PIPELINE_REPLAYS = {
     "HybridRoi": [("unbezel-stream", "receiver::tests::pipeline::tlc_hybrid_roi")],
+    "VideoRecovery": [("unbezel-stream", "receiver::tests::pipeline::tlc_video_recovery")],
     "PriorityReorder": [("unbezel-stream", "receiver::tests::pipeline::tlc_priority_reorder")],
     "EncoderRecovery": [("unbezel-stream", "sender::tests::commit::tlc_encoder_recovery")],
     "ClockDomain": [("unbezel-stream-hw", "clock_domain::tlc_clock_domain")],

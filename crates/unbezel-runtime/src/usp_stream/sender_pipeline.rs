@@ -860,6 +860,44 @@ pub(super) struct SenderLifecycleParams {
     pub(super) log_store: Option<Arc<UnbezelLogStore>>,
 }
 
+/// Durations of one stage over the frames of a one-second window.
+#[derive(Default)]
+struct StageWindow {
+    total_us: u64,
+    max_us: u64,
+    frames: u64,
+}
+
+impl StageWindow {
+    fn record(&mut self, us: u64) {
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+        self.frames += 1;
+    }
+
+    fn mean_us(&self) -> u64 {
+        self.total_us.checked_div(self.frames).unwrap_or(0)
+    }
+}
+
+impl std::fmt::Display for StageWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |us: u64| us as f64 / 1_000.0;
+        write!(f, "{:.1}/{:.1}ms", ms(self.mean_us()), ms(self.max_us))
+    }
+}
+
+/// Where the time of each sent frame went, so a slow sender can be told from a slow network.
+#[derive(Default)]
+struct StageWindows {
+    /// Capture to encoder.
+    wait: StageWindow,
+    /// GPU copy and encode, including the time both queue behind a game.
+    encode: StageWindow,
+    /// Packetize, encrypt and hand over to the network.
+    send: StageWindow,
+}
+
 struct SenderDiagnosticsTracker<'a> {
     diag: &'a UspDiagnosticsRegistry,
     session_id: u64,
@@ -874,6 +912,7 @@ struct SenderDiagnosticsTracker<'a> {
     seconds: u64,
     rtt_samples_us: VecDeque<u64>,
     last_tx_frame_at: Option<Instant>,
+    stages: StageWindows,
 }
 
 impl<'a> SenderDiagnosticsTracker<'a> {
@@ -897,18 +936,22 @@ impl<'a> SenderDiagnosticsTracker<'a> {
             seconds: 0,
             rtt_samples_us: VecDeque::with_capacity(64),
             last_tx_frame_at: None,
+            stages: StageWindows::default(),
         }
     }
 
+    /// `submitted_for_us` is how long the whole submission took, encoding included.
     fn record_tx_frame(
         &mut self,
-        frame_id: Option<u32>,
-        wire_bytes: usize,
-        is_keyframe: bool,
-        encode_us: u64,
-        send_us: u64,
+        report: &unbezel_stream::SendFrameReport,
+        wait_us: u64,
+        submitted_for_us: u64,
         rtt_us: u64,
     ) {
+        let send_us = submitted_for_us.saturating_sub(report.encode_us);
+        self.stages.wait.record(wait_us);
+        self.stages.encode.record(report.encode_us);
+        self.stages.send.record(send_us);
         let tx_now = Instant::now();
         let tx_interval_us = self.last_tx_frame_at.map_or(0, |prev| {
             u64::try_from(tx_now.saturating_duration_since(prev).as_micros()).unwrap_or(u64::MAX)
@@ -918,11 +961,11 @@ impl<'a> SenderDiagnosticsTracker<'a> {
             TraceEventKind::VideoTx,
             self.session_id,
             Some(self.peer_id),
-            frame_id.unwrap_or(0),
-            u32::try_from(wire_bytes).unwrap_or(u32::MAX),
-            is_keyframe,
-            encode_us,
-            send_us.saturating_sub(encode_us),
+            report.frame_id.unwrap_or(0),
+            u32::try_from(report.wire_bytes).unwrap_or(u32::MAX),
+            report.is_keyframe,
+            report.encode_us,
+            send_us,
             tx_interval_us,
             rtt_us,
             None,
@@ -972,6 +1015,7 @@ impl<'a> SenderDiagnosticsTracker<'a> {
             rtt_us,
             &mut self.rtt_samples_us,
         );
+        let stages = std::mem::take(&mut self.stages);
         self.diag.update_stream_sample(
             "sender",
             self.session_id,
@@ -987,8 +1031,8 @@ impl<'a> SenderDiagnosticsTracker<'a> {
                 decode_us: 0,
                 frame_prep_us: 0,
                 frame_interval_us: 0,
-                encode_wait_us: 0,
-                send_us: 0,
+                encode_wait_us: stages.encode.mean_us(),
+                send_us: stages.send.mean_us(),
                 keyframes: s_stats.video_keyframes_sent + s_stats.desktop_keyframes_sent,
             },
             total_frames,
@@ -999,9 +1043,20 @@ impl<'a> SenderDiagnosticsTracker<'a> {
             true,
         );
         self.seconds = self.seconds.saturating_add(1);
+        if self.seconds == 1
+            && let Some(store) = self.log_store
+            && let Some(gpu) = unbezel_stream_hw::capture_gpu_summary()
+        {
+            store.record(
+                "info",
+                "usp",
+                format!("tx gpu sid={} {gpu}", self.session_id),
+            );
+        }
         self.log_tx_diag_if_due(
             sender,
             &s_stats,
+            &stages,
             fps_1s,
             kbps_1s,
             cur_cc_bps,
@@ -1025,6 +1080,7 @@ impl<'a> SenderDiagnosticsTracker<'a> {
         &self,
         sender: &UspSender,
         s_stats: &unbezel_stream::SenderStats,
+        stages: &StageWindows,
         fps_1s: f32,
         kbps_1s: u32,
         cur_cc_bps: u64,
@@ -1062,6 +1118,9 @@ impl<'a> SenderDiagnosticsTracker<'a> {
                     s_stats.wan_queue_skips,
                     s_stats.clean_encoder_skips,
                     s_stats.decode_backpressure_skips,
+                ) + &format!(
+                    " wait={} enc={} send={}",
+                    stages.wait, stages.encode, stages.send
                 ),
             );
         }
@@ -1588,11 +1647,10 @@ impl<'a> SenderPipeline<'a> {
                     self.last_idle_retry = Some(Instant::now());
                     if report.packets_sent > 0 {
                         if let Some(ref mut diag) = self.diag {
+                            // A retry of an old capture: its age is not a wait for the encoder.
                             diag.record_tx_frame(
-                                report.frame_id,
-                                report.wire_bytes,
-                                report.is_keyframe,
-                                report.encode_us,
+                                &report,
+                                0,
                                 send_us,
                                 self.sender.last_twcc_rtt_us().unwrap_or(0),
                             );
@@ -1679,6 +1737,7 @@ impl<'a> SenderPipeline<'a> {
             self.last_captured_frame = Some((frame, Instant::now()));
             return true;
         }
+        let wait_us = monotonic_now_us().saturating_sub(frame.capture_ts_us);
         let send_start = Instant::now();
         match self.sender.send_captured_frame(&frame) {
             Ok(report) => {
@@ -1689,10 +1748,8 @@ impl<'a> SenderPipeline<'a> {
                     && let Some(ref mut diag) = self.diag
                 {
                     diag.record_tx_frame(
-                        report.frame_id,
-                        report.wire_bytes,
-                        report.is_keyframe,
-                        report.encode_us,
+                        &report,
+                        wait_us,
                         send_us,
                         self.sender.last_twcc_rtt_us().unwrap_or(0),
                     );

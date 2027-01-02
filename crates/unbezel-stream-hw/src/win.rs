@@ -22,6 +22,11 @@ use crate::types::{
     DecodedFrame, DirtyRect, EncodeConfig, EncodedSlice, FrameSurface, NativeSurfaceHandle,
     ParameterSets, PixelFormat, VideoCodec, monotonic_now_us,
 };
+use crate::win_shared::SharedTexture;
+
+#[cfg(test)]
+pub(crate) use ffi::create_d3d11_device;
+pub(crate) use ffi::map_win_err;
 
 #[allow(unsafe_code)]
 mod ffi {
@@ -41,8 +46,8 @@ mod ffi {
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
-        D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
+        D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
@@ -106,8 +111,10 @@ mod ffi {
         MAX_MF_LTR_SLOTS, MfLtrTracker, encode_ltr_buffer_control, encode_use_ltr_frame,
     };
     use crate::types::{BitDepth, DirtyRect, MoveRect, PixelFormat, VideoCodec};
+    use crate::win_gpu_priority::GpuPriorityHold;
+    use crate::win_shared::{GpuTimeline, SharedTexture};
 
-    pub(super) fn map_win_err(ctx: &str, err: &windows_core::Error) -> HwError {
+    pub(crate) fn map_win_err(ctx: &str, err: &windows_core::Error) -> HwError {
         let code = err.code().0;
         if code == DXGI_ERROR_WAIT_TIMEOUT.0 {
             return HwError::Timeout(format!("{ctx}: {err}"));
@@ -192,7 +199,7 @@ mod ffi {
         }
     }
 
-    pub(super) fn create_d3d11_device() -> HwResult<(ID3D11Device, ID3D11DeviceContext, u64)> {
+    pub(crate) fn create_d3d11_device() -> HwResult<(ID3D11Device, ID3D11DeviceContext, u64)> {
         let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
@@ -248,6 +255,9 @@ mod ffi {
         let dxgi_dev: IDXGIDevice = device
             .cast()
             .map_err(|e| map_win_err("ID3D11Device -> IDXGIDevice cast failed", &e))?;
+        // Ahead of this process's own rendering; `GpuPriorityHold` covers other processes.
+        // SAFETY: `dxgi_dev` is a valid COM interface.
+        let _ = unsafe { dxgi_dev.SetGPUThreadPriority(7) };
         // SAFETY: `dxgi_dev` is a valid COM interface.
         let adapter = unsafe { dxgi_dev.GetAdapter() }
             .map_err(|e| map_win_err("IDXGIDevice::GetAdapter failed", &e))?;
@@ -610,14 +620,14 @@ mod ffi {
     static NEXT_D3D11_SURFACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     pub(super) struct D3d11SurfaceInner {
-        texture: ID3D11Texture2D,
+        /// Returns to its pool (capture, decoder, composer) once the last surface drops it.
+        frame: Arc<SharedTexture>,
         context: Arc<Mutex<ID3D11DeviceContext>>,
         device: ID3D11Device,
         width: u32,
         height: u32,
         pixel_format: PixelFormat,
         adapter_luid: u64,
-        shared_handle: usize,
         surface_seq: u64,
         /// Optional shared reusable `D3D11_USAGE_STAGING` texture cache so CPU readbacks do not
         /// allocate and destroy a 19.8 MB staging texture on every frame.
@@ -625,9 +635,6 @@ mod ffi {
         /// Optional shared reusable `ID3D11VideoProcessor` scaler + scaled output/staging textures
         /// so `read_rgba_scaled_into` only recreates GPU resources when target dimensions change.
         scale_cache: Option<GpuScaleCache>,
-        /// Optional pool lifetime token so `DxgiCaptureInner` / `GpuNv12ToBgra` knows when
-        /// downstream has released this GPU texture (`Arc::strong_count == 1`).
-        _pool_token: Option<Arc<()>>,
     }
 
     // SAFETY: D3D11 devices and immutable textures are free-threaded; all operations on the single
@@ -639,31 +646,27 @@ mod ffi {
     impl D3d11SurfaceInner {
         #[allow(clippy::too_many_arguments)]
         pub(super) fn new(
-            texture: ID3D11Texture2D,
+            frame: Arc<SharedTexture>,
             context: Arc<Mutex<ID3D11DeviceContext>>,
             device: ID3D11Device,
             width: u32,
             height: u32,
             pixel_format: PixelFormat,
             adapter_luid: u64,
-            shared_handle: usize,
             staging_cache: Option<StagingTextureCache>,
             scale_cache: Option<GpuScaleCache>,
-            pool_token: Option<Arc<()>>,
         ) -> Self {
             Self {
-                texture,
+                frame,
                 context,
                 device,
                 width,
                 height,
                 pixel_format,
                 adapter_luid,
-                shared_handle,
                 surface_seq: NEXT_D3D11_SURFACE_SEQ.fetch_add(1, Ordering::Relaxed),
                 staging_cache,
                 scale_cache,
-                _pool_token: pool_token,
             }
         }
 
@@ -683,20 +686,13 @@ mod ffi {
             self.adapter_luid
         }
 
-        pub(super) const fn shared_handle(&self) -> usize {
-            self.shared_handle
+        /// The texture, for reading on another device through [`SharedTexture::read_on`].
+        pub(super) fn frame(&self) -> &SharedTexture {
+            &self.frame
         }
 
         pub(super) const fn surface_seq(&self) -> u64 {
             self.surface_seq
-        }
-
-        pub(super) fn texture(&self) -> &ID3D11Texture2D {
-            &self.texture
-        }
-
-        pub(super) fn device(&self) -> &ID3D11Device {
-            &self.device
         }
 
         pub(super) fn read_bgra_into(&self, dst: &mut [u8]) -> HwResult<()> {
@@ -829,7 +825,7 @@ mod ffi {
                 let scaler = guard
                     .as_ref()
                     .expect("scale cache populated immediately above");
-                return scaler.scale_and_read_rgba(&ctx, &self.texture, &mut dst[..expected]);
+                return scaler.scale_and_read_rgba(&ctx, self.frame.local(), &mut dst[..expected]);
             }
 
             let ctx = self
@@ -847,7 +843,7 @@ mod ffi {
             ) else {
                 return Ok(false);
             };
-            scaler.scale_and_read_rgba(&ctx, &self.texture, &mut dst[..expected])
+            scaler.scale_and_read_rgba(&ctx, self.frame.local(), &mut dst[..expected])
         }
 
         fn convert_mapped_surface(
@@ -984,7 +980,7 @@ mod ffi {
                 .lock()
                 .map_err(|_| HwError::Surface("D3D11 context mutex poisoned".to_owned()))?;
             // SAFETY: Both textures are created on `self.device` with matching dimensions/format.
-            unsafe { ctx.CopyResource(staging, &self.texture) };
+            unsafe { ctx.CopyResource(staging, self.frame.local()) };
 
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             // SAFETY: `staging` has `D3D11_USAGE_STAGING` + `D3D11_CPU_ACCESS_READ`.
@@ -1028,7 +1024,7 @@ mod ffi {
                         clamped.x,
                         clamped.y,
                         0,
-                        &self.texture,
+                        self.frame.local(),
                         0,
                         Some(&raw const src_box),
                     );
@@ -1204,12 +1200,10 @@ mod ffi {
     }
 
     struct DxgiDesktopSlot {
-        texture: ID3D11Texture2D,
-        shared_handle: usize,
+        frame: Arc<SharedTexture>,
         width: u32,
         height: u32,
         format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
-        token: Arc<()>,
     }
 
     pub(super) struct DxgiCaptureInner {
@@ -1218,8 +1212,10 @@ mod ffi {
         desktop_pool: Vec<DxgiDesktopSlot>,
         staging_cache: StagingTextureCache,
         scale_cache: GpuScaleCache,
+        timeline: Arc<GpuTimeline>,
         context: Arc<Mutex<ID3D11DeviceContext>>,
         device: ID3D11Device,
+        _gpu_priority: GpuPriorityHold,
         adapter_luid: u64,
         dirty_buf: Vec<RECT>,
         move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
@@ -1286,7 +1282,9 @@ mod ffi {
                 desktop_pool: Vec::with_capacity(3),
                 staging_cache: Arc::new(Mutex::new(None)),
                 scale_cache: Arc::new(Mutex::new(None)),
+                timeline: GpuTimeline::new(&device),
                 context: Arc::new(Mutex::new(context)),
+                _gpu_priority: GpuPriorityHold::acquire(&device),
                 device,
                 adapter_luid,
                 dirty_buf: Vec::with_capacity(64),
@@ -1382,64 +1380,14 @@ mod ffi {
             (dirty_rects, move_rects)
         }
 
-        fn create_shared_desktop_texture(
-            device: &ID3D11Device,
-            src_desc: &D3D11_TEXTURE2D_DESC,
-        ) -> HwResult<(ID3D11Texture2D, usize)> {
-            // Copy desktop frame into an owned GPU texture so `ReleaseFrame()` can run immediately.
-            // Prefer `D3D11_RESOURCE_MISC_SHARED` so `WinMfVideoEncoder` can open it zero-copy on
-            // its D3D11 video device without any CPU readback.
-            let mut copy_desc = D3D11_TEXTURE2D_DESC {
-                Width: src_desc.Width,
-                Height: src_desc.Height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: src_desc.Format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
-            };
-            let mut owned_tex: Option<ID3D11Texture2D> = None;
-            // SAFETY: Valid texture descriptor on `device`.
-            let created_shared = unsafe {
-                device.CreateTexture2D(&raw const copy_desc, None, Some(&raw mut owned_tex))
-            }
-            .is_ok();
-            if !created_shared {
-                copy_desc.MiscFlags = 0;
-                // SAFETY: Fallback without cross-device shared flag on virtual adapters.
-                unsafe {
-                    device.CreateTexture2D(&raw const copy_desc, None, Some(&raw mut owned_tex))
-                }
-                .map_err(|e| map_win_err("CreateTexture2D GPU copy failed", &e))?;
-            }
-            let owned_tex = owned_tex
-                .ok_or_else(|| HwError::Surface("CreateTexture2D returned null texture".into()))?;
-            let shared_handle = if created_shared {
-                owned_tex
-                    .cast::<IDXGIResource>()
-                    .ok()
-                    // SAFETY: `owned_tex` was created with `D3D11_RESOURCE_MISC_SHARED`.
-                    .and_then(|res| unsafe { res.GetSharedHandle() }.ok())
-                    .map_or(0, |h| h.0 as usize)
-            } else {
-                0
-            };
-            Ok((owned_tex, shared_handle))
-        }
-
+        /// Copies the desktop into an owned GPU texture so `ReleaseFrame()` can run immediately.
         fn copy_desktop_texture(
-            device: &ID3D11Device,
+            timeline: &Arc<GpuTimeline>,
             context: &Arc<Mutex<ID3D11DeviceContext>>,
             desktop_pool: &mut Vec<DxgiDesktopSlot>,
             desktop_tex: &ID3D11Texture2D,
             src_desc: &D3D11_TEXTURE2D_DESC,
-        ) -> HwResult<(ID3D11Texture2D, usize, Option<Arc<()>>)> {
+        ) -> HwResult<Arc<SharedTexture>> {
             const MAX_POOL_SLOTS: usize = 3;
 
             // Drop stale pool entries if monitor resolution or format changed.
@@ -1453,48 +1401,48 @@ mod ffi {
 
             // Reuse an idle pooled shared GPU texture (`Arc::strong_count == 1`) so 60 fps
             // desktop capture performs zero 19.8 MB VRAM allocations per frame.
-            let (owned_tex, shared_handle, pool_token) = if let Some(slot) = desktop_pool
+            let frame = if let Some(slot) = desktop_pool
                 .iter()
-                .find(|s| Arc::strong_count(&s.token) == 1)
+                .find(|s| Arc::strong_count(&s.frame) == 1)
             {
-                (
-                    slot.texture.clone(),
-                    slot.shared_handle,
-                    Some(Arc::clone(&slot.token)),
-                )
+                Arc::clone(&slot.frame)
             } else {
-                let (owned_tex, shared_handle) =
-                    Self::create_shared_desktop_texture(device, src_desc)?;
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: src_desc.Width,
+                    Height: src_desc.Height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: src_desc.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let frame = SharedTexture::create(timeline, &desc, desc.BindFlags)?;
                 if desktop_pool.len() < MAX_POOL_SLOTS {
-                    let token = Arc::new(());
                     desktop_pool.push(DxgiDesktopSlot {
-                        texture: owned_tex.clone(),
-                        shared_handle,
+                        frame: Arc::clone(&frame),
                         width: src_desc.Width,
                         height: src_desc.Height,
                         format: src_desc.Format,
-                        token: Arc::clone(&token),
                     });
-                    (owned_tex, shared_handle, Some(token))
-                } else {
-                    (owned_tex, shared_handle, None)
                 }
+                frame
             };
-            {
-                let ctx = context
-                    .lock()
-                    .map_err(|_| HwError::Surface("D3D11 context mutex poisoned".to_owned()))?;
-                // SAFETY: Both textures live on `device` with identical dimensions/format;
-                // immediate context access is serialized with all `D3d11SurfaceInner` readbacks.
-                unsafe {
-                    ctx.CopyResource(&owned_tex, desktop_tex);
-                    if shared_handle != 0 {
-                        // Ensure cross-device `OpenSharedResource` consumers observe the completed copy.
-                        ctx.Flush();
-                    }
-                }
-            }
-            Ok((owned_tex, shared_handle, pool_token))
+            let ctx = context
+                .lock()
+                .map_err(|_| HwError::Surface("D3D11 context mutex poisoned".to_owned()))?;
+            frame.begin_write(&ctx);
+            // SAFETY: Both textures live on the capture device with identical dimensions/format;
+            // immediate context access is serialized with all `D3d11SurfaceInner` readbacks.
+            unsafe { ctx.CopyResource(frame.local(), desktop_tex) };
+            frame.publish(&ctx);
+            drop(ctx);
+            Ok(frame)
         }
 
         pub(super) fn next_frame(&mut self, timeout_ms: u32) -> HwResult<DxgiCapturedRaw> {
@@ -1536,8 +1484,8 @@ mod ffi {
                 &mut self.move_buf,
                 info.TotalMetadataBufferSize as usize,
             );
-            let (owned_tex, shared_handle, pool_token) = Self::copy_desktop_texture(
-                &self.device,
+            let frame = Self::copy_desktop_texture(
+                &self.timeline,
                 &self.context,
                 &mut self.desktop_pool,
                 &desktop_tex,
@@ -1549,17 +1497,15 @@ mod ffi {
 
             Ok(DxgiCapturedRaw {
                 surface: D3d11SurfaceInner::new(
-                    owned_tex,
+                    frame,
                     Arc::clone(&self.context),
                     self.device.clone(),
                     src_desc.Width,
                     src_desc.Height,
                     PixelFormat::Bgra8,
                     self.adapter_luid,
-                    shared_handle,
                     Some(Arc::clone(&self.staging_cache)),
                     Some(Arc::clone(&self.scale_cache)),
-                    pool_token,
                 ),
                 dirty_rects,
                 move_rects,
@@ -2348,23 +2294,13 @@ mod ffi {
             self.blt_view_to_nv12_buffer(context, &view)
         }
 
-        fn convert_shared_dxgi(
+        fn convert_shared(
             &mut self,
-            device: &ID3D11Device,
+            timeline: &GpuTimeline,
             context: &ID3D11DeviceContext,
-            shared_handle: usize,
+            frame: &SharedTexture,
         ) -> HwResult<IMFMediaBuffer> {
-            if shared_handle == 0 {
-                return Err(HwError::Surface("surface has no shared DXGI handle".into()));
-            }
-            let mut shared_tex: Option<ID3D11Texture2D> = None;
-            // SAFETY: Opens cross-device shared BGRA texture produced by `WinDxgiCaptureSource`.
-            unsafe {
-                device.OpenSharedResource(HANDLE(shared_handle as *mut _), &raw mut shared_tex)
-            }
-            .map_err(|e| map_win_err("ID3D11Device::OpenSharedResource failed", &e))?;
-            let shared_tex = shared_tex
-                .ok_or_else(|| HwError::Surface("OpenSharedResource returned null".into()))?;
+            let shared_tex = frame.read_on(timeline, context)?;
 
             let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
@@ -2380,7 +2316,7 @@ mod ffi {
             // SAFETY: Creates transient input view for the shared DXGI texture.
             unsafe {
                 self.video_device.CreateVideoProcessorInputView(
-                    &shared_tex,
+                    &*shared_tex,
                     &self.enumerator,
                     &raw const iv_desc,
                     Some(&raw mut input_view),
@@ -2431,7 +2367,10 @@ mod ffi {
         mft: IMFTransform,
         gpu_nv12: Option<GpuBgraToNv12>,
         gpu_nv12_diag: String,
+        /// Encoder-owned copies of captured frames, for MFTs that take BGRA directly.
+        bgra_inputs: Vec<ID3D11Texture2D>,
         _dxgi_mgr: IMFDXGIDeviceManager,
+        timeline: Arc<GpuTimeline>,
         context: ID3D11DeviceContext,
         device: ID3D11Device,
         _mf: MfSessionGuard,
@@ -2658,7 +2597,9 @@ mod ffi {
                 mft,
                 gpu_nv12,
                 gpu_nv12_diag,
+                bgra_inputs: Vec::new(),
                 _dxgi_mgr: dxgi_mgr,
+                timeline: GpuTimeline::new(&device),
                 context,
                 device,
                 _mf: mf,
@@ -2735,6 +2676,61 @@ mod ffi {
 
         pub(super) fn gpu_nv12_diag(&self) -> &str {
             &self.gpu_nv12_diag
+        }
+
+        /// Copies a captured BGRA frame into a texture on the encoder's own device. The MFT reads
+        /// its input asynchronously, after this frame's capture texture may have been reused.
+        fn copy_shared_bgra(&mut self, surf: &D3d11SurfaceInner) -> HwResult<IMFMediaBuffer> {
+            const INPUT_SLOTS: usize = 4;
+            if surf.pixel_format() != PixelFormat::Bgra8
+                || (surf.width(), surf.height()) != (self.width, self.height)
+            {
+                return Err(HwError::Unsupported(
+                    "surface does not match the encoder's BGRA input".to_owned(),
+                ));
+            }
+            while self.bgra_inputs.len() < INPUT_SLOTS {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: self.width,
+                    Height: self.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut texture: Option<ID3D11Texture2D> = None;
+                // SAFETY: Valid BGRA8 texture descriptor on the encoder device.
+                unsafe {
+                    self.device
+                        .CreateTexture2D(&raw const desc, None, Some(&raw mut texture))
+                }
+                .map_err(|e| map_win_err("CreateTexture2D (encoder BGRA input) failed", &e))?;
+                self.bgra_inputs.push(texture.ok_or_else(|| {
+                    HwError::Surface("encoder BGRA input texture returned null".to_owned())
+                })?);
+            }
+            let slot = &self.bgra_inputs[(self.frame_index % INPUT_SLOTS as u64) as usize];
+            {
+                let source = surf.frame().read_on(&self.timeline, &self.context)?;
+                // SAFETY: Both are `(self.width, self.height)` BGRA8 textures on this device.
+                unsafe { self.context.CopyResource(slot, &*source) };
+            }
+            // SAFETY: Wraps the encoder-owned texture zero-copy into an `IMFMediaBuffer`.
+            let buf = unsafe { MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, slot, 0, false) }
+                .map_err(|e| map_win_err("MFCreateDXGISurfaceBuffer (BGRA) failed", &e))?;
+            let len = u32::try_from(PixelFormat::bgra_byte_len(self.width, self.height)?)
+                .map_err(|_| HwError::InvalidInput("frame exceeds u32::MAX bytes".to_owned()))?;
+            // SAFETY: `MFCreateDXGISurfaceBuffer` starts at length 0; set the full frame.
+            unsafe { buf.SetCurrentLength(len) }
+                .map_err(|e| map_win_err("IMFMediaBuffer::SetCurrentLength (BGRA) failed", &e))?;
+            Ok(buf)
         }
 
         fn build_cpu_input_buffer(
@@ -2833,20 +2829,18 @@ mod ffi {
             let buf: IMFMediaBuffer = if !self.input_is_nv12
                 && let Some(surf) = d3d_surface
             {
-                // SAFETY: Wraps the live BGRA D3D11 texture directly when MFT expects ARGB32.
-                unsafe {
-                    MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, surf.texture(), 0, false)
+                match self.copy_shared_bgra(surf) {
+                    Ok(buf) => buf,
+                    Err(_) => self.build_cpu_input_buffer(d3d_surface, bgra)?,
                 }
-                .map_err(|e| map_win_err("MFCreateDXGISurfaceBuffer failed", &e))?
             } else if self.input_is_nv12 && self.gpu_nv12.is_some() {
                 let gpu_res = if let Some(surf) = d3d_surface
-                    && surf.shared_handle() != 0
+                    && surf.frame().is_shareable()
                 {
-                    let handle = surf.shared_handle();
                     self.gpu_nv12
                         .as_mut()
                         .expect("checked is_some")
-                        .convert_shared_dxgi(&self.device, &self.context, handle)
+                        .convert_shared(&self.timeline, &self.context, surf.frame())
                 } else if let Some(b) = bgra {
                     self.gpu_nv12
                         .as_mut()
@@ -3097,9 +3091,7 @@ mod ffi {
 
     struct GpuBgraOutputSlot {
         output_view: ID3D11VideoProcessorOutputView,
-        texture: ID3D11Texture2D,
-        shared_handle: usize,
-        token: Arc<()>,
+        frame: Arc<SharedTexture>,
     }
 
     /// D3D11 `ID3D11VideoProcessor`-backed GPU NV12/P010 (BT.709) -> BGRA8 converter turning
@@ -3112,18 +3104,19 @@ mod ffi {
         enumerator: ID3D11VideoProcessorEnumerator,
         video_ctx: ID3D11VideoContext,
         video_device: ID3D11VideoDevice,
+        timeline: Arc<GpuTimeline>,
         geometry: MfOutputGeometry,
     }
 
     impl GpuNv12ToBgra {
         fn create_bgra_slot(
-            device: &ID3D11Device,
+            timeline: &Arc<GpuTimeline>,
             video_device: &ID3D11VideoDevice,
             enumerator: &ID3D11VideoProcessorEnumerator,
             width: u32,
             height: u32,
         ) -> HwResult<GpuBgraOutputSlot> {
-            let mut desc = D3D11_TEXTURE2D_DESC {
+            let desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
                 Height: height,
                 MipLevels: 1,
@@ -3136,32 +3129,9 @@ mod ffi {
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                 CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+                MiscFlags: 0,
             };
-            let mut tex: Option<ID3D11Texture2D> = None;
-            // SAFETY: Valid BGRA8 render-target texture descriptor.
-            let shared_ok =
-                unsafe { device.CreateTexture2D(&raw const desc, None, Some(&raw mut tex)) }
-                    .is_ok();
-            if !shared_ok {
-                desc.MiscFlags = 0;
-                desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
-                // SAFETY: Fallback without `MISC_SHARED` on virtual/restricted adapters.
-                unsafe { device.CreateTexture2D(&raw const desc, None, Some(&raw mut tex)) }
-                    .map_err(|e| map_win_err("CreateTexture2D (decoder BGRA) failed", &e))?;
-            }
-            let texture =
-                tex.ok_or_else(|| HwError::Surface("decoder BGRA texture returned null".into()))?;
-            let shared_handle = if shared_ok {
-                texture
-                    .cast::<IDXGIResource>()
-                    .ok()
-                    // SAFETY: Texture was created with `D3D11_RESOURCE_MISC_SHARED`.
-                    .and_then(|res| unsafe { res.GetSharedHandle() }.ok())
-                    .map_or(0, |h| h.0 as usize)
-            } else {
-                0
-            };
+            let frame = SharedTexture::create(timeline, &desc, D3D11_BIND_RENDER_TARGET.0 as u32)?;
 
             let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
@@ -3173,7 +3143,7 @@ mod ffi {
             // SAFETY: Valid BGRA texture, enumerator, and output view descriptor.
             unsafe {
                 video_device.CreateVideoProcessorOutputView(
-                    &texture,
+                    frame.local(),
                     enumerator,
                     &raw const ov_desc,
                     Some(&raw mut ov),
@@ -3183,17 +3153,13 @@ mod ffi {
             let output_view = ov
                 .ok_or_else(|| HwError::Surface("decoder BGRA output view returned null".into()))?;
 
-            Ok(GpuBgraOutputSlot {
-                output_view,
-                texture,
-                shared_handle,
-                token: Arc::new(()),
-            })
+            Ok(GpuBgraOutputSlot { output_view, frame })
         }
 
         fn new(
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
+            timeline: &Arc<GpuTimeline>,
             geometry: MfOutputGeometry,
         ) -> HwResult<Self> {
             let video_device: ID3D11VideoDevice = device
@@ -3282,7 +3248,7 @@ mod ffi {
             let mut pool = Vec::with_capacity(4);
             for _ in 0..4 {
                 pool.push(Self::create_bgra_slot(
-                    device,
+                    timeline,
                     &video_device,
                     &enumerator,
                     geometry.display_width,
@@ -3296,6 +3262,7 @@ mod ffi {
                 enumerator,
                 video_ctx,
                 video_device,
+                timeline: Arc::clone(timeline),
                 geometry,
             })
         }
@@ -3341,12 +3308,12 @@ mod ffi {
             let reusable_idx = self
                 .pool
                 .iter()
-                .position(|slot| Arc::strong_count(&slot.token) == 1);
+                .position(|slot| Arc::strong_count(&slot.frame) == 1);
             let slot_idx = if let Some(idx) = reusable_idx {
                 Some(idx)
             } else if self.pool.len() < 8 {
                 let slot = Self::create_bgra_slot(
-                    device,
+                    &self.timeline,
                     &self.video_device,
                     &self.enumerator,
                     self.geometry.display_width,
@@ -3363,7 +3330,7 @@ mod ffi {
                 &self.pool[idx]
             } else {
                 transient_slot = Self::create_bgra_slot(
-                    device,
+                    &self.timeline,
                     &self.video_device,
                     &self.enumerator,
                     self.geometry.display_width,
@@ -3381,6 +3348,7 @@ mod ffi {
                 let ctx = context_arc
                     .lock()
                     .map_err(|_| HwError::Surface("decoder D3D11 context mutex poisoned".into()))?;
+                slot.frame.begin_write(&ctx);
                 // SAFETY: Valid processor, output view, and enabled NV12 input stream.
                 let blt_res = unsafe {
                     self.video_ctx.VideoProcessorBlt(
@@ -3393,24 +3361,19 @@ mod ffi {
                 // SAFETY: Release `ManuallyDrop` COM ref unconditionally.
                 let _ = unsafe { ManuallyDrop::take(&mut stream.pInputSurface) };
                 blt_res.map_err(|e| map_win_err("decoder VideoProcessorBlt (NV12->BGRA)", &e))?;
-                // SAFETY: Ensure shared texture consumers observe completed BGRA writes.
-                if slot.shared_handle != 0 {
-                    unsafe { ctx.Flush() };
-                }
+                slot.frame.publish(&ctx);
             }
 
             Ok(D3d11SurfaceInner::new(
-                slot.texture.clone(),
+                Arc::clone(&slot.frame),
                 Arc::clone(context_arc),
                 device.clone(),
                 self.geometry.display_width,
                 self.geometry.display_height,
                 PixelFormat::Bgra8,
                 adapter_luid,
-                slot.shared_handle,
                 Some(Arc::clone(staging_cache)),
                 Some(Arc::clone(scale_cache)),
-                slot_idx.map(|_| Arc::clone(&slot.token)),
             ))
         }
     }
@@ -3444,6 +3407,7 @@ mod ffi {
         mft: IMFTransform,
         gpu_bgra: Option<GpuNv12ToBgra>,
         _dxgi_mgr: IMFDXGIDeviceManager,
+        timeline: Arc<GpuTimeline>,
         context: Arc<Mutex<ID3D11DeviceContext>>,
         device: ID3D11Device,
         _mf: MfSessionGuard,
@@ -3633,9 +3597,10 @@ mod ffi {
                 .is_ok();
             }
 
+            let timeline = GpuTimeline::new(&device);
             let initial_geom = MfOutputGeometry::uncropped(width, height);
             let gpu_bgra = if d3d_manager_bound {
-                GpuNv12ToBgra::new(&device, &ctx, initial_geom).ok()
+                GpuNv12ToBgra::new(&device, &ctx, &timeline, initial_geom).ok()
             } else {
                 None
             };
@@ -3644,7 +3609,7 @@ mod ffi {
                 Self::select_output_type(&mft, gpu_bgra.is_some(), prefer_p010, width, height)?;
 
             let gpu_bgra = if gpu_bgra.is_some() && geometry != initial_geom {
-                GpuNv12ToBgra::new(&device, &ctx, geometry).ok()
+                GpuNv12ToBgra::new(&device, &ctx, &timeline, geometry).ok()
             } else {
                 gpu_bgra
             };
@@ -3663,6 +3628,7 @@ mod ffi {
                 mft,
                 gpu_bgra,
                 _dxgi_mgr: dxgi_mgr,
+                timeline,
                 context: Arc::new(Mutex::new(ctx)),
                 device,
                 _mf: mf,
@@ -3712,7 +3678,8 @@ mod ffi {
                 if self.d3d_manager_bound
                     && let Ok(ctx) = self.context.lock()
                 {
-                    self.gpu_bgra = GpuNv12ToBgra::new(&self.device, &ctx, new_geom).ok();
+                    self.gpu_bgra =
+                        GpuNv12ToBgra::new(&self.device, &ctx, &self.timeline, new_geom).ok();
                 }
             }
             Ok(())
@@ -3767,8 +3734,8 @@ mod ffi {
             &self,
             disp_w: u32,
             disp_h: u32,
-        ) -> Option<(ID3D11Texture2D, usize)> {
-            let mut desc = D3D11_TEXTURE2D_DESC {
+        ) -> Option<Arc<SharedTexture>> {
+            let desc = D3D11_TEXTURE2D_DESC {
                 Width: disp_w,
                 Height: disp_h,
                 MipLevels: 1,
@@ -3781,36 +3748,9 @@ mod ffi {
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
                 CPUAccessFlags: 0,
-                MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+                MiscFlags: 0,
             };
-            let mut owned: Option<ID3D11Texture2D> = None;
-            // SAFETY: Valid descriptor on `self.device`.
-            let shared_ok = unsafe {
-                self.device
-                    .CreateTexture2D(&raw const desc, None, Some(&raw mut owned))
-            }
-            .is_ok();
-            if !shared_ok {
-                desc.MiscFlags = 0;
-                // SAFETY: Fallback without `MISC_SHARED` on virtual/restricted adapters.
-                unsafe {
-                    self.device
-                        .CreateTexture2D(&raw const desc, None, Some(&raw mut owned))
-                }
-                .ok()?;
-            }
-            let owned = owned?;
-            let shared_handle = if shared_ok {
-                owned
-                    .cast::<IDXGIResource>()
-                    .ok()
-                    // SAFETY: Texture was created with `D3D11_RESOURCE_MISC_SHARED`.
-                    .and_then(|res| unsafe { res.GetSharedHandle() }.ok())
-                    .map_or(0, |h| h.0 as usize)
-            } else {
-                0
-            };
-            Some((owned, shared_handle))
+            SharedTexture::create(&self.timeline, &desc, desc.BindFlags).ok()
         }
 
         fn try_gpu_sample_to_decoded(
@@ -3846,7 +3786,7 @@ mod ffi {
                 });
             }
 
-            let (owned, shared_handle) = self.create_shared_bgra_texture(disp_w, disp_h)?;
+            let frame = self.create_shared_bgra_texture(disp_w, disp_h)?;
             let ctx = self.context.lock().ok()?;
             let src_box = D3D11_BOX {
                 left: self.geometry.crop_x,
@@ -3856,10 +3796,11 @@ mod ffi {
                 bottom: self.geometry.crop_y.saturating_add(disp_h),
                 back: 1,
             };
+            frame.begin_write(&ctx);
             // SAFETY: Copies aperture-cropped decoded BGRA subresource into owned GPU texture.
             unsafe {
                 ctx.CopySubresourceRegion(
-                    &owned,
+                    frame.local(),
                     0,
                     0,
                     0,
@@ -3868,26 +3809,21 @@ mod ffi {
                     subresource_idx,
                     Some(&raw const src_box),
                 );
-                if shared_handle != 0 {
-                    // Ensure cross-device `OpenSharedResource` presenters observe completed writes.
-                    ctx.Flush();
-                }
             }
+            frame.publish(&ctx);
             drop(ctx);
             let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
             Some(MfDecodedRaw {
                 surface: MfDecodedSurface::Gpu(D3d11SurfaceInner::new(
-                    owned,
+                    frame,
                     Arc::clone(&self.context),
                     self.device.clone(),
                     disp_w,
                     disp_h,
                     PixelFormat::Bgra8,
                     self.adapter_luid,
-                    shared_handle,
                     Some(Arc::clone(&self.staging_cache)),
                     Some(Arc::clone(&self.scale_cache)),
-                    None,
                 )),
                 width: disp_w,
                 height: disp_h,
@@ -4416,9 +4352,14 @@ impl WinDxgiSurface {
         self.inner.adapter_luid()
     }
 
-    /// Cross-device DXGI shared handle (`0` when this texture is device-local only).
-    pub const fn shared_handle(&self) -> usize {
-        self.inner.shared_handle()
+    /// Whether a presenter on another D3D11 device can show this texture without a CPU copy.
+    pub fn is_shareable(&self) -> bool {
+        self.inner.frame().is_shareable()
+    }
+
+    /// Crate-internal access to the texture for reading it on another device.
+    pub(crate) fn frame(&self) -> &SharedTexture {
+        self.inner.frame()
     }
 
     /// Crate-internal monotonic surface instance sequence for presentation deduplication
@@ -4427,44 +4368,28 @@ impl WinDxgiSurface {
         self.inner.surface_seq()
     }
 
-    /// Crate-internal borrow of the underlying D3D11 GPU texture for zero-copy `DirectComposition`
-    /// presentation and D3D11 compute shader compositing.
-    pub(crate) fn d3d11_texture(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D {
-        self.inner.texture()
-    }
-
-    /// Crate-internal borrow of the D3D11 device that owns [`Self::d3d11_texture`].
-    pub(crate) fn d3d11_device(&self) -> &windows::Win32::Graphics::Direct3D11::ID3D11Device {
-        self.inner.device()
-    }
-
-    /// Crate-internal constructor wrapping a composed GPU `ID3D11Texture2D` (e.g. output from
+    /// Crate-internal constructor wrapping a composed GPU texture (e.g. output from
     /// `WinD3D11HybridCasComposer`) into a zero-copy [`WinDxgiSurface`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_d3d11_texture(
-        texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    pub(crate) fn from_shared_texture(
+        frame: Arc<SharedTexture>,
         context: Arc<std::sync::Mutex<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext>>,
         device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
         width: u32,
         height: u32,
         pixel_format: PixelFormat,
         adapter_luid: u64,
-        shared_handle: usize,
-        pool_token: Option<Arc<()>>,
     ) -> Self {
         Self {
             inner: ffi::D3d11SurfaceInner::new(
-                texture,
+                frame,
                 context,
                 device,
                 width,
                 height,
                 pixel_format,
                 adapter_luid,
-                shared_handle,
                 None,
                 None,
-                pool_token,
             ),
         }
     }
@@ -4497,7 +4422,7 @@ impl FrameSurface for WinDxgiSurface {
     fn native_handle(&self) -> NativeSurfaceHandle {
         NativeSurfaceHandle::WindowsDxgi {
             adapter_luid: self.inner.adapter_luid(),
-            shared_handle: self.inner.shared_handle(),
+            shareable: self.inner.frame().is_shareable(),
         }
     }
 

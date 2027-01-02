@@ -277,6 +277,20 @@ fn inspect_stream_hints(
             ));
         }
     }
+    // External encoders (Android) report the wait for the next frame here, not encoding time.
+    let slowest_encode_us = stream
+        .history_1s
+        .iter()
+        .map(|second| second.encode_wait_us)
+        .chain([stream.latest_encode_wait_us])
+        .max()
+        .unwrap_or(0);
+    if stream.role == "sender" && stream.encoder_name.is_none() && slowest_encode_us >= 33_000 {
+        hints.push(format!(
+            "{side} 发送端编码最慢时平均每帧 {:.1}ms（>= 33ms），画面帧率被它限制；运行游戏时多为显卡被占满，可限制游戏帧率或降低游戏画质",
+            (slowest_encode_us as f64) / 1000.0
+        ));
+    }
     if stream.latest_decode_us >= 12_000 {
         hints.push(format!(
             "{side} 视频解码单帧耗时 {:.1}ms（>= 12ms）",
@@ -1236,6 +1250,36 @@ mod tests {
             "two distinct CJK peers of equal length must produce distinct ZIP entries: {peer_diag_files:?}"
         );
         assert_ne!(peer_diag_files[0], peer_diag_files[1]);
+    }
+
+    #[test]
+    fn slow_sender_encoding_is_reported_even_after_it_recovered() {
+        let mut stream = UspStreamDiagnostics {
+            role: "sender".to_owned(),
+            transport: "UDP".to_owned(),
+            latest_encode_wait_us: 9_000,
+            history_1s: [8_000, 370_000, 9_000]
+                .map(|encode_wait_us| crate::telemetry::UspSecondSample {
+                    encode_wait_us,
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..UspStreamDiagnostics::default()
+        };
+        let hints = |stream: &UspStreamDiagnostics| {
+            let mut hints = Vec::new();
+            inspect_stream_hints("对端", stream, &[], &mut hints);
+            hints
+        };
+        assert!(
+            hints(&stream)
+                .iter()
+                .any(|h| h.contains("发送端编码最慢时平均每帧 370.0ms"))
+        );
+
+        // An external encoder reports how long it waited for a frame: an idle screen, not load.
+        stream.encoder_name = Some("c2.qti.avc.encoder".to_owned());
+        assert!(hints(&stream).is_empty());
     }
 
     #[test]

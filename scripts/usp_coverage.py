@@ -28,6 +28,9 @@ RULES = {
         "stream-hw/src/mac.rs": r"encode_frame|clean_rate_control_drop|frame_dropped",
         "stream-hw/src/mac_vt.m": r"FrameDropped|LowLatencyRateControl|ExpectedFrameRate",
     }),
+    "VideoRecovery": ("Escalate", RX, {
+        "stream/src/receiver.rs": r"video_recovery|recover_from_video|retransmit_hint|unrecoverable_pending",
+    }),
     "PriorityReorder": ("NoFalseLoss", RX, {
         "stream/src/receiver.rs": r"urgent|deferred_seq|sack|preempt|loss_tracker",
         "stream-transport/src/udp.rs": r"priority|preempt|TxPriority|PriorityTxQueue",
