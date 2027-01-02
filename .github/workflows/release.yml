@@ -259,11 +259,10 @@ jobs:
     needs: [release-ready, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.17
+        Unbezel v0.3.18
 
-        - 全新手机远控桌面端（深度融合个人空间，支持 iOS / iPadOS 与 Android）：默认 100% 全屏深炭灰远控舞台，采用参考 UU 远程的全屏手势模拟鼠标（单指相对移动、轻点/双击左键、长按与双击按住拖拽、双指轻点及一指按住另一指轻点右键、双指滚轮、80 ms 消歧 1.0–4.0× 捏合缩放、三指切屏/开关键盘），支持一键切换直接触控、可拖拽边缘悬浮球与 2.5 秒自动隐藏 HUD、画面内不退流「个人空间协同胶囊」（直投相册/文件到当前桌面、推拉剪贴板、快开茶几）、2D 多屏迷你切换器、会话级隐私黑屏与断开自动锁屏（同空间接力不误锁屏）、软键盘光标聚焦自动放大与锁屏解锁条、同空间代理 WoL 以及 iOS AppIntents / Android 桌面快捷方式与快速设置磁贴。
-        - 移动端零拷贝硬件渲染、硬解与低延迟音频引擎：iOS 接入 `VTDecompressionSession` + `CAMetalLayer` 单趟 `HybridAdaptive`（R8UI 遮罩 + 脏矩形增量上传 + FidelityFX CAS + GPU 缩放/2.2× 放大镜/120 Hz 真硬件光标 + 静态 0 B/f 缓存重绘）+ `AudioQueue` 48 kHz 音频 + 120 Hz `CADisplayLink`；Android 接入 NDK `AMediaCodec` + GLES3 单趟 `HybridAdaptive`（含静止单帧 FBO/PBO 回读与跨线程安全 EGL 守卫）+ `AAudio` + `AChoreographer`，彻底取代 CPU RGBA8 逐帧拷贝，并新增 Wi-Fi ↔ 5G 切换 1-RTT `UBRC` 原地重绑。
-        - 个人空间控制租约与安全加固（含 30 个 TLA+ 形式化证明与全量 Rust 逐边重放）：解耦显式远控与 2D 布局重叠拦截，修复个人空间跨设备抢占回收闭环与撤权即时释放租约，新增受控租约 `InputText`（100% 向后兼容 v0.3.0），新增 `MobileLifecycle.tla`、`MobileGesture.tla`、`PrivacyCurtain.tla` 等形式化证明与 7,960 条新增/扩展 Rust 逐边重放；升级 Android NDK 链接/包体 CI 门禁与移动端零分配性能门禁，并优化发布流程复用同树 PR CI。
+        - 修复 Windows 显示器空闲自动息屏（`VIDEOIDLE`）后从 macOS / 远端滑入时 USP 已接受但 0 帧输出、卡在「正在连接…」的问题：新增隐藏顶层 `WM_POWERBROADCAST` 显示器电源监听（`GUID_CONSOLE_DISPLAY_STATE` / `GUID_MONITOR_POWER_ON`，带冷却重试与 `WM_DESTROY` 复位）、跨线程 `PowerCreateRequest` 防系统/显示器休眠守卫、`GetSystemPowerStatus` 供电检测，以及基于 `MonitorFromPoint ∩ GetClipCursor ∩ 虚拟桌面` 的单次原子绝对坐标零位移唤醒（锁屏安全桌面自动经提权助手 `ElevatedCommand::WakeNudge` + `Ping` 同步校验执行）。
+        - 新增发送端原生捕获首帧卡死有界自恢复（`[250ms, 750ms, 1500ms]`，首帧归一化成功后永久撤防）与向后兼容的边缘预热标记（`UOE1`）：防误触边缘预热即使在查看端缓存滞后时也不误唤醒息屏主机，主动滑入若遇到已接受但 0 帧的预热会话则自动替换为正式请求并精准限定活跃视口升级；统一由 Hub 去重本机亮息屏状态广播，消除轮询间隙 `息屏 → 亮屏` 脱同步。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
