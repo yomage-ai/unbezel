@@ -100,8 +100,14 @@ const PATH_UPGRADE_CLOSE: &str = "upgraded connection path";
 /// Both devices dialled at once, and the other connection was kept.
 const GLARE_CLOSE: &str = "glare loser";
 const INFERIOR_PATH_CLOSE: &str = "inferior path glare loser";
+const REPLACED_CLOSE: &str = "replaced by newer connection";
 /// Reasons for closing a connection that another one to the same peer has already replaced.
-const SUPERSEDED: [&str; 3] = [PATH_UPGRADE_CLOSE, GLARE_CLOSE, INFERIOR_PATH_CLOSE];
+const SUPERSEDED: [&str; 4] = [
+    PATH_UPGRADE_CLOSE,
+    GLARE_CLOSE,
+    INFERIOR_PATH_CLOSE,
+    REPLACED_CLOSE,
+];
 const PATH_UPGRADE_GRACE: Duration = Duration::from_millis(500);
 
 const PENDING_RPC_TTL: Duration = Duration::from_secs(20);
@@ -4101,7 +4107,7 @@ impl DeskHubRuntime {
 
         // Same direction (e.g. real fast-reconnect after drop) or outside glare window:
         // preserve full replacement semantics including injector.release_all().
-        self.replace_existing_peer(peer_id, now_ms, "replaced by newer connection", true);
+        self.replace_existing_peer(peer_id, now_ms, REPLACED_CLOSE, true);
         false
     }
 
@@ -4127,22 +4133,18 @@ impl DeskHubRuntime {
                 .retain(|(id, _, _, _), _| id != peer_id);
             self.fail_pending_inline_acks_for_peer(peer_id);
             self.fail_pending_rpcs_for_peer(peer_id, reason);
-            // To a stream, every planned replacement is the same: open again on the new connection.
-            let stream_reason = if release_inputs {
-                reason
-            } else {
-                PATH_UPGRADE_CLOSE
-            };
-            self.interrupt_relay_viewer_setup(peer_id, stream_reason);
-            self.usp_streams.stop_all_for_peer(peer_id, stream_reason);
+            // To a stream, every replacement is the same: open again on the new connection.
+            self.interrupt_relay_viewer_setup(peer_id, PATH_UPGRADE_CLOSE);
+            self.usp_streams
+                .stop_all_for_peer(peer_id, PATH_UPGRADE_CLOSE);
             self.active_ubr3_media_leases
                 .retain(|_, lease| lease.peer_id != *peer_id);
             self.clear_usp_viewer_for_peer(peer_id);
             if release_inputs {
-                self.fail_pending_usp_cap_start_for_peer(peer_id, reason);
                 self.restore_display_profiles_for_peer(Some(peer_id));
                 self.teardown_privacy_curtain_for_peer(Some(peer_id), false);
-            } else if let Some(pending) = self.pending_usp_cap_starts.remove(peer_id) {
+            }
+            if let Some(pending) = self.pending_usp_cap_starts.remove(peer_id) {
                 let err = USP_PATH_UPGRADED.to_owned();
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                     request_id: pending.request.request_id,
@@ -13874,7 +13876,7 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(5),
             },
         );
-        hub.replace_existing_peer(&peer_id, 1000, close, false);
+        hub.replace_existing_peer(&peer_id, 1000, close, close == REPLACED_CLOSE);
         assert!(hub.pending_usp_cap_starts.is_empty());
         assert_eq!(rx.try_recv().unwrap(), Err(USP_PATH_UPGRADED.to_owned()));
         let mut saw_upgrade = false;
