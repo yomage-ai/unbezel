@@ -1,6 +1,8 @@
 //! Synthetic desktop for cross-machine verification. Compiled only with
 //! verify-stream. No native input, clipboard or screen access.
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unbezel_platform::{InputInjector, PlatformError};
 use unbezel_proto::{ButtonState, KeyCode, KeyState, MouseButton};
@@ -202,6 +204,26 @@ fn sharpness_in(data: &[u8], stride: usize, order: [usize; 3]) -> Option<usize> 
     (background * 2 > total).then(|| exact * 1000 / total)
 }
 
+/// Writes the newest report of each file on its own thread. An atomic write waits while a virus
+/// scanner holds the file, and on the receive thread that wait would freeze the picture under test.
+struct Reports(mpsc::Sender<(&'static str, String)>);
+
+impl Default for Reports {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel::<(&'static str, String)>();
+        std::thread::spawn(move || {
+            while let Ok((name, text)) = rx.recv() {
+                let mut newest = BTreeMap::from([(name, text)]);
+                newest.extend(rx.try_iter());
+                for (name, text) in newest {
+                    let _ = storage::write_atomic(&storage::data_dir().join(name), text.as_bytes());
+                }
+            }
+        });
+        Self(tx)
+    }
+}
+
 /// How long still text was not shown sharply.
 #[derive(Default)]
 struct Clarity {
@@ -214,10 +236,13 @@ struct Clarity {
     last: Option<(u128, bool)>,
     streak_us: u128,
     written_us: u128,
+    /// Start, length and worst value of each soft spell, to line up with the sender's log.
+    spells: Vec<(u128, u128, usize)>,
 }
 
 impl Clarity {
-    fn frame(&mut self, now: u128, permille: Option<usize>) {
+    /// Returns a report from time to time.
+    fn frame(&mut self, now: u128, permille: Option<usize>) -> Option<String> {
         if let Some((at, sharp)) = self.last.take() {
             let shown = now.saturating_sub(at);
             self.seen_us += shown;
@@ -225,35 +250,45 @@ impl Clarity {
                 self.blurred_us += shown;
                 self.streak_us += shown;
                 self.longest_us = self.longest_us.max(self.streak_us);
+                if let Some(spell) = self.spells.last_mut() {
+                    spell.1 = self.streak_us;
+                }
             }
         }
         let Some(permille) = permille else {
             self.streak_us = 0;
-            return;
+            return None;
         };
         let sharp = permille >= SHARP_PERMILLE;
         if sharp {
             self.streak_us = 0;
+        } else if self.streak_us == 0 && self.spells.len() < 64 {
+            self.spells.push((now, 0, permille));
+        } else if let Some(spell) = self.spells.last_mut() {
+            spell.2 = spell.2.min(permille);
         }
         self.frames += 1;
         self.sharp += u64::from(sharp);
         self.worst = Some(self.worst.map_or(permille, |worst| worst.min(permille)));
         self.last = Some((now, sharp));
-        if now.saturating_sub(self.written_us) >= 250_000 {
+        (now.saturating_sub(self.written_us) >= 250_000).then(|| {
             self.written_us = now;
-            let report = serde_json::json!({
+            let spells: Vec<_> = self
+                .spells
+                .iter()
+                .map(|&(at, us, worst)| (at / 1000, us / 1000, worst))
+                .collect();
+            serde_json::json!({
                 "frames": self.frames,
                 "sharp": self.sharp,
                 "worst_permille": self.worst,
                 "shown_ms": self.seen_us / 1000,
                 "blurred_ms": self.blurred_us / 1000,
                 "longest_blur_ms": self.longest_us / 1000,
-            });
-            let _ = storage::write_atomic(
-                &storage::data_dir().join("virtual-clarity.json"),
-                report.to_string().as_bytes(),
-            );
-        }
+                "spells_ms": spells,
+            })
+            .to_string()
+        })
     }
 }
 
@@ -262,6 +297,7 @@ pub(crate) struct Observer {
     last: Option<(u8, usize, usize)>,
     scratch: Vec<u8>,
     clarity: Clarity,
+    reports: Reports,
 }
 
 impl Observer {
@@ -296,21 +332,17 @@ impl Observer {
         let sharpness = (stride == source.0 as usize)
             .then(|| pane_sharpness(pixels, stride))
             .flatten();
-        self.clarity.frame(now, sharpness);
+        if let Some(report) = self.clarity.frame(now, sharpness) {
+            let _ = self.reports.0.send(("virtual-clarity.json", report));
+        }
         if let Some(id) = decode(pixels, source.0 as usize, stride) {
             let (checked, wrong) = grid_errors(pixels, source, stride, id);
             if self.last == Some((id, checked, wrong)) {
                 return;
             }
-            let path = storage::data_dir().join("virtual-echo.txt");
-            if storage::write_atomic(
-                &path,
-                format!("{session} {id} {now} {checked} {wrong}").as_bytes(),
-            )
-            .is_ok()
-            {
-                self.last = Some((id, checked, wrong));
-            }
+            let report = format!("{session} {id} {now} {checked} {wrong}");
+            let _ = self.reports.0.send(("virtual-echo.txt", report));
+            self.last = Some((id, checked, wrong));
         }
     }
 }
