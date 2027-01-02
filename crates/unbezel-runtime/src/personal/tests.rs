@@ -528,7 +528,10 @@ async fn clipboard_exact_threshold_oversized_png_manual_pull_and_inline_manual_f
     })
     .await
     .unwrap();
-    assert!(!was_materialized, "auto-sync disabled must not auto-write inline OTP");
+    assert!(
+        !was_materialized,
+        "auto-sync disabled must not auto-write inline OTP"
+    );
     assert_ne!(
         mock_b.get_clipboard_bytes("text/plain").as_deref(),
         Some(b"741852".as_slice())
@@ -700,13 +703,10 @@ async fn auto_fetch_revalidates_actual_payload_size_and_live_disable_and_legacy_
         })
         .await
         .unwrap();
-    let bulk = timeout(
-        PATIENCE,
-        tx_sess.accept_typed_bulk(sender.dir.path()),
-    )
-    .await
-    .unwrap()
-    .expect("legacy bulk stream");
+    let bulk = timeout(PATIENCE, tx_sess.accept_typed_bulk(sender.dir.path()))
+        .await
+        .unwrap()
+        .expect("legacy bulk stream");
     match bulk {
         unbezel_transport::ReceivedBulkPayload::Clipboard {
             offer_id, bytes, ..
@@ -748,11 +748,7 @@ async fn windows_clipboard_event_and_poll_deduplicate_by_sequence() {
     tokio::time::sleep(Duration::from_millis(450)).await;
 
     mock_src.set_local_clipboard("text/plain", b"win-once".to_vec());
-    let seq = clip_src
-        .read_local_meta()
-        .unwrap()
-        .unwrap()
-        .sequence;
+    let seq = clip_src.read_local_meta().unwrap().unwrap().sequence;
     plat_tx
         .send(PlatformEvent::ClipboardChanged {
             sequence: seq,
@@ -925,10 +921,7 @@ async fn pinned_inline_otp_excludes_replacement_connection_drops_expired_and_req
         })
         .unwrap();
     ba2.close("forced disconnect mid-delivery");
-    let confirmed_after_drop = timeout(PATIENCE, rx_drop)
-        .await
-        .unwrap()
-        .unwrap();
+    let confirmed_after_drop = timeout(PATIENCE, rx_drop).await.unwrap().unwrap();
     assert!(
         confirmed_after_drop.is_empty(),
         "disconnected peer without application-level ACK must not report confirmed delivery"
@@ -953,7 +946,8 @@ async fn sequence_bound_publish_legacy_ack_and_replacement_freshness_reset() {
     let (mock_phone, bundle_phone) = MockPlatform::create();
     let (svc_phone, rx_phone) = crate::split_platform_bundle(bundle_phone).unwrap();
     let clip_phone = Arc::clone(&svc_phone.clipboard);
-    let hub_phone = DeskHubRuntime::spawn(phone.info.clone(), svc_phone, rx_phone, cfg_phone).unwrap();
+    let hub_phone =
+        DeskHubRuntime::spawn(phone.info.clone(), svc_phone, rx_phone, cfg_phone).unwrap();
 
     let mut cfg_mac = HubConfig::new(Edge::Left, mac.dir.path().to_owned());
     cfg_mac.personal_space = Some(mac.space.clone());
@@ -990,20 +984,25 @@ async fn sequence_bound_publish_legacy_ack_and_replacement_freshness_reset() {
 
     // One-shot sends an epoch-ms generation (e.g. 1_800_000_000_000).
     raw_s1
-        .send_control(&ControlMessage::ClipboardInline(Box::new(InlineClipboard {
-            id: PayloadId(1_800_000_000_000),
-            source: raw_sender.info.id.clone(),
-            generation: 1_800_000_000_000,
-            text: "123456".to_owned(),
-            sensitive: true,
-            label: None,
-        })))
+        .send_control(&ControlMessage::ClipboardInline(Box::new(
+            InlineClipboard {
+                id: PayloadId(1_800_000_000_000),
+                source: raw_sender.info.id.clone(),
+                generation: 1_800_000_000_000,
+                text: "123456".to_owned(),
+                sensitive: true,
+                label: None,
+            },
+        )))
         .await
         .unwrap();
     eventually(|| mock_mac.get_clipboard_bytes("text/plain").as_deref() == Some(b"123456")).await;
 
     // Replacement connection connects BEFORE disconnect of raw_s1 is processed, and sends gen=1.
-    let (mac_s2, raw_s2) = mac.connect(&raw_sender, PersonalLink::Resume).await.unwrap();
+    let (mac_s2, raw_s2) = mac
+        .connect(&raw_sender, PersonalLink::Resume)
+        .await
+        .unwrap();
     add(&hub_mac, mac_s2);
     tokio::time::sleep(Duration::from_millis(80)).await;
     raw_s2
@@ -1064,10 +1063,7 @@ async fn sequence_bound_publish_legacy_ack_and_replacement_freshness_reset() {
             }
         }
     });
-    let confirmed = timeout(PATIENCE, rx_ack)
-        .await
-        .unwrap()
-        .unwrap();
+    let confirmed = timeout(PATIENCE, rx_ack).await.unwrap().unwrap();
     let _ = hb_responder.await;
     assert!(
         !confirmed.iter().any(|fp| fp.eq_ignore_ascii_case(&fp_leg)),
@@ -1109,8 +1105,10 @@ async fn clipboard_echo_and_duplicate_auto_offers_are_suppressed_while_manual_pu
 
     // 1. Desktop copies text -> Android auto-materializes once.
     mock_mac.set_local_clipboard("text/plain", b"hello-no-loop".to_vec());
-    eventually(|| mock_phone.get_clipboard_bytes("text/plain").as_deref() == Some(b"hello-no-loop"))
-        .await;
+    eventually(|| {
+        mock_phone.get_clipboard_bytes("text/plain").as_deref() == Some(b"hello-no-loop")
+    })
+    .await;
     timeout(PATIENCE, async {
         loop {
             if let Some(HubNotification::ClipboardMaterialized { .. }) =
@@ -1265,7 +1263,9 @@ async fn inflight_clipboard_poll_invalidated_by_remote_write_never_republishes_r
     }
 
     impl ClipboardBackend for BlockingDesktopClipboard {
-        fn read_local_meta(&self) -> std::result::Result<Option<LocalClipboardMeta>, PlatformError> {
+        fn read_local_meta(
+            &self,
+        ) -> std::result::Result<Option<LocalClipboardMeta>, PlatformError> {
             let meta = {
                 let g = self.state.lock().unwrap();
                 if g.2.is_empty() || g.1 == Some(g.0) {
@@ -1293,7 +1293,10 @@ async fn inflight_clipboard_poll_invalidated_by_remote_write_never_republishes_r
             Ok(self.state.lock().unwrap().2.clone())
         }
 
-        fn advertise_remote_lazy(&self, _offer: &PayloadOffer) -> std::result::Result<(), PlatformError> {
+        fn advertise_remote_lazy(
+            &self,
+            _offer: &PayloadOffer,
+        ) -> std::result::Result<(), PlatformError> {
             Ok(())
         }
 
@@ -1406,7 +1409,9 @@ async fn stale_windows_clipboard_changed_event_after_remote_write_never_publishe
     }
 
     impl ClipboardBackend for EchoSuppressedWinClipboard {
-        fn read_local_meta(&self) -> std::result::Result<Option<LocalClipboardMeta>, PlatformError> {
+        fn read_local_meta(
+            &self,
+        ) -> std::result::Result<Option<LocalClipboardMeta>, PlatformError> {
             let g = self.state.lock().unwrap();
             if g.2.is_empty() || g.1 == Some(g.0) {
                 return Ok(None);
@@ -1423,7 +1428,10 @@ async fn stale_windows_clipboard_changed_event_after_remote_write_never_publishe
             Ok(self.state.lock().unwrap().2.clone())
         }
 
-        fn advertise_remote_lazy(&self, _offer: &PayloadOffer) -> std::result::Result<(), PlatformError> {
+        fn advertise_remote_lazy(
+            &self,
+            _offer: &PayloadOffer,
+        ) -> std::result::Result<(), PlatformError> {
             Ok(())
         }
 
@@ -1498,7 +1506,8 @@ async fn stale_windows_clipboard_changed_event_after_remote_write_never_publishe
         mime_types: vec!["text/plain".to_owned()],
         total_bytes: 7,
     });
-    eventually(|| mock_phone.get_clipboard_bytes("text/plain").as_deref() == Some(b"local-C")).await;
+    eventually(|| mock_phone.get_clipboard_bytes("text/plain").as_deref() == Some(b"local-C"))
+        .await;
 
     let _ = hub_phone.shutdown().await;
     let _ = hub_win.shutdown().await;
@@ -1556,7 +1565,9 @@ async fn inflight_clipboard_fetch_aborted_on_remote_write_never_restores_stale_s
     }
 
     impl ClipboardBackend for BlockingFetchClipboard {
-        fn read_local_meta(&self) -> std::result::Result<Option<LocalClipboardMeta>, PlatformError> {
+        fn read_local_meta(
+            &self,
+        ) -> std::result::Result<Option<LocalClipboardMeta>, PlatformError> {
             let g = self.state.lock().unwrap();
             if g.2.is_empty() || g.1 == Some(g.0) {
                 return Ok(None);
@@ -1582,7 +1593,10 @@ async fn inflight_clipboard_fetch_aborted_on_remote_write_never_restores_stale_s
             Ok(snapshot)
         }
 
-        fn advertise_remote_lazy(&self, _offer: &PayloadOffer) -> std::result::Result<(), PlatformError> {
+        fn advertise_remote_lazy(
+            &self,
+            _offer: &PayloadOffer,
+        ) -> std::result::Result<(), PlatformError> {
             Ok(())
         }
 
@@ -2156,4 +2170,175 @@ async fn five_plus_one_topology_single_relay_import_gossips_and_connects_all_mem
     }
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn mid_handshake_revocation_during_layout_exchange_blocks_initial_relay_sync_token_leak() {
+    use super::{
+        Receipts,
+        layout::Position,
+        link::{Delta, Hello, RelaySync, Saved, read, send},
+        roster::{Device, Ids},
+    };
+    use PersonalLink::{Pair, Resume};
+
+    let a = Peer::new("rev-guard-a", Platform::MacOs);
+    let b = Peer::new("rev-guard-b", Platform::Windows);
+    let (ab, ba) = a.connect(&b, Pair).await.unwrap();
+    a.space
+        .set_workspace_relay(sample_relay_input(
+            "secret-relay.example.com:44781",
+            TEST_PIN_A,
+            "Protected Relay",
+            "top-secret-relay-token-must-not-leak",
+        ))
+        .unwrap();
+    ab.close("setup done");
+    ba.close("setup done");
+
+    // Clear B's local copy by reloading A & opening a raw QUIC Resume session where B speaks the
+    // roster wire stream step-by-step and A revokes B right inside the `layouts` exchange!
+    let (sess_b, sess_a) = tokio::join!(
+        b.node
+            .connect_personal(a.node.local_addr().unwrap(), Resume),
+        a.node.accept(),
+    );
+    let sess_b = sess_b.expect("b connect");
+    let sess_a = sess_a.expect("a accept").expect("session");
+
+    let a_space_for_admit = a.space.clone();
+    let a_info = a.info.clone();
+    let sess_a_clone = sess_a.clone();
+    let admit_task =
+        tokio::spawn(async move { a_space_for_admit.admit(&sess_a_clone, &a_info).await });
+
+    let (mut b_tx, mut b_rx) = sess_b.roster_stream().await.expect("b roster stream");
+    let b_space_id = b.space.state.borrow().roster.space.clone();
+    let b_hello = Hello {
+        device: Device::local(&b.space.identity, &b.info),
+        space: b_space_id,
+    };
+    send(&mut b_tx, &b_hello).await.unwrap();
+    let _a_hello: Hello = read(&mut b_rx).await.unwrap();
+
+    // `synchronize()` step: exchange known IDs, empty Delta, and Saved negotiating layouts + relay_config.
+    let b_ids: Option<Ids> = Some(
+        b.space
+            .state
+            .borrow()
+            .roster
+            .records
+            .keys()
+            .cloned()
+            .collect(),
+    );
+    send(&mut b_tx, &b_ids).await.unwrap();
+    let _a_ids: Option<Ids> = read(&mut b_rx).await.unwrap();
+    send(&mut b_tx, &Delta::default()).await.unwrap();
+    let _a_delta: Delta = read(&mut b_rx).await.unwrap();
+
+    let saved = Saved {
+        layouts: true,
+        reports: true,
+        acks: true,
+        relay_config: true,
+        accepted: true,
+        receipts: Receipts::new(),
+    };
+    send(&mut b_tx, &saved).await.unwrap();
+    let a_saved: Saved = read(&mut b_rx).await.unwrap();
+    assert!(a_saved.accepted && a_saved.relay_config);
+
+    // `synchronize()` succeeded! Now A is inside `if layouts` waiting for B's positions.
+    let _a_positions: Vec<Position> = read(&mut b_rx).await.unwrap();
+
+    // CRITICAL RACE WINDOW: Another local action revokes B right before `layouts` completes!
+    a.space.remove(&b.space.owner).unwrap();
+
+    // Unblock A's `layouts` read; A MUST immediately abort with `成员资格已变化` BEFORE sending RelaySync!
+    let _ = send(&mut b_tx, &Vec::<Position>::new()).await;
+    let admit_res = timeout(PATIENCE, admit_task).await.unwrap().unwrap();
+    let err = admit_res.expect_err("admit must fail when peer admission was revoked mid-handshake");
+    assert!(
+        err.contains("成员资格已变化"),
+        "expected 成员资格已变化, got: {err}"
+    );
+
+    let leaked_relay = read::<RelaySync>(&mut b_rx).await;
+    assert!(
+        leaked_relay.is_err(),
+        "revoked peer must NEVER receive RelaySync after mid-handshake removal"
+    );
+}
+
+#[tokio::test]
+async fn offline_removed_member_with_higher_counter_stale_relay_does_not_overwrite_surviving_workspace_on_readmission()
+ {
+    use PersonalLink::Pair;
+
+    let a = Peer::new("surviving-a", Platform::MacOs);
+    let b = Peer::new("readmit-b", Platform::Windows);
+
+    let (ab, ba) = a.connect(&b, Pair).await.unwrap();
+    a.space
+        .set_workspace_relay(sample_relay_input(
+            "init.example.com:44781",
+            TEST_PIN_A,
+            "Initial",
+            "tok-initial-1",
+        ))
+        .unwrap();
+    wait_workspace_relay(&b, 1, Some("tok-initial-1")).await;
+    ab.close("b goes offline");
+    ba.close("b goes offline");
+
+    // While offline (unaware of removal), B edits relay 5 times -> counter = 6 under old admission!
+    for idx in 0..5 {
+        b.space
+            .set_workspace_relay(sample_relay_input(
+                "stale-offline-b.example.com:44781",
+                TEST_PIN_B,
+                "Stale Offline B",
+                &format!("tok-stale-b-{idx}"),
+            ))
+            .unwrap();
+    }
+    assert_eq!(b.space.workspace_relay().unwrap().counter, 6);
+
+    // Meanwhile on surviving workspace A, A removes B and updates relay once -> counter = 2.
+    a.space.remove(&b.space.owner).unwrap();
+    a.space
+        .set_workspace_relay(sample_relay_input(
+            "surviving-a.example.com:44781",
+            TEST_PIN_A,
+            "Surviving Workspace",
+            "tok-surviving-2",
+        ))
+        .unwrap();
+    assert_eq!(a.space.workspace_relay().unwrap().counter, 2);
+
+    // Re-admit B via `Pair` (new admission ID for B). B MUST discard its pre-removal counter=6
+    // cached relay record rather than re-signing it at counter=7, preserving A's counter=2 config!
+    let (ab_re, ba_re) = a.connect(&b, Pair).await.unwrap();
+    wait_workspace_relay(&a, 2, Some("tok-surviving-2")).await;
+    wait_workspace_relay(&b, 2, Some("tok-surviving-2")).await;
+
+    let view_a = a.space.workspace_relay().unwrap();
+    let view_b = b.space.workspace_relay().unwrap();
+    assert_eq!(view_a.control_addr, "surviving-a.example.com:44781");
+    assert_eq!(view_b.control_addr, "surviving-a.example.com:44781");
+    assert_eq!(view_a.counter, 2);
+    assert_eq!(view_b.counter, 2);
+    assert_eq!(
+        a.space.workspace_relay_secret().as_deref(),
+        Some("tok-surviving-2")
+    );
+    assert_eq!(
+        b.space.workspace_relay_secret().as_deref(),
+        Some("tok-surviving-2")
+    );
+
+    ab_re.close("done");
+    ba_re.close("done");
 }

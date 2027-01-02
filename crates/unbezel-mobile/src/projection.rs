@@ -129,6 +129,18 @@ pub fn is_valid_nearby_peer(supports_tables: bool, fingerprint: &str) -> bool {
     supports_tables && !fp.is_empty() && !fp.eq_ignore_ascii_case("unknown")
 }
 
+/// Returns whether a same-relay discovered peer has a valid pairing code and 64-hex fingerprint
+/// eligible for `PersonalSpace` cross-relay `Pair` (independent of `supports_tables`, which is
+/// required only for LAN Coffee Table invitations).
+fn is_valid_relay_pair_peer(short_code: &str, full_fingerprint: &str) -> bool {
+    let code = short_code.trim();
+    let fp = full_fingerprint.trim();
+    !code.is_empty()
+        && !code.eq_ignore_ascii_case("unknown")
+        && fp.len() == 64
+        && fp.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Nearby peer reported by Android NSD or iOS Bonjour discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredPeerInput {
@@ -1614,7 +1626,7 @@ impl MobileUiStore {
             });
         }
         for r in &self.relay_discovered_peers {
-            if !is_valid_nearby_peer(r.supports_tables, &r.short_code)
+            if !is_valid_relay_pair_peer(&r.short_code, &r.fingerprint)
                 || self.members.iter().any(|m| {
                     m.code.eq_ignore_ascii_case(&r.short_code)
                         || m.fingerprint.eq_ignore_ascii_case(&r.fingerprint)
@@ -1674,6 +1686,13 @@ impl MobileUiStore {
                 } else {
                     plat_label.clone()
                 };
+                let pair_eligible = if cand.via_relay_only {
+                    cand.relay_fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| is_valid_relay_pair_peer(cand.short_code, fp))
+                } else {
+                    is_valid_nearby_peer(cand.supports_tables, cand.short_code)
+                };
                 NearbyPeerUi {
                     id: cand.id.to_owned(),
                     name: cand.name.to_owned(),
@@ -1684,8 +1703,7 @@ impl MobileUiStore {
                     subtitle,
                     fingerprint: cand.short_code.to_owned(),
                     addr: cand.addr.to_owned(),
-                    can_pair: can_pair_global
-                        && is_valid_nearby_peer(cand.supports_tables, cand.short_code),
+                    can_pair: can_pair_global && pair_eligible,
                     relay_fingerprint: cand.relay_fingerprint.clone(),
                 }
             })
@@ -6834,5 +6852,70 @@ mod tests {
             !after_join.nearby_peers.iter().any(|p| p.id == "cloud-1"),
             "joined member must no longer appear in nearby_peers"
         );
+    }
+
+    #[test]
+    fn relay_discovered_peer_without_supports_tables_remains_pairable_and_excluded_from_table_invites()
+     {
+        let mut store = MobileUiStore::new(MobileUiConfig::android(), "SELF-CODE".into());
+        let fp_notables = "44".repeat(32);
+
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "table",
+            "payload": {
+                "event": "catalog",
+                "circles": [["circle-1", "共享茶几"]],
+                "members": [{"id": "circle-1", "circle": "circle-1", "label": "我", "mine": true}],
+                "details": {"circle-1": {"codes": []}},
+                "cards": []
+            }
+        }));
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "roster",
+            "joined": false,
+            "blocked": false,
+            "pairing": false,
+            "members": [],
+            "relay_discovered": [{
+                "fingerprint": fp_notables,
+                "short_code": "EEEE-FFFF-0000",
+                "device_id": "headless-relay-node",
+                "name": "Headless Server",
+                "platform": "Linux",
+                "protocol_version": 4,
+                "app_version": "0.3.19",
+                "supports_tables": false
+            }]
+        }));
+
+        let snap = store.snapshot();
+        assert_eq!(
+            snap.nearby_peers.len(),
+            1,
+            "relay-discovered peer with supports_tables=false must still appear for PersonalSpace pairing"
+        );
+        let peer = &snap.nearby_peers[0];
+        assert!(
+            peer.can_pair,
+            "relay-discovered peer with valid short_code + 64-hex fingerprint must have can_pair=true"
+        );
+        assert!(
+            snap.table.invite_candidates.is_empty(),
+            "Coffee Table invite_candidates must exclude relay-only and supports_tables=false peers"
+        );
+
+        let pair_out = store.prepare_action(MobileAction::PairPeer {
+            id: peer.id.clone(),
+            code: peer.fingerprint.clone(),
+            addr: peer.addr.clone(),
+        });
+        let fwd = pair_out
+            .forward_request
+            .expect("forward cross-relay pair for supports_tables=false peer");
+        assert_eq!(fwd["action"], "pair");
+        assert_eq!(fwd["code"], "EEEE-FFFF-0000");
+        assert_eq!(fwd["relay_fingerprint"], fp_notables);
     }
 }

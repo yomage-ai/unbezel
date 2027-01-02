@@ -914,16 +914,28 @@ impl MobileSpace {
 
         let relay_config_path = space.path().with_file_name("relay-config.json");
         let relay_secret_path = space.path().with_file_name("relay-secret.json");
-        let local_relay_config =
+        let mut local_relay_config =
             WanRelayConfig::load_from_path(&relay_config_path).unwrap_or_default();
-        let local_relay_secret =
+        let mut local_relay_secret =
             WanRelaySecret::load_from_path(&relay_secret_path).unwrap_or_default();
-        if space.joined()
-            && space.workspace_relay().is_none()
-            && let Some(seed) =
-                local_relay_to_workspace_input(&local_relay_config, &local_relay_secret)
-        {
-            let _ = space.seed_workspace_relay_if_absent(seed);
+        let was_joined = space.joined();
+        if was_joined {
+            let mut consume_bootstrap = space.workspace_relay().is_some();
+            if !consume_bootstrap
+                && let Some(seed) =
+                    local_relay_to_workspace_input(&local_relay_config, &local_relay_secret)
+                && space.seed_workspace_relay_if_absent(seed).is_ok()
+            {
+                consume_bootstrap = space.workspace_relay().is_some();
+            }
+            if consume_bootstrap {
+                purge_local_bootstrap_relay_files(
+                    &mut local_relay_config,
+                    &mut local_relay_secret,
+                    &relay_config_path,
+                    &relay_secret_path,
+                );
+            }
         }
         let (relay_config, relay_secret, relay_workspace_synced) =
             effective_wan_relay_config(&space, &local_relay_config, &local_relay_secret);
@@ -995,6 +1007,8 @@ impl MobileSpace {
             lan_upgrade_retries: HashMap::new(),
             jobs: JoinSet::new(),
             pairing: false,
+            relay_pair_target: None,
+            was_joined,
             relay,
             relay_config_path,
             relay_secret_path,
@@ -1698,6 +1712,8 @@ struct Actor {
     lan_upgrade_retries: HashMap<String, Retry>,
     jobs: JoinSet<Job>,
     pairing: bool,
+    relay_pair_target: Option<String>,
+    was_joined: bool,
     offers: HashMap<u64, (Offer, std::collections::HashSet<String>)>,
     clipboard: Option<ClipboardOfferState>,
     relay: WanRelayHandle,
@@ -1854,6 +1870,11 @@ impl Actor {
             if revision != self.space.revision() {
                 revision = self.space.revision();
                 relay_rev = self.space.relay_revision();
+                let now_joined = self.space.joined();
+                if self.was_joined && !now_joined {
+                    self.purge_local_bootstrap_relay();
+                }
+                self.was_joined = now_joined;
                 self.sync_effective_relay_from_space();
                 self.report_update();
                 self.reconcile();
@@ -2078,6 +2099,7 @@ impl Actor {
         self.admissions = JoinSet::new();
         self.pending = None;
         self.pairing = false;
+        self.relay_pair_target = None;
         self.retries.clear();
         self.lan_upgrade_retries.clear();
         self.stop_active_stream("network resumed");
@@ -2412,9 +2434,7 @@ impl Actor {
                     Ok(session)
                         if self.space.allows(&session.peer_key()) && !session.is_closed() =>
                     {
-                        if manual {
-                            self.maybe_promote_bootstrap_relay();
-                        }
+                        self.promote_or_consume_bootstrap_after_admit();
                         let peer_fp = session.peer_key();
                         if lan_upgrade && self.peer_has_active_session(&peer_fp) {
                             session.close("deferred lan upgrade during active stream");
@@ -3174,6 +3194,9 @@ impl Actor {
     }
 
     fn sync_effective_relay_from_space(&mut self) {
+        if self.space.joined() && self.space.workspace_relay().is_some() {
+            self.purge_local_bootstrap_relay();
+        }
         let (next_cfg, next_secret, ws_synced) = effective_wan_relay_config(
             &self.space,
             &self.local_relay_config,
@@ -3199,13 +3222,29 @@ impl Actor {
         }
     }
 
-    fn maybe_promote_bootstrap_relay(&mut self) {
-        if self.space.joined()
-            && self.space.workspace_relay().is_none()
-            && let Some(seed) =
+    fn purge_local_bootstrap_relay(&mut self) {
+        purge_local_bootstrap_relay_files(
+            &mut self.local_relay_config,
+            &mut self.local_relay_secret,
+            &self.relay_config_path,
+            &self.relay_secret_path,
+        );
+    }
+
+    fn promote_or_consume_bootstrap_after_admit(&mut self) {
+        if self.space.joined() {
+            self.was_joined = true;
+            if self.space.workspace_relay().is_some() {
+                // Joined workspace already had an authoritative `WorkspaceRelayRecord` (ingested
+                // during `admit()`'s `RelaySync`); discard unused local bootstrap credentials.
+                self.purge_local_bootstrap_relay();
+            } else if let Some(seed) =
                 local_relay_to_workspace_input(&self.local_relay_config, &self.local_relay_secret)
-        {
-            let _ = self.space.seed_workspace_relay_if_absent(seed);
+                && self.space.seed_workspace_relay_if_absent(seed).is_ok()
+                && self.space.workspace_relay().is_some()
+            {
+                self.purge_local_bootstrap_relay();
+            }
         }
         self.sync_effective_relay_from_space();
     }
@@ -3239,11 +3278,14 @@ impl Actor {
                 via_p2p,
                 manual,
             } => {
-                if manual {
-                    self.pairing = false;
-                    self.maybe_promote_bootstrap_relay();
-                }
                 let fp = fingerprint.to_ascii_lowercase();
+                if manual && self.relay_pair_target.as_deref() == Some(fp.as_str()) {
+                    self.relay_pair_target = None;
+                    self.pairing = false;
+                }
+                if !via_p2p {
+                    self.promote_or_consume_bootstrap_after_admit();
+                }
                 if !self.space.allows(&fp) || session.is_closed() {
                     session.close("admission expired");
                     return;
@@ -3291,14 +3333,28 @@ impl Actor {
                 });
                 self.snapshot();
             }
+            WanRelayEvent::PairFailed {
+                fingerprint,
+                aborted,
+                error,
+            } => {
+                let fp = fingerprint.to_ascii_lowercase();
+                if self.relay_pair_target.is_none()
+                    || self.relay_pair_target.as_deref() == Some(fp.as_str())
+                {
+                    self.relay_pair_target = None;
+                    self.pairing = false;
+                }
+                if !aborted {
+                    self.error(&error);
+                }
+                self.snapshot();
+            }
             WanRelayEvent::DialFailed {
                 fingerprint,
                 manual,
                 error,
             } => {
-                if manual {
-                    self.pairing = false;
-                }
                 let fp = fingerprint.to_ascii_lowercase();
                 let mut handled = false;
                 if self
@@ -4375,7 +4431,9 @@ impl Actor {
                         return Err("设备身份已变化，请重新核对配对码".into());
                     }
                     self.pairing = true;
+                    self.relay_pair_target = Some(fp_hex.clone());
                     if let Err(err) = self.relay.client.pair_peer(fp_hex) {
+                        self.relay_pair_target = None;
                         self.pairing = false;
                         return Err(err);
                     }
@@ -4413,6 +4471,8 @@ impl Actor {
             }
             Request::Leave => {
                 self.space.leave()?;
+                self.was_joined = false;
+                self.purge_local_bootstrap_relay();
                 self.prune_peer_addrs();
                 self.sync_effective_relay_from_space();
             }
@@ -4507,17 +4567,6 @@ impl Actor {
                 next_cfg.normalize();
 
                 if self.space.joined() {
-                    self.local_relay_config.on_demand_only = next_cfg.on_demand_only;
-                    self.local_relay_config.sync_clipboard_over_wan =
-                        next_cfg.sync_clipboard_over_wan;
-                    self.local_relay_config.auto_upgrade_lan = next_cfg.auto_upgrade_lan;
-                    self.local_relay_config
-                        .save_to_path(&self.relay_config_path)?;
-                    if clear_token && self.local_relay_secret.has_token() {
-                        self.local_relay_secret.set_token("")?;
-                        self.local_relay_secret
-                            .save_to_path(&self.relay_secret_path)?;
-                    }
                     let token_arg = bearer_token
                         .as_deref()
                         .map(str::trim)
@@ -4539,6 +4588,13 @@ impl Actor {
                         bearer_token: token_arg,
                         clear_token,
                     })?;
+                    self.local_relay_config.on_demand_only = next_cfg.on_demand_only;
+                    self.local_relay_config.sync_clipboard_over_wan =
+                        next_cfg.sync_clipboard_over_wan;
+                    self.local_relay_config.auto_upgrade_lan = next_cfg.auto_upgrade_lan;
+                    self.purge_local_bootstrap_relay();
+                    self.local_relay_config
+                        .save_to_path(&self.relay_config_path)?;
                     self.sync_effective_relay_from_space();
                 } else {
                     let mut next_secret = self.local_relay_secret.clone();
@@ -4572,6 +4628,7 @@ impl Actor {
                         bearer_token: Some(next_secret.token().to_owned()),
                         clear_token: false,
                     })?;
+                    self.purge_local_bootstrap_relay();
                     self.sync_effective_relay_from_space();
                 } else {
                     next_cfg.save_to_path(&self.relay_config_path)?;
@@ -5326,6 +5383,35 @@ fn save_peer_addrs(path: &Path, addrs: &HashMap<String, Vec<SocketAddr>>) {
         return;
     };
     let _ = write_atomic(path, &bytes);
+}
+
+fn purge_local_bootstrap_relay_files(
+    cfg: &mut WanRelayConfig,
+    secret: &mut WanRelaySecret,
+    cfg_path: &Path,
+    secret_path: &Path,
+) {
+    let had_bootstrap = cfg.enabled
+        || cfg.mode != "custom"
+        || !cfg.control_addr.is_empty()
+        || !cfg.tls_sha256_pin.is_empty()
+        || !cfg.node_name.is_empty()
+        || secret.has_token();
+    if had_bootstrap {
+        cfg.enabled = false;
+        "custom".clone_into(&mut cfg.mode);
+        cfg.control_addr.clear();
+        cfg.tls_sha256_pin.clear();
+        cfg.node_name.clear();
+        cfg.enable_p2p = true;
+        let _ = secret.set_token("");
+        if cfg_path.try_exists().unwrap_or(false) {
+            let _ = cfg.save_to_path(cfg_path);
+        }
+    }
+    if secret_path.try_exists().unwrap_or(false) {
+        let _ = std::fs::remove_file(secret_path);
+    }
 }
 
 /// Ephemeral one-shot QUIC OTP pusher reusing an existing live `PersonalSpace` instance so

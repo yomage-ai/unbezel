@@ -156,7 +156,12 @@ impl State {
         Ok(())
     }
 
-    fn reconcile(&mut self, owner: &str, identity: &NodeIdentity) -> Result<()> {
+    fn reconcile(
+        &mut self,
+        owner: &str,
+        identity: &NodeIdentity,
+        prior_owner_admission: Option<&str>,
+    ) -> Result<()> {
         self.reconcile_reports(owner);
         self.layout.reconcile(&self.roster, owner, identity)?;
         layout::reconcile_geometries(&mut self.geometries, &self.roster, owner);
@@ -166,6 +171,7 @@ impl State {
             &self.roster,
             owner,
             identity,
+            prior_owner_admission,
         )?;
         let members = &self.roster.members;
         self.paused
@@ -276,7 +282,12 @@ impl PersonalSpace {
             }
             state.workspace_relay_secret =
                 relay::load_secret_file(&relay::secret_file_path(&path))?;
-            state.reconcile(&owner, &identity)?;
+            let prior_owner_adm = state
+                .roster
+                .members
+                .get(&owner)
+                .map(|m| m.admission.clone());
+            state.reconcile(&owner, &identity, prior_owner_adm.as_deref())?;
         }
         Ok(Self {
             owner,
@@ -499,9 +510,15 @@ impl PersonalSpace {
         if current.failed {
             return Err("名册尚未保存，请重试".into());
         }
+        let prior_owner_adm = current
+            .roster
+            .members
+            .get(&self.owner)
+            .filter(|_| current.active(&self.owner))
+            .map(|m| m.admission.clone());
         let mut next = (*current).clone();
         change(&mut next)?;
-        next.reconcile(&self.owner, &self.identity)?;
+        next.reconcile(&self.owner, &self.identity, prior_owner_adm.as_deref())?;
         let roster_changed = next.roster.records.len() != current.roster.records.len()
             || next.paused != current.paused
             || next.receipts != current.receipts
