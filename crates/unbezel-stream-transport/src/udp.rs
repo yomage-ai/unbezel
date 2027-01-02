@@ -20,6 +20,7 @@ use crate::{
     error::{CryptoError, TransportError},
     mtu::{MtuConfig, MtuDiscovery},
     pool::{LAN_JUMBO_MTU_BYTES, PacketBuf, PacketPool},
+    recv_wait::wait_readable,
 };
 
 /// Preferred OS UDP `SO_SNDBUF` / `SO_RCVBUF` sizes (cascading fallback mirroring `unbezel-transport/src/quic.rs`).
@@ -3207,6 +3208,10 @@ trait UdpRecvSource {
         bufs: &mut [IoSliceMut<'_>],
         metas: &mut [RecvMeta],
     ) -> io::Result<usize>;
+    /// Waits for a datagram for up to the socket's read timeout.
+    fn wait_readable(&self) -> io::Result<()> {
+        Ok(())
+    }
     fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()>;
 }
 
@@ -3238,6 +3243,11 @@ impl UdpRecvSource for SocketUdpRecvSource<'_> {
             };
             Ok(1)
         }
+    }
+
+    #[inline]
+    fn wait_readable(&self) -> io::Result<()> {
+        wait_readable(self.socket)
     }
 
     #[inline]
@@ -3376,6 +3386,9 @@ fn recv_blocking_then_burst_with<R: UdpRecvSource>(
     // Wait blockingly (honoring `SO_RCVTIMEO`) for a single datagram or GRO train via
     // `UdpSocketState::recv` with `to_read = 1` so Linux `recvmmsg` never stalls waiting
     // for a full batch, while preserving `RecvMeta.stride` and full 64 KiB GRO capacity.
+    if source.wait_readable().is_err() {
+        return 0;
+    }
     let Some(first_drained) =
         recv_batch_with(processor, source, 1, rx_scratch, metas, decrypted_batch)
     else {

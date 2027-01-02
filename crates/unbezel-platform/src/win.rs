@@ -12,6 +12,7 @@
 
 pub(crate) mod app_alert;
 pub(crate) mod drag;
+pub(crate) mod timer;
 pub(crate) mod workspace;
 
 use std::{

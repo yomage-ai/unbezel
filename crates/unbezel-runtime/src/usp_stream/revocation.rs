@@ -148,7 +148,7 @@ pub(crate) fn worker_path([path, closed, submitted, exited]: [u64; 4]) {
     let count = Arc::new(AtomicUsize::new(1));
     let finished = Arc::new(AtomicBool::new(false));
     let mut guards = Some((
-        WorkerCountGuard(count.clone()),
+        WorkerCountGuard::new(count.clone()),
         FinishFlagGuard(finished.clone()),
     ));
     let mut sent = false;

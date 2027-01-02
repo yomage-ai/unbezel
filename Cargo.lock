@@ -3882,6 +3882,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "ring",
+ "rustix 1.1.7",
  "rustls",
  "thiserror 2.0.28",
  "tokio",

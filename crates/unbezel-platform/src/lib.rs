@@ -47,7 +47,7 @@ pub use latency::{
 };
 pub use mock::MockPlatform;
 pub use privacy::{
-    DEFAULT_TRIPLE_ESC_WINDOW, DisplaySleepAssertionGuard, HostSleepPolicy, HostWakeLockController,
+    DEFAULT_TRIPLE_ESC_WINDOW, DisplaySleepAssertionGuard, FineTimerGuard, HostSleepPolicy, HostWakeLockController,
     PRIVACY_CURTAIN_HINT, PixelRect, PrivacyCurtainConfig, PrivacyCurtainGuard,
     PrivacyEscapeCallback, ScreenPowerState, SystemSleepAssertionGuard, TripleEscTracker,
     WakeDisplayOutcome, is_display_asleep, is_on_ac_power, local_screen_state, lock_screen,

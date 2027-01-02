@@ -33,6 +33,7 @@ use crate::{
     fallback::{MediaDatagramTransport, TransportKind},
     mtu::SAFE_MIN_MTU,
     pool::{PacketBuf, PacketPool},
+    recv_wait::recv_from,
     udp::{
         BoundedRing, NoopPacer, PacerHook, PriorityTxQueue, RX_BURST_MAX, ReceivedPacket,
         TelemetrySnapshot, TransportTelemetry, TxQueueWaitRing, bind_tuned_udp_socket,
@@ -252,7 +253,7 @@ fn run_relay_server_loop(
             last_gc = now;
         }
 
-        let (n, src) = match socket.recv_from(&mut buf) {
+        let (n, src) = match recv_from(socket, &mut buf) {
             Ok(pair) => pair,
             Err(e)
                 if matches!(
@@ -668,7 +669,7 @@ fn spawn_relay_rx_thread(
         .spawn(move || {
             let mut raw = vec![0u8; MAX_RELAY_PACKET_BYTES];
             while !stop.load(Ordering::Acquire) {
-                let (n, src) = match rx_socket.recv_from(&mut raw) {
+                let (n, src) = match recv_from(&rx_socket, &mut raw) {
                     Ok(pair) => pair,
                     Err(e)
                         if matches!(
