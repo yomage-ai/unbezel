@@ -88,6 +88,8 @@ pub(crate) struct DiscoveredPeerInfo {
     pub(crate) protocol_version: u16,
     pub(crate) app_version: String,
     pub(crate) owner_label: String,
+    #[serde(default)]
+    pub(crate) relay_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -287,6 +289,8 @@ pub(crate) struct RelaySettingsSnapshot {
     pub(crate) sync_clipboard_over_wan: bool,
     pub(crate) auto_upgrade_lan: bool,
     pub(crate) enable_p2p: bool,
+    #[serde(default)]
+    pub(crate) workspace_synced: bool,
 }
 
 impl Default for RelaySettingsSnapshot {
@@ -302,6 +306,7 @@ impl Default for RelaySettingsSnapshot {
             sync_clipboard_over_wan: true,
             auto_upgrade_lan: true,
             enable_p2p: true,
+            workspace_synced: false,
         }
     }
 }
@@ -397,6 +402,8 @@ pub(crate) struct AppSnapshot {
     pub(crate) connected_peers: Vec<HubPeerSnapshot>,
     pub(crate) peer_fingerprints: HashMap<String, String>,
     pub(crate) slide_screen_peers: Vec<String>,
+    #[serde(default)]
+    pub(crate) physical_screen_peers: Vec<String>,
     pub(crate) slide_stacks: BTreeMap<usize, Vec<String>>,
     pub(crate) workspace_mode: crate::config::WorkspaceModePref,
     pub(crate) slide_audio_follow: bool,
@@ -519,6 +526,7 @@ impl Default for AppSnapshot {
             connected_peers: Vec::new(),
             peer_fingerprints: HashMap::new(),
             slide_screen_peers: Vec::new(),
+            physical_screen_peers: Vec::new(),
             slide_stacks: BTreeMap::new(),
             workspace_mode: crate::config::WorkspaceModePref::Desk,
             slide_audio_follow: true,
@@ -577,6 +585,7 @@ impl AppSnapshot {
         let code = &peer.fingerprint;
         table.manages()
             && peer.supports_tables
+            && (!peer.addr.trim().is_empty() || peer.relay_fingerprint.is_none())
             && !code.is_empty()
             && !code.eq_ignore_ascii_case("unknown")
             && !table
@@ -708,9 +717,55 @@ impl AppSnapshot {
             .map(|d| d.fingerprint.as_str())
     }
 
+    fn resolve_peer_fingerprint(&self, dev: &str) -> Option<&str> {
+        self.peer_fingerprints
+            .get(dev)
+            .map(String::as_str)
+            .or_else(|| {
+                self.connected_peers
+                    .iter()
+                    .find(|p| p.device.id.as_str() == dev)
+                    .map(|p| p.fingerprint.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn is_explicit_slide_peer(&self, device_id: &str) -> bool {
+        let dev = device_id.trim();
+        if dev.is_empty() || self.slide_screen_peers.is_empty() {
+            return false;
+        }
+        let fp = self.resolve_peer_fingerprint(dev);
+        self.slide_screen_peers.iter().any(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty()
+                && (trimmed.eq_ignore_ascii_case(dev)
+                    || fp.is_some_and(|f| trimmed.eq_ignore_ascii_case(f)))
+        })
+    }
+
+    pub(crate) fn is_explicit_physical_peer(&self, device_id: &str) -> bool {
+        let dev = device_id.trim();
+        if dev.is_empty()
+            || self.physical_screen_peers.is_empty()
+            || self.is_explicit_slide_peer(dev)
+        {
+            return false;
+        }
+        let fp = self.resolve_peer_fingerprint(dev);
+        self.physical_screen_peers.iter().any(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty()
+                && (trimmed.eq_ignore_ascii_case(dev)
+                    || fp.is_some_and(|f| trimmed.eq_ignore_ascii_case(f)))
+        })
+    }
+
     /// Returns whether the peer identified by `device_id` is currently using virtual edge slide-in
-    /// under the active workspace mode (Portable mode, WAN peers, and dormant reachable peers all
-    /// resolve to `SlideScreen`).
+    /// under the active workspace mode (Portable mode and dormant reachable peers always resolve to
+    /// `SlideScreen`; WAN peers default to `SlideScreen` unless explicitly configured for
+    /// `CrossingMode::Physical` in `Desk` mode).
     pub(crate) fn is_slide_screen(&self, device_id: &str) -> bool {
         let dev = device_id.trim();
         if dev.is_empty() || dev == self.local_id() {
@@ -723,11 +778,19 @@ impl AppSnapshot {
             .connected_peers
             .iter()
             .find(|p| (p.connected || p.reachable) && p.device.id.as_str() == dev)
-            && (peer.crossing_mode == CrossingMode::SlideScreen
-                || peer.connection_path.is_wan()
-                || (!peer.connected && peer.reachable))
         {
-            return true;
+            if !peer.connected || !peer.physical_capable {
+                return true;
+            }
+            if self.is_explicit_slide_peer(dev) {
+                return true;
+            }
+            if self.is_explicit_physical_peer(dev) {
+                return peer.can_demote_to_physical
+                    && peer.crossing_mode == CrossingMode::SlideScreen;
+            }
+            return peer.crossing_mode == CrossingMode::SlideScreen
+                || peer.connection_path.is_wan();
         }
         self.is_configured_slide_screen(dev)
     }
@@ -738,40 +801,29 @@ impl AppSnapshot {
         if dev.is_empty() {
             return false;
         }
-        if self.connected_peers.iter().any(|p| {
-            (p.connected || p.reachable)
-                && p.device.id.as_str() == dev
-                && (p.configured_crossing_mode == CrossingMode::SlideScreen
-                    || p.connection_path.is_wan()
-                    || !p.connected)
-        }) {
-            return true;
+        if let Some(p) = self
+            .connected_peers
+            .iter()
+            .find(|p| (p.connected || p.reachable) && p.device.id.as_str() == dev)
+        {
+            if !p.connected || !p.physical_capable {
+                return true;
+            }
+            if self.is_explicit_slide_peer(dev) {
+                return true;
+            }
+            if self.is_explicit_physical_peer(dev) {
+                return false;
+            }
+            return p.configured_crossing_mode == CrossingMode::SlideScreen
+                || p.connection_path.is_wan();
         }
-        if self.slide_screen_peers.is_empty() {
-            return false;
-        }
-        let fp = self
-            .peer_fingerprints
-            .get(dev)
-            .map(String::as_str)
-            .or_else(|| {
-                self.connected_peers
-                    .iter()
-                    .find(|p| p.device.id.as_str() == dev)
-                    .map(|p| p.fingerprint.as_str())
-            })
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        self.slide_screen_peers.iter().any(|entry| {
-            let trimmed = entry.trim();
-            !trimmed.is_empty()
-                && (trimmed.eq_ignore_ascii_case(dev)
-                    || fp.is_some_and(|f| trimmed.eq_ignore_ascii_case(f)))
-        })
+        self.is_explicit_slide_peer(dev)
     }
 
     /// Returns `true` when `device_id` can be demoted in-place back to physical adjacent crossing
-    /// ("放回原屏"): Desk mode + LAN connected + physical-capable.
+    /// ("放回原屏"): Desk mode + connected + physical-capable (LAN by default, or WAN explicitly
+    /// configured for physical crossing).
     pub(crate) fn can_demote_to_physical(&self, device_id: &str) -> bool {
         if self.is_portable_mode() {
             return false;
@@ -780,7 +832,9 @@ impl AppSnapshot {
             p.connected
                 && p.device.id.as_str() == device_id
                 && (p.can_demote_to_physical
-                    || (p.physical_capable && !p.connection_path.is_wan()))
+                    || (p.physical_capable
+                        && (!p.connection_path.is_wan()
+                            || self.is_explicit_physical_peer(device_id))))
         })
     }
 
@@ -1304,6 +1358,27 @@ mod tests {
         assert!(p2p_snap.is_slide_screen("wan-win"));
         snap.connected_peers.push(relayed_peer);
         assert!(snap.is_slide_screen("wan-win"));
+
+        // Explicit `physical_screen_peers` overrides the WAN SlideScreen default in Desk mode
+        // when the connected WAN desktop peer is `physical_capable`, and unlocks `can_demote_to_physical`.
+        snap.connected_peers[0].physical_capable = true;
+        snap.connected_peers[0].crossing_mode = CrossingMode::Physical;
+        snap.connected_peers[0].configured_crossing_mode = CrossingMode::Physical;
+        assert!(
+            snap.is_slide_screen("wan-win"),
+            "unconfigured WAN peer must still default to SlideScreen"
+        );
+        assert!(!snap.can_demote_to_physical("wan-win"));
+
+        snap.physical_screen_peers = vec!["cc".repeat(32)];
+        assert!(!snap.is_slide_screen("wan-win"));
+        assert!(!snap.is_configured_slide_screen("wan-win"));
+        assert!(snap.can_demote_to_physical("wan-win"));
+
+        // Host-level Portable mode still overrides explicit physical peers to SlideScreen.
+        snap.workspace_mode = crate::config::WorkspaceModePref::Portable;
+        assert!(snap.is_slide_screen("wan-win"));
+        assert!(!snap.can_demote_to_physical("wan-win"));
     }
 
     #[test]

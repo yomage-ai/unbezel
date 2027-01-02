@@ -251,7 +251,7 @@ impl UnbezelApp {
             .discovered_peers
             .iter()
             .filter(|d| {
-                d.supports_tables
+                (d.supports_tables || d.relay_fingerprint.is_some())
                     && !d.fingerprint.is_empty()
                     && !self.snap.personal_devices.iter().any(|m| {
                         unbezel_transport::PeerFingerprint::from_hex(&m.fingerprint)
@@ -309,7 +309,7 @@ impl UnbezelApp {
                             self.render_discovered_peer_row(ui, &peer);
                         }
                         if !connected {
-                            ui.text("找不到设备？请在两台设备上打开新版 Unbezel，确保连接同一网络。")
+                            ui.text("找不到设备？请在两台设备上打开新版 Unbezel，确保连接同一网络或接入同一中继节点。")
                                 .muted()
                                 .text_sm();
                         }
@@ -340,7 +340,7 @@ impl UnbezelApp {
                         ui.text("在另一台设备上打开 Unbezel")
                             .text_size(16)
                             .font_semibold();
-                        ui.text("确保两台设备连到同一网络，发现后选择「加入我的设备」并核对配对码。")
+                        ui.text("确保两台设备连到同一网络或同一中继节点，发现后选择「加入我的设备」并核对配对码。")
                             .text_sm()
                             .muted();
                         ui.row().pt(4).gap(8).items_center().children(|ui| {

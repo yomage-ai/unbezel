@@ -166,6 +166,7 @@ struct PendingPairModal {
     platform: String,
     addr: String,
     fingerprint: String,
+    relay_fingerprint: Option<String>,
 }
 
 impl PendingPairModal {
@@ -175,15 +176,17 @@ impl PendingPairModal {
             platform: platform_label(&peer.platform).to_owned(),
             addr: peer.addr.clone(),
             fingerprint: peer.fingerprint.clone(),
+            relay_fingerprint: peer.relay_fingerprint.clone(),
         }
     }
 
     fn still_nearby(&self, snap: &AppSnapshot) -> bool {
         !snap.personal_blocked
             && snap.discovered_peers.iter().any(|peer| {
-                peer.supports_tables
+                (peer.supports_tables || peer.relay_fingerprint.is_some())
                     && peer.id == self.peer_id
                     && peer.addr == self.addr
+                    && peer.relay_fingerprint == self.relay_fingerprint
                     && peer.fingerprint.eq_ignore_ascii_case(&self.fingerprint)
                     && (snap.protocol_version == 0
                         || peer.protocol_version == snap.protocol_version)
@@ -5941,7 +5944,7 @@ impl UnbezelApp {
                         brand_wash(&theme),
                         brand_ink(&theme),
                     );
-                    ui.text("跨网连接").text_size(16).font_semibold();
+                    ui.text("工作空间中继节点").text_size(16).font_semibold();
                     if cfg.enabled {
                         match st.state.as_str() {
                             "ready" => {
@@ -5970,6 +5973,11 @@ impl UnbezelApp {
                     } else {
                         ui.badge("未开启");
                     }
+                    if cfg.workspace_synced {
+                        ui.badge("已同步至工作空间").primary();
+                    } else if !self.snap.personal_joined {
+                        ui.badge("未加入空间 · 配对后自动同步");
+                    }
                     ui.spacer();
                     if cfg.enabled && st.online_peer_count > 0 {
                         ui.text(format!("{} 台个人设备跨网在线", st.online_peer_count))
@@ -5977,12 +5985,15 @@ impl UnbezelApp {
                             .muted();
                     }
                 });
+                ui.text("配置一次即通过端到端加密自动同步至「我的设备」中的所有成员；同局域网设备仍始终优先直连。")
+                    .text_sm()
+                    .muted();
 
                 let mut enabled = cfg.enabled;
                 if render_pref_switch(
                     ui,
                     "启用跨网连接",
-                    "开启后，已配对的个人设备分处不同网络时可通过中继节点互连并打开远程画面；关闭或节点异常不影响局域网。",
+                    "开启后，工作空间内的个人设备分处不同网络时可自动互连并打开远程画面；接入同一中继凭据的可发现设备也可跨网首次配对。",
                     &mut enabled,
                 ) {
                     self.snap.relay.enabled = enabled;
@@ -6012,7 +6023,7 @@ impl UnbezelApp {
                         ui.icon(IconName::Shield)
                             .size(16)
                             .text_color(brand_ink(&theme));
-                        ui.text("首次配对仍在局域网完成。跨网仅允许本机个人空间内已配对且未暂停的设备恢复连接，连上后将沿用本机剪贴板、短信验证码与远程访问授权；中继仅转发端到端密文，无法读取任何内容。")
+                        ui.text("同中继节点下的可发现设备支持跨网首次配对（需在两端人工核对配对码）；日常跨网连接仅限个人空间内已配对且未暂停的成员，剪贴板统一跟随「自动同步剪贴板」（纯中继自动预拉上限 256 KB，大图与文件按需传输）。中继仅转发端到端密文，无法读取任何内容。")
                             .text_sm()
                             .muted()
                             .w(Sizing::FILL);
@@ -6222,7 +6233,11 @@ impl UnbezelApp {
                             }
                         });
                         let token_placeholder = if cfg.has_token {
-                            "已单独保存在 relay-secret.json（留空保持不变，输入新值可替换）"
+                            if cfg.workspace_synced {
+                                "已加密同步至工作空间密钥库（留空保持不变，输入新值可轮换全空间凭据）"
+                            } else {
+                                "已单独保存在本机密钥库（留空保持不变，输入新值可替换）"
+                            }
                         } else {
                             "输入中继节点签发的账号访问凭据"
                         };
@@ -6397,7 +6412,7 @@ impl UnbezelApp {
                 if render_pref_switch(
                     ui,
                     "仅在需要时建立跨网连接（省流量）",
-                    "默认在后台维持轻量跨网长连（空闲 15 秒心跳、零视频流）并自动升级 P2P 直连，切屏时秒开画面；开启后空闲时不保持连接，仅在点击或推边时临时建连。",
+                    "本机偏好：默认在后台维持轻量跨网长连（空闲 15 秒心跳、零视频流）并自动升级 P2P 直连，切屏时秒开画面；开启后本机空闲时不保持连接，仅在点击或推边时临时建连。",
                     &mut on_demand,
                 ) {
                     self.snap.relay.on_demand_only = on_demand;
@@ -6410,30 +6425,6 @@ impl UnbezelApp {
                         bearer_token: None,
                         on_demand_only: Some(on_demand),
                         sync_clipboard_over_wan: None,
-                        auto_upgrade_lan: None,
-                        enable_p2p: None,
-                    });
-                }
-
-                ui.separator();
-
-                let mut wan_clip = cfg.sync_clipboard_over_wan;
-                if render_pref_switch(
-                    ui,
-                    "跨网时允许自动同步剪贴板",
-                    "开启后自动同步文本与小图（经中继转发时自动上限 256 KB，大图按需拉取；P2P 直连与局域网保持 8 MB）；关闭后跨网仅保留手动拉取。",
-                    &mut wan_clip,
-                ) {
-                    self.snap.relay.sync_clipboard_over_wan = wan_clip;
-                    self.send(UiCommand::SaveRelayConfig {
-                        enabled: None,
-                        mode: None,
-                        control_addr: None,
-                        tls_sha256_pin: None,
-                        node_name: None,
-                        bearer_token: None,
-                        on_demand_only: None,
-                        sync_clipboard_over_wan: Some(wan_clip),
                         auto_upgrade_lan: None,
                         enable_p2p: None,
                     });
@@ -6478,7 +6469,7 @@ impl UnbezelApp {
                         ui.text("• 端到端加密：设备间仍执行完整的双向 mTLS QUIC 握手与个人空间名册准入，中继节点只转发密文包，无法解密画面、键鼠、剪贴板或文件。")
                             .text_sm()
                             .muted();
-                        ui.text("• 凭据安全：账号访问凭据单独保存在隔离数据目录的 relay-secret.json（仅本机当前用户可读），绝不写入 app-config.json、运行日志或导出的诊断包。")
+                        ui.text("• 凭据同步与隔离：中继配置通过已准入成员间的端到端 mTLS 个人空间流自动同步（名册仅存 BLAKE3 摘要，凭据单独存于本机 0600 密钥文件），绝不写入 app-config.json、运行日志或导出的诊断包。若设备丢失，移除设备后请同步轮换自建节点的 Bearer Token。")
                             .text_sm()
                             .muted();
                         ui.text("• 自建节点：在公网服务器运行 unbezel-relay node（开放 TCP 44781 控制面与 UDP 44780 数据面/STUN），将生成的 unbezel-relay:// 链接粘贴到各设备导入即可；开启 P2P 打洞后无需额外开放端口。")
@@ -7847,9 +7838,14 @@ impl UnbezelApp {
         let Some((fp, name)) = self.pending_remove_personal.clone() else {
             return;
         };
+        let desc = if self.snap.relay.workspace_synced || self.snap.relay.has_token {
+            "将从个人空间中移出该设备，之后需重新配对。若该设备已丢失且曾同步自建中继节点，建议同时轮换中继节点的 Bearer Token。"
+        } else {
+            "将从个人空间中移出该设备，之后需重新配对。"
+        };
         if ui
             .alert_dialog(DIALOG_REMOVE_PERSONAL, format!("确认移除设备「{name}」？"))
-            .description("将从个人空间中移出该设备，之后需重新配对。")
+            .description(desc)
             .cancel("取消")
             .confirm("移除设备")
             .danger()
@@ -7864,16 +7860,19 @@ impl UnbezelApp {
     fn render_add_device_dialog(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
         let usable_addr = self.snap.has_usable_listen_addr();
+        let relay_discoverable = self.snap.listening
+            && self.snap.relay.enabled
+            && self.snap.relay_status.state == "ready";
         let fp = self.snap.fingerprint.clone();
 
         ui.dialog(DIALOG_ADD_DEVICE)
             .title("添加设备")
             .children(|ui| {
                 ui.column().w_fill().gap(12).children(|ui| {
-                    ui.text("在另一台设备的「附近设备」中找到本机，选择「加入我的设备」，并在两端核对配对码。")
+                    ui.text("在另一台设备的「附近设备」（同一局域网或同一中继节点）中找到本机，选择「加入我的设备」，并在两端核对配对码。")
                         .text_sm()
                         .muted();
-                    if usable_addr {
+                    if usable_addr || relay_discoverable {
                         ui.column()
                             .w_fill()
                             .p(14)
@@ -8004,20 +8003,25 @@ impl UnbezelApp {
 
     fn render_pair_confirm_dialog(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
-        let mut confirm_connect: Option<(String, String)> = None;
+        let mut confirm_connect: Option<(String, String, Option<String>)> = None;
         let mut close_pair = false;
 
         ui.dialog(DIALOG_PAIR)
             .title("核对设备配对码")
             .children(|ui| {
                 if let Some(ref mut pair) = self.pending_pair {
+                    let via_desc = if pair.addr.trim().is_empty() {
+                        "同中继可发现"
+                    } else {
+                        pair.addr.as_str()
+                    };
                     ui.column().w_fill().gap(12).children(|ui| {
                         ui.text(&pair.peer_id)
                             .w_fill()
                             .font_semibold()
                             .truncate()
                             .tooltip(&pair.peer_id);
-                        ui.text(format!("{} · {}", pair.platform, pair.addr))
+                        ui.text(format!("{} · {via_desc}", pair.platform))
                             .text_sm()
                             .muted();
                         ui.text("请确认配对码与对方设备上显示的一致。")
@@ -8051,8 +8055,11 @@ impl UnbezelApp {
                             }
                             if ui.button("确认加入").primary().small().clicked() {
                                 if pair.still_nearby(&self.snap) {
-                                    confirm_connect =
-                                        Some((pair.addr.clone(), pair.fingerprint.clone()));
+                                    confirm_connect = Some((
+                                        pair.addr.clone(),
+                                        pair.fingerprint.clone(),
+                                        pair.relay_fingerprint.clone(),
+                                    ));
                                 } else {
                                     ui.toast("连接已变化，请重新选择设备并核对配对码").warning();
                                 }
@@ -8067,8 +8074,12 @@ impl UnbezelApp {
             ui.close_dialog(DIALOG_PAIR);
             self.pending_pair = None;
         }
-        if let Some((addr, code)) = confirm_connect {
-            self.send(UiCommand::JoinPersonal { addr, code });
+        if let Some((addr, code, relay_fingerprint)) = confirm_connect {
+            self.send(UiCommand::JoinPersonal {
+                addr,
+                code,
+                relay_fingerprint,
+            });
         }
     }
 
@@ -9849,11 +9860,17 @@ fn discovered_device_label(ui: &mut Ui<'_>, peer: &DiscoveredPeerInfo) {
     } else {
         format!("{} · {owner}", peer.id)
     };
-    ui.text(&name)
-        .font_semibold()
-        .truncate()
-        .tooltip(format!("{name} · {}", peer.addr));
+    let is_relay_only = peer.addr.trim().is_empty();
+    let tip = if is_relay_only {
+        format!("{name} · 同中继可发现")
+    } else {
+        format!("{name} · {}", peer.addr)
+    };
+    ui.text(&name).font_semibold().truncate().tooltip(tip);
     ui.badge(platform_label(&peer.platform));
+    if is_relay_only {
+        ui.text("同中继可发现").text_sm().muted();
+    }
 }
 
 fn unbezel_theme() -> Theme {
@@ -11979,6 +11996,7 @@ mod tests {
                 .flatten()
                 .map(str::to_owned)
                 .collect();
+            assert!(relay_texts.iter().any(|l| l == "工作空间中继节点"));
             assert!(relay_texts.iter().any(|l| l == "启用跨网连接"));
             assert!(relay_texts.iter().any(|l| l == "测试连通性"));
             assert!(relay_texts.iter().any(|l| l == "鉴权通过"));
@@ -11989,7 +12007,10 @@ mod tests {
                     .iter()
                     .any(|l| l == "仅在需要时建立跨网连接（省流量）")
             );
-            assert!(relay_texts.iter().any(|l| l == "跨网时允许自动同步剪贴板"));
+            assert!(
+                !relay_texts.iter().any(|l| l == "跨网时允许自动同步剪贴板"),
+                "redundant WAN clipboard toggle must be unified into auto_sync_clipboard"
+            );
             assert!(relay_texts.iter().any(|l| l == "回到局域网时自动切回直连"));
 
             // 3. Settings -> Diagnostics shows per-peer connection path & RTT alongside LAN diagnostics.

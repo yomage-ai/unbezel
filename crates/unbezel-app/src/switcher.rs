@@ -264,7 +264,9 @@ pub(crate) fn build_switcher_entries_for_active(
             screen_off: peer.screen_off,
             physical_capable: !snap.is_portable_mode()
                 && peer.connected
-                && (peer.physical_capable || !peer.connection_path.is_wan()),
+                && peer.physical_capable
+                && (!peer.connection_path.is_wan()
+                    || snap.is_explicit_physical_peer(peer.device.id.as_str())),
             focused,
             viewing,
             status_badge,
@@ -981,6 +983,71 @@ mod tests {
         let wan = entries.iter().find(|e| e.id == "Office-Mac").unwrap();
         assert_eq!(
             action_for_entry(wan, false, true),
+            Some(SwitcherAction::PhysicalFocusOrSlide {
+                device_id: "Office-Mac".to_owned(),
+                fingerprint: Some("bb".repeat(32)),
+                physical_ok: false,
+            })
+        );
+
+        // When a connected WAN desktop peer is explicitly configured in `physical_screen_peers`,
+        // `Tab` switches physical KB/mouse focus in Desk mode and falls back to slide in Portable.
+        let mut desk_wan_snap = sample_snapshot();
+        let office = desk_wan_snap
+            .connected_peers
+            .iter_mut()
+            .find(|p| p.device.id.as_str() == "Office-Mac")
+            .unwrap();
+        office.connected = true;
+        office.physical_capable = true;
+        office.connection_path = unbezel_transport::ConnectionPath::Relay {
+            udp_addr: "168.107.59.157:44780".parse().unwrap(),
+            circuit_id: 12,
+        };
+        assert_eq!(
+            action_for_entry(
+                build_switcher_entries(&desk_wan_snap, None, "")
+                    .iter()
+                    .find(|e| e.id == "Office-Mac")
+                    .unwrap(),
+                false,
+                true
+            ),
+            Some(SwitcherAction::PhysicalFocusOrSlide {
+                device_id: "Office-Mac".to_owned(),
+                fingerprint: Some("bb".repeat(32)),
+                physical_ok: false,
+            }),
+            "unconfigured WAN desktop peer keeps safe slide fallback on Tab"
+        );
+
+        desk_wan_snap.physical_screen_peers = vec!["bb".repeat(32)];
+        assert_eq!(
+            action_for_entry(
+                build_switcher_entries(&desk_wan_snap, None, "")
+                    .iter()
+                    .find(|e| e.id == "Office-Mac")
+                    .unwrap(),
+                false,
+                true
+            ),
+            Some(SwitcherAction::PhysicalFocusOrSlide {
+                device_id: "Office-Mac".to_owned(),
+                fingerprint: Some("bb".repeat(32)),
+                physical_ok: true,
+            })
+        );
+
+        desk_wan_snap.workspace_mode = WorkspaceModePref::Portable;
+        assert_eq!(
+            action_for_entry(
+                build_switcher_entries(&desk_wan_snap, None, "")
+                    .iter()
+                    .find(|e| e.id == "Office-Mac")
+                    .unwrap(),
+                false,
+                true
+            ),
             Some(SwitcherAction::PhysicalFocusOrSlide {
                 device_id: "Office-Mac".to_owned(),
                 fingerprint: Some("bb".repeat(32)),

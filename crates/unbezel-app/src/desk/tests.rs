@@ -1826,3 +1826,190 @@ fn duplicate_name_offline_row_selects_collision_safe_spatial_id() {
     desk.render();
     assert_eq!(desk.app.selected_peer_id.as_deref(), Some("Studio (1111)"));
 }
+
+#[test]
+fn same_relay_discovered_peer_renders_subtle_label_and_pairs_via_confirmation_modal() {
+    let mut desk = Desk::new();
+    desk.app.snap.connected_peers.clear();
+    let fp_hex = "ab".repeat(32);
+    let short_code = unbezel_transport::PeerFingerprint::from_hex(&fp_hex)
+        .unwrap()
+        .short_code();
+    let relay_peer = crate::state::DiscoveredPeerInfo {
+        id: "Cloud-Workstation".into(),
+        name: "Cloud Workstation".into(),
+        platform: "windows".into(),
+        fingerprint: short_code.clone(),
+        addr: String::new(),
+        addrs: Vec::new(),
+        protocol_version: desk.app.snap.protocol_version,
+        supports_tables: false,
+        app_version: "0.4.0".into(),
+        owner_label: String::new(),
+        relay_fingerprint: Some(fp_hex.clone()),
+    };
+    let table = crate::state::CircleInfo {
+        party: Some("host".into()),
+        circle_id: "tea:host".into(),
+        name: "设计桌".into(),
+        ..Default::default()
+    };
+    assert!(
+        !desk.app.snap.can_invite_to_table(&table, &relay_peer),
+        "relay-only discovery entry must not appear in LAN shared-table invitations"
+    );
+
+    desk.app.snap.discovered_peers = vec![relay_peer];
+    desk.render();
+
+    // Renders subtle `同中继可发现` label alongside the standard `加入我的设备` CTA.
+    desk.center("Cloud-Workstation");
+    desk.center("同中继可发现");
+    desk.click(desk.center("加入我的设备"));
+    desk.render();
+    desk.center("核对设备配对码");
+    desk.center("Windows · 同中继可发现");
+
+    // Mutating `relay_fingerprint` while modal is open must fail closed without emitting JoinPersonal.
+    desk.app.snap.discovered_peers[0].relay_fingerprint = Some("cd".repeat(32));
+    desk.click(desk.center("确认加入"));
+    assert!(desk.commands.try_recv().is_err());
+
+    // Restoring consistent identity emits JoinPersonal with empty LAN addr + pinned relay_fingerprint.
+    desk.app.snap.discovered_peers[0].relay_fingerprint = Some(fp_hex.clone());
+    desk.render();
+    desk.click(desk.center("加入我的设备"));
+    desk.render();
+    desk.click(desk.center("确认加入"));
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::JoinPersonal {
+            ref addr,
+            ref code,
+            relay_fingerprint: Some(ref rfp),
+        }) if addr.is_empty() && code == &short_code && rfp == &fp_hex
+    ));
+}
+
+#[test]
+fn wan_desktop_peer_allows_manual_physical_crossing_toggle_in_desk_mode() {
+    let mut desk = Desk::new();
+    desk.surface = cpui::Offscreen::new(1180., 820., 1.).unwrap();
+    let fp_hex = "11".repeat(32);
+    let mut wan_peer = crate::state::test_hub_peer(
+        DeviceInfo::new(
+            DeviceId::new("DeskHotspotWin"),
+            "DeskHotspotWin",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        ),
+        fp_hex.clone(),
+        344.0,
+        0.0,
+        true,
+    );
+    wan_peer.generation = 2;
+    wan_peer.physical_capable = true;
+    wan_peer.can_demote_to_physical = false;
+    wan_peer.crossing_mode = unbezel_runtime::CrossingMode::SlideScreen;
+    wan_peer.configured_crossing_mode = unbezel_runtime::CrossingMode::SlideScreen;
+    wan_peer.connection_path = unbezel_transport::ConnectionPath::Relay {
+        udp_addr: "168.107.59.157:44780".parse().unwrap(),
+        circuit_id: 21,
+    };
+
+    desk.app.apply_snapshot(AppSnapshot {
+        local_device: desk.app.snap.local_device.clone(),
+        active_focus: "Mac".into(),
+        personal_joined: true,
+        personal_devices: vec![unbezel_runtime::personal::PersonalDevice {
+            name: "DeskHotspotWin".into(),
+            fingerprint: fp_hex.clone(),
+            platform: Platform::Windows,
+            paused: false,
+        }],
+        connected_peers: vec![wan_peer],
+        ..Default::default()
+    });
+    desk.render();
+
+    // Unconfigured WAN desktop peer safely defaults to SlideScreen.
+    assert!(desk.app.snap.is_slide_screen("DeskHotspotWin"));
+
+    // Select the WAN desktop peer and click 「实体邻屏」 in the quick position dock.
+    desk.app.selected_peer_id = Some("DeskHotspotWin".into());
+    desk.render();
+    while desk.commands.try_recv().is_ok() {}
+    desk.click(desk.center("实体邻屏"));
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::SetPeerSlideMode {
+            ref device_id,
+            enabled: false,
+        }) if device_id == "DeskHotspotWin"
+    ));
+
+    // Once `physical_screen_peers` records the override, Desk mode treats it as Physical
+    // and allows toggling back to 「滑入本屏」.
+    desk.app.snap.physical_screen_peers = vec![fp_hex];
+    desk.app.snap.connected_peers[0].crossing_mode = unbezel_runtime::CrossingMode::Physical;
+    desk.app.snap.connected_peers[0].configured_crossing_mode =
+        unbezel_runtime::CrossingMode::Physical;
+    assert!(!desk.app.snap.is_slide_screen("DeskHotspotWin"));
+    assert!(desk.app.snap.can_demote_to_physical("DeskHotspotWin"));
+
+    desk.render();
+    while desk.commands.try_recv().is_ok() {}
+    desk.click(desk.center("滑入本屏"));
+    assert!(matches!(
+        desk.commands.try_recv(),
+        Ok(UiCommand::SetPeerSlideMode {
+            ref device_id,
+            enabled: true,
+        }) if device_id == "DeskHotspotWin"
+    ));
+}
+
+#[test]
+fn relay_settings_workspace_sync_badge_and_remove_dialog_token_rotation_reminder() {
+    let mut desk = Desk::new();
+    desk.surface = cpui::Offscreen::new(1180., 860., 1.).unwrap();
+
+    // 1. Pre-join state shows `未加入空间 · 配对后自动同步`.
+    desk.app.snap.personal_joined = false;
+    desk.app.snap.relay.workspace_synced = false;
+    desk.app.active_tab = crate::NavTab::Settings;
+    desk.app.settings_tab = crate::SettingsTab::Relay;
+    desk.render();
+    desk.center("工作空间中继节点");
+    desk.center("未加入空间 · 配对后自动同步");
+
+    // 2. Joined + synced state shows `已同步至工作空间` and remove-device dialog includes
+    //    the self-hosted Bearer Token rotation reminder.
+    desk.app.snap.personal_joined = true;
+    desk.app.snap.relay.enabled = true;
+    desk.app.snap.relay.has_token = true;
+    desk.app.snap.relay.workspace_synced = true;
+    desk.render();
+    desk.center("已同步至工作空间");
+
+    desk.app.pending_remove_personal = Some(("aa".repeat(32), "Lost-Laptop".into()));
+    desk.app.open_remove_personal_dialog = true;
+    desk.render();
+    desk.render();
+    let texts: Vec<String> = desk
+        .ctx
+        .accessibility()
+        .nodes
+        .iter()
+        .flat_map(|(_, n)| [n.label(), n.value()])
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Bearer Token")),
+        "remove dialog must remind user to rotate self-hosted relay Bearer Token: {texts:?}"
+    );
+}

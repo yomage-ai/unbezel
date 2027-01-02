@@ -79,10 +79,12 @@ impl BackendState {
     }
 
     pub(super) fn refresh_personal(&mut self) {
-        let revision = self.personal.revision();
+        let mut revision = (self.personal.revision(), self.personal.relay_revision());
         if revision == self.personal_revision {
             return;
         }
+        self.maybe_promote_bootstrap_relay();
+        revision = (self.personal.revision(), self.personal.relay_revision());
         self.personal_revision = revision;
         self.publish_personal_update();
         self.tea.engine.reconcile();
@@ -108,7 +110,9 @@ impl BackendState {
                 false
             });
         }
+        self.recompute_relay_discovered_peers_from_cache();
         self.recompute_wan_peers();
+        self.reconcile_relay_if_effective_changed();
         self.push_state();
     }
 
@@ -179,16 +183,23 @@ impl BackendState {
             }
         };
         let dial = (mode == PersonalLink::Resume).then(|| key.clone());
-        self.admit_personal(None, mode, dial, async move {
+        self.admit_personal(None, mode, dial, None, async move {
             connect(node, addresses, &key, mode).await
         });
     }
 
-    pub(super) fn accept_personal(&self, session: PeerSession, listener_gen: u64) {
+    pub(super) fn accept_personal(
+        &self,
+        session: PeerSession,
+        listener_gen: Option<u64>,
+        relay_pending: Option<(String, u64)>,
+    ) {
         let Some(mode) = session.personal_link() else {
             return;
         };
-        self.admit_personal(Some(listener_gen), mode, None, async move { Ok(session) });
+        self.admit_personal(listener_gen, mode, None, relay_pending, async move {
+            Ok(session)
+        });
     }
 
     fn admit_personal(
@@ -196,6 +207,7 @@ impl BackendState {
         listener_gen: Option<u64>,
         mode: PersonalLink,
         dial: Option<String>,
+        relay_pending: Option<(String, u64)>,
         connection: impl Future<Output = Result<PeerSession, String>> + Send + 'static,
     ) {
         let space = self.personal.clone();
@@ -219,6 +231,7 @@ impl BackendState {
                 listener_gen,
                 manual,
                 dial,
+                relay_pending,
                 result,
             });
         });
