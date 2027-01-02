@@ -97,6 +97,7 @@ fn sender(capture_mode: UspCaptureMode, mode: StreamMode) -> Arc<Probe> {
             wan_relay_server: None,
             prebound_ubr3: None,
             peer_relayed: false,
+            speculative_prewarm: false,
             pending_resize: Arc::new(OrderedMutex::new(
                 None,
                 LockRank::LEAF,

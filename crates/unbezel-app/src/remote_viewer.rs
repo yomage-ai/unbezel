@@ -2126,6 +2126,8 @@ impl RemoteViewerState {
         self.stream_telemetry = Some(telemetry);
     }
 
+    /// Applies a USP stream stop event when it matches this viewer's current target, request ID,
+    /// and session ID. Returns `true` iff the stop was accepted for this viewer's active attempt.
     pub(crate) fn on_usp_stopped(
         &mut self,
         request_id: u64,
@@ -2133,20 +2135,20 @@ impl RemoteViewerState {
         target: &UiTarget,
         reason: Option<String>,
         is_error: bool,
-    ) {
+    ) -> bool {
         if self.target.as_ref() != Some(target) {
-            return;
+            return false;
         }
         if request_id > 0 && !self.matches_stream_request_id(request_id) {
-            return;
+            return false;
         }
         if request_id == 0 && session_id.is_some() && self.active_stream_session_id.is_none() {
-            return;
+            return false;
         }
         if let (Some(active), Some(stopped)) = (self.active_stream_session_id, session_id)
             && active != stopped
         {
-            return;
+            return false;
         }
         if unbezel_runtime::hub::is_usp_prewarm_request_id(request_id)
             && request_id != unbezel_runtime::USP_PREWARM_REQUEST_ID
@@ -2199,6 +2201,7 @@ impl RemoteViewerState {
                 self.last_error = Some(err);
             }
         }
+        true
     }
 
     /// Tears down frozen visuals and active remote input when the controlled host explicitly

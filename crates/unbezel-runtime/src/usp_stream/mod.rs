@@ -50,8 +50,9 @@ pub use receiver_pipeline::{
 };
 pub use types::{
     DEFAULT_USP_MAX_WIDTH, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, StreamTelemetrySnapshot,
-    UspCaptureMode, UspCursorShapeRgba, UspCursorUpdate, UspDecodedFrame, UspStreamMode,
-    UspStreamRequest, derive_usp_exporter_secret, stream_mode_label, transport_mode_label,
+    USP_PREWARM_SKIPPED_DISPLAY_ASLEEP, UspCaptureMode, UspCursorShapeRgba, UspCursorUpdate,
+    UspDecodedFrame, UspStreamMode, UspStreamRequest, derive_usp_exporter_secret,
+    stream_mode_label, transport_mode_label,
 };
 
 pub(crate) use manager::UspStreamManager;
@@ -63,7 +64,32 @@ pub(crate) use transport_dialer::{
 pub(crate) use types::{
     IncomingOfferParams, PreparedRemoteOffer, RemoteOfferParams, StartedLocalStream,
     USP_RELAY_QUIC_FALLBACK_PREFIX, UdpBindPolicy, WAN_RELAY_DEFAULT_MAX_WIDTH,
+    offer_bytes_is_speculative_prewarm,
 };
+
+#[cfg(test)]
+pub(crate) fn decode_wire_stream_offer_for_test(
+    bytes: &[u8],
+) -> (unbezel_stream::StreamOffer, bool) {
+    let (payload, prewarm) = types::decode_wire_stream_offer(bytes).expect("decode wire offer");
+    (payload.offer, prewarm)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_wire_stream_accept_for_test(
+    accept: unbezel_stream::StreamAccept,
+    logical_width: u32,
+    logical_height: u32,
+    hardware_accelerated: bool,
+) -> Vec<u8> {
+    unbezel_proto::encode_frame(&types::WireStreamAcceptPayload {
+        accept,
+        logical_width,
+        logical_height,
+        hardware_accelerated,
+    })
+    .expect("encode wire stream accept")
+}
 
 #[cfg(test)]
 use {
@@ -84,7 +110,8 @@ use {
         refresh_idle_presented_pixels, should_trigger_rx_frame_stall, spawn_receiver_worker,
     },
     sender_pipeline::{
-        SenderLifecycleParams, apply_resolved_sender_transport_policy, configure_production_sender,
+        FirstFrameWakeRecovery, SenderLifecycleParams, SenderPipeline,
+        apply_resolved_sender_transport_policy, configure_production_sender,
         configure_wan_relay_sender, merge_coalesced_frame, resolve_sender_rtt_p99_us,
         run_external_encoded_sender_loop, run_remote_sender_lifecycle, run_sender_loop,
         select_encoder_candidates,
@@ -110,10 +137,10 @@ use {
         WAN_RELAY_MAX_SETTLE_BYTES_PER_FRAME, WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME,
         WAN_RELAY_MIN_BITRATE_BPS, WAN_RELAY_PACER_BURST_US, WAN_RELAY_REORDER_WINDOW,
         WireStreamAcceptPayload, WireStreamOfferPayload, WorkerCountGuard,
-        compute_external_encoded_dimensions, compute_stream_dimensions,
-        filter_supported_video_codecs, is_fatal_stream_error, local_usp_capabilities,
-        negotiate_sender_stream_accept, recommended_lan_initial_bitrate_bps,
-        resolve_display_selection, resolve_viewer_offer_mode,
+        compute_external_encoded_dimensions, compute_stream_dimensions, decode_wire_stream_offer,
+        encode_wire_stream_offer, filter_supported_video_codecs, is_fatal_stream_error,
+        local_usp_capabilities, negotiate_sender_stream_accept,
+        recommended_lan_initial_bitrate_bps, resolve_display_selection, resolve_viewer_offer_mode,
     },
     unbezel_core::{LockRank, OrderedMutex},
     unbezel_platform::{

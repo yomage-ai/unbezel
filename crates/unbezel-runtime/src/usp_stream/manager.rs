@@ -15,9 +15,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_platform::ScreenCapture;
-use unbezel_proto::{
-    ControlMessage, DeviceId, DisplaySpec, MonitorRect, decode_frame, encode_frame,
-};
+use unbezel_proto::{ControlMessage, DeviceId, DisplaySpec, MonitorRect, decode_frame};
 use unbezel_stream::{
     AudioConfig, ChromaFormat, MediaDatagramTransport, PollMode, ReceiverConfig, SenderConfig,
     SessionCredentials, StreamMode, TransportMode, UspReceiver, UspSender, VsyncPllConfig,
@@ -59,10 +57,11 @@ use super::{
         FinishFlagGuard, IncomingOfferParams, MAX_NEGOTIATION_PAYLOAD_BYTES, MAX_STREAM_HEIGHT,
         MAX_STREAM_WIDTH, MIN_STREAM_DIM, OFFER_NEGOTIATION_TTL, PRODUCTION_REASSEMBLER_SLOTS,
         PRODUCTION_UDP_POOL_CAPACITY, PendingSenderResize, PreparedRemoteOffer, RemoteOfferParams,
-        StartedLocalStream, UdpBindPolicy, UspCaptureMode, UspStreamRequest,
-        WAN_RELAY_DEFAULT_MAX_WIDTH, WAN_RELAY_HIGH_RTT_MAX_FPS, WAN_RELAY_HIGH_RTT_THRESHOLD_US,
-        WireStreamAcceptPayload, WireStreamOfferPayload, WorkerCountGuard, WorkerHandle,
-        codec_mode_label, compute_stream_dimensions, derive_usp_exporter_secret,
+        StartedLocalStream, USP_PREWARM_SKIPPED_DISPLAY_ASLEEP, UdpBindPolicy, UspCaptureMode,
+        UspStreamRequest, WAN_RELAY_DEFAULT_MAX_WIDTH, WAN_RELAY_HIGH_RTT_MAX_FPS,
+        WAN_RELAY_HIGH_RTT_THRESHOLD_US, WireStreamAcceptPayload, WireStreamOfferPayload,
+        WorkerCountGuard, WorkerHandle, codec_mode_label, compute_stream_dimensions,
+        decode_wire_stream_offer, derive_usp_exporter_secret, encode_wire_stream_offer,
         is_error_stop_reason, local_viewer_usp_capabilities, random_bytes_16, random_bytes_32,
         resolve_display_selection, resolve_viewer_offer_mode, stream_mode_label,
         transport_kind_label,
@@ -119,6 +118,7 @@ pub(super) struct ActiveViewerStream {
     pub(super) target: Option<DeviceId>,
     pub(super) rtt_us: Arc<AtomicU64>,
     pub(super) audio_muted: Arc<AtomicBool>,
+    pub(super) first_frame_received: Arc<AtomicBool>,
     pub(super) finished: Arc<AtomicBool>,
     pub(super) presentation: ViewerPresentationHandle,
     pub(super) worker: WorkerHandle,
@@ -501,7 +501,7 @@ impl UspStreamManager {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn spawn_local_loopback_workers(
         &mut self,
         session_id: u64,
@@ -561,6 +561,7 @@ impl UspStreamManager {
             height,
         );
         let presentation = ViewerPresentationHandle::for_session(session_id);
+        let first_frame_received = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
             request_id: request.request_id,
@@ -588,6 +589,7 @@ impl UspStreamManager {
             decoder_cache_slot: None,
             presentation_reader: Some(presentation.reader()),
             target_px_override: None,
+            first_frame_received: Arc::clone(&first_frame_received),
             finished: Arc::clone(&finished),
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
@@ -615,6 +617,7 @@ impl UspStreamManager {
             target: None,
             rtt_us,
             audio_muted,
+            first_frame_received,
             finished,
             presentation,
             worker: WorkerHandle {
@@ -765,6 +768,7 @@ impl UspStreamManager {
             remote_cert_fp,
             initial_rtt_us,
             request,
+            speculative_prewarm,
             reply,
         } = params;
 
@@ -811,6 +815,7 @@ impl UspStreamManager {
             height,
             fps,
             &request,
+            speculative_prewarm,
             prebound_ubr3,
             &mut quic_fallback,
             &mut quic_backup,
@@ -948,6 +953,7 @@ impl UspStreamManager {
         height: u32,
         fps: u32,
         request: &UspStreamRequest,
+        speculative_prewarm: bool,
         prebound_ubr3: Option<PreboundUbr3Relay>,
         quic_fallback: &mut Option<Arc<dyn MediaDatagramTransport>>,
         quic_backup: &mut Option<Arc<dyn MediaDatagramTransport>>,
@@ -1010,10 +1016,11 @@ impl UspStreamManager {
             session_nonce,
             sender_cert_fp,
         };
-        let offer_bytes = encode_frame(&wire_payload).map_err(|e| {
-            shutdown_optional_transports(resolved.udp.clone(), resolved.quic_fallback.clone());
-            format!("failed to encode USP StreamOffer: {e}")
-        })?;
+        let offer_bytes =
+            encode_wire_stream_offer(&wire_payload, speculative_prewarm).map_err(|e| {
+                shutdown_optional_transports(resolved.udp.clone(), resolved.quic_fallback.clone());
+                format!("failed to encode USP StreamOffer: {e}")
+            })?;
 
         Ok(BuiltOfferParts {
             creds,
@@ -1077,7 +1084,7 @@ impl UspStreamManager {
         peer_relayed: bool,
     ) {
         let session_id = params.session_id;
-        let payload = match validate_incoming_offer(&params) {
+        let (payload, speculative_prewarm) = match validate_incoming_offer(&params) {
             Ok(p) => p,
             Err(reason) => {
                 shutdown_optional_transports(None, quic_fallback);
@@ -1124,6 +1131,7 @@ impl UspStreamManager {
             wan_relay_server: self.dialer.wan_relay_server(),
             prebound_ubr3,
             peer_relayed,
+            speculative_prewarm,
             pending_resize: pending_resize_for_thread,
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
@@ -1378,6 +1386,7 @@ impl UspStreamManager {
             decoder_source,
         );
         let decoder_cache_slot = self.decoder_cache_slot_for(validated, decoder_key);
+        let first_frame_received = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let rx_thread = match spawn_receiver_worker(ReceiverWorkerArgs {
             request_id,
@@ -1405,6 +1414,7 @@ impl UspStreamManager {
             decoder_cache_slot,
             presentation_reader: Some(pending.presentation.reader()),
             target_px_override: None,
+            first_frame_received: Arc::clone(&first_frame_received),
             finished: Arc::clone(&finished),
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
@@ -1425,6 +1435,7 @@ impl UspStreamManager {
             target: Some(peer_id.clone()),
             rtt_us: pending.rtt_us,
             audio_muted,
+            first_frame_received,
             finished,
             presentation: pending.presentation,
             worker: WorkerHandle {
@@ -1477,7 +1488,16 @@ impl UspStreamManager {
         });
     }
 
-    fn fail_pending_viewer(&mut self, mut pending: PendingViewerStream, err: String) {
+    fn fail_pending_viewer(&mut self, pending: PendingViewerStream, err: String) {
+        self.fail_pending_viewer_with_error_flag(pending, err, true);
+    }
+
+    fn fail_pending_viewer_with_error_flag(
+        &mut self,
+        mut pending: PendingViewerStream,
+        err: String,
+        is_error: bool,
+    ) {
         self.machine.abort_promoted_accept(pending.session_id);
         pending.shutdown_transports_in_background();
         if let Some(prebuilt) = pending.prebuild_decoder.take() {
@@ -1491,7 +1511,7 @@ impl UspStreamManager {
             session_id: pending.session_id,
             target: Some(pending.peer_id),
             reason: err,
-            is_error: true,
+            is_error,
         });
     }
 
@@ -1507,7 +1527,8 @@ impl UspStreamManager {
             .is_some()
             && let Some(pending) = self.pending_viewers.remove(peer_id)
         {
-            self.fail_pending_viewer(pending, reason);
+            let is_error = reason != USP_PREWARM_SKIPPED_DISPLAY_ASLEEP;
+            self.fail_pending_viewer_with_error_flag(pending, reason, is_error);
             return true;
         }
         false
@@ -1560,6 +1581,26 @@ impl UspStreamManager {
                 reason: msg,
                 is_error,
             });
+        }
+    }
+
+    pub(crate) fn active_viewer_has_received_frame(&self, peer_id: &DeviceId) -> bool {
+        self.active_viewers.values().any(|viewer| {
+            viewer.target.as_ref() == Some(peer_id)
+                && !viewer.finished.load(Ordering::Acquire)
+                && viewer.first_frame_received.load(Ordering::Acquire)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_viewer_session(&self, session_id: u64) -> bool {
+        self.active_viewers.contains_key(&session_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_active_viewer_first_frame_for_test(&self, session_id: u64) {
+        if let Some(viewer) = self.active_viewers.get(&session_id) {
+            viewer.first_frame_received.store(true, Ordering::Release);
         }
     }
 
@@ -1889,11 +1930,13 @@ fn build_loopback_endpoints(
     Ok((sender, receiver))
 }
 
-fn validate_incoming_offer(params: &IncomingOfferParams) -> Result<WireStreamOfferPayload, String> {
+fn validate_incoming_offer(
+    params: &IncomingOfferParams,
+) -> Result<(WireStreamOfferPayload, bool), String> {
     if params.offer_bytes.len() > MAX_NEGOTIATION_PAYLOAD_BYTES {
         return Err("invalid_offer: offer payload exceeds limit".to_owned());
     }
-    let payload: WireStreamOfferPayload = decode_frame(&params.offer_bytes)
+    let (payload, speculative_prewarm) = decode_wire_stream_offer(&params.offer_bytes)
         .map_err(|e| format!("invalid_offer: failed to decode offer: {e}"))?;
     payload
         .offer
@@ -1911,7 +1954,7 @@ fn validate_incoming_offer(params: &IncomingOfferParams) -> Result<WireStreamOff
     if payload.offer.preferred_transport == TransportMode::RawUdp && params.viewer_udp_port == 0 {
         return Err("invalid_offer: viewer UDP port must be non-zero for RawUdp".to_owned());
     }
-    Ok(payload)
+    Ok((payload, speculative_prewarm))
 }
 
 fn validate_incoming_accept(

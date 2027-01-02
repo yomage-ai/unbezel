@@ -156,6 +156,15 @@ unsafe extern "C" {
 
 static WAKE_ASSERTION_ID: AtomicU32 = AtomicU32::new(0);
 
+pub(crate) fn is_display_asleep() -> bool {
+    // SAFETY: Read-only CoreGraphics display power query.
+    unsafe { CGDisplayIsAsleep(CGMainDisplayID()) != 0 }
+}
+
+pub(crate) fn wake_display_detailed() -> Result<crate::privacy::WakeDisplayOutcome, String> {
+    wake_display().map(|()| crate::privacy::WakeDisplayOutcome::Woken)
+}
+
 pub(crate) fn wake_display() -> Result<(), String> {
     // SAFETY: Standard IOKit/CoreFoundation call using valid UTF-8 CFString and stack assertion ID.
     unsafe {

@@ -82,15 +82,18 @@ use crate::{
     usp_stream::{
         IncomingOfferParams, PHONE_DRAWER_DEFAULT_MAX_LONG_EDGE, PeerQuicMediaInbox,
         PreboundUbr3Relay, PreparedRemoteOffer, RelayOffers, RelaySetup, RemoteOfferParams,
-        StartedLocalStream, StreamTelemetrySnapshot, USP_RELAY_QUIC_FALLBACK_PREFIX,
-        UdpBindPolicy, UspCaptureMode, UspCursorUpdate, UspDecodedFrame, UspStreamManager,
-        UspStreamMode, UspStreamRequest, WAN_RELAY_DEFAULT_MAX_WIDTH, announce_quic_fallback,
-        build_peer_quic_fallback, build_peer_quic_fallback_sender, prepare_ubr3_media_socket,
+        StartedLocalStream, StreamTelemetrySnapshot, USP_RELAY_QUIC_FALLBACK_PREFIX, UdpBindPolicy,
+        UspCaptureMode, UspCursorUpdate, UspDecodedFrame, UspStreamManager, UspStreamMode,
+        UspStreamRequest, WAN_RELAY_DEFAULT_MAX_WIDTH, announce_quic_fallback,
+        build_peer_quic_fallback, build_peer_quic_fallback_sender,
+        offer_bytes_is_speculative_prewarm, prepare_ubr3_media_socket,
     },
 };
 
 /// Stop notification emitted when the same paired peer replaces a lower-ranked path.
 pub const USP_PATH_UPGRADED: &str = "peer disconnected: upgraded connection path";
+/// Re-exported non-fatal rejection/stop reason emitted when a speculative prewarm hits an asleep host.
+pub use crate::usp_stream::USP_PREWARM_SKIPPED_DISPLAY_ASLEEP;
 
 const PATH_UPGRADE_CLOSE: &str = "upgraded connection path";
 const PATH_UPGRADE_GRACE: Duration = Duration::from_millis(500);
@@ -2507,6 +2510,7 @@ enum PeerWireEvent {
         peer_id: DeviceId,
         conn_gen: u64,
         request: UspStreamRequest,
+        speculative_prewarm: bool,
         reply: oneshot::Sender<Result<u64, String>>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
         ubr3_endpoint: Option<RelayControlEndpoint>,
@@ -4692,6 +4696,7 @@ impl DeskHubRuntime {
                 peer_id,
                 conn_gen,
                 request,
+                speculative_prewarm,
                 reply,
                 prebound_ubr3,
                 ubr3_endpoint,
@@ -4702,6 +4707,7 @@ impl DeskHubRuntime {
                     peer_id,
                     conn_gen,
                     request,
+                    speculative_prewarm,
                     reply,
                     prebound_ubr3,
                     ubr3_endpoint,
@@ -7465,12 +7471,25 @@ impl DeskHubRuntime {
                         || r.starts_with("permission_revoked")
                         || r.starts_with("user_denied")
                 });
+                let prewarm_skipped_asleep =
+                    reason.as_deref() == Some(USP_PREWARM_SKIPPED_DISPLAY_ASLEEP);
+                let stopped_display = self
+                    .active_usp_viewers
+                    .get(peer_id)
+                    .filter(|entry| entry.session_id == session_id)
+                    .map(|entry| entry.display_index);
                 if let Some(peer) = self.peers.get_mut(peer_id) {
                     peer.relay_offers.cancel(session_id);
                 }
                 self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
                 self.usp_streams
                     .handle_incoming_stop(peer_id, session_id, reason);
+                if prewarm_skipped_asleep
+                    && self.is_peer_in_active_slide(peer_id)
+                    && let Some(display_index) = stopped_display
+                {
+                    self.maybe_prewarm_usp_stream(peer_id, false, display_index);
+                }
                 if host_revoked {
                     self.revoke_local_control_of_peer(peer_id, now_ms);
                 }
@@ -7490,8 +7509,20 @@ impl DeskHubRuntime {
                     device: peer_id.clone(),
                     now_ms,
                 });
+                let prewarm_skipped_asleep = reason == USP_PREWARM_SKIPPED_DISPLAY_ASLEEP;
+                let rejected_display = self
+                    .active_usp_viewers
+                    .get(peer_id)
+                    .filter(|entry| entry.session_id == session_id)
+                    .map(|entry| entry.display_index);
                 if self.usp_streams.handle_incoming_rejected(peer_id, session_id, reason) {
                     self.clear_usp_viewer_matching(Some(peer_id), Some(session_id));
+                    if prewarm_skipped_asleep
+                        && self.is_peer_in_active_slide(peer_id)
+                        && let Some(display_index) = rejected_display
+                    {
+                        self.maybe_prewarm_usp_stream(peer_id, false, display_index);
+                    }
                 }
             }
             ControlMessage::ScreenActive(active) => self.peer_screen_active(peer_id, active),
@@ -8472,11 +8503,21 @@ impl DeskHubRuntime {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
     fn handle_start_usp_stream(
         &mut self,
         target: Option<DeviceId>,
         request: UspStreamRequest,
+        reply: oneshot::Sender<Result<u64, String>>,
+    ) {
+        self.handle_start_usp_stream_inner(target, request, false, reply);
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_start_usp_stream_inner(
+        &mut self,
+        target: Option<DeviceId>,
+        request: UspStreamRequest,
+        speculative_prewarm: bool,
         reply: oneshot::Sender<Result<u64, String>>,
     ) {
         let Some(peer_id) = target else {
@@ -8621,6 +8662,7 @@ impl DeskHubRuntime {
                         peer_id: peer_id_task,
                         conn_gen,
                         request,
+                        speculative_prewarm,
                         reply,
                         prebound_ubr3,
                         ubr3_endpoint: Some(endpoint),
@@ -8633,6 +8675,7 @@ impl DeskHubRuntime {
                     peer_id,
                     conn_gen,
                     request,
+                    speculative_prewarm,
                     reply,
                     None,
                     None,
@@ -8674,6 +8717,7 @@ impl DeskHubRuntime {
                     remote_cert_fp,
                     initial_rtt_us,
                     request,
+                    speculative_prewarm,
                     reply,
                 },
                 UdpBindPolicy::QuicFallbackOnly,
@@ -8690,6 +8734,7 @@ impl DeskHubRuntime {
                 remote_cert_fp,
                 initial_rtt_us,
                 request,
+                speculative_prewarm,
                 reply,
             })
         };
@@ -8756,6 +8801,7 @@ impl DeskHubRuntime {
         peer_id: DeviceId,
         conn_gen: u64,
         request: UspStreamRequest,
+        speculative_prewarm: bool,
         reply: oneshot::Sender<Result<u64, String>>,
         prebound_ubr3: Option<PreboundUbr3Relay>,
         ubr3_endpoint: Option<RelayControlEndpoint>,
@@ -8825,6 +8871,10 @@ impl DeskHubRuntime {
             ubr3_endpoint.map(|ep| (p.lease.circuit.id, p.lease.expires_in_secs, ep))
         });
 
+        let effective_prewarm = (speculative_prewarm || was_prewarm)
+            && self.engine.focus().active_device != peer_id
+            && !self.is_peer_in_active_slide(&peer_id);
+
         match self.usp_streams.start_remote_offer_for_relayed_peer(
             RemoteOfferParams {
                 viewer_id: self.local_device.id.clone(),
@@ -8836,6 +8886,7 @@ impl DeskHubRuntime {
                 remote_cert_fp,
                 initial_rtt_us,
                 request,
+                speculative_prewarm: effective_prewarm,
                 reply,
             },
             prebound_ubr3,
@@ -8928,6 +8979,25 @@ impl DeskHubRuntime {
         }
     }
 
+    fn is_local_display_asleep_for_prewarm(&self) -> bool {
+        !self.screen_active
+            || (self.config.usp_capture_mode == UspCaptureMode::Native
+                && unbezel_platform::is_display_asleep())
+    }
+
+    fn notify_peer_display_asleep(&mut self, peer_id: &DeviceId) {
+        let was_active = self.screen_active;
+        self.set_screen_active(false);
+        if !was_active
+            && self
+                .peers
+                .get(peer_id)
+                .is_some_and(|peer| peer.supports_screen_state)
+        {
+            let _ = self.enqueue_control(peer_id, ControlMessage::ScreenActive(false));
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn serve_usp_stream_offer(
         &mut self,
@@ -8936,9 +9006,9 @@ impl DeskHubRuntime {
         udp_port: u16,
         offer_bytes: Vec<u8>,
     ) {
-        let Some(peer) = self.peers.get(peer_id) else {
+        if !self.peers.contains_key(peer_id) {
             return;
-        };
+        }
         // Enforce the EXACT same screen-capture permission policy as `serve_agent_capture`.
         if !Self::allows_usp_sender(&self.config, &self.peer_policies, peer_id) {
             let _ = self.enqueue_control(
@@ -8951,6 +9021,25 @@ impl DeskHubRuntime {
             );
             return;
         }
+        // Speculative edge-approach prewarms must never wake a sleeping monitor (even when the
+        // viewer had a stale awake cache between local display-sleep polls). Refresh the peer's
+        // sleep state and reject non-fatally; deliberate slide entry sends a non-prewarm offer.
+        if offer_bytes_is_speculative_prewarm(&offer_bytes)
+            && self.is_local_display_asleep_for_prewarm()
+        {
+            self.notify_peer_display_asleep(peer_id);
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::StreamRejected {
+                    session_id,
+                    reason: USP_PREWARM_SKIPPED_DISPLAY_ASLEEP.to_owned(),
+                },
+            );
+            return;
+        }
+        let Some(peer) = self.peers.get(peer_id) else {
+            return;
+        };
         // An explicit new stream offer from a permitted peer means the controller intentionally
         // reconnected after a prior host-side disconnect; lift any remaining input cooldown.
         self.host_disconnect_cooldown.remove(peer_id);
@@ -9082,6 +9171,19 @@ impl DeskHubRuntime {
                     session_id,
                     reason: "user_denied: remote screen viewing is disabled on this peer"
                         .to_owned(),
+                },
+            );
+            return;
+        }
+        if offer_bytes_is_speculative_prewarm(&offer_bytes)
+            && self.is_local_display_asleep_for_prewarm()
+        {
+            self.notify_peer_display_asleep(peer_id);
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::StreamRejected {
+                    session_id,
+                    reason: USP_PREWARM_SKIPPED_DISPLAY_ASLEEP.to_owned(),
                 },
             );
             return;
@@ -12059,7 +12161,7 @@ impl DeskHubRuntime {
                         }
                     }
                 }
-                if progress >= 0.25 && is_connected {
+                if progress >= 0.25 && is_connected && !target_asleep {
                     self.usp_prewarm_retreat_deadlines.remove(&target);
                     let (cx, cy) = self.engine.cursor_px();
                     let frac = self
@@ -12169,8 +12271,8 @@ impl DeskHubRuntime {
                 );
                 self.clear_transient_slide_override();
                 self.usp_prewarm_retreat_deadlines.remove(&target);
-                self.usp_prewarm_sessions.remove(&target);
-                self.usp_prewarm_pending_nonces.remove(&target);
+                let had_speculative_prewarm = self.usp_prewarm_sessions.remove(&target).is_some()
+                    || self.usp_prewarm_pending_nonces.remove(&target).is_some();
                 self.usp_streams.cancel_viewer_keep_warm_for_peer(&target);
                 let reserved_prewarm_req = if needs_connect {
                     self.pending_dormant_slide_display
@@ -12184,11 +12286,23 @@ impl DeskHubRuntime {
                             ControlMessage::Heartbeat { sent_at_ms: now_ms },
                         );
                     }
+                    // If a speculative prewarm was started earlier but has NOT yet delivered frame
+                    // 0 (e.g. accepted while sender DXGI stalled with `speculative_prewarm = true`
+                    // and no wake recovery, or offer still in flight), replace it on deliberate
+                    // entry with a non-speculative offer so the sender wakes and arms
+                    // `FirstFrameWakeRecovery`. Already-streaming prewarms are reused with 0ms lag.
+                    let replace_unconfirmed_prewarm = had_speculative_prewarm
+                        && !self.usp_streams.active_viewer_has_received_frame(&target);
                     // Reserve & publish `(request_id, entry_display_index)` BEFORE emitting
                     // `SlideFocusEntered` so concurrent UI processing binds to the exact new ID
                     // (never a stale prior entry), then start/fail the stream strictly AFTER so
                     // any synchronous `UspStreamStopped` arrives after the viewport attaches.
-                    self.reserve_usp_prewarm_request(&target, false, entry_display_index)
+                    self.reserve_usp_prewarm_request(
+                        &target,
+                        false,
+                        entry_display_index,
+                        replace_unconfirmed_prewarm,
+                    )
                 };
                 let (wx, wy) = self.engine.cursor_px();
                 let cursor_anchor_frac =
@@ -12548,32 +12662,35 @@ impl DeskHubRuntime {
         target: &DeviceId,
         is_prewarm: bool,
         display_index: u32,
+        replace_unconfirmed_prewarm: bool,
     ) -> Option<u64> {
-        let in_flight_matches = self
-            .in_flight_relayed_offers
-            .get(target)
-            .map(|pending| pending.display_index == display_index)
-            .or_else(|| {
-                self.pending_usp_cap_starts
-                    .get(target)
-                    .map(|pending| pending.request.display_index == display_index)
-            });
-        match in_flight_matches {
-            Some(true) => return None,
-            Some(false) => {
-                // A competing pending offer for a different display is already in flight (e.g.
-                // rapid 0 -> 1 -> 0 across a relay). Do NOT early-return onto an older established
-                // session whose request ID was already superseded; fall through so
-                // `handle_start_usp_stream` cancels the pending offer and publishes a fresh
-                // monotonic `(request_id, display_index)`.
-            }
-            None => {
-                if self
-                    .active_usp_viewers
-                    .get(target)
-                    .is_some_and(|e| e.display_index == display_index)
-                {
-                    return None;
+        if !replace_unconfirmed_prewarm {
+            let in_flight_matches = self
+                .in_flight_relayed_offers
+                .get(target)
+                .map(|pending| pending.display_index == display_index)
+                .or_else(|| {
+                    self.pending_usp_cap_starts
+                        .get(target)
+                        .map(|pending| pending.request.display_index == display_index)
+                });
+            match in_flight_matches {
+                Some(true) => return None,
+                Some(false) => {
+                    // A competing pending offer for a different display is already in flight (e.g.
+                    // rapid 0 -> 1 -> 0 across a relay). Do NOT early-return onto an older
+                    // established session whose request ID was already superseded; fall through so
+                    // `handle_start_usp_stream` cancels the pending offer and publishes a fresh
+                    // monotonic `(request_id, display_index)`.
+                }
+                None => {
+                    if self
+                        .active_usp_viewers
+                        .get(target)
+                        .is_some_and(|e| e.display_index == display_index)
+                    {
+                        return None;
+                    }
                 }
             }
         }
@@ -12630,7 +12747,7 @@ impl DeskHubRuntime {
             },
             ..UspStreamRequest::default()
         };
-        self.handle_start_usp_stream(Some(target.clone()), req, reply_tx);
+        self.handle_start_usp_stream_inner(Some(target.clone()), req, is_prewarm, reply_tx);
         if is_prewarm {
             if let Some(entry) = self.active_usp_viewers.get(target) {
                 self.usp_prewarm_sessions
@@ -12650,7 +12767,7 @@ impl DeskHubRuntime {
         display_index: u32,
     ) {
         if let Some(prewarm_request_id) =
-            self.reserve_usp_prewarm_request(target, is_prewarm, display_index)
+            self.reserve_usp_prewarm_request(target, is_prewarm, display_index, false)
         {
             self.start_reserved_usp_prewarm_stream(
                 target,
@@ -13488,6 +13605,7 @@ mod tests {
             peer.clone(),
             1,
             UspStreamRequest::default(),
+            false,
             reply,
             None,
             None,
@@ -18458,6 +18576,7 @@ mod tests {
                 display_index: 1,
                 ..UspStreamRequest::default()
             },
+            true,
             reply_tx,
             None,
             None,
@@ -19874,5 +19993,631 @@ mod tests {
         sp_phone.close("done");
         node_phone.close("done");
         node_win.close("done");
+    }
+
+    #[tokio::test]
+    async fn edge_approach_skips_usp_prewarm_when_target_display_is_asleep() {
+        let make_dev = |id: &str, platform: Platform| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                id,
+                platform,
+                DeviceRole::Control,
+                DisplaySpec {
+                    pixel_width: 1920,
+                    pixel_height: 1080,
+                    physical_width_mm: 527.0,
+                    physical_height_mm: 295.0,
+                    scale_factor: 1.0,
+                },
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let dev_mac = make_dev("mac-edge-prewarm", Platform::MacOs);
+        let dev_win = make_dev("win-edge-prewarm", Platform::Windows);
+
+        let node_mac = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_mac.clone(),
+            NodeIdentity::generate("mac-edge-prewarm").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let node_win = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_win.clone(),
+            NodeIdentity::generate("win-edge-prewarm").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let (sp_mac, sp_win) = tokio::join!(
+            node_mac.connect(node_win.local_addr().unwrap()),
+            node_win.accept()
+        );
+        let sp_mac = sp_mac.unwrap();
+        let sp_win = sp_win.unwrap().unwrap();
+
+        let (_mock, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let (mut rt_mac, _client, _cmd_rx, _wire_rx, _notify_rx) =
+            DeskHubRuntime::build(dev_mac.clone(), services, cfg).unwrap();
+        rt_mac.add_peer(sp_mac, Some(Edge::Right), None);
+        rt_mac
+            .peers
+            .get_mut(&dev_win.id)
+            .unwrap()
+            .supports_usp_stream = true;
+
+        // 1. When target display is asleep, EdgeApproach at progress >= 0.25 must NOT prewarm
+        //    (preventing accidental edge brushes from waking a sleeping remote monitor).
+        rt_mac.engine.set_screen_asleep(&dev_win.id, true);
+        rt_mac.execute_effect(EngineEffect::EdgeApproach {
+            target: dev_win.id.clone(),
+            edge: Edge::Right,
+            progress: 0.40,
+            start_ratio: 0.0,
+            end_ratio: 1.0,
+            monitor_index: 0,
+        });
+        assert!(
+            !rt_mac.active_usp_viewers.contains_key(&dev_win.id)
+                && !rt_mac.usp_prewarm_sessions.contains_key(&dev_win.id),
+            "asleep peer must not start USP prewarm on EdgeApproach"
+        );
+
+        // 2. Once target display is awake, EdgeApproach at progress >= 0.25 starts USP prewarm.
+        rt_mac.engine.set_screen_asleep(&dev_win.id, false);
+        rt_mac.execute_effect(EngineEffect::EdgeApproach {
+            target: dev_win.id.clone(),
+            edge: Edge::Right,
+            progress: 0.40,
+            start_ratio: 0.0,
+            end_ratio: 1.0,
+            monitor_index: 0,
+        });
+        assert!(
+            rt_mac.active_usp_viewers.contains_key(&dev_win.id)
+                || rt_mac.usp_prewarm_sessions.contains_key(&dev_win.id)
+                || rt_mac.in_flight_relayed_offers.contains_key(&dev_win.id),
+            "awake peer should start USP prewarm on EdgeApproach progress >= 0.25"
+        );
+
+        rt_mac.shutdown_all_peers();
+        sp_win.close("done");
+        node_win.close("done");
+        node_mac.close("done");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sender_rejects_speculative_prewarm_when_asleep_despite_stale_viewer_state() {
+        let dev_mac = DeviceInfo::new(
+            DeviceId::new("mac-stale-prewarm"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let dev_win = DeviceInfo::new(
+            DeviceId::new("win-asleep-host"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let id_mac = NodeIdentity::generate("mac-stale-prewarm").unwrap();
+        let id_win = NodeIdentity::generate("win-asleep-host").unwrap();
+        let win_fp = id_win.fingerprint().full_hex();
+        let node_mac = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_mac.clone(),
+            id_mac,
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let node_win = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_win.clone(),
+            id_win,
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let (sp_mac, sp_win) = tokio::join!(
+            node_mac.connect(node_win.local_addr().unwrap()),
+            node_win.accept()
+        );
+        let sp_mac = sp_mac.unwrap();
+        let sp_win = sp_win.unwrap().unwrap();
+
+        let (_mock_mac, bundle_mac) = MockPlatform::create();
+        let (services_mac, _rx_mac) = split_platform_bundle(bundle_mac).unwrap();
+        let mut cfg_mac = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_mac.poll_local_clipboard = false;
+        cfg_mac.usp_capture_mode = UspCaptureMode::Synthetic;
+        let (mut rt_mac, _c_mac, _cmd_mac, mut wire_rx_mac, mut notify_mac) =
+            DeskHubRuntime::build(dev_mac.clone(), services_mac, cfg_mac).unwrap();
+        rt_mac.add_peer(sp_mac, Some(Edge::Right), None);
+        rt_mac
+            .peers
+            .get_mut(&dev_win.id)
+            .unwrap()
+            .supports_usp_stream = true;
+        rt_mac
+            .peers
+            .get_mut(&dev_win.id)
+            .unwrap()
+            .supports_screen_state = true;
+
+        let (_mock_win, bundle_win) = MockPlatform::create();
+        let (services_win, _rx_win) = split_platform_bundle(bundle_win).unwrap();
+        let mut cfg_win = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_win.poll_local_clipboard = false;
+        cfg_win.usp_capture_mode = UspCaptureMode::Synthetic;
+        cfg_win.local_fingerprint = win_fp;
+        let (mut rt_win, _c_win, _cmd_win, mut wire_rx_win, _notify_win) =
+            DeskHubRuntime::build(dev_win.clone(), services_win, cfg_win).unwrap();
+        rt_win.add_peer(sp_win, Some(Edge::Left), None);
+        rt_win
+            .peers
+            .get_mut(&dev_mac.id)
+            .unwrap()
+            .supports_usp_stream = true;
+        rt_win
+            .peers
+            .get_mut(&dev_mac.id)
+            .unwrap()
+            .supports_screen_state = true;
+
+        // Simulate Windows entering display sleep while Mac STILL has a stale awake view
+        // (`rt_mac.engine.layout().is_asleep(&dev_win.id) == false`).
+        rt_win.screen_active = false;
+        assert!(!rt_mac.engine.layout().is_asleep(&dev_win.id));
+
+        // 1. Accidental edge brush sends a speculative prewarm offer (`speculative_prewarm = true`).
+        rt_mac.execute_effect(EngineEffect::EdgeApproach {
+            target: dev_win.id.clone(),
+            edge: Edge::Right,
+            progress: 0.40,
+            start_ratio: 0.0,
+            end_ratio: 1.0,
+            monitor_index: 0,
+        });
+        let offer_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match wire_rx_win.recv().await {
+                    Some(PeerWireEvent::Control {
+                        msg: msg @ ControlMessage::StreamOffer { .. },
+                        ..
+                    }) => break msg,
+                    Some(_) => {}
+                    None => panic!("wire channel closed before StreamOffer"),
+                }
+            }
+        })
+        .await
+        .expect("Windows host must receive speculative StreamOffer");
+        let ControlMessage::StreamOffer {
+            session_id: prewarm_sid,
+            udp_port,
+            offer_bytes,
+        } = offer_msg
+        else {
+            unreachable!();
+        };
+        assert!(
+            offer_bytes_is_speculative_prewarm(&offer_bytes),
+            "EdgeApproach prewarm offer must carry speculative_prewarm marker"
+        );
+
+        // 2. Sleeping Windows host rejects the speculative prewarm WITHOUT starting a sender
+        //    stream and pushes `ScreenActive(false)` so the viewer updates its stale cache.
+        rt_win.serve_usp_stream_offer(&dev_mac.id, prewarm_sid, udp_port, offer_bytes);
+        assert!(
+            !rt_win.is_peer_streaming_outgoing(&dev_mac.id),
+            "sleeping host must NOT start a sender stream on a speculative prewarm"
+        );
+
+        let mut saw_screen_inactive = false;
+        let mut saw_prewarm_reject = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !(saw_screen_inactive && saw_prewarm_reject) {
+            if let Ok(Some(PeerWireEvent::Control {
+                peer_id,
+                conn_gen,
+                msg,
+            })) = tokio::time::timeout(Duration::from_millis(200), wire_rx_mac.recv()).await
+            {
+                match msg {
+                    ControlMessage::ScreenActive(false) => {
+                        saw_screen_inactive = true;
+                        rt_mac
+                            .handle_incoming_control(
+                                &peer_id,
+                                conn_gen,
+                                ControlMessage::ScreenActive(false),
+                            )
+                            .await;
+                    }
+                    ControlMessage::StreamRejected { session_id, reason }
+                        if session_id == prewarm_sid =>
+                    {
+                        assert_eq!(reason, USP_PREWARM_SKIPPED_DISPLAY_ASLEEP);
+                        saw_prewarm_reject = true;
+                        rt_mac
+                            .handle_incoming_control(
+                                &peer_id,
+                                conn_gen,
+                                ControlMessage::StreamRejected { session_id, reason },
+                            )
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_screen_inactive, "host must push ScreenActive(false)");
+        assert!(
+            saw_prewarm_reject,
+            "host must reject speculative prewarm with USP_PREWARM_SKIPPED_DISPLAY_ASLEEP"
+        );
+        assert!(
+            rt_mac.engine.layout().is_asleep(&dev_win.id),
+            "viewer must update its stale layout state to asleep"
+        );
+        assert!(
+            !rt_mac.active_usp_viewers.contains_key(&dev_win.id)
+                && !rt_mac.usp_prewarm_sessions.contains_key(&dev_win.id),
+            "rejected speculative prewarm must clear viewer prewarm tracking cleanly"
+        );
+        let mut saw_non_error_stop = false;
+        while let Ok(ev) = notify_mac.try_recv() {
+            if let HubNotification::UspStreamStopped {
+                session_id,
+                reason,
+                is_error,
+                ..
+            } = ev
+                && session_id == prewarm_sid
+            {
+                assert!(
+                    !is_error,
+                    "skipped asleep speculative prewarm must be non-fatal (is_error=false)"
+                );
+                assert_eq!(reason, USP_PREWARM_SKIPPED_DISPLAY_ASLEEP);
+                saw_non_error_stop = true;
+            }
+        }
+        assert!(saw_non_error_stop);
+
+        // 3. Deliberate user entry (`is_prewarm = false`) MUST NOT carry the speculative marker
+        //    and MUST be accepted by the host even while `screen_active == false` so wake runs.
+        rt_mac.maybe_prewarm_usp_stream(&dev_win.id, false, 0);
+        let deliberate_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match wire_rx_win.recv().await {
+                    Some(PeerWireEvent::Control {
+                        msg: msg @ ControlMessage::StreamOffer { .. },
+                        ..
+                    }) => break msg,
+                    Some(_) => {}
+                    None => panic!("wire channel closed before deliberate StreamOffer"),
+                }
+            }
+        })
+        .await
+        .expect("Windows host must receive deliberate StreamOffer");
+        let ControlMessage::StreamOffer {
+            session_id: deliberate_sid,
+            udp_port: deliberate_port,
+            offer_bytes: deliberate_bytes,
+        } = deliberate_msg
+        else {
+            unreachable!();
+        };
+        assert!(
+            !offer_bytes_is_speculative_prewarm(&deliberate_bytes),
+            "deliberate slide entry must send non-speculative offer"
+        );
+        rt_win.serve_usp_stream_offer(
+            &dev_mac.id,
+            deliberate_sid,
+            deliberate_port,
+            deliberate_bytes,
+        );
+        assert!(
+            rt_win.is_peer_streaming_outgoing(&dev_mac.id),
+            "deliberate offer must start sender stream even when host screen was asleep"
+        );
+
+        rt_win.shutdown_all_peers();
+        rt_mac.shutdown_all_peers();
+        node_win.close("done");
+        node_mac.close("done");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn deliberate_slide_entry_replaces_stalled_zero_frame_speculative_prewarm() {
+        let dev_mac = DeviceInfo::new(
+            DeviceId::new("mac-stalled-prewarm"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let dev_win = DeviceInfo::new(
+            DeviceId::new("win-stalled-dxgi"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let node_mac = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_mac.clone(),
+            NodeIdentity::generate("mac-stalled-prewarm").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let node_win = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_win.clone(),
+            NodeIdentity::generate("win-stalled-dxgi").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let (sp_mac, sp_win) = tokio::join!(
+            node_mac.connect(node_win.local_addr().unwrap()),
+            node_win.accept()
+        );
+        let sp_mac = sp_mac.unwrap();
+        let sp_win = sp_win.unwrap().unwrap();
+
+        let (_mock_mac, bundle_mac) = MockPlatform::create();
+        let (services_mac, _rx_mac) = split_platform_bundle(bundle_mac).unwrap();
+        let mut cfg_mac = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg_mac.poll_local_clipboard = false;
+        cfg_mac.usp_capture_mode = UspCaptureMode::Synthetic;
+        let (mut rt_mac, _c_mac, _cmd_mac, _wire_mac, _notify_mac) =
+            DeskHubRuntime::build(dev_mac.clone(), services_mac, cfg_mac).unwrap();
+        rt_mac.add_peer(sp_mac, Some(Edge::Right), None);
+        rt_mac
+            .peers
+            .get_mut(&dev_win.id)
+            .unwrap()
+            .supports_usp_stream = true;
+
+        // 1. EdgeApproach initiates a speculative prewarm (`speculative_prewarm = true`).
+        rt_mac.execute_effect(EngineEffect::EdgeApproach {
+            target: dev_win.id.clone(),
+            edge: Edge::Right,
+            progress: 0.40,
+            start_ratio: 0.0,
+            end_ratio: 1.0,
+            monitor_index: 0,
+        });
+        let first_offer = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match sp_win.recv_control().await.unwrap() {
+                    Some(msg @ ControlMessage::StreamOffer { .. }) => break msg,
+                    Some(_) => {}
+                    None => panic!("closed before first offer"),
+                }
+            }
+        })
+        .await
+        .expect("must receive speculative offer");
+        let ControlMessage::StreamOffer {
+            session_id: prewarm_sid,
+            offer_bytes: prewarm_offer_bytes,
+            ..
+        } = first_offer
+        else {
+            unreachable!();
+        };
+        assert!(offer_bytes_is_speculative_prewarm(&prewarm_offer_bytes));
+        assert!(rt_mac.usp_prewarm_sessions.contains_key(&dev_win.id));
+
+        // Simulate sender accepting the speculative offer while Windows reports awake, then DXGI
+        // timing out repeatedly (0 frames arrive on the promoted active viewer).
+        let (wire_offer, _) =
+            crate::usp_stream::decode_wire_stream_offer_for_test(&prewarm_offer_bytes);
+        let mut local_caps = unbezel_stream::StreamCapabilities::desktop_default();
+        local_caps.max_width = 2560;
+        local_caps.max_height = 1440;
+        let accept = unbezel_stream::negotiate_stream_accept(&wire_offer, &local_caps, 55555);
+        assert!(accept.accepted);
+        let accept_bytes =
+            crate::usp_stream::encode_wire_stream_accept_for_test(accept, 2560, 1440, false);
+        assert!(
+            rt_mac
+                .usp_streams
+                .handle_incoming_accept(&dev_win.id, prewarm_sid, 55555, &accept_bytes)
+                .unwrap()
+        );
+        assert!(
+            rt_mac.usp_streams.has_active_viewer_session(prewarm_sid),
+            "speculative prewarm must be promoted into active_viewers after StreamAccept"
+        );
+        assert!(
+            !rt_mac
+                .usp_streams
+                .active_viewer_has_received_frame(&dev_win.id)
+        );
+
+        // 2. Deliberate SlideFocusEntered while frame 0 has NOT been received MUST replace the
+        //    accepted-but-stalled speculative prewarm with a deliberate (`speculative_prewarm =
+        //    false`) offer so the sender can wake and arm `FirstFrameWakeRecovery`.
+        rt_mac.execute_effect(EngineEffect::SlideFocusEntered {
+            target: dev_win.id.clone(),
+            edge: Edge::Right,
+            travel_edge: Edge::Right,
+            entry_display_index: 0,
+            has_chained_parent: false,
+            monitor_index: 0,
+            return_edge_occupied: false,
+            needs_connect: false,
+        });
+        let second_offer = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match sp_win.recv_control().await.unwrap() {
+                    Some(msg @ ControlMessage::StreamOffer { .. }) => break msg,
+                    Some(_) => {}
+                    None => panic!("closed before deliberate replacement offer"),
+                }
+            }
+        })
+        .await
+        .expect(
+            "deliberate SlideFocusEntered must replace accepted zero-frame speculative prewarm",
+        );
+        let ControlMessage::StreamOffer {
+            session_id: deliberate_sid,
+            offer_bytes: deliberate_offer_bytes,
+            ..
+        } = second_offer
+        else {
+            unreachable!();
+        };
+        assert_ne!(deliberate_sid, prewarm_sid);
+        assert!(
+            !offer_bytes_is_speculative_prewarm(&deliberate_offer_bytes),
+            "replacement offer on SlideFocusEntered must be deliberate (non-speculative)"
+        );
+
+        // 3. Conversely, once a speculative prewarm HAS delivered frame 0, deliberate
+        //    SlideFocusEntered MUST reuse it with zero replacement offer.
+        let (wire_offer2, _) =
+            crate::usp_stream::decode_wire_stream_offer_for_test(&deliberate_offer_bytes);
+        let accept2 = unbezel_stream::negotiate_stream_accept(&wire_offer2, &local_caps, 55556);
+        let accept_bytes2 =
+            crate::usp_stream::encode_wire_stream_accept_for_test(accept2, 2560, 1440, false);
+        assert!(
+            rt_mac
+                .usp_streams
+                .handle_incoming_accept(&dev_win.id, deliberate_sid, 55556, &accept_bytes2)
+                .unwrap()
+        );
+        rt_mac
+            .usp_prewarm_sessions
+            .insert(dev_win.id.clone(), deliberate_sid);
+        rt_mac
+            .usp_streams
+            .mark_active_viewer_first_frame_for_test(deliberate_sid);
+        assert!(
+            rt_mac
+                .usp_streams
+                .active_viewer_has_received_frame(&dev_win.id)
+        );
+        assert!(
+            rt_mac
+                .reserve_usp_prewarm_request(&dev_win.id, false, 0, false)
+                .is_none(),
+            "already-streaming prewarm must be reused on SlideFocusEntered without replacement"
+        );
+
+        rt_mac.shutdown_all_peers();
+        sp_win.close("done");
+        node_win.close("done");
+        node_mac.close("done");
+    }
+
+    #[tokio::test]
+    async fn hub_screen_active_recovers_after_off_on_between_polls() {
+        let dev_mac = DeviceInfo::new(
+            DeviceId::new("mac-poll-viewer"),
+            "Mac",
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 2.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let dev_win = DeviceInfo::new(
+            DeviceId::new("win-poll-host"),
+            "Win",
+            Platform::Windows,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(2560, 1440, 27.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let node_mac = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_mac.clone(),
+            NodeIdentity::generate("mac-poll-viewer").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let node_win = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_win.clone(),
+            NodeIdentity::generate("win-poll-host").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let (sp_mac, sp_win) = tokio::join!(
+            node_mac.connect(node_win.local_addr().unwrap()),
+            node_win.accept()
+        );
+        let sp_mac = sp_mac.unwrap();
+        let sp_win = sp_win.unwrap().unwrap();
+
+        let (_mock_win, bundle_win) = MockPlatform::create();
+        let (services_win, _rx_win) = split_platform_bundle(bundle_win).unwrap();
+        let mut cfg_win = HubConfig::new(Edge::Left, std::env::temp_dir());
+        cfg_win.poll_local_clipboard = false;
+        let (mut rt_win, _c_win, _cmd_win, _wire_win, _notify_win) =
+            DeskHubRuntime::build(dev_win.clone(), services_win, cfg_win).unwrap();
+        rt_win.add_peer(sp_win, Some(Edge::Left), None);
+        rt_win
+            .peers
+            .get_mut(&dev_mac.id)
+            .unwrap()
+            .supports_screen_state = true;
+
+        // Simulate display turning off and an incoming speculative offer flipping `rt_win.screen_active`
+        // to `false` between backend polls, then waking back up before the next poll.
+        assert!(rt_win.screen_active);
+        rt_win.notify_peer_display_asleep(&dev_mac.id);
+        assert!(!rt_win.screen_active);
+
+        // Next periodic poll forwards authoritative `set_screen_active(true)` unconditionally:
+        // hub MUST recover `screen_active == true` and broadcast `ScreenActive(true)` to peers.
+        rt_win.set_screen_active(true);
+        assert!(rt_win.screen_active);
+
+        let mut saw_false = false;
+        let mut saw_true = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !(saw_false && saw_true) {
+            if let Ok(Ok(Some(msg))) =
+                tokio::time::timeout(Duration::from_millis(200), sp_mac.recv_control()).await
+            {
+                match msg {
+                    ControlMessage::ScreenActive(false) => saw_false = true,
+                    ControlMessage::ScreenActive(true) => saw_true = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_false && saw_true);
+
+        rt_win.shutdown_all_peers();
+        sp_mac.close("done");
+        node_win.close("done");
+        node_mac.close("done");
     }
 }

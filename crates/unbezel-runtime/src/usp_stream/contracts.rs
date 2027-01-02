@@ -93,6 +93,7 @@ fn offer(
                     mode: StreamMode::SharpDesktop,
                     ..Default::default()
                 },
+                speculative_prewarm: false,
                 reply,
             },
             UdpBindPolicy::QuicFallbackOnly,
@@ -531,6 +532,7 @@ fn offer_for_peer(
                     display_index,
                     ..Default::default()
                 },
+                speculative_prewarm: false,
                 reply,
             },
             UdpBindPolicy::QuicFallbackOnly,

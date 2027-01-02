@@ -32,10 +32,187 @@ pub const fn windows_supports_exclude_from_capture(major: u32, build: u32) -> bo
     major > 10 || (major == 10 && build >= WIN10_2004_MIN_BUILD)
 }
 
+/// Returns `true` when a Windows `GUID_CONSOLE_DISPLAY_STATE` payload indicates display off.
+///
+/// Windows defines `0 = Off`, `1 = On`, `2 = Dimmed` (still rendering/awake). Unknown values are
+/// treated conservatively as awake so a future OS state never falsely blocks edge crossing.
+#[must_use]
+pub const fn windows_console_display_state_is_asleep(state: u32) -> bool {
+    state == 0
+}
+
+/// Returns `true` when a Windows `GUID_MONITOR_POWER_ON` payload indicates monitor off.
+#[must_use]
+pub const fn windows_monitor_power_on_is_asleep(state: u32) -> bool {
+    state == 0
+}
+
+/// Axis-aligned integer pixel rectangle `[left, right) x [top, bottom)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PixelRect {
+    /// Returns the intersection of `self` and `other`, or `None` when empty.
+    #[must_use]
+    pub const fn intersect(self, other: Self) -> Option<Self> {
+        let left = if self.left > other.left {
+            self.left
+        } else {
+            other.left
+        };
+        let top = if self.top > other.top {
+            self.top
+        } else {
+            other.top
+        };
+        let right = if self.right < other.right {
+            self.right
+        } else {
+            other.right
+        };
+        let bottom = if self.bottom < other.bottom {
+            self.bottom
+        } else {
+            other.bottom
+        };
+        if right <= left || bottom <= top {
+            None
+        } else {
+            Some(Self {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        }
+    }
+}
+
+/// Computes an adjacent wake-nudge pixel `(nudge_x, nudge_y)` strictly inside the intersection of
+/// the cursor's monitor, optional active `GetClipCursor` bounds, and virtual desktop so an atomic
+/// absolute round-trip `(nudge -> origin)` never clamps and produces zero net cursor displacement.
+///
+/// Returns `None` when the cursor is outside the valid region or locked to a `1x1` clip rect.
+#[must_use]
+pub const fn windows_wake_nudge_target(
+    cursor_x: i32,
+    cursor_y: i32,
+    monitor: PixelRect,
+    clip: Option<PixelRect>,
+    virtual_desktop: PixelRect,
+) -> Option<(i32, i32)> {
+    let Some(mut bounds) = monitor.intersect(virtual_desktop) else {
+        return None;
+    };
+    if let Some(clip_rect) = clip {
+        let Some(clipped) = bounds.intersect(clip_rect) else {
+            return None;
+        };
+        bounds = clipped;
+    }
+    if cursor_x < bounds.left
+        || cursor_x >= bounds.right
+        || cursor_y < bounds.top
+        || cursor_y >= bounds.bottom
+    {
+        return None;
+    }
+    if cursor_x < bounds.right - 1 {
+        Some((cursor_x + 1, cursor_y))
+    } else if cursor_x > bounds.left {
+        Some((cursor_x - 1, cursor_y))
+    } else if cursor_y < bounds.bottom - 1 {
+        Some((cursor_x, cursor_y + 1))
+    } else if cursor_y > bounds.top {
+        Some((cursor_x, cursor_y - 1))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when the Windows display-power monitor should attempt (re-)initialization after
+/// an earlier failure once `cooldown` has elapsed.
+#[must_use]
+pub fn windows_power_monitor_should_retry(
+    running_or_starting: bool,
+    last_attempt_elapsed: Option<Duration>,
+    cooldown: Duration,
+) -> bool {
+    if running_or_starting {
+        return false;
+    }
+    last_attempt_elapsed.is_none_or(|elapsed| elapsed >= cooldown)
+}
+
+/// Outcome of a best-effort [`wake_display_detailed`] request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeDisplayOutcome {
+    /// Both the OS power timer/assertion and any required wake input nudge succeeded.
+    Woken,
+    /// OS power timer (`SetThreadExecutionState`) succeeded, but injecting a cursor wake nudge was
+    /// blocked or unconfirmed (e.g. Windows Secure Desktop without a confirmed elevated helper
+    /// nudge, or UIPI/session isolation).
+    PowerTimerOnly { nudge_error: String },
+}
+
+/// Converts a synchronous elevated-helper wake-nudge verification result (`Ok(failed_delta)` or
+/// `Err(reason)`) into a [`WakeDisplayOutcome`]. Only `Ok(0)` counts as confirmed [`WakeDisplayOutcome::Woken`].
+#[must_use]
+pub fn windows_elevated_wake_verify_outcome(
+    context: &str,
+    verify_result: Result<u64, String>,
+) -> WakeDisplayOutcome {
+    match verify_result {
+        Ok(0) => WakeDisplayOutcome::Woken,
+        Ok(failed) => WakeDisplayOutcome::PowerTimerOnly {
+            nudge_error: format!(
+                "{context}; elevated helper wake nudge failed on active desktop (failed={failed})"
+            ),
+        },
+        Err(err) => WakeDisplayOutcome::PowerTimerOnly {
+            nudge_error: format!("{context}; elevated fallback failed: {err}"),
+        },
+    }
+}
+
+/// Finalizes a nonzero-timeout `wake_display_and_wait` call after the wait loop finishes.
+///
+/// Always returns `Err` when the display is still confirmed asleep at timeout regardless of
+/// whether the input nudge itself appeared to succeed.
+pub fn windows_wake_wait_result(
+    display_still_asleep: bool,
+    last_outcome: &WakeDisplayOutcome,
+) -> Result<(), String> {
+    if !display_still_asleep {
+        return Ok(());
+    }
+    match last_outcome {
+        WakeDisplayOutcome::PowerTimerOnly { nudge_error } => Err(format!(
+            "display remained asleep after wake timeout ({nudge_error})"
+        )),
+        WakeDisplayOutcome::Woken => {
+            Err("display remained asleep after wake timeout despite wake nudge".to_owned())
+        }
+    }
+}
+
+/// Returns `true` when Win32 `SYSTEM_POWER_STATUS.ACLineStatus` indicates AC/desktop power
+/// (`1 = Online`, `255 = Unknown / no battery`; only `0 = Offline` indicates battery power).
+#[must_use]
+pub const fn windows_ac_line_status_is_ac(ac_line_status: u8) -> bool {
+    ac_line_status != 0
+}
+
 /// Live local display power & session lock snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScreenPowerState {
-    /// `true` when the primary display is currently powered off / asleep (`CGDisplayIsAsleep`).
+    /// `true` when the primary display is currently powered off / asleep (`CGDisplayIsAsleep` on
+    /// macOS; `GUID_CONSOLE_DISPLAY_STATE` / `GUID_MONITOR_POWER_ON` on Windows).
     pub display_asleep: bool,
     /// `true` when the desktop session is locked or on a secure login desktop.
     pub screen_locked: bool,
@@ -103,27 +280,52 @@ pub fn local_screen_state() -> ScreenPowerState {
     }
 }
 
-/// Wakes a sleeping display so lock-screen streaming works without injecting destructive keystrokes.
-///
-/// - **macOS**: Declares local user activity via `IOKit` `IOPMAssertionDeclareUserActivity`
-///   (`kIOPMUserActiveLocal`) and, if the main display still reports asleep, emits a zero-delta
-///   pointer pulse at the current cursor location.
-/// - **Windows**: Pulses `SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)`
-///   (without `ES_CONTINUOUS`, so normal sleep timers remain intact) followed by a zero-delta
-///   `MOUSEEVENTF_MOVE` `SendInput` wake pulse.
-pub fn wake_display() -> Result<(), String> {
+/// Fast, lock-free check for whether the primary local display is currently powered off / asleep.
+#[must_use]
+pub fn is_display_asleep() -> bool {
     #[cfg(target_os = "macos")]
     {
-        crate::mac::workspace::wake_display()
+        crate::mac::workspace::is_display_asleep()
     }
     #[cfg(target_os = "windows")]
     {
-        crate::win::workspace::wake_display()
+        crate::win::workspace::is_display_asleep()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Wakes a sleeping display and returns whether both the power timer and wake input nudge
+/// succeeded ([`WakeDisplayOutcome::Woken`]) or only the OS power timer succeeded while cursor
+/// nudge injection was blocked ([`WakeDisplayOutcome::PowerTimerOnly`]).
+pub fn wake_display_detailed() -> Result<WakeDisplayOutcome, String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::workspace::wake_display_detailed()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::win::workspace::wake_display_detailed()
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Err("wake_display is only supported on macOS and Windows".to_owned())
     }
+}
+
+/// Wakes a sleeping display so lock-screen streaming works without injecting destructive keystrokes.
+///
+/// - **macOS**: Declares local user activity via `IOKit` `IOPMAssertionDeclareUserActivity`
+///   (`kIOPMUserActiveLocal`) and, if the main display still reports asleep, emits a zero-delta
+///   pointer pulse at the current location.
+/// - **Windows**: Pulses `SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED)`
+///   (without `ES_CONTINUOUS`, so normal sleep timers remain intact) followed by a single atomic
+///   zero-net-displacement absolute `SendInput` round-trip (or elevated-helper fallback on Secure
+///   Desktop) so DPMS-off monitors wake reliably and DWM composes a fresh frame for DXGI.
+pub fn wake_display() -> Result<(), String> {
+    wake_display_detailed().map(|_| ())
 }
 
 /// Wakes a sleeping display and waits up to `timeout` for the primary panel to report awake.
@@ -148,6 +350,8 @@ pub fn wake_display_and_wait(timeout: Duration) -> Result<(), String> {
 pub struct SystemSleepAssertionGuard {
     #[cfg(target_os = "macos")]
     _inner: crate::mac::workspace::MacPowerAssertion,
+    #[cfg(target_os = "windows")]
+    _inner: crate::win::workspace::WinPowerAssertion,
 }
 
 impl SystemSleepAssertionGuard {
@@ -157,7 +361,12 @@ impl SystemSleepAssertionGuard {
             let inner = crate::mac::workspace::MacPowerAssertion::prevent_system_sleep(reason)?;
             Ok(Self { _inner: inner })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let inner = crate::win::workspace::WinPowerAssertion::prevent_system_sleep(reason)?;
+            Ok(Self { _inner: inner })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = reason;
             Ok(Self {})
@@ -171,6 +380,8 @@ impl SystemSleepAssertionGuard {
 pub struct DisplaySleepAssertionGuard {
     #[cfg(target_os = "macos")]
     _inner: crate::mac::workspace::MacPowerAssertion,
+    #[cfg(target_os = "windows")]
+    _inner: crate::win::workspace::WinPowerAssertion,
 }
 
 impl DisplaySleepAssertionGuard {
@@ -180,7 +391,12 @@ impl DisplaySleepAssertionGuard {
             let inner = crate::mac::workspace::MacPowerAssertion::prevent_display_sleep(reason)?;
             Ok(Self { _inner: inner })
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            let inner = crate::win::workspace::WinPowerAssertion::prevent_display_sleep(reason)?;
+            Ok(Self { _inner: inner })
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = reason;
             Ok(Self {})
@@ -628,5 +844,193 @@ mod tests {
             );
             drop(disp_guard);
         }
+        #[cfg(target_os = "windows")]
+        {
+            let res = wake_display();
+            assert!(
+                res.is_ok(),
+                "SetThreadExecutionState display wake should succeed on Windows: {res:?}"
+            );
+            let _ = is_on_ac_power();
+            let _ = local_screen_state();
+            let sys_guard = SystemSleepAssertionGuard::acquire("Unbezel Unit Test System Sleep");
+            assert!(
+                sys_guard.is_ok(),
+                "PowerCreateRequest(SystemRequired) should succeed on Windows: {sys_guard:?}"
+            );
+            drop(sys_guard);
+            let disp_guard = DisplaySleepAssertionGuard::acquire("Unbezel Unit Test Display Sleep");
+            assert!(
+                disp_guard.is_ok(),
+                "PowerCreateRequest(DisplayRequired) should succeed on Windows: {disp_guard:?}"
+            );
+            drop(disp_guard);
+        }
+    }
+
+    #[test]
+    fn windows_power_state_and_wake_nudge_helpers_handle_boundaries() {
+        // GUID_CONSOLE_DISPLAY_STATE: 0=Off, 1=On, 2=Dimmed, >2=unknown (conservative awake).
+        assert!(windows_console_display_state_is_asleep(0));
+        assert!(!windows_console_display_state_is_asleep(1));
+        assert!(!windows_console_display_state_is_asleep(2));
+        assert!(!windows_console_display_state_is_asleep(99));
+
+        // GUID_MONITOR_POWER_ON: 0=Off, 1=On.
+        assert!(windows_monitor_power_on_is_asleep(0));
+        assert!(!windows_monitor_power_on_is_asleep(1));
+
+        // AC line status: 0=Battery, 1=AC, 255=Unknown/Desktop.
+        assert!(!windows_ac_line_status_is_ac(0));
+        assert!(windows_ac_line_status_is_ac(1));
+        assert!(windows_ac_line_status_is_ac(255));
+
+        // Staggered dual-monitor geometry: monitor 0 is [0, 2560) x [0, 1440), monitor 1 sits
+        // further right at [2560, 4480) x [400, 1480). Cursor at right edge of monitor 0 (x=2559,
+        // y=100) has no monitor at x=2560 for y=100, so it MUST nudge inward to (2558, 100) —
+        // never toward virtual_desktop.right (4480).
+        let mon0 = PixelRect {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let vdesk = PixelRect {
+            left: 0,
+            top: 0,
+            right: 4480,
+            bottom: 1480,
+        };
+        assert_eq!(
+            windows_wake_nudge_target(2559, 100, mon0, None, vdesk),
+            Some((2558, 100))
+        );
+        assert_eq!(
+            windows_wake_nudge_target(0, 100, mon0, None, vdesk),
+            Some((1, 100))
+        );
+        // Active GetClipCursor tighter than monitor bounds must be respected (zero clamping).
+        let clip = PixelRect {
+            left: 500,
+            top: 200,
+            right: 600,
+            bottom: 300,
+        };
+        assert_eq!(
+            windows_wake_nudge_target(599, 250, mon0, Some(clip), vdesk),
+            Some((598, 250))
+        );
+        assert_eq!(
+            windows_wake_nudge_target(500, 250, mon0, Some(clip), vdesk),
+            Some((501, 250))
+        );
+        // 1px-wide vertical clip falls back to vertical axis; 1x1 locked clip returns None.
+        let vertical_clip = PixelRect {
+            left: 100,
+            top: 100,
+            right: 101,
+            bottom: 110,
+        };
+        assert_eq!(
+            windows_wake_nudge_target(100, 109, mon0, Some(vertical_clip), vdesk),
+            Some((100, 108))
+        );
+        let locked_clip = PixelRect {
+            left: 100,
+            top: 100,
+            right: 101,
+            bottom: 101,
+        };
+        assert_eq!(
+            windows_wake_nudge_target(100, 100, mon0, Some(locked_clip), vdesk),
+            None
+        );
+        // Negative-origin secondary monitor to the left of primary.
+        let left_mon = PixelRect {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let neg_vdesk = PixelRect {
+            left: -1920,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        assert_eq!(
+            windows_wake_nudge_target(-1920, 500, left_mon, None, neg_vdesk),
+            Some((-1919, 500))
+        );
+        assert_eq!(
+            windows_wake_nudge_target(-1, 500, left_mon, None, neg_vdesk),
+            Some((-2, 500))
+        );
+
+        // Power-monitor init retry policy: retries after cooldown, never duplicates running state.
+        let cd = Duration::from_secs(5);
+        assert!(windows_power_monitor_should_retry(false, None, cd));
+        assert!(!windows_power_monitor_should_retry(true, None, cd));
+        assert!(!windows_power_monitor_should_retry(
+            false,
+            Some(Duration::from_secs(2)),
+            cd
+        ));
+        assert!(windows_power_monitor_should_retry(
+            false,
+            Some(Duration::from_secs(5)),
+            cd
+        ));
+    }
+
+    #[test]
+    fn windows_wake_verification_and_timeout_helpers_distinguish_confirmed_degraded_and_asleep() {
+        // Elevated wake verification: only confirmed zero-failure execution reports Woken;
+        // enqueued-then-failed (`Ok(1)`) or unconfirmed (`Err`) MUST degrade to PowerTimerOnly.
+        assert_eq!(
+            windows_elevated_wake_verify_outcome("secure desktop", Ok(0)),
+            WakeDisplayOutcome::Woken
+        );
+        assert!(matches!(
+            windows_elevated_wake_verify_outcome("secure desktop", Ok(1)),
+            WakeDisplayOutcome::PowerTimerOnly { ref nudge_error }
+                if nudge_error.contains("failed=1")
+        ));
+        assert!(matches!(
+            windows_elevated_wake_verify_outcome(
+                "secure desktop",
+                Err("confirmation timed out".to_owned()),
+            ),
+            WakeDisplayOutcome::PowerTimerOnly { ref nudge_error }
+                if nudge_error.contains("confirmation timed out")
+        ));
+
+        // Nonzero wake_display_and_wait deadline: persistent display sleep MUST return Err even
+        // when the input nudge itself reported Woken.
+        assert!(windows_wake_wait_result(false, &WakeDisplayOutcome::Woken).is_ok());
+        assert!(
+            windows_wake_wait_result(
+                false,
+                &WakeDisplayOutcome::PowerTimerOnly {
+                    nudge_error: "uipi".to_owned(),
+                },
+            )
+            .is_ok()
+        );
+        assert!(
+            windows_wake_wait_result(true, &WakeDisplayOutcome::Woken)
+                .unwrap_err()
+                .contains("remained asleep")
+        );
+        assert!(
+            windows_wake_wait_result(
+                true,
+                &WakeDisplayOutcome::PowerTimerOnly {
+                    nudge_error: "secure desktop blocked".to_owned(),
+                },
+            )
+            .unwrap_err()
+            .contains("secure desktop blocked")
+        );
     }
 }

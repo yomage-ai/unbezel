@@ -48,10 +48,10 @@ pub use latency::{
 pub use mock::MockPlatform;
 pub use privacy::{
     DEFAULT_TRIPLE_ESC_WINDOW, DisplaySleepAssertionGuard, HostSleepPolicy, HostWakeLockController,
-    PRIVACY_CURTAIN_HINT, PrivacyCurtainConfig, PrivacyCurtainGuard, PrivacyEscapeCallback,
-    ScreenPowerState, SystemSleepAssertionGuard, TripleEscTracker, is_on_ac_power,
-    local_screen_state, lock_screen, should_hold_system_sleep_assertion, wake_display,
-    wake_display_and_wait,
+    PRIVACY_CURTAIN_HINT, PixelRect, PrivacyCurtainConfig, PrivacyCurtainGuard,
+    PrivacyEscapeCallback, ScreenPowerState, SystemSleepAssertionGuard, TripleEscTracker,
+    WakeDisplayOutcome, is_display_asleep, is_on_ac_power, local_screen_state, lock_screen,
+    should_hold_system_sleep_assertion, wake_display, wake_display_and_wait, wake_display_detailed,
 };
 pub use shortcut::{
     GlobalShortcut, GlobalShortcutCallback, GlobalShortcutEvent, GlobalShortcutId,

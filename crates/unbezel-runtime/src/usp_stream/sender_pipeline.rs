@@ -56,8 +56,9 @@ use super::{
         PRODUCTION_MAX_SETTLE_BYTES_PER_FRAME, PRODUCTION_MAX_SETTLE_TILES_PER_FRAME,
         PRODUCTION_SETTLE_DELAY_FRAMES, PRODUCTION_UDP_POOL_CAPACITY, PendingSenderResize,
         SENDER_FEEDBACK_SILENCE_MIN_FRAMES, SENDER_FEEDBACK_SILENCE_TIMEOUT,
-        STATIC_IDLE_KEYFRAME_HOLD, STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN, UdpBindPolicy,
-        UspCaptureMode, WAN_RELAY_FEC_MAX_OVERHEAD_RATIO, WAN_RELAY_FEC_MAX_PARITY_M,
+        STATIC_IDLE_KEYFRAME_HOLD, STATIC_IDLE_KEYFRAME_RESEND_COOLDOWN,
+        USP_PREWARM_SKIPPED_DISPLAY_ASLEEP, UdpBindPolicy, UspCaptureMode,
+        WAN_RELAY_FEC_MAX_OVERHEAD_RATIO, WAN_RELAY_FEC_MAX_PARITY_M,
         WAN_RELAY_INITIAL_BITRATE_BPS, WAN_RELAY_LOW_RTT_INITIAL_BITRATE_BPS,
         WAN_RELAY_LOW_RTT_THRESHOLD_US, WAN_RELAY_MAX_BITRATE_BPS,
         WAN_RELAY_MAX_SETTLE_BYTES_PER_FRAME, WAN_RELAY_MAX_SETTLE_TILES_PER_FRAME,
@@ -850,6 +851,7 @@ pub(super) struct SenderLifecycleParams {
     pub(super) wan_relay_server: Option<SocketAddr>,
     pub(super) prebound_ubr3: Option<PreboundUbr3Relay>,
     pub(super) peer_relayed: bool,
+    pub(super) speculative_prewarm: bool,
     pub(super) pending_resize: PendingSenderResize,
     pub(super) diag: Arc<UspDiagnosticsRegistry>,
     pub(super) log_store: Option<Arc<UnbezelLogStore>>,
@@ -1135,6 +1137,90 @@ impl<'a> SenderDiagnosticsTracker<'a> {
     }
 }
 
+/// Bounded schedule for nudging a sleeping/stalled OS display when capture keeps timing out before
+/// frame 0 is produced (e.g., Windows DPMS display-off or static DXGI Desktop Duplication).
+const FIRST_FRAME_WAKE_SCHEDULE: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+    Duration::from_millis(1_500),
+];
+
+/// Bounded, one-shot recovery state that triggers display wake nudges if capture times out
+/// repeatedly before the first frame of a native stream is delivered.
+pub(super) struct FirstFrameWakeRecovery {
+    started_at: Instant,
+    schedule: &'static [Duration],
+    attempts: usize,
+    on_wake: Box<dyn FnMut(u8, Duration) + Send>,
+}
+
+impl FirstFrameWakeRecovery {
+    pub(super) fn new_with_schedule(
+        started_at: Instant,
+        schedule: &'static [Duration],
+        on_wake: impl FnMut(u8, Duration) + Send + 'static,
+    ) -> Self {
+        Self {
+            started_at,
+            schedule,
+            attempts: 0,
+            on_wake: Box::new(on_wake),
+        }
+    }
+
+    fn for_native_stream(session_id: u64, log_store: Option<Arc<UnbezelLogStore>>) -> Self {
+        Self::new_with_schedule(
+            Instant::now(),
+            &FIRST_FRAME_WAKE_SCHEDULE,
+            move |attempt, elapsed| {
+                let res = unbezel_platform::wake_display_detailed();
+                if let Some(ref store) = log_store {
+                    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+                    match res {
+                        Ok(unbezel_platform::WakeDisplayOutcome::Woken) => store.record(
+                            "info",
+                            "usp",
+                            format!(
+                                "tx first-frame stall wake nudge sid={session_id} attempt={attempt} elapsed={elapsed_ms}ms"
+                            ),
+                        ),
+                        Ok(unbezel_platform::WakeDisplayOutcome::PowerTimerOnly {
+                            ref nudge_error,
+                        }) => store.record(
+                            "warn",
+                            "usp",
+                            format!(
+                                "tx first-frame stall wake nudge degraded (power timer only) sid={session_id} attempt={attempt} elapsed={elapsed_ms}ms: {nudge_error}"
+                            ),
+                        ),
+                        Err(ref err) => store.record(
+                            "warn",
+                            "usp",
+                            format!(
+                                "tx first-frame stall wake nudge failed sid={session_id} attempt={attempt} elapsed={elapsed_ms}ms: {err}"
+                            ),
+                        ),
+                    }
+                }
+            },
+        )
+    }
+
+    pub(super) fn maybe_trigger(&mut self, now: Instant) -> bool {
+        let Some(&threshold) = self.schedule.get(self.attempts) else {
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(self.started_at);
+        if elapsed < threshold {
+            return false;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        let attempt = u8::try_from(self.attempts).unwrap_or(u8::MAX);
+        (self.on_wake)(attempt, elapsed);
+        true
+    }
+}
+
 /// Focused runner for the standard capture -> encode/hybrid -> transport USP sender loop.
 pub(super) struct SenderPipeline<'a> {
     target_width: u32,
@@ -1153,6 +1239,9 @@ pub(super) struct SenderPipeline<'a> {
     fatal_reason: Option<String>,
     consecutive_errors: u32,
     consecutive_send_errors: u32,
+    first_frame_delivered: bool,
+    first_frame_wake: Option<FirstFrameWakeRecovery>,
+    abort_prewarm_if_display_asleep: bool,
     last_captured_frame: Option<(CapturedFrame, Instant)>,
     pending_coalesced: Option<CapturedFrame>,
     next_submit_deadline: Option<Instant>,
@@ -1170,7 +1259,7 @@ pub(super) struct SenderPipeline<'a> {
 
 impl<'a> SenderPipeline<'a> {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(super) fn new(
         target_width: u32,
         target_height: u32,
         max_width: u32,
@@ -1208,6 +1297,9 @@ impl<'a> SenderPipeline<'a> {
             fatal_reason: None,
             consecutive_errors: 0,
             consecutive_send_errors: 0,
+            first_frame_delivered: false,
+            first_frame_wake: None,
+            abort_prewarm_if_display_asleep: false,
             last_captured_frame: None,
             pending_coalesced: None,
             next_submit_deadline: None,
@@ -1224,7 +1316,17 @@ impl<'a> SenderPipeline<'a> {
         }
     }
 
-    fn run(mut self) -> Option<String> {
+    pub(super) fn with_first_frame_wake(mut self, wake: FirstFrameWakeRecovery) -> Self {
+        self.first_frame_wake = Some(wake);
+        self
+    }
+
+    pub(super) fn with_abort_prewarm_if_display_asleep(mut self, abort: bool) -> Self {
+        self.abort_prewarm_if_display_asleep = abort;
+        self
+    }
+
+    pub(super) fn run(mut self) -> Option<String> {
         while !self.stop.load(Ordering::Acquire) {
             let frame_interval = self.current_frame_interval();
             self.apply_pending_resize();
@@ -1458,6 +1560,15 @@ impl<'a> SenderPipeline<'a> {
                 .flatten());
         }
         self.consecutive_errors = 0;
+        if !self.first_frame_delivered {
+            if self.abort_prewarm_if_display_asleep && unbezel_platform::is_display_asleep() {
+                self.record_fatal(USP_PREWARM_SKIPPED_DISPLAY_ASLEEP.to_owned());
+                return Err(());
+            }
+            if let Some(ref mut wake) = self.first_frame_wake {
+                wake.maybe_trigger(Instant::now());
+            }
+        }
         let retry = self.sender.has_pending_keyframe() || self.sender.has_deferred_capture();
         if retry
             && self
@@ -1551,6 +1662,13 @@ impl<'a> SenderPipeline<'a> {
                 return true;
             }
         };
+        // Only disarm first-frame wake recovery once frame 0 has normalized cleanly into a usable
+        // frame (so a transient initial surface readback failure never leaves static timeouts
+        // permanently stuck without either a cached frame or a wake recovery schedule).
+        if !self.first_frame_delivered {
+            self.first_frame_delivered = true;
+            self.first_frame_wake = None;
+        }
         if self.sender.should_skip_frame_for_decode_backpressure() {
             if !frame.is_idle {
                 self.sender.on_capture_skipped();
@@ -1660,7 +1778,8 @@ fn setup_standard_sender_capture(
                 },
             )
         });
-    let awake_guard = acquire_stream_awake_guard(params.capture_mode, stop);
+    let awake_guard =
+        acquire_stream_awake_guard(params.capture_mode, params.speculative_prewarm, stop)?;
     let (capture, actual_capture) = build_and_start_capture(
         stop,
         params.capture_mode,
@@ -1881,7 +2000,13 @@ fn run_prepared_standard_sender<G>(
     );
 
     let send_err = Arc::clone(send_control);
-    let stop_reason = run_sender_loop(
+    let on_fatal = move |err_reason: String| {
+        let _ = send_err(ControlMessage::StreamStop {
+            session_id,
+            reason: Some(err_reason),
+        });
+    };
+    let mut pipeline = SenderPipeline::new(
         prepared.width,
         prepared.height,
         MAX_STREAM_WIDTH,
@@ -1898,13 +2023,19 @@ fn run_prepared_standard_sender<G>(
             params.viewer_peer.as_str(),
             params.log_store.as_deref(),
         )),
-        Some(&move |err_reason: String| {
-            let _ = send_err(ControlMessage::StreamStop {
-                session_id,
-                reason: Some(err_reason),
-            });
-        }),
+        Some(&on_fatal),
     );
+    if prepared.bundle.actual_capture == UspCaptureMode::Native {
+        if params.speculative_prewarm {
+            pipeline = pipeline.with_abort_prewarm_if_display_asleep(true);
+        } else {
+            pipeline = pipeline.with_first_frame_wake(FirstFrameWakeRecovery::for_native_stream(
+                session_id,
+                params.log_store.clone(),
+            ));
+        }
+    }
+    let stop_reason = pipeline.run();
     params
         .diag
         .mark_stream_stopped("sender", session_id, stop_reason);
@@ -2006,19 +2137,29 @@ fn negotiate_standard_sender_accept(
 
 fn acquire_stream_awake_guard(
     capture_mode: UspCaptureMode,
+    speculative_prewarm: bool,
     stop: &WorkerStop,
-) -> Option<unbezel_platform::DisplaySleepAssertionGuard> {
+) -> Result<Option<unbezel_platform::DisplaySleepAssertionGuard>, String> {
     if capture_mode != UspCaptureMode::Native || stop.stopped() {
-        return None;
+        return Ok(None);
+    }
+    if speculative_prewarm {
+        if unbezel_platform::is_display_asleep() {
+            return Err(USP_PREWARM_SKIPPED_DISPLAY_ASLEEP.to_owned());
+        }
+        return Ok(unbezel_platform::DisplaySleepAssertionGuard::acquire(
+            "Unbezel Active Remote Screen Stream",
+        )
+        .ok());
     }
     let guard = unbezel_platform::DisplaySleepAssertionGuard::acquire(
         "Unbezel Active Remote Screen Stream",
     )
     .ok();
-    if unbezel_platform::local_screen_state().display_asleep {
+    if unbezel_platform::is_display_asleep() {
         let _ = unbezel_platform::wake_display_and_wait(Duration::from_millis(1500));
     }
-    guard
+    Ok(guard)
 }
 
 fn build_sender_credentials(

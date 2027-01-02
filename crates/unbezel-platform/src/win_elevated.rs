@@ -123,6 +123,8 @@ pub enum ElevatedCommand {
     Shutdown,
     /// Triggers the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) via `sas.dll!SendSAS`.
     SendSas,
+    /// Executes an atomic zero-net-displacement absolute cursor wake nudge on the active desktop.
+    WakeNudge,
 }
 
 /// Splits arbitrary UTF-8 text into UTF-16 unit chunks each `<= max_units` without ever splitting a
@@ -324,7 +326,8 @@ pub(crate) const fn input_desktop_refresh_interval(cmd: &ElevatedCommand) -> std
         | ElevatedCommand::MouseButton { .. }
         | ElevatedCommand::TypeUnicode { .. }
         | ElevatedCommand::ReleaseAll
-        | ElevatedCommand::SendSas => std::time::Duration::from_millis(20),
+        | ElevatedCommand::SendSas
+        | ElevatedCommand::WakeNudge => std::time::Duration::from_millis(20),
         ElevatedCommand::MoveDelta { .. }
         | ElevatedCommand::WarpAbsolute { .. }
         | ElevatedCommand::Scroll { .. }
@@ -415,6 +418,7 @@ pub fn encode_command(cmd: &ElevatedCommand, out: &mut Vec<u8>) -> Result<(), St
         ElevatedCommand::Ping => out.push(8),
         ElevatedCommand::Shutdown => out.push(9),
         ElevatedCommand::SendSas => out.push(10),
+        ElevatedCommand::WakeNudge => out.push(11),
     }
     Ok(())
 }
@@ -487,6 +491,7 @@ pub fn read_command<R: std::io::Read>(reader: &mut R) -> std::io::Result<Elevate
         8 => Ok(ElevatedCommand::Ping),
         9 => Ok(ElevatedCommand::Shutdown),
         10 => Ok(ElevatedCommand::SendSas),
+        11 => Ok(ElevatedCommand::WakeNudge),
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("unknown elevated command tag {other}"),
@@ -2956,6 +2961,12 @@ mod imp {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct PingAckState {
+        completed: u64,
+        last_failed: u64,
+    }
+
     /// Non-blocking, deadline-bounded client communicating with either the persistent `LocalSystem`
     /// Session-N service agent or the legacy High-IL scheduled-task helper on a dedicated worker
     /// thread so `DeskHubRuntime` and GUI shutdown can never stall on pipe I/O.
@@ -2965,6 +2976,8 @@ mod imp {
         connected: Arc<AtomicBool>,
         pipe_cancel_lock: Arc<Mutex<isize>>,
         helper_failed_count: Arc<AtomicU64>,
+        ping_ack: Arc<(Mutex<PingAckState>, Condvar)>,
+        wake_sync_lock: Mutex<()>,
         server_pid: u32,
         wait_for_server_exit: bool,
         worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -3150,11 +3163,13 @@ mod imp {
             let connected = Arc::new(AtomicBool::new(true));
             let pipe_cancel_lock = Arc::new(Mutex::new(pipe.raw_handle_isize()));
             let helper_failed_count = Arc::new(AtomicU64::new(0));
+            let ping_ack = Arc::new((Mutex::new(PingAckState::default()), Condvar::new()));
 
             let worker_q = Arc::clone(&queue_state);
             let worker_conn = Arc::clone(&connected);
             let worker_cancel = Arc::clone(&pipe_cancel_lock);
             let worker_failed = Arc::clone(&helper_failed_count);
+            let worker_ping_ack = Arc::clone(&ping_ack);
             let worker_handle = std::thread::Builder::new()
                 .name("unbezel-elevated-pipe-client".to_owned())
                 .spawn(move || {
@@ -3164,6 +3179,7 @@ mod imp {
                         &worker_conn,
                         &worker_cancel,
                         &worker_failed,
+                        &worker_ping_ack,
                     );
                 })
                 .map_err(|e| {
@@ -3175,6 +3191,8 @@ mod imp {
                 connected,
                 pipe_cancel_lock,
                 helper_failed_count,
+                ping_ack,
+                wake_sync_lock: Mutex::new(()),
                 server_pid,
                 wait_for_server_exit,
                 worker: Mutex::new(Some(worker_handle)),
@@ -3388,6 +3406,57 @@ mod imp {
             Ok(())
         }
 
+        fn sync_ping_until(&self, deadline: Instant) -> Result<u64, String> {
+            let (ack_lock, ack_cvar) = &*self.ping_ack;
+            let baseline = ack_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .completed;
+            self.send(&ElevatedCommand::Ping)?;
+            let mut guard = ack_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if guard.completed > baseline {
+                    return Ok(guard.last_failed);
+                }
+                if !self.is_connected() {
+                    return Err("elevated helper pipe disconnected before ping ack".to_owned());
+                }
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("elevated helper wake nudge confirmation timed out".to_owned());
+                };
+                let (next_guard, wait_res) = ack_cvar
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if guard.completed > baseline {
+                    return Ok(guard.last_failed);
+                }
+                if wait_res.timed_out() {
+                    return Err("elevated helper wake nudge confirmation timed out".to_owned());
+                }
+            }
+        }
+
+        /// Executes an atomic zero-net-displacement wake nudge on the helper's active input desktop
+        /// and waits up to `timeout` for a synchronous `Ping` barrier confirming execution.
+        ///
+        /// Returns `Ok(failed_delta)` (`0` means confirmed injection success; `> 0` means the
+        /// helper's `SendInput`/`GetCursorPos` failed on the active desktop).
+        pub fn send_wake_nudge_verified(&self, timeout: Duration) -> Result<u64, String> {
+            let _sync = self
+                .wake_sync_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let deadline = Instant::now() + timeout;
+            // Snapshot exact baseline failure count after flushing earlier queued commands.
+            let before_failed = self.sync_ping_until(deadline)?;
+            self.send(&ElevatedCommand::WakeNudge)?;
+            let after_failed = self.sync_ping_until(deadline)?;
+            Ok(after_failed.saturating_sub(before_failed))
+        }
+
         /// Cleanly signals shutdown, cancels any stalled I/O BEFORE joining the worker thread, and
         /// waits within `wait_timeout` for the High-IL helper process to exit.
         ///
@@ -3466,6 +3535,7 @@ mod imp {
         connected: &AtomicBool,
         pipe_cancel_lock: &Mutex<isize>,
         helper_failed_count: &AtomicU64,
+        ping_ack: &(Mutex<PingAckState>, Condvar),
     ) {
         let mut wire_buf = Vec::with_capacity(64);
         let mut last_ping_at = Instant::now();
@@ -3536,10 +3606,27 @@ mod imp {
                     pong[1], pong[2], pong[3], pong[4], pong[5], pong[6], pong[7], pong[8],
                 ]);
                 helper_failed_count.store(failed, Ordering::Relaxed);
+                let (ack_lock, ack_cvar) = ping_ack;
+                let mut ack = ack_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ack.completed = ack.completed.saturating_add(1);
+                ack.last_failed = failed;
+                ack_cvar.notify_all();
             }
             if matches!(cmd, ElevatedCommand::Shutdown) {
                 break;
             }
+        }
+
+        // Wake any synchronous ping waiters immediately if the worker terminates or disconnects.
+        connected.store(false, Ordering::Release);
+        {
+            let (ack_lock, ack_cvar) = ping_ack;
+            let _ack = ack_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ack_cvar.notify_all();
         }
 
         // Clear cancel slot under mutex BEFORE dropping `pipe` so `CancelIoEx` never touches a
@@ -6307,6 +6394,9 @@ mod imp {
                 }
                 failed
             }
+            ElevatedCommand::WakeNudge => {
+                u64::from(crate::win::workspace::try_local_atomic_wake_nudge().is_err())
+            }
             ElevatedCommand::Ping | ElevatedCommand::Shutdown => 0,
         }
     }
@@ -6982,6 +7072,7 @@ mod tests {
             ElevatedCommand::Ping,
             ElevatedCommand::Shutdown,
             ElevatedCommand::SendSas,
+            ElevatedCommand::WakeNudge,
         ];
 
         let mut wire = Vec::new();
