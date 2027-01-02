@@ -104,8 +104,10 @@ use crate::{
     },
 };
 
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
+const CF_DIBV5: u32 = 17;
 const EDGE_STRIP_PX: i32 = 4;
 
 static ELEVATED_CLIENT: OnceLock<Mutex<Option<Arc<ElevatedPipeClient>>>> = OnceLock::new();
@@ -2039,6 +2041,7 @@ struct WinClipboardCache {
     last_written_seq: Option<u64>,
     last_seen_seq: Option<u64>,
     last_meta: Option<LocalClipboardMeta>,
+    cached_png: Option<(u64, Vec<u8>)>,
 }
 
 #[derive(Debug)]
@@ -2104,6 +2107,7 @@ impl WinClipboardBackend {
             cache.last_written_seq = Some(new_seq);
             cache.last_seen_seq = Some(new_seq);
             cache.last_meta = None;
+            cache.cached_png = None;
             if !set_ok {
                 return Err(PlatformError::Clipboard("SetClipboardData failed".to_owned()));
             }
@@ -2228,6 +2232,16 @@ impl ClipboardBackend for WinClipboardBackend {
         drag::install_clipboard(entries, &prepare)
     }
 
+    fn local_clipboard_sequence(&self) -> Option<u64> {
+        let cache = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: Read-only Win32 sequence counter query.
+        let seq = u64::from(unsafe { GetClipboardSequenceNumber() });
+        (cache.last_written_seq != Some(seq)).then_some(seq)
+    }
+
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
         let mut cache = self
             .state
@@ -2239,21 +2253,22 @@ impl ClipboardBackend for WinClipboardBackend {
             if cache.last_written_seq == Some(seq) {
                 cache.last_seen_seq = Some(seq);
                 cache.last_meta = None;
+                cache.cached_png = None;
                 return Ok(None);
             }
             if cache.last_seen_seq == Some(seq) {
                 return Ok(cache.last_meta.clone());
             }
-            if IsClipboardFormatAvailable(CF_HDROP) != 0 {
-                cache.last_seen_seq = Some(seq);
-                cache.last_meta = None;
-                return Ok(None);
-            }
-            let has_text = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
+            let has_files = IsClipboardFormatAvailable(CF_HDROP) != 0;
+            let has_text = !has_files && IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
             let has_png = self.png_format != 0 && IsClipboardFormatAvailable(self.png_format) != 0;
-            if !has_text && !has_png {
+            let has_dibv5 = IsClipboardFormatAvailable(CF_DIBV5) != 0;
+            let has_dib = IsClipboardFormatAvailable(CF_DIB) != 0;
+            let has_image = has_png || has_dibv5 || has_dib;
+            if !has_text && !has_image {
                 cache.last_seen_seq = Some(seq);
                 cache.last_meta = None;
+                cache.cached_png = None;
                 return Ok(None);
             }
             if OpenClipboard(ptr::null_mut()) == 0 {
@@ -2265,12 +2280,37 @@ impl ClipboardBackend for WinClipboardBackend {
             }
             let mut mimes = Vec::new();
             let mut total_bytes = 0u64;
-            if has_png {
-                let h = GetClipboardData(self.png_format);
-                if !h.is_null() {
-                    total_bytes = total_bytes.max(GlobalSize(h) as u64);
-                    mimes.push("image/png".to_owned());
-                }
+            let raw_png = if has_png {
+                read_global_clipboard_raw(self.png_format).ok()
+            } else {
+                None
+            };
+            let raw_dibv5 = if raw_png
+                .as_deref()
+                .is_none_or(|b| !crate::dib::is_valid_png(b))
+                && has_dibv5
+            {
+                read_global_clipboard_raw(CF_DIBV5).ok()
+            } else {
+                None
+            };
+            let raw_dib = if raw_png
+                .as_deref()
+                .is_none_or(|b| !crate::dib::is_valid_png(b))
+                && has_dib
+            {
+                read_global_clipboard_raw(CF_DIB).ok()
+            } else {
+                None
+            };
+            let encoded_png = crate::dib::select_best_win_image_png(
+                raw_png.as_deref(),
+                raw_dibv5.as_deref(),
+                raw_dib.as_deref(),
+            );
+            if let Some(ref png_bytes) = encoded_png {
+                total_bytes = total_bytes.max(png_bytes.len() as u64);
+                mimes.push("image/png".to_owned());
             }
             if has_text {
                 let h = GetClipboardData(CF_UNICODETEXT);
@@ -2294,22 +2334,57 @@ impl ClipboardBackend for WinClipboardBackend {
             };
             cache.last_seen_seq = Some(seq);
             cache.last_meta.clone_from(&meta);
+            cache.cached_png = encoded_png.map(|bytes| (seq, bytes));
             Ok(meta)
         }
     }
 
     fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
-        let _lock = self
+        let mut cache = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: Opens Win32 clipboard, locks global handle, copies out owned bytes, and closes.
         unsafe {
+            let seq = u64::from(GetClipboardSequenceNumber());
+            if mime_type == "image/png"
+                && let Some((cached_seq, ref bytes)) = cache.cached_png
+                && cached_seq == seq
+            {
+                return Ok(bytes.clone());
+            }
             if OpenClipboard(ptr::null_mut()) == 0 {
                 return Err(PlatformError::Clipboard("OpenClipboard failed".to_owned()));
             }
-            let res = if mime_type == "image/png" && self.png_format != 0 {
-                read_global_clipboard_raw(self.png_format)
+            let res = if mime_type == "image/png" {
+                let raw_png =
+                    if self.png_format != 0 && IsClipboardFormatAvailable(self.png_format) != 0 {
+                        read_global_clipboard_raw(self.png_format).ok()
+                    } else {
+                        None
+                    };
+                let valid_png = raw_png.as_deref().is_some_and(crate::dib::is_valid_png);
+                let raw_dibv5 = if !valid_png && IsClipboardFormatAvailable(CF_DIBV5) != 0 {
+                    read_global_clipboard_raw(CF_DIBV5).ok()
+                } else {
+                    None
+                };
+                let raw_dib = if !valid_png && IsClipboardFormatAvailable(CF_DIB) != 0 {
+                    read_global_clipboard_raw(CF_DIB).ok()
+                } else {
+                    None
+                };
+                crate::dib::select_best_win_image_png(
+                    raw_png.as_deref(),
+                    raw_dibv5.as_deref(),
+                    raw_dib.as_deref(),
+                )
+                .ok_or_else(|| {
+                    PlatformError::Clipboard(
+                        "Windows clipboard does not contain valid PNG or decodable DIB image"
+                            .to_owned(),
+                    )
+                })
             } else if mime_type == "text/plain" {
                 read_global_clipboard_utf16_as_utf8()
             } else {
@@ -2318,6 +2393,11 @@ impl ClipboardBackend for WinClipboardBackend {
                 )))
             };
             CloseClipboard();
+            if mime_type == "image/png"
+                && let Ok(ref png_bytes) = res
+            {
+                cache.cached_png = Some((seq, png_bytes.clone()));
+            }
             res
         }
     }

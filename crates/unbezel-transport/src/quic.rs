@@ -3479,6 +3479,20 @@ impl PeerSession {
         }
     }
 
+    /// Lane 3: Accepts incoming bulk streams strictly looking for a `BulkPayloadKind::Clipboard`
+    /// matching `expected_offer_id` within `max_bytes`. Unrelated file/screenshot streams are
+    /// stopped before reading their body and never touch the local filesystem.
+    pub async fn accept_clipboard_bulk_matching(
+        &self,
+        expected_offer_id: PayloadId,
+        max_bytes: u64,
+    ) -> Result<crate::bulk::ClipboardBulkMatch, TransportError> {
+        let stream = self.accept_bulk_stream_handle().await?;
+        stream
+            .receive_clipboard_only(expected_offer_id, max_bytes)
+            .await
+    }
+
     /// Returns `true` if this session has been closed locally or by the remote peer.
     #[must_use]
     pub fn is_closed(&self) -> bool {

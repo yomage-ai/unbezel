@@ -863,6 +863,21 @@ final class PasteboardCoordinator {
         isWriting = false
     }
 
+    func writeLocalImage(data: Data, mimeType: String) {
+        isWriting = true
+        let utType = DesktopClipboardPullRunner.utType(forMime: mimeType)
+        // Keep Unbezel-written images local to this iOS device so Apple Universal Clipboard
+        // (Handoff) never rebroadcasts them back onto a linked Mac.
+        UIPasteboard.general.setItems(
+            [[utType.identifier: data]],
+            options: [
+                .localOnly: true,
+            ]
+        )
+        lastObservedChangeCount = UIPasteboard.general.changeCount
+        isWriting = false
+    }
+
     @discardableResult
     func syncChangeCount() -> Int {
         let current = UIPasteboard.general.changeCount
@@ -922,6 +937,7 @@ final class UnbezelStore: ObservableObject {
     @Published var lanIp: String = ""
     @Published var allowAgent: Bool = false
     @Published var lastOtpSyncSummary: String = ""
+    @Published var lastDesktopClipboardPullSummary: String = ""
     @Published var logs: [LogEntry] = []
 
     // App Updates (check public GitHub Release manifest & guide to TestFlight)
@@ -956,6 +972,7 @@ final class UnbezelStore: ObservableObject {
     private let skippedUpdateVersionKey = "unbezel.ios.skipped_update_version"
     private let autoUnmuteOnHeadphonesKey = "unbezel.ios.auto_unmute_on_headphones"
     nonisolated static let lastOtpSyncSummaryKey = "unbezel.ios.last_otp_sync_summary"
+    nonisolated static let lastDesktopClipboardPullSummaryKey = "unbezel.ios.last_desktop_clipboard_pull_summary"
     private static let manifestURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest/download/latest.json")!
     private static let releasePageURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest")!
     private static let testFlightURL = URL(string: "itms-beta://")!
@@ -1075,6 +1092,8 @@ final class UnbezelStore: ObservableObject {
 
     func refreshOtpSyncSummary() {
         lastOtpSyncSummary = defaults.string(forKey: Self.lastOtpSyncSummaryKey) ?? ""
+        lastDesktopClipboardPullSummary =
+            defaults.string(forKey: Self.lastDesktopClipboardPullSummaryKey) ?? ""
     }
 
     private func ensureBackgroundReadableStorage() {
@@ -1467,6 +1486,95 @@ final class UnbezelStore: ObservableObject {
             return (true, otp.code, "已发送测试验证码 \(otp.code) 到 \(sent) 台在线设备，现在去电脑按 ⌘V / Ctrl+V 即可验证。")
         }
         return (false, nil, "暂未送到在线设备，请确认两台设备在同一局域网且保持连接。")
+    }
+
+    struct DesktopClipboardTestResult {
+        let ok: Bool
+        let previewImage: UIImage?
+        let message: String
+    }
+
+    func testFetchDesktopClipboard(preferImageOnly: Bool = false) async -> DesktopClipboardTestResult {
+        let personal = snapshot.personal
+        if personal.blocked {
+            return DesktopClipboardTestResult(
+                ok: false,
+                previewImage: nil,
+                message: "名册未能保存，请先回到「工作空间」页点击「重新保存」"
+            )
+        }
+        if !personal.joined {
+            return DesktopClipboardTestResult(
+                ok: false,
+                previewImage: nil,
+                message: "请先在「工作空间」页添加一台电脑后再测试"
+            )
+        }
+        let outcome = await DesktopClipboardPullRunner.fetch(
+            preference: preferImageOnly ? "image" : "auto",
+            onlyIfNewer: false,
+            targetDevice: nil
+        )
+        refreshOtpSyncSummary()
+        switch outcome {
+        case let .fetchedImage(data, mimeType, sourceName):
+            PasteboardCoordinator.shared.writeLocalImage(data: data, mimeType: mimeType)
+            let img = UIImage(data: data)
+            let kb = max(1, data.count / 1024)
+            appendLog(level: "ok", message: "已从 \(sourceName) 拉取图片剪贴板（\(kb) KB）并写入本机")
+            return DesktopClipboardTestResult(
+                ok: true,
+                previewImage: img,
+                message: "已从「\(sourceName)」获取截图（\(kb) KB）并复制到本机剪贴板，现在切到微信或飞书点「粘贴」即可发送。"
+            )
+        case let .fetchedText(text, sourceName):
+            PasteboardCoordinator.shared.writeLocal(text: text, sensitive: false)
+            appendLog(level: "ok", message: "已从 \(sourceName) 拉取文本剪贴板（\(text.count) 字）并写入本机")
+            return DesktopClipboardTestResult(
+                ok: true,
+                previewImage: nil,
+                message: "已从「\(sourceName)」获取文本（\(text.count) 字）并复制到本机剪贴板。"
+            )
+        case let .unchanged(sourceName):
+            return DesktopClipboardTestResult(
+                ok: true,
+                previewImage: nil,
+                message: "「\(sourceName)」的剪贴板内容未变化。"
+            )
+        case let .tooLarge(byteLen, sourceName):
+            let mb = String(format: "%.1f", Double(byteLen) / (1024.0 * 1024.0))
+            return DesktopClipboardTestResult(
+                ok: false,
+                previewImage: nil,
+                message: "「\(sourceName)」的剪贴板图片过大（\(mb) MB，上限 16 MB）。"
+            )
+        case let .denied(sourceName):
+            return DesktopClipboardTestResult(
+                ok: false,
+                previewImage: nil,
+                message: "「\(sourceName)」拒绝了剪贴板读取，请确认该电脑处于个人模式且允许跨设备剪贴板同步。"
+            )
+        case .empty:
+            return DesktopClipboardTestResult(
+                ok: false,
+                previewImage: nil,
+                message: "电脑当前剪贴板为空，或内容类型暂不支持（先在电脑飞书/微信截一张图再点测试）。"
+            )
+        case .offline:
+            return DesktopClipboardTestResult(
+                ok: false,
+                previewImage: nil,
+                message: "局域网内暂无在线电脑，请确认电脑已打开 Unbezel 且处于同一局域网。"
+            )
+        case .blocked:
+            return DesktopClipboardTestResult(
+                ok: false,
+                previewImage: nil,
+                message: "当前未加入个人空间或名册受限。"
+            )
+        case let .failed(err):
+            return DesktopClipboardTestResult(ok: false, previewImage: nil, message: err)
+        }
     }
 
     func onAppWillResignActive() {

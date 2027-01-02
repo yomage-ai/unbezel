@@ -158,6 +158,18 @@ pub struct ShelfDestination {
     pub received: Option<Arc<AtomicU64>>,
 }
 
+/// Result of inspecting an incoming bulk stream strictly for a matching clipboard payload
+/// without touching the local filesystem or allocating beyond `max_bytes`.
+#[derive(Debug)]
+pub enum ClipboardBulkMatch {
+    /// Matched `expected_offer_id` within `max_bytes` and passed BLAKE3 verification.
+    Matched { mime_type: String, bytes: Vec<u8> },
+    /// Matched `expected_offer_id`, but its declared size exceeds `max_bytes`.
+    TooLarge { byte_len: u64 },
+    /// Unrelated stream (file, screenshot, striped transfer, or other offer ID) stopped cleanly.
+    Ignored,
+}
+
 impl IncomingBulkStream {
     pub(crate) fn single_with_tag(tag: u8, recv: RecvStream) -> Self {
         Self {
@@ -244,6 +256,30 @@ impl IncomingBulkStream {
                 )
                 .await
             }
+            IncomingBulkKind::Error(err) => Err(err.unwrap_or(TransportError::Disconnected)),
+        }
+    }
+
+    /// Reads an incoming bulk stream strictly if it is a `BulkPayloadKind::Clipboard` stream
+    /// matching `expected_offer_id` and `<= max_bytes`, without ever writing to the filesystem or
+    /// allocating beyond the caller's byte cap.
+    pub async fn receive_clipboard_only(
+        self,
+        expected_offer_id: PayloadId,
+        max_bytes: u64,
+    ) -> Result<ClipboardBulkMatch, TransportError> {
+        match self.inner {
+            IncomingBulkKind::Single { tag, mut recv } => {
+                let tag = if let Some(tag) = tag {
+                    tag
+                } else {
+                    let mut byte = [0];
+                    recv.read_exact(&mut byte).await?;
+                    byte[0]
+                };
+                read_clipboard_bulk_with_tag(tag, &mut recv, expected_offer_id, max_bytes).await
+            }
+            IncomingBulkKind::Striped { .. } => Ok(ClipboardBulkMatch::Ignored),
             IncomingBulkKind::Error(err) => Err(err.unwrap_or(TransportError::Disconnected)),
         }
     }
@@ -1097,6 +1133,64 @@ pub async fn read_typed_bulk(
     let mut tag = [0u8; 1];
     recv.read_exact(&mut tag).await?;
     read_typed_bulk_with_tag(tag[0], recv, inbox_dir, |_, _| Ok(ShelfDestination::default())).await
+}
+
+/// Reads a single-stream typed bulk header and only materializes the body in RAM if it is a
+/// matching `BulkPayloadKind::Clipboard` within `max_bytes`. All other payload kinds (including
+/// `ShelfFile` / `DirectFile`) are stopped immediately without touching the filesystem.
+async fn read_clipboard_bulk_with_tag(
+    tag: u8,
+    recv: &mut RecvStream,
+    expected_offer_id: PayloadId,
+    max_bytes: u64,
+) -> Result<ClipboardBulkMatch, TransportError> {
+    let framed_v2 = match tag {
+        STREAM_TAG_TYPED_BULK => false,
+        STREAM_TAG_TYPED_BULK_V2 => true,
+        _ => {
+            let _ = recv.stop(0u32.into());
+            return Ok(ClipboardBulkMatch::Ignored);
+        }
+    };
+
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await?;
+    let meta_len = u32::from_be_bytes(len_buf) as usize;
+    if meta_len > MAX_META_BYTES {
+        let _ = recv.stop(0u32.into());
+        return Err(TransportError::Handshake(format!(
+            "bulk metadata header {meta_len} exceeds {MAX_META_BYTES}"
+        )));
+    }
+    let mut meta_bytes = vec![0u8; meta_len];
+    recv.read_exact(&mut meta_bytes).await?;
+    let header: BulkPayloadHeader = decode_frame(&meta_bytes)?;
+
+    match header.kind {
+        BulkPayloadKind::Clipboard {
+            offer_id,
+            mime_type,
+        } if offer_id == expected_offer_id => {
+            let cap = max_bytes.min(MAX_CLIPBOARD_BULK_BYTES);
+            if header.total_bytes > cap {
+                let _ = recv.stop(0u32.into());
+                return Ok(ClipboardBulkMatch::TooLarge {
+                    byte_len: header.total_bytes,
+                });
+            }
+            let data = read_in_memory_body(recv, header.total_bytes, framed_v2).await?;
+            let actual = blake3::hash(&data);
+            verify_trailing_hash(recv, &actual).await?;
+            Ok(ClipboardBulkMatch::Matched {
+                mime_type,
+                bytes: data,
+            })
+        }
+        _ => {
+            let _ = recv.stop(0u32.into());
+            Ok(ClipboardBulkMatch::Ignored)
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]

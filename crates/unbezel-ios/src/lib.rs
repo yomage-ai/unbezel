@@ -7,10 +7,10 @@
 mod bridge;
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::{CStr, CString, c_char, c_void},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -25,8 +25,17 @@ use unbezel_proto::{
     DeviceRole, DisplaySpec, NotificationKind, Platform,
 };
 use unbezel_runtime::{
+    clipboard_pull::{
+        ClipboardPullPreference, DEFAULT_CLIPBOARD_PULL_BYTES, is_image_mime,
+        write_pulled_clipboard_image,
+    },
     extract_sms_otp, mobile_link,
-    mobile_space::{MobileSpace, push_otp_oneshot_detailed, push_otp_oneshot_with_space},
+    mobile_space::{
+        DesktopClipboardFetchReport, DesktopClipboardFetchStatus, MobileSpace,
+        clipboard_monotonic_now_ms, fetch_desktop_clipboard_oneshot_detailed,
+        fetch_desktop_clipboard_oneshot_with_live_guard, merge_desktop_clipboard_reports,
+        push_otp_oneshot_detailed, push_otp_oneshot_with_space,
+    },
 };
 
 use crate::bridge::{IosHostSink, UnbezelEventCallback, UnbezelFrameCallback};
@@ -585,6 +594,422 @@ pub extern "C" fn unbezel_ios_push_otp_oneshot(
                 "blocked": false,
                 "mode": "oneshot",
             }))
+        })();
+
+        json_result(res)
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn format_clipboard_fetch_report(
+    report: DesktopClipboardFetchReport,
+    output_dir: &Path,
+    mode: &str,
+) -> Result<serde_json::Value, String> {
+    let remaining = report.remaining_eligible;
+    let responded_fps = report.responded_fps;
+    let live_fps = report.live_fps;
+    let mut base = json!({
+        "ok": true,
+        "status": "offline",
+        "kind": serde_json::Value::Null,
+        "mime_type": serde_json::Value::Null,
+        "file_path": serde_json::Value::Null,
+        "text": serde_json::Value::Null,
+        "byte_len": 0u64,
+        "digest": serde_json::Value::Null,
+        "source_fp": serde_json::Value::Null,
+        "source_name": serde_json::Value::Null,
+        "age_ms": serde_json::Value::Null,
+        "responded_fps": responded_fps,
+        "live_fps": live_fps,
+        "remaining": remaining,
+        "blocked": false,
+        "mode": mode,
+    });
+    match report.status {
+        DesktopClipboardFetchStatus::Fetched {
+            mime_type,
+            bytes,
+            digest,
+            source_fp,
+            source_name,
+            age_ms,
+            copied_at_ms,
+        } => {
+            let effective_age_ms = copied_at_ms
+                .map(|c| {
+                    u64::try_from(clipboard_monotonic_now_ms().saturating_sub(c).max(0))
+                        .unwrap_or(0)
+                })
+                .or(age_ms);
+            base["status"] = json!("fetched");
+            base["byte_len"] = json!(bytes.len() as u64);
+            base["digest"] = json!(digest);
+            base["source_fp"] = json!(source_fp);
+            base["source_name"] = json!(source_name);
+            base["age_ms"] = json!(effective_age_ms);
+            if is_image_mime(&mime_type) {
+                let path = write_pulled_clipboard_image(output_dir, &mime_type, &bytes)?;
+                base["kind"] = json!("image");
+                base["file_path"] = json!(path.to_string_lossy());
+            } else {
+                base["kind"] = json!("text");
+                base["text"] = json!(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            base["mime_type"] = json!(mime_type);
+        }
+        DesktopClipboardFetchStatus::Unchanged {
+            mime_type,
+            digest,
+            byte_len,
+            source_fp,
+            source_name,
+            age_ms,
+            copied_at_ms,
+        } => {
+            let effective_age_ms = copied_at_ms
+                .map(|c| {
+                    u64::try_from(clipboard_monotonic_now_ms().saturating_sub(c).max(0))
+                        .unwrap_or(0)
+                })
+                .or(age_ms);
+            base["status"] = json!("unchanged");
+            base["kind"] = json!(if is_image_mime(&mime_type) {
+                "image"
+            } else {
+                "text"
+            });
+            base["mime_type"] = json!(mime_type);
+            base["byte_len"] = json!(byte_len);
+            base["digest"] = json!(digest);
+            base["source_fp"] = json!(source_fp);
+            base["source_name"] = json!(source_name);
+            base["age_ms"] = json!(effective_age_ms);
+        }
+        DesktopClipboardFetchStatus::TooLarge {
+            byte_len,
+            source_fp,
+            source_name,
+        } => {
+            base["status"] = json!("too_large");
+            base["byte_len"] = json!(byte_len);
+            base["source_fp"] = json!(source_fp);
+            base["source_name"] = json!(source_name);
+        }
+        DesktopClipboardFetchStatus::Denied {
+            source_fp,
+            source_name,
+        } => {
+            base["status"] = json!("denied");
+            base["source_fp"] = json!(source_fp);
+            base["source_name"] = json!(source_name);
+        }
+        DesktopClipboardFetchStatus::Empty => {
+            base["status"] = json!("empty");
+        }
+        DesktopClipboardFetchStatus::Offline => {
+            base["status"] = json!("offline");
+        }
+        DesktopClipboardFetchStatus::Blocked => {
+            base["status"] = json!("blocked");
+            base["responded_fps"] = json!([]);
+            base["live_fps"] = json!([]);
+            base["remaining"] = json!(0);
+            base["blocked"] = json!(true);
+        }
+    }
+    Ok(base)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_live_or_shared_clipboard_pull(
+    personal: &MobileSpace,
+    handle: &tokio::runtime::Handle,
+    local_device: DeviceInfo,
+    output_dir: &Path,
+    prefer: ClipboardPullPreference,
+    known_digests: HashMap<String, String>,
+    target_query: Option<String>,
+    max_bytes: u64,
+    extra_nearby: Vec<(String, SocketAddr)>,
+    exclude_fps: HashSet<String>,
+    budget: Duration,
+) -> Result<serde_json::Value, String> {
+    let space = personal.space();
+    if !space.joined() || space.is_blocked() {
+        return format_clipboard_fetch_report(
+            DesktopClipboardFetchReport {
+                status: DesktopClipboardFetchStatus::Blocked,
+                responded_fps: Vec::new(),
+                live_fps: Vec::new(),
+                remaining_eligible: 0,
+            },
+            output_dir,
+            "blocked",
+        );
+    }
+
+    let deadline = std::time::Instant::now() + budget;
+    let mut all_excluded = exclude_fps;
+    let mut live_report_opt: Option<DesktopClipboardFetchReport> = None;
+    let mut used_live = false;
+
+    if all_excluded.is_empty()
+        && extra_nearby.is_empty()
+        && let Ok(live_report) = handle.block_on(personal.fetch_desktop_clipboard(
+            prefer,
+            known_digests.clone(),
+            target_query.clone(),
+            max_bytes,
+            budget.min(Duration::from_millis(2000)),
+        ))
+        && (!live_report.responded_fps.is_empty() || !live_report.live_fps.is_empty())
+    {
+        used_live = true;
+        for fp in &live_report.responded_fps {
+            all_excluded.insert(fp.clone());
+        }
+        // Exclude every healthy live connection (even non-responders) so oneshot never hijacks
+        // or disconnects an active remote viewing/control session.
+        for fp in &live_report.live_fps {
+            all_excluded.insert(fp.clone());
+        }
+        if live_report.remaining_eligible == 0 {
+            return format_clipboard_fetch_report(live_report, output_dir, "live");
+        }
+        live_report_opt = Some(live_report);
+    }
+
+    let remaining_budget = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining_budget < Duration::from_millis(200)
+        && let Some(live_report) = live_report_opt
+    {
+        return format_clipboard_fetch_report(live_report, output_dir, "live");
+    }
+
+    let oneshot_report = handle.block_on(fetch_desktop_clipboard_oneshot_with_live_guard(
+        personal.identity(),
+        space.clone(),
+        local_device,
+        prefer,
+        known_digests,
+        target_query,
+        max_bytes,
+        extra_nearby,
+        all_excluded,
+        Some(personal.clone()),
+        remaining_budget.max(Duration::from_millis(250)),
+    ))?;
+
+    let used_oneshot = !oneshot_report.responded_fps.is_empty();
+    let mut merged = match live_report_opt {
+        Some(prev) => merge_desktop_clipboard_reports(prev, oneshot_report),
+        None => oneshot_report,
+    };
+
+    // Revalidate current Personal Space membership before materializing any first-pass result.
+    if !space.joined() || space.is_blocked() {
+        merged = DesktopClipboardFetchReport {
+            status: DesktopClipboardFetchStatus::Blocked,
+            responded_fps: Vec::new(),
+            live_fps: Vec::new(),
+            remaining_eligible: 0,
+        };
+    } else if let DesktopClipboardFetchStatus::Fetched {
+        ref source_fp,
+        ref source_name,
+        ..
+    }
+    | DesktopClipboardFetchStatus::Unchanged {
+        ref source_fp,
+        ref source_name,
+        ..
+    } = merged.status
+        && !space.allows(source_fp)
+    {
+        merged.status = DesktopClipboardFetchStatus::Denied {
+            source_fp: source_fp.clone(),
+            source_name: source_name.clone(),
+        };
+    }
+
+    let mode = match (used_live, used_oneshot) {
+        (true, true) => "live+oneshot",
+        (true, false) => "live",
+        (false, _) => "oneshot",
+    };
+    format_clipboard_fetch_report(merged, output_dir, mode)
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub extern "C" fn unbezel_ios_fetch_desktop_clipboard_oneshot(
+    inbox_dir: *const c_char,
+    output_dir: *const c_char,
+    device_id: *const c_char,
+    device_name: *const c_char,
+    preference: *const c_char,
+    known_digests_json: *const c_char,
+    target_query: *const c_char,
+    nearby_json: *const c_char,
+    exclude_fps_json: *const c_char,
+    max_bytes: u64,
+    timeout_ms: u32,
+) -> *mut c_char {
+    catch_ffi_json(|| {
+        let inbox_str = read_c_str(inbox_dir);
+        let output_str = read_c_str(output_dir);
+        let id_str = read_c_str(device_id);
+        let name_str = read_c_str(device_name);
+        let pref_str = read_c_str(preference);
+        let known_raw = read_c_str(known_digests_json);
+        let target_raw = read_c_str(target_query);
+        let nearby_raw = read_c_str(nearby_json);
+        let exclude_raw = read_c_str(exclude_fps_json);
+
+        let res = (|| -> Result<serde_json::Value, String> {
+            let clean_id = match id_str.trim() {
+                "" => "ios-device",
+                id => id,
+            };
+            let clean_name = if name_str.trim().is_empty() {
+                format!("iOS ({clean_id})")
+            } else {
+                name_str.trim().to_owned()
+            };
+            let inbox = PathBuf::from(match inbox_str.trim() {
+                "" => ".",
+                path => path,
+            });
+            let out_dir = if output_str.trim().is_empty() {
+                inbox.join("clipboard-pull")
+            } else {
+                PathBuf::from(output_str.trim())
+            };
+            let id_path = inbox
+                .parent()
+                .unwrap_or(&inbox)
+                .join("unbezel-identity.json");
+            let local_device = DeviceInfo::new(
+                DeviceId::new(clean_id),
+                clean_name,
+                Platform::Ios,
+                DeviceRole::Pocket,
+                DisplaySpec {
+                    pixel_width: 1179,
+                    pixel_height: 2556,
+                    physical_width_mm: 65.0,
+                    physical_height_mm: 141.0,
+                    scale_factor: 3.0,
+                },
+                DeviceCapabilities::mobile_pocket(),
+            );
+
+            let prefer = ClipboardPullPreference::parse(&pref_str);
+            let target_opt = (!target_raw.trim().is_empty()).then(|| target_raw.trim().to_owned());
+
+            let mut known_digests: HashMap<String, String> = HashMap::new();
+            if !known_raw.trim().is_empty()
+                && let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&known_raw)
+            {
+                for (k, v) in map {
+                    if let Some(digest) = v.as_str() {
+                        let fp = k.trim().to_ascii_lowercase();
+                        let d = digest.trim().to_ascii_lowercase();
+                        if !fp.is_empty() && !d.is_empty() {
+                            known_digests.insert(fp, d);
+                        }
+                    }
+                }
+            }
+
+            let mut extra_nearby: Vec<(String, SocketAddr)> = Vec::new();
+            if !nearby_raw.trim().is_empty()
+                && let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&nearby_raw)
+            {
+                for item in items {
+                    if let (Some(c), Some(a)) = (
+                        item.get("code").and_then(|v| v.as_str()),
+                        item.get("addr").and_then(|v| v.as_str()),
+                    ) && let Ok(sock) = a.parse::<SocketAddr>()
+                    {
+                        extra_nearby.push((c.to_owned(), sock));
+                    }
+                }
+            }
+
+            let mut exclude_fps: HashSet<String> = HashSet::new();
+            if !exclude_raw.trim().is_empty()
+                && let Ok(serde_json::Value::Array(items)) = serde_json::from_str(&exclude_raw)
+            {
+                for item in items {
+                    if let Some(fp) = item.as_str() {
+                        let norm = fp.trim().to_ascii_lowercase();
+                        if !norm.is_empty() {
+                            exclude_fps.insert(norm);
+                        }
+                    }
+                }
+            }
+
+            let cap = if max_bytes == 0 {
+                DEFAULT_CLIPBOARD_PULL_BYTES
+            } else {
+                max_bytes
+            };
+            let budget = Duration::from_millis(u64::from(timeout_ms.clamp(1000, 15_000)));
+
+            if let Some((personal, handle)) = snapshot_live_engine() {
+                return run_live_or_shared_clipboard_pull(
+                    &personal,
+                    &handle,
+                    local_device,
+                    &out_dir,
+                    prefer,
+                    known_digests,
+                    target_opt,
+                    cap,
+                    extra_nearby,
+                    exclude_fps,
+                    budget,
+                );
+            }
+
+            let roster_guard = roster_lock().lock().map_err(|_| "roster lock")?;
+            if let Some((personal, handle)) = snapshot_live_engine() {
+                drop(roster_guard);
+                return run_live_or_shared_clipboard_pull(
+                    &personal,
+                    &handle,
+                    local_device,
+                    &out_dir,
+                    prefer,
+                    known_digests,
+                    target_opt,
+                    cap,
+                    extra_nearby,
+                    exclude_fps,
+                    budget,
+                );
+            }
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("build oneshot runtime: {e}"))?;
+            let report = rt.block_on(fetch_desktop_clipboard_oneshot_detailed(
+                &id_path,
+                local_device,
+                prefer,
+                known_digests,
+                target_opt,
+                cap,
+                extra_nearby,
+                exclude_fps,
+                budget,
+            ))?;
+            format_clipboard_fetch_report(report, &out_dir, "oneshot")
         })();
 
         json_result(res)

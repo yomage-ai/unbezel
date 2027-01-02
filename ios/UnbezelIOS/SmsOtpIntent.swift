@@ -86,7 +86,7 @@ struct SyncSmsCodeIntent: AppIntent {
         // 2. Fallback path: if any eligible members remain unresolved (e.g. stale suspended link
         // or restarted Mac on a new port/IP), run a short Bonjour scan and dial only remaining peers.
         if !first.blocked && first.remaining > 0 {
-            let discovered = await quickBonjourScan(localDeviceId: identity.deviceId)
+            let discovered = await unbezelQuickBonjourScan(localDeviceId: identity.deviceId)
             if !discovered.isEmpty {
                 let second = await Task.detached(priority: .userInitiated) {
                     UnbezelCoreBridge.shared.pushOtpOneshot(
@@ -118,24 +118,27 @@ struct SyncSmsCodeIntent: AppIntent {
         }
         return .result(dialog: "已提取验证码，但局域网内暂无在线设备")
     }
+}
 
-    private func quickBonjourScan(localDeviceId: String) async -> [(code: String, addr: String)] {
-        let state = await MainActor.run { () -> (BonjourDiscovery, BoxedPeers) in
-            let box = BoxedPeers()
-            let discovery = BonjourDiscovery()
-            discovery.onPeersChanged = { peers in
-                box.peers = peers
-                    .filter { $0.supportsTables && !$0.fingerprint.isEmpty && $0.fingerprint.uppercased() != "UNKNOWN" }
-                    .map { (code: $0.fingerprint, addr: $0.addr) }
-            }
-            discovery.startBrowsing(localDeviceId: localDeviceId)
-            return (discovery, box)
+func unbezelQuickBonjourScan(
+    localDeviceId: String,
+    durationNs: UInt64 = 1_400_000_000
+) async -> [(code: String, addr: String)] {
+    let state = await MainActor.run { () -> (BonjourDiscovery, BoxedPeers) in
+        let box = BoxedPeers()
+        let discovery = BonjourDiscovery()
+        discovery.onPeersChanged = { peers in
+            box.peers = peers
+                .filter { $0.supportsTables && !$0.fingerprint.isEmpty && $0.fingerprint.uppercased() != "UNKNOWN" }
+                .map { (code: $0.fingerprint, addr: $0.addr) }
         }
-        try? await Task.sleep(nanoseconds: 1_400_000_000)
-        return await MainActor.run {
-            state.0.stopBrowsing()
-            return state.1.peers
-        }
+        discovery.startBrowsing(localDeviceId: localDeviceId)
+        return (discovery, box)
+    }
+    try? await Task.sleep(nanoseconds: durationNs)
+    return await MainActor.run {
+        state.0.stopBrowsing()
+        return state.1.peers
     }
 }
 
@@ -228,6 +231,16 @@ struct UnbezelAppShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "打开远控桌面",
             systemImageName: "display"
+        )
+        AppShortcut(
+            intent: FetchDesktopClipboardIntent(),
+            phrases: [
+                "用 \(.applicationName) 获取电脑剪贴板",
+                "用 \(.applicationName) 获取电脑截图",
+                "用 \(.applicationName) 拉取桌面剪贴板",
+            ],
+            shortTitle: "获取电脑剪贴板",
+            systemImageName: "doc.on.clipboard"
         )
         AppShortcut(
             intent: SyncSmsCodeIntent(),

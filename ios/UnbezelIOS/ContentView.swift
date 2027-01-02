@@ -224,6 +224,7 @@ struct UnbezelNoticeBanner: View {
 
 struct SettingsView: View {
     @EnvironmentObject private var store: UnbezelStore
+    @State private var showDesktopClipboardSetup = false
     @State private var showSmsOtpSetup = false
     @State private var shortcutsLaunchError: String?
     @State private var leavingSpace = false
@@ -234,6 +235,7 @@ struct SettingsView: View {
                 RelaySettingsCard()
                 remoteExperienceCard
                 capabilitiesCard
+                desktopClipboardGuideCard
                 smsOtpGuideCard
                 appVersionCard
                 DisclosureGroup("本机信息") {
@@ -291,6 +293,11 @@ struct SettingsView: View {
         .background(UnbezelPalette.page)
         .navigationTitle("设置")
         .toolbar(.hidden, for: .tabBar)
+        .sheet(isPresented: $showDesktopClipboardSetup) {
+            DesktopClipboardSetupSheet()
+                .environmentObject(store)
+                .presentationDetents([.large])
+        }
         .sheet(isPresented: $showSmsOtpSetup) {
             SmsOtpSetupSheet()
                 .environmentObject(store)
@@ -381,6 +388,68 @@ struct SettingsView: View {
                 )
             )
             .font(.subheadline)
+        }
+        .unbezelCard()
+    }
+
+    private var desktopClipboardGuideCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label("电脑截图与剪贴板（快捷指令）", systemImage: "doc.on.clipboard")
+                    .font(.headline)
+                Spacer(minLength: 8)
+                Text(store.lastDesktopClipboardPullSummary.isEmpty ? "快捷指令" : "已使用")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(
+                        store.lastDesktopClipboardPullSummary.isEmpty ? Color.secondary : Color.green
+                    )
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        (store.lastDesktopClipboardPullSummary.isEmpty
+                            ? UnbezelPalette.muted
+                            : Color.green.opacity(0.12)),
+                        in: Capsule()
+                    )
+            }
+
+            Text("在电脑通过飞书、微信或系统截图后，配合快捷指令「打开微信/飞书时」或操作按钮自动调用「获取电脑剪贴板」，即可在手机聊天框直接粘贴图片或文本。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !store.lastDesktopClipboardPullSummary.isEmpty {
+                Text(store.lastDesktopClipboardPullSummary)
+                    .font(.caption)
+                    .foregroundStyle(unbezelCobalt)
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    shortcutsLaunchError = nil
+                    showDesktopClipboardSetup = true
+                } label: {
+                    Label("配置与测试", systemImage: "wand.and.stars")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button {
+                    shortcutsLaunchError = nil
+                    Task {
+                        let opened = await store.openShortcutsCreateAutomation()
+                        if !opened {
+                            shortcutsLaunchError = "未检测到系统「快捷指令」App，请先在 App Store 恢复安装。"
+                        }
+                    }
+                } label: {
+                    Label("新建自动化", systemImage: "arrow.up.forward.app")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
         }
         .unbezelCard()
     }
@@ -1486,6 +1555,247 @@ private struct SmsOtpSetupSheet: View {
                 }
             } label: {
                 Label("一键添加快捷指令模板", systemImage: "arrow.down.app.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
+        .padding(.horizontal)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) { Divider() }
+    }
+}
+
+private struct DesktopClipboardSetupSheet: View {
+    @EnvironmentObject private var store: UnbezelStore
+    @Environment(\.dismiss) private var dismiss
+
+    private static let shortcutsAppStoreURL = URL(string: "https://apps.apple.com/app/id1462947752")!
+
+    @State private var isTesting = false
+    @State private var testResult: UnbezelStore.DesktopClipboardTestResult?
+    @State private var jumpNotice: String?
+    @State private var jumpError: String?
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    introHeader
+                    automationStepsCard
+                    fallbackTipsCard
+                    selfTestCard
+                }
+                .padding()
+            }
+            .background(UnbezelPalette.page)
+            .navigationTitle("电脑截图快捷指令")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                bottomActionBar
+            }
+        }
+        .tint(unbezelCobalt)
+    }
+
+    private var introHeader: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "doc.on.clipboard")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(unbezelCobalt)
+                .frame(width: 40, height: 40)
+                .background(unbezelCobalt.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("电脑截图 · 微信/飞书直接粘贴")
+                    .font(.subheadline.weight(.semibold))
+                Text("利用系统快捷指令进程写入本机剪贴板，不切出微信或飞书即可将电脑刚截的图拉到手机粘贴发送。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .unbezelCard()
+    }
+
+    private var automationStepsCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("推荐方式：打开微信 / 飞书时自动同步")
+                .font(.subheadline.weight(.semibold))
+
+            stepRow(
+                number: 1,
+                title: "新建「特定 App」自动化",
+                detail: "点底部按钮打开「快捷指令 → 自动化 → + → 特定 App」，勾选「微信」「飞书」，选择「已打开」并设为「立即运行」，关闭「运行时通知」。"
+            )
+            Divider()
+            stepRow(
+                number: 2,
+                title: "串联「获取电脑剪贴板」与「拷贝到剪贴板」",
+                detail: "依次添加 3 个动作：\n① Unbezel「获取电脑剪贴板」（保持「仅获取新内容」开启）\n② 「如果 [电脑剪贴板] 有任何值」\n③ 在「如果」内添加「拷贝到剪贴板」，展开并开启「仅本机」。"
+            )
+            Divider()
+            stepRow(
+                number: 3,
+                title: "关闭粘贴确认弹窗（可选）",
+                detail: "前往 iOS「设置 → 微信 / 飞书 → 从其他 App 粘贴」改为「允许」。之后在电脑截图、打开手机微信/飞书，直接点输入框「粘贴」即可发送。"
+            )
+        }
+        .unbezelCard()
+    }
+
+    private var fallbackTipsCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("停留在聊天窗口内时怎么拉取？")
+                .font(.subheadline.weight(.semibold))
+            Text("若手机一直停留在微信或飞书界面未切走，可新建一条手动快捷指令（将「仅获取新内容」关闭），绑定到侧边「操作按钮」、控制中心按钮或「辅助功能 → 轻点背面」，按一下即可在当前页面静默拉取最新电脑截图。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .unbezelCard()
+    }
+
+    private var selfTestCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("验证拉取链路")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(store.canShare ? Color.green : Color.secondary)
+                        .frame(width: 7, height: 7)
+                    Text(store.canShare ? "\(store.snapshot.personal.onlineTargets.count) 台个人设备在线" : "暂无在线设备")
+                        .font(.caption)
+                        .foregroundStyle(store.canShare ? .primary : .secondary)
+                }
+            }
+
+            Text("先在电脑上用飞书、微信或系统截一张图，再点下方按钮立即拉取并写入本机剪贴板。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                guard !isTesting else { return }
+                isTesting = true
+                testResult = nil
+                Task {
+                    let result = await store.testFetchDesktopClipboard(preferImageOnly: false)
+                    testResult = result
+                    isTesting = false
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    if isTesting {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.down.doc")
+                    }
+                    Text(isTesting ? "正在拉取电脑剪贴板…" : "立即测试拉取电脑剪贴板")
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(isTesting)
+
+            if let result = testResult {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: result.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(result.ok ? Color.green : Color.orange)
+                        Text(result.message)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let img = result.previewImage {
+                        Image(uiImage: img)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(maxWidth: .infinity, maxHeight: 160)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(UnbezelPalette.border, lineWidth: 1)
+                            )
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    (result.ok ? Color.green : Color.orange).opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
+            }
+        }
+        .unbezelCard()
+    }
+
+    private func stepRow(number: Int, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text("\(number)")
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(unbezelCobalt, in: Circle())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var bottomActionBar: some View {
+        VStack(spacing: 8) {
+            if let jumpError {
+                VStack(spacing: 6) {
+                    Text(jumpError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .multilineTextAlignment(.center)
+                    Button("前往 App Store 安装「快捷指令」") {
+                        UIApplication.shared.open(Self.shortcutsAppStoreURL)
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            } else if let jumpNotice {
+                Text(jumpNotice)
+                    .font(.caption)
+                    .foregroundStyle(unbezelCobalt)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button {
+                jumpError = nil
+                Task {
+                    let opened = await store.openShortcutsCreateAutomation()
+                    if opened {
+                        jumpNotice = "已打开「快捷指令」，按上方 3 步创建「特定 App」自动化即可。"
+                    } else {
+                        jumpNotice = nil
+                        jumpError = "未检测到系统「快捷指令」App，请先在 App Store 恢复安装。"
+                    }
+                }
+            } label: {
+                Label("打开快捷指令创建自动化", systemImage: "arrow.up.forward.app.fill")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)

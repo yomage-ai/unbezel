@@ -2734,12 +2734,15 @@ mod locked_pasteboard {
             out_changed: *mut bool,
             out_has_png: *mut bool,
             out_png_len: *mut u64,
+            out_png_buf: *mut *mut u8,
+            out_png_buf_len: *mut usize,
             out_has_text: *mut bool,
             out_text_len: *mut u64,
         ) -> i32;
         fn unbezel_mac_pb_read_bytes(
             test_pb: *mut c_void,
             is_png: bool,
+            out_count: *mut i64,
             out_buf: *mut *mut u8,
             out_len: *mut usize,
         ) -> i32;
@@ -2828,6 +2831,20 @@ mod locked_pasteboard {
             payload: *const u8,
             payload_len: usize,
             filename_utf8: *const c_char,
+        ) -> bool;
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_write_tiff_from_png(
+            raw_pb: *mut c_void,
+            png_bytes: *const u8,
+            png_len: usize,
+            also_add_file_url: bool,
+        ) -> bool;
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_write_png_and_file_url(
+            raw_pb: *mut c_void,
+            png_bytes: *const u8,
+            png_len: usize,
+            file_url_utf8: *const c_char,
         ) -> bool;
     }
 
@@ -2984,6 +3001,7 @@ mod locked_pasteboard {
         pub(super) changed: bool,
         pub(super) mime_types: Vec<String>,
         pub(super) total_bytes: u64,
+        pub(super) png_bytes: Option<Vec<u8>>,
     }
 
     fn status_to_error(status: i32, context: &str) -> PlatformError {
@@ -3098,6 +3116,20 @@ mod locked_pasteboard {
             let st = unsafe { unbezel_mac_pb_change_count(self.pb, &raw mut count) };
             if st == UNBEZEL_PB_OK {
                 Ok(count as isize)
+            } else {
+                Err(status_to_error(st, "macOS pasteboard changeCount failed"))
+            }
+        }
+
+        pub(super) fn change_count_if_not_busy(&self) -> Result<Option<isize>, PlatformError> {
+            debug_assert!(self.domain == PasteboardDomain::General);
+            let mut count = 0i64;
+            // SAFETY: Calls ARC `@try/@catch` C bridge under `PasteboardAccess`.
+            let st = unsafe { unbezel_mac_pb_change_count(self.pb, &raw mut count) };
+            if st == UNBEZEL_PB_OK {
+                Ok(Some(count as isize))
+            } else if st == UNBEZEL_PB_BUSY {
+                Ok(None)
             } else {
                 Err(status_to_error(st, "macOS pasteboard changeCount failed"))
             }
@@ -3241,6 +3273,8 @@ mod locked_pasteboard {
             let mut changed = false;
             let mut has_png = false;
             let mut png_len = 0u64;
+            let mut png_buf: *mut u8 = ptr::null_mut();
+            let mut png_buf_len = 0usize;
             let mut has_text = false;
             let mut text_len = 0u64;
             let has_last_seen = last_seen != isize::MIN;
@@ -3254,9 +3288,24 @@ mod locked_pasteboard {
                     &raw mut changed,
                     &raw mut has_png,
                     &raw mut png_len,
+                    &raw mut png_buf,
+                    &raw mut png_buf_len,
                     &raw mut has_text,
                     &raw mut text_len,
                 )
+            };
+            let cached_png = if png_buf.is_null() {
+                None
+            } else {
+                let bytes = if png_buf_len > 0 {
+                    // SAFETY: Valid `malloc` buffer of `png_buf_len` bytes returned by `unbezel_mac_pb_read_meta`.
+                    Some(unsafe { std::slice::from_raw_parts(png_buf, png_buf_len).to_vec() })
+                } else {
+                    None
+                };
+                // SAFETY: Paired free for `unbezel_mac_pb_read_meta`.
+                unsafe { unbezel_mac_pb_free_bytes(png_buf) };
+                bytes
             };
             if st == UNBEZEL_PB_BUSY {
                 return Ok(None);
@@ -3279,30 +3328,42 @@ mod locked_pasteboard {
                 changed,
                 mime_types,
                 total_bytes,
+                png_bytes: cached_png,
             }))
         }
 
-        pub(super) fn read_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
+        pub(super) fn read_bytes(
+            &self,
+            mime_type: &str,
+        ) -> Result<(isize, Vec<u8>), PlatformError> {
             debug_assert!(self.domain == PasteboardDomain::General);
             let is_png = mime_type == "image/png";
+            let mut count = 0i64;
             let mut buf: *mut u8 = ptr::null_mut();
             let mut len = 0usize;
             // SAFETY: Calls ARC `@try/@catch` byte reader; non-null `buf` is freed via `unbezel_mac_pb_free_bytes`.
-            let st =
-                unsafe { unbezel_mac_pb_read_bytes(self.pb, is_png, &raw mut buf, &raw mut len) };
+            let st = unsafe {
+                unbezel_mac_pb_read_bytes(
+                    self.pb,
+                    is_png,
+                    &raw mut count,
+                    &raw mut buf,
+                    &raw mut len,
+                )
+            };
             if st == UNBEZEL_PB_OK {
                 if buf.is_null() || len == 0 {
                     if !buf.is_null() {
                         // SAFETY: Allocated by `malloc` in `unbezel_mac_pb_read_bytes`.
                         unsafe { unbezel_mac_pb_free_bytes(buf) };
                     }
-                    return Ok(Vec::new());
+                    return Ok((count as isize, Vec::new()));
                 }
                 // SAFETY: Valid `malloc` buffer of `len` bytes returned by `unbezel_mac_pb_read_bytes`.
                 let out = unsafe { std::slice::from_raw_parts(buf, len).to_vec() };
                 // SAFETY: Paired free for `unbezel_mac_pb_read_bytes`.
                 unsafe { unbezel_mac_pb_free_bytes(buf) };
-                Ok(out)
+                Ok((count as isize, out))
             } else if st == UNBEZEL_PB_NOT_FOUND {
                 let msg = if is_png {
                     "macOS pasteboard does not contain image/png"
@@ -3436,6 +3497,35 @@ mod locked_pasteboard {
                 )
             };
             assert!(ok, "failed to seed synthetic file pasteboard `{file_uti}`");
+        }
+
+        #[cfg(test)]
+        pub(super) fn write_tiff_from_png(&self, png: &[u8], also_add_file_url: bool) {
+            // SAFETY: Private test pasteboard mutated under `PasteboardAccess`.
+            let ok = unsafe {
+                unbezel_mac_pb_test_write_tiff_from_png(
+                    self.pb,
+                    png.as_ptr(),
+                    png.len(),
+                    also_add_file_url,
+                )
+            };
+            assert!(ok, "failed to seed synthetic TIFF pasteboard");
+        }
+
+        #[cfg(test)]
+        pub(super) fn write_png_and_file_url(&self, png: &[u8], file_url: &str) {
+            let c_url = std::ffi::CString::new(file_url).expect("valid file url");
+            // SAFETY: Private test pasteboard mutated under `PasteboardAccess`.
+            let ok = unsafe {
+                unbezel_mac_pb_test_write_png_and_file_url(
+                    self.pb,
+                    png.as_ptr(),
+                    png.len(),
+                    c_url.as_ptr(),
+                )
+            };
+            assert!(ok, "failed to seed synthetic PNG+file-url pasteboard");
         }
     }
 
@@ -3859,6 +3949,9 @@ impl std::fmt::Debug for FileClipboardLease {
 struct ClipboardSharedState {
     file_lease: Mutex<Option<FileClipboardLease>>,
     last_change_count: AtomicIsize,
+    last_written_change_count: AtomicIsize,
+    cached_snapshot: Mutex<Option<(isize, Option<LocalClipboardMeta>)>>,
+    cached_png: Mutex<Option<(isize, Vec<u8>)>>,
 }
 
 impl ClipboardSharedState {
@@ -3866,6 +3959,9 @@ impl ClipboardSharedState {
         Self {
             file_lease: Mutex::new(None),
             last_change_count: AtomicIsize::new(isize::MIN),
+            last_written_change_count: AtomicIsize::new(isize::MIN),
+            cached_snapshot: Mutex::new(None),
+            cached_png: Mutex::new(None),
         }
     }
 }
@@ -3880,6 +3976,9 @@ extern "C" fn on_write_reconcile(ctx: *mut c_void, count_valid: bool, new_count:
         if !ctx.is_null() && count_valid {
             // SAFETY: `ctx` is owned by `UnbezelPbReconcileBox` for the duration of this callback.
             let shared = unsafe { &*ctx.cast::<Arc<ClipboardSharedState>>() };
+            shared
+                .last_written_change_count
+                .store(new_count as isize, Ordering::Release);
             shared
                 .last_change_count
                 .store(new_count as isize, Ordering::Release);
@@ -4054,14 +4153,48 @@ impl ClipboardBackend for MacClipboardBackend {
     }
 
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
-        let dropped_lease;
         let pb = self.acquire_pasteboard()?;
         let last_seen = self.shared.last_change_count.load(Ordering::Acquire);
-        let Some(sample) = pb.read_meta(last_seen)? else {
+        let Some(current) = pb.change_count_if_not_busy()? else {
             drop(pb);
             return Ok(None);
         };
-        dropped_lease = self
+        let dropped_lease = self
+            .shared
+            .file_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|lease| lease.change_count != current);
+        if last_seen != isize::MIN && current == last_seen {
+            drop(pb);
+            drop(dropped_lease);
+            return Ok(None);
+        }
+        // Reuse metadata/PNG already decoded by an earlier `read_current_local_meta()` call for
+        // the same `changeCount` so a large TIFF screenshot is never converted twice, while still
+        // advancing `last_change_count` to preserve normal change-notification semantics.
+        let cached_entry = self
+            .shared
+            .cached_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(c, _)| *c == current)
+            .map(|(_, m)| m.clone());
+        if let Some(cached_meta) = cached_entry {
+            self.shared
+                .last_change_count
+                .store(current, Ordering::Release);
+            drop(pb);
+            drop(dropped_lease);
+            return Ok(cached_meta);
+        }
+        let Some(sample) = pb.read_meta(last_seen)? else {
+            drop(pb);
+            drop(dropped_lease);
+            return Ok(None);
+        };
+        let dropped_lease2 = self
             .shared
             .file_lease
             .lock()
@@ -4070,6 +4203,7 @@ impl ClipboardBackend for MacClipboardBackend {
         if !sample.changed {
             drop(pb);
             drop(dropped_lease);
+            drop(dropped_lease2);
             return Ok(None);
         }
         self.shared
@@ -4079,6 +4213,87 @@ impl ClipboardBackend for MacClipboardBackend {
         // Allocate sequence strictly inside the serialized `PasteboardAccess` critical section
         // so concurrent readers can never assign a higher sequence to an older clipboard snapshot,
         // then destroy any displaced `FileClipboardLease` after unlocking.
+        let cached_for_count = self
+            .shared
+            .cached_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(c, _)| *c == sample.change_count)
+            .and_then(|(_, m)| m.clone());
+        let meta = if sample.mime_types.is_empty() {
+            None
+        } else if let Some(existing) = cached_for_count {
+            Some(existing)
+        } else {
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            Some(LocalClipboardMeta {
+                sequence: seq,
+                mime_types: sample.mime_types,
+                total_bytes: sample.total_bytes,
+            })
+        };
+        *self
+            .shared
+            .cached_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((sample.change_count, meta.clone()));
+        *self
+            .shared
+            .cached_png
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            sample.png_bytes.map(|bytes| (sample.change_count, bytes));
+        drop(pb);
+        drop(dropped_lease);
+        drop(dropped_lease2);
+        Ok(meta)
+    }
+
+    fn local_clipboard_sequence(&self) -> Option<u64> {
+        let pb = self.acquire_pasteboard().ok()?;
+        let current = pb.change_count().ok()?;
+        let written = self
+            .shared
+            .last_written_change_count
+            .load(Ordering::Acquire);
+        if written != isize::MIN && current == written {
+            return None;
+        }
+        Some(current.cast_unsigned() as u64)
+    }
+
+    fn read_current_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
+        let pb = self.acquire_pasteboard()?;
+        let current = pb.change_count()?;
+        let written = self
+            .shared
+            .last_written_change_count
+            .load(Ordering::Acquire);
+        if written != isize::MIN && current == written {
+            return Ok(None);
+        }
+        if let Some((cached_count, cached_meta)) = self
+            .shared
+            .cached_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && *cached_count == current
+        {
+            return Ok(cached_meta.clone());
+        }
+        let Some(sample) = pb.read_meta(isize::MIN)? else {
+            return Ok(None);
+        };
+        let written_after = self
+            .shared
+            .last_written_change_count
+            .load(Ordering::Acquire);
+        if written_after != isize::MIN && sample.change_count == written_after {
+            return Ok(None);
+        }
         let meta = if sample.mime_types.is_empty() {
             None
         } else {
@@ -4089,8 +4304,18 @@ impl ClipboardBackend for MacClipboardBackend {
                 total_bytes: sample.total_bytes,
             })
         };
-        drop(pb);
-        drop(dropped_lease);
+        *self
+            .shared
+            .cached_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((sample.change_count, meta.clone()));
+        *self
+            .shared
+            .cached_png
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            sample.png_bytes.map(|bytes| (sample.change_count, bytes));
         Ok(meta)
     }
 
@@ -4101,7 +4326,45 @@ impl ClipboardBackend for MacClipboardBackend {
             )));
         }
         let pb = self.acquire_pasteboard()?;
-        pb.read_bytes(mime_type)
+        if mime_type == "image/png" {
+            let current = pb.change_count()?;
+            let written = self
+                .shared
+                .last_written_change_count
+                .load(Ordering::Acquire);
+            if written != isize::MIN && current == written {
+                return Err(PlatformError::Clipboard(
+                    "macOS clipboard holds remote-originated write".to_owned(),
+                ));
+            }
+            if let Some((cached_count, ref cached_bytes)) = *self
+                .shared
+                .cached_png
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                && cached_count == current
+            {
+                return Ok(cached_bytes.clone());
+            }
+        }
+        let (count, bytes) = pb.read_bytes(mime_type)?;
+        let written = self
+            .shared
+            .last_written_change_count
+            .load(Ordering::Acquire);
+        if written != isize::MIN && count == written {
+            return Err(PlatformError::Clipboard(
+                "macOS clipboard holds remote-originated write".to_owned(),
+            ));
+        }
+        if mime_type == "image/png" && !bytes.is_empty() {
+            *self
+                .shared
+                .cached_png
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((count, bytes.clone()));
+        }
+        Ok(bytes)
     }
 
     fn advertise_remote_lazy(&self, offer: &PayloadOffer) -> Result<(), PlatformError> {
@@ -4667,6 +4930,83 @@ mod tests {
                 .read_local_bytes("text/plain")
                 .expect("read plain text"),
             b"plain text after file copy"
+        );
+    }
+
+    #[test]
+    fn clipboard_supports_tiff_screenshots_png_with_file_url_and_current_meta_snapshot() {
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let writer = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
+        let reader = writer.attach_test_peer().expect("attach reader");
+        let png = generate_synthetic_png(6, 4).expect("generate png");
+
+        // 1. Standalone TIFF screenshot (no public.png) converts to image/png.
+        writer
+            .acquire_pasteboard()
+            .expect("pb")
+            .write_tiff_from_png(&png, false);
+        let meta_tiff = reader
+            .read_local_meta()
+            .expect("tiff meta")
+            .expect("standalone TIFF should expose image/png");
+        assert_eq!(meta_tiff.mime_types, vec!["image/png".to_owned()]);
+        assert_eq!(
+            reader.read_local_meta().expect("steady-state poll"),
+            None,
+            "unchanged poll must remain None"
+        );
+        // `read_current_local_meta()` returns the cached snapshot with identical sequence.
+        assert_eq!(
+            reader
+                .read_current_local_meta()
+                .expect("current meta snapshot"),
+            Some(meta_tiff)
+        );
+        let encoded = reader
+            .read_local_bytes("image/png")
+            .expect("tiff converted to png bytes");
+        assert!(encoded.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 2. Finder file copy (public.file-url + TIFF icon + filename string) must still be skipped.
+        writer
+            .acquire_pasteboard()
+            .expect("pb")
+            .write_tiff_from_png(&png, true);
+        assert_eq!(
+            reader.read_local_meta().expect("finder tiff icon meta"),
+            None,
+            "Finder file copy with TIFF icon must not publish as image/png or text/plain"
+        );
+
+        // 3. WeChat/Feishu screenshot (explicit public.png + temp public.file-url + filename string)
+        // must publish image/png while still ignoring the filename string.
+        writer
+            .acquire_pasteboard()
+            .expect("pb")
+            .write_png_and_file_url(&png, "file:///tmp/screenshot.png");
+        let meta_shot = reader
+            .read_local_meta()
+            .expect("png+file-url meta")
+            .expect("explicit PNG alongside temp file URL must expose image/png");
+        assert_eq!(meta_shot.mime_types, vec!["image/png".to_owned()]);
+        assert_eq!(
+            reader
+                .read_local_bytes("image/png")
+                .expect("read png alongside file url"),
+            png
+        );
+
+        // 4. Remote-originated write remains suppressed in `read_current_local_meta()`.
+        writer
+            .write_local_bytes("text/plain", b"from-remote")
+            .expect("remote write");
+        assert_eq!(
+            writer
+                .read_current_local_meta()
+                .expect("remote echo suppression"),
+            None
         );
     }
 

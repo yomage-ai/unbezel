@@ -300,6 +300,134 @@ final class UnbezelCoreBridge {
         return OtpPushOutcome(sent: sent, confirmedFps: confirmedFps, remaining: remaining, blocked: blocked)
     }
 
+    struct DesktopClipboardFetchOutcome: Sendable {
+        let ok: Bool
+        let status: String
+        let kind: String?
+        let mimeType: String?
+        let filePath: String?
+        let text: String?
+        let byteLen: UInt64
+        let digest: String?
+        let sourceFp: String?
+        let sourceName: String?
+        let ageMs: UInt64?
+        let observedUptimeMs: Double
+        let respondedFps: [String]
+        let liveFps: [String]
+        let remaining: Int
+        let blocked: Bool
+        let mode: String
+        let error: String?
+    }
+
+    func fetchDesktopClipboardOneshot(
+        inboxDir: String,
+        outputDir: String,
+        deviceId: String,
+        deviceName: String,
+        preference: String = "auto",
+        knownDigests: [String: String] = [:],
+        targetQuery: String? = nil,
+        nearby: [(code: String, addr: String)] = [],
+        excludeFps: [String] = [],
+        maxBytes: UInt64 = 16 * 1024 * 1024,
+        timeoutMs: UInt32 = 3000
+    ) -> DesktopClipboardFetchOutcome {
+        let knownJson: String
+        if !knownDigests.isEmpty,
+           let data = try? JSONSerialization.data(withJSONObject: knownDigests),
+           let str = String(data: data, encoding: .utf8) {
+            knownJson = str
+        } else {
+            knownJson = "{}"
+        }
+        let nearbyList = nearby.map { ["code": $0.code, "addr": $0.addr] }
+        let nearbyJson: String
+        if !nearbyList.isEmpty,
+           let data = try? JSONSerialization.data(withJSONObject: nearbyList),
+           let str = String(data: data, encoding: .utf8) {
+            nearbyJson = str
+        } else {
+            nearbyJson = "[]"
+        }
+        let excludeJson: String
+        if !excludeFps.isEmpty,
+           let data = try? JSONSerialization.data(withJSONObject: excludeFps),
+           let str = String(data: data, encoding: .utf8) {
+            excludeJson = str
+        } else {
+            excludeJson = "[]"
+        }
+        let targetStr = targetQuery ?? ""
+        let raw = inboxDir.withCString { cInbox in
+            outputDir.withCString { cOut in
+                deviceId.withCString { cId in
+                    deviceName.withCString { cName in
+                        preference.withCString { cPref in
+                            knownJson.withCString { cKnown in
+                                targetStr.withCString { cTarget in
+                                    nearbyJson.withCString { cNearby in
+                                        excludeJson.withCString { cExclude in
+                                            consumeCString(
+                                                unbezel_ios_fetch_desktop_clipboard_oneshot(
+                                                    cInbox,
+                                                    cOut,
+                                                    cId,
+                                                    cName,
+                                                    cPref,
+                                                    cKnown,
+                                                    targetStr.isEmpty ? nil : cTarget,
+                                                    cNearby,
+                                                    cExclude,
+                                                    maxBytes,
+                                                    timeoutMs
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let observedUptimeMs = ProcessInfo.processInfo.systemUptime * 1000.0
+        let obj = Self.parseJson(raw)
+        let ok = (obj["ok"] as? Bool) ?? false
+        let status = (obj["status"] as? String) ?? (ok ? "offline" : "error")
+        let blocked = (obj["blocked"] as? Bool) ?? (status == "blocked")
+        let respondedFps = (obj["responded_fps"] as? [String]) ?? []
+        let liveFps = (obj["live_fps"] as? [String]) ?? []
+        let remaining: Int
+        if ok, let rem = (obj["remaining"] as? NSNumber)?.intValue {
+            remaining = rem
+        } else {
+            remaining = blocked ? 0 : 1
+        }
+        return DesktopClipboardFetchOutcome(
+            ok: ok,
+            status: status,
+            kind: obj["kind"] as? String,
+            mimeType: obj["mime_type"] as? String,
+            filePath: obj["file_path"] as? String,
+            text: obj["text"] as? String,
+            byteLen: (obj["byte_len"] as? NSNumber)?.uint64Value ?? 0,
+            digest: obj["digest"] as? String,
+            sourceFp: obj["source_fp"] as? String,
+            sourceName: obj["source_name"] as? String,
+            ageMs: (obj["age_ms"] as? NSNumber)?.uint64Value,
+            observedUptimeMs: observedUptimeMs,
+            respondedFps: respondedFps,
+            liveFps: liveFps,
+            remaining: remaining,
+            blocked: blocked,
+            mode: (obj["mode"] as? String) ?? "oneshot",
+            error: obj["error"] as? String
+        )
+    }
+
     func setAllowAgent(_ allow: Bool) {
         unbezel_ios_set_allow_agent(allow)
     }

@@ -27,6 +27,12 @@ pub(super) struct State {
     local: Option<Local>,
     remote: Option<(DeviceId, u64, PayloadId)>,
 }
+
+impl State {
+    pub(super) fn has_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+}
 struct Local {
     sequence: u64,
     id: PayloadId,
@@ -199,6 +205,16 @@ impl DeskHubRuntime {
                     return;
                 }
                 self.file_clipboard.sequence = Some(sequence);
+                if self.local_clipboard_os_seq_baselined {
+                    self.local_clipboard_observed_file_seq = Some(sequence);
+                } else if let Some(prev) = self.local_clipboard_observed_file_seq {
+                    if prev != sequence {
+                        self.local_clipboard_observed_file_seq = Some(sequence);
+                        self.local_clipboard_changed_at = Some(std::time::Instant::now());
+                    }
+                } else {
+                    self.local_clipboard_observed_file_seq = Some(sequence);
+                }
                 self.file_clipboard.local = None;
                 let (entries, files) = match batch {
                     Ok(Some(batch)) => batch,

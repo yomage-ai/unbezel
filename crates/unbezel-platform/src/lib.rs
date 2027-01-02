@@ -6,6 +6,7 @@ pub mod app_alert;
 pub mod capture;
 mod desktop;
 pub use desktop::{DesktopGeometry, query_desktop};
+pub mod dib;
 pub mod display_profile;
 pub mod error;
 mod file_drag;

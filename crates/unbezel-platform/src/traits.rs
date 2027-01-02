@@ -375,6 +375,22 @@ pub trait ClipboardBackend: Send + Sync + std::fmt::Debug {
     }
 
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError>;
+
+    /// Lightweight OS clipboard sequence probe that avoids decoding heavy image/text payloads.
+    /// Returns `None` when unsupported or when the current OS clipboard matches a remote-originated
+    /// write suppressed for echo prevention.
+    fn local_clipboard_sequence(&self) -> Option<u64> {
+        None
+    }
+
+    /// Reads the current local user-originated clipboard metadata regardless of whether
+    /// `read_local_meta()` already polled the same OS sequence token. Still returns `Ok(None)`
+    /// when the clipboard is empty, unsupported, or holds a remote-originated write suppressed
+    /// for echo prevention.
+    fn read_current_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
+        self.read_local_meta()
+    }
+
     fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError>;
     fn advertise_remote_lazy(&self, offer: &PayloadOffer) -> Result<(), PlatformError>;
     fn write_local_bytes(&self, mime_type: &str, bytes: &[u8]) -> Result<(), PlatformError>;

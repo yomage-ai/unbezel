@@ -47,9 +47,13 @@ use unbezel_transport::{
 };
 
 use crate::{
-    DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES, DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig,
-    HubNotification, MAX_INLINE_CLIPBOARD_BYTES, PlatformServices, UnbezelLogStore,
-    UspStreamRequest,
+    DEFAULT_MOBILE_AUTO_CLIPBOARD_MAX_BYTES, DeskHubClient, DeskHubHandle, DeskHubRuntime,
+    HubCommand, HubConfig, HubNotification, MAX_INLINE_CLIPBOARD_BYTES, PlatformServices,
+    UnbezelLogStore, UspStreamRequest,
+    clipboard_pull::{
+        self, ClipboardPullHeader, ClipboardPullPreference, ClipboardPullRequest,
+        ClipboardPullResult, DEFAULT_CLIPBOARD_PULL_BYTES, MAX_CLIPBOARD_PULL_BYTES,
+    },
     hub::{CLIPBOARD_INLINE_ACK_PREFIX, CLIPBOARD_INLINE_CAP_PROBE},
     mobile_link,
     personal::{
@@ -366,6 +370,25 @@ const fn default_true() -> bool {
     true
 }
 
+type LiveClipboardPeerEntry = (DeviceId, u64, String, String, Platform);
+type LiveClipboardPeersReply = (DeskHubClient, Vec<LiveClipboardPeerEntry>);
+type ClipboardFreshnessRank = (u8, std::cmp::Reverse<i64>, u8, u8, String);
+
+static CLIPBOARD_MONOTONIC_EPOCH: std::sync::OnceLock<std::time::Instant> =
+    std::sync::OnceLock::new();
+
+/// Process-local monotonic clock in milliseconds used to normalize clipboard `age_ms` across
+/// sequential live, cached-oneshot, and Bonjour passes onto a single timeline.
+#[must_use]
+pub fn clipboard_monotonic_now_ms() -> i64 {
+    let origin = CLIPBOARD_MONOTONIC_EPOCH.get_or_init(std::time::Instant::now);
+    i64::try_from(origin.elapsed().as_millis()).unwrap_or(i64::MAX)
+}
+
+fn normalize_copied_at_ms(age_ms: Option<u64>, observed_now_ms: i64) -> Option<i64> {
+    age_ms.map(|age| observed_now_ms.saturating_sub(i64::try_from(age).unwrap_or(i64::MAX)))
+}
+
 enum ActorCmd {
     Json(Request),
     Screen {
@@ -387,6 +410,69 @@ enum ActorCmd {
         dismiss: DeviceNotificationDismiss,
         target: Option<String>,
     },
+    SnapshotLiveClipboardPeers {
+        reply: oneshot::Sender<LiveClipboardPeersReply>,
+    },
+    AcquireOneshotClipboardLease {
+        fps: Vec<String>,
+        reply: oneshot::Sender<(HashSet<String>, HashSet<String>, u64)>,
+    },
+    ReleaseOneshotClipboardLease {
+        lease_id: u64,
+    },
+    EvictStaleClipboardPeer {
+        fp: String,
+        generation: u64,
+        reply: oneshot::Sender<bool>,
+    },
+}
+
+/// Outcome of an on-demand desktop clipboard snapshot pull (used by iOS Shortcuts `AppIntent`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopClipboardFetchStatus {
+    Fetched {
+        mime_type: String,
+        bytes: Vec<u8>,
+        digest: String,
+        source_fp: String,
+        source_name: String,
+        age_ms: Option<u64>,
+        copied_at_ms: Option<i64>,
+    },
+    Unchanged {
+        mime_type: String,
+        digest: String,
+        byte_len: u64,
+        source_fp: String,
+        source_name: String,
+        age_ms: Option<u64>,
+        copied_at_ms: Option<i64>,
+    },
+    Empty,
+    TooLarge {
+        byte_len: u64,
+        source_fp: String,
+        source_name: String,
+    },
+    Denied {
+        source_fp: String,
+        source_name: String,
+    },
+    Offline,
+    Blocked,
+}
+
+/// Aggregated report from querying live or one-shot Personal Space desktop peers for clipboard content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopClipboardFetchReport {
+    pub status: DesktopClipboardFetchStatus,
+    /// Lowercase full hex fingerprints of peers that answered the pull request.
+    pub responded_fps: Vec<String>,
+    /// Lowercase full hex fingerprints of eligible desktops currently holding a healthy live
+    /// connection (including non-responders). One-shot fallback must never dial these peers.
+    pub live_fps: Vec<String>,
+    /// Eligible (non-paused, matching target filter) desktop Personal Space peers not yet reached.
+    pub remaining_eligible: usize,
 }
 
 /// Outcome of a live or one-shot SMS OTP push across Personal Space peers.
@@ -1049,6 +1135,8 @@ impl MobileSpace {
             pending_network_change: None,
             last_network_epoch: 0,
             known_wol_macs: HashMap::new(),
+            oneshot_clipboard_leases: HashMap::new(),
+            next_oneshot_lease_id: 1,
             next_route_token: 1,
             latest_frame: Arc::clone(&latest_frame),
             latest_cursor: Arc::clone(&latest_cursor),
@@ -1539,6 +1627,191 @@ impl MobileSpace {
         })
     }
 
+    /// Acquires an actor-owned per-fingerprint reservation for one-shot clipboard dialing.
+    ///
+    /// Fails closed (`Err`) if the actor cannot confirm ownership within 500 ms so one-shot
+    /// fallback can never guess and displace a healthy live session. Dropping the returned guard
+    /// releases all reserved fingerprints automatically.
+    async fn acquire_oneshot_clipboard_lease(
+        &self,
+        fps: Vec<String>,
+    ) -> std::result::Result<OneshotClipboardLease, ()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ActorCmd::AcquireOneshotClipboardLease {
+                fps,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Err(());
+        }
+        let Ok(Ok((acquired, busy_or_live, lease_id))) =
+            timeout(Duration::from_millis(500), reply_rx).await
+        else {
+            return Err(());
+        };
+        Ok(OneshotClipboardLease {
+            acquired,
+            busy_or_live,
+            lease_id,
+            tx: self.tx.clone(),
+        })
+    }
+
+    /// Evicts a confirmed-dead live route (only if its generation still matches) so fallback /
+    /// Bonjour discovery can recover a restarted desktop. Returns `Err` if the actor is busy.
+    async fn evict_stale_clipboard_peer(
+        &self,
+        fp: &str,
+        generation: u64,
+    ) -> std::result::Result<bool, ()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(ActorCmd::EvictStaleClipboardPeer {
+                fp: fp.to_ascii_lowercase(),
+                generation,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Err(());
+        }
+        timeout(Duration::from_millis(500), reply_rx)
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+    }
+
+    /// Pulls the freshest clipboard snapshot (image or text) across currently connected Personal
+    /// Space desktop peers. Confirmed stale routes are probed and evicted so fallback discovery
+    /// can recover them, while healthy non-responders stay protected in `live_fps`.
+    #[allow(clippy::too_many_lines)]
+    pub async fn fetch_desktop_clipboard<H: std::hash::BuildHasher>(
+        &self,
+        prefer: ClipboardPullPreference,
+        known_digests: HashMap<String, String, H>,
+        target_query: Option<String>,
+        max_bytes: u64,
+        overall_timeout: Duration,
+    ) -> Result<DesktopClipboardFetchReport> {
+        if !self.space.joined() || self.space.is_blocked() {
+            return Ok(DesktopClipboardFetchReport {
+                status: DesktopClipboardFetchStatus::Blocked,
+                responded_fps: Vec::new(),
+                live_fps: Vec::new(),
+                remaining_eligible: 0,
+            });
+        }
+        let eligible_fps =
+            select_eligible_clipboard_member_fps(&self.space, target_query.as_deref());
+        if eligible_fps.is_empty() {
+            return Ok(DesktopClipboardFetchReport {
+                status: DesktopClipboardFetchStatus::Offline,
+                responded_fps: Vec::new(),
+                live_fps: Vec::new(),
+                remaining_eligible: 0,
+            });
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCmd::SnapshotLiveClipboardPeers { reply: reply_tx })
+            .map_err(|_| "个人空间已停止")?;
+        let (hub_client, live_peers) = timeout(Duration::from_millis(800), reply_rx)
+            .await
+            .map_err(|_| "获取在线设备列表超时".to_owned())?
+            .map_err(|_| "个人空间已停止".to_owned())?;
+
+        let matching_live: Vec<(DeviceId, u64, String, String, Platform)> = live_peers
+            .into_iter()
+            .filter(|(_, _, fp, _, platform)| {
+                is_desktop_platform(*platform) && eligible_fps.contains(fp) && self.space.allows(fp)
+            })
+            .collect();
+        if matching_live.is_empty() {
+            return Ok(DesktopClipboardFetchReport {
+                status: DesktopClipboardFetchStatus::Offline,
+                responded_fps: Vec::new(),
+                live_fps: Vec::new(),
+                remaining_eligible: eligible_fps.len(),
+            });
+        }
+
+        let mut live_set: HashSet<String> = matching_live
+            .iter()
+            .map(|(_, _, fp, _, _)| fp.clone())
+            .collect();
+
+        let cap = if max_bytes == 0 {
+            DEFAULT_CLIPBOARD_PULL_BYTES
+        } else {
+            max_bytes.clamp(1, MAX_CLIPBOARD_PULL_BYTES)
+        };
+        let deadline = Instant::now() + overall_timeout;
+        let mut tasks = JoinSet::new();
+        for (id, generation, fp, name, _platform) in matching_live {
+            let client = hub_client.clone().for_connection(id.clone(), generation);
+            let known = known_digests.get(&fp).cloned();
+            let space_ref = self.clone();
+            tasks.spawn(async move {
+                let pull_budget = deadline.saturating_duration_since(Instant::now());
+                let res = client
+                    .pull_remote_clipboard(id.clone(), prefer, known, cap, pull_budget)
+                    .await;
+                if let Ok(outcome) = res {
+                    return (
+                        fp,
+                        name,
+                        Some((outcome, clipboard_monotonic_now_ms())),
+                        false,
+                    );
+                }
+                // Live pull timed out or failed: distinguish a healthy non-responder (keep
+                // protected in `live_fps`) from a confirmed stale route (evict so fallback
+                // discovery can recover a restarted desktop).
+                let probe_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(600));
+                if probe_budget >= Duration::from_millis(120) {
+                    let alive = client.probe_peer_control(id, probe_budget).await;
+                    if !alive
+                        && space_ref.evict_stale_clipboard_peer(&fp, generation).await == Ok(true)
+                    {
+                        return (fp, name, None, true);
+                    }
+                }
+                (fp, name, None, false)
+            });
+        }
+
+        let mut responded = Vec::new();
+        let wait_limit = deadline + Duration::from_millis(700);
+        while let Ok(Some(joined)) = timeout(
+            wait_limit.saturating_duration_since(Instant::now()),
+            tasks.join_next(),
+        )
+        .await
+        {
+            if let Ok((fp, name, outcome_opt, evicted)) = joined {
+                if evicted {
+                    live_set.remove(&fp);
+                }
+                if let Some((outcome, observed_now_ms)) = outcome_opt {
+                    responded.push((fp, name, outcome, observed_now_ms));
+                }
+            }
+        }
+        tasks.abort_all();
+
+        let mut live_fps: Vec<String> = live_set.iter().cloned().collect();
+        live_fps.sort();
+        let mut report = build_clipboard_fetch_report(&eligible_fps, &live_set, responded);
+        report.live_fps = live_fps;
+        Ok(report)
+    }
+
     /// Sends an SMS verification code to all currently connected Personal peers using 1-RTT
     /// inline clipboard delivery (falling back to lazy offer for older peers).
     /// Returns the number of online Personal peers that confirmed receipt.
@@ -1756,6 +2029,10 @@ struct Actor {
     pending_network_change: Option<(u64, Instant)>,
     last_network_epoch: u64,
     known_wol_macs: HashMap<String, Vec<[u8; 6]>>,
+    /// Per-fingerprint reservations held by active one-shot clipboard pullers so normal
+    /// reconnects/admissions and one-shot dials never race and hijack each other's QUIC session.
+    oneshot_clipboard_leases: HashMap<String, u64>,
+    next_oneshot_lease_id: u64,
     next_route_token: u64,
     latest_frame: Arc<OrderedMutex<Option<LatestUspFrame>>>,
     latest_cursor: Arc<OrderedMutex<LatestUspCursor>>,
@@ -1851,6 +2128,110 @@ impl Actor {
                         ActorCmd::DismissDeviceNotification { dismiss, target } => {
                             let _ =
                                 self.send_device_notification_dismiss(dismiss, target.as_deref());
+                        }
+                        ActorCmd::SnapshotLiveClipboardPeers { reply } => {
+                            let devices: HashMap<String, Platform> = self
+                                .space
+                                .devices()
+                                .into_iter()
+                                .map(|d| (d.fingerprint.to_ascii_lowercase(), d.platform))
+                                .collect();
+                            let peers: Vec<(DeviceId, u64, String, String, Platform)> = self
+                                .peers
+                                .iter()
+                                .filter_map(|(fp, route)| {
+                                    let fp_lower = fp.to_ascii_lowercase();
+                                    if !self.space.allows(&fp_lower) {
+                                        return None;
+                                    }
+                                    let platform = devices
+                                        .get(&fp_lower)
+                                        .copied()
+                                        .unwrap_or(Platform::Linux);
+                                    Some((
+                                        route.id.clone(),
+                                        route.generation,
+                                        fp_lower,
+                                        route.name.clone(),
+                                        platform,
+                                    ))
+                                })
+                                .collect();
+                            let _ = reply.send((self.hub.client(), peers));
+                        }
+                        ActorCmd::AcquireOneshotClipboardLease { fps, reply } => {
+                            let lease_id = self.next_oneshot_lease_id;
+                            self.next_oneshot_lease_id =
+                                self.next_oneshot_lease_id.wrapping_add(1).max(1);
+                            let mut acquired = HashSet::new();
+                            let mut busy_or_live = HashSet::new();
+                            for fp in fps {
+                                let fp_lower = fp.to_ascii_lowercase();
+                                let has_live = self
+                                    .peers
+                                    .keys()
+                                    .any(|k| k.eq_ignore_ascii_case(&fp_lower));
+                                let dial_inflight = self
+                                    .retries
+                                    .iter()
+                                    .any(|(k, r)| k.eq_ignore_ascii_case(&fp_lower) && r.next.is_none());
+                                let upgrade_inflight = self
+                                    .lan_upgrade_retries
+                                    .iter()
+                                    .any(|(k, r)| k.eq_ignore_ascii_case(&fp_lower) && r.next.is_none());
+                                let already_leased =
+                                    self.oneshot_clipboard_leases.contains_key(&fp_lower);
+                                if has_live || dial_inflight || upgrade_inflight || already_leased {
+                                    busy_or_live.insert(fp_lower);
+                                } else {
+                                    self.oneshot_clipboard_leases
+                                        .insert(fp_lower.clone(), lease_id);
+                                    acquired.insert(fp_lower);
+                                }
+                            }
+                            let _ = reply.send((acquired, busy_or_live, lease_id));
+                        }
+                        ActorCmd::ReleaseOneshotClipboardLease { lease_id } => {
+                            self.oneshot_clipboard_leases
+                                .retain(|_, active| *active != lease_id);
+                        }
+                        ActorCmd::EvictStaleClipboardPeer {
+                            fp,
+                            generation,
+                            reply,
+                        } => {
+                            let fp_lower = fp.to_ascii_lowercase();
+                            let existing_key = self
+                                .peers
+                                .keys()
+                                .find(|k| k.eq_ignore_ascii_case(&fp_lower))
+                                .cloned();
+                            let evicted = if let Some(key) = existing_key {
+                                if self
+                                    .peers
+                                    .get(&key)
+                                    .is_some_and(|r| r.generation == generation)
+                                {
+                                    if let Some(removed) = self.peers.remove(&key) {
+                                        let _ = self
+                                            .relay
+                                            .client
+                                            .mark_peer_disconnected(fp_lower);
+                                        let _ = self.hub.send(HubCommand::RemovePeer {
+                                            device_id: removed.id,
+                                        });
+                                        self.snapshot();
+                                    }
+                                    true
+                                } else {
+                                    // Replaced by a newer live generation; do not evict.
+                                    false
+                                }
+                            } else {
+                                // Already gone from `peers`.
+                                true
+                            };
+                            let _ = reply.send(evicted);
                         }
                     }
                 }
@@ -2336,7 +2717,14 @@ impl Actor {
             return;
         }
         match session.personal_link() {
-            Some(PersonalLink::Resume) if self.space.has_history() => self.admit(session, false),
+            Some(PersonalLink::Resume) if self.space.has_history() => {
+                let peer_fp = session.remote_fingerprint().full_hex().to_ascii_lowercase();
+                if self.oneshot_clipboard_leases.contains_key(&peer_fp) {
+                    session.close("oneshot clipboard pull in progress");
+                    return;
+                }
+                self.admit(session, false);
+            }
             Some(PersonalLink::Pair)
                 if self.pending.is_none() && !self.pairing && !self.space.is_blocked() =>
             {
@@ -2450,6 +2838,14 @@ impl Actor {
                     {
                         self.promote_or_consume_bootstrap_after_admit();
                         let peer_fp = session.peer_key();
+                        if !manual
+                            && self
+                                .oneshot_clipboard_leases
+                                .contains_key(&peer_fp.to_ascii_lowercase())
+                        {
+                            session.close("oneshot clipboard pull in progress");
+                            return;
+                        }
                         if lan_upgrade && self.peer_has_active_session(&peer_fp) {
                             session.close("deferred lan upgrade during active stream");
                             return;
@@ -2854,9 +3250,27 @@ impl Actor {
             }
         }
         for (addr, fp) in dials {
+            if self
+                .oneshot_clipboard_leases
+                .contains_key(&fp.to_ascii_lowercase())
+            {
+                if let Some(retry) = self.retries.get_mut(&fp) {
+                    retry.next = Some(Instant::now() + Duration::from_secs(1));
+                }
+                continue;
+            }
             self.dial(addr, fp, false);
         }
         for (addr, fp) in lan_upgrades {
+            if self
+                .oneshot_clipboard_leases
+                .contains_key(&fp.to_ascii_lowercase())
+            {
+                if let Some(retry) = self.lan_upgrade_retries.get_mut(&fp) {
+                    retry.next = Some(Instant::now() + Duration::from_secs(1));
+                }
+                continue;
+            }
             self.dial_inner(addr, fp, false, true);
         }
     }
@@ -5816,6 +6230,776 @@ async fn send_otp_legacy(
         }
     }
     false
+}
+
+static NEXT_ONESHOT_CLIP_NONCE: AtomicU64 = AtomicU64::new(1);
+
+const fn is_desktop_platform(platform: Platform) -> bool {
+    !matches!(platform, Platform::Ios | Platform::Android)
+}
+
+fn format_short_code_from_hex(fp_hex: &str) -> String {
+    let up = fp_hex.trim().to_ascii_uppercase();
+    if up.len() < 12 {
+        return up;
+    }
+    format!("{}-{}-{}", &up[0..4], &up[4..8], &up[8..12])
+}
+
+fn member_matches_target_query(fp_lower: &str, name: &str, query: &str) -> bool {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let code = format_short_code_from_hex(fp_lower).to_ascii_lowercase();
+    fp_lower == q || fp_lower.starts_with(&q) || code == q || name.to_ascii_lowercase().contains(&q)
+}
+
+fn select_eligible_clipboard_member_fps(
+    space: &PersonalSpace,
+    target_query: Option<&str>,
+) -> HashSet<String> {
+    let desktops: Vec<_> = space
+        .devices()
+        .into_iter()
+        .filter(|m| !m.paused && is_desktop_platform(m.platform))
+        .collect();
+    let query = target_query.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(q) = query {
+        return desktops
+            .into_iter()
+            .filter_map(|m| {
+                let fp = m.fingerprint.to_ascii_lowercase();
+                member_matches_target_query(&fp, &m.name, q).then_some(fp)
+            })
+            .collect();
+    }
+    desktops
+        .into_iter()
+        .map(|m| m.fingerprint.to_ascii_lowercase())
+        .collect()
+}
+
+struct OneshotClipboardLease {
+    acquired: HashSet<String>,
+    busy_or_live: HashSet<String>,
+    lease_id: u64,
+    tx: mpsc::UnboundedSender<ActorCmd>,
+}
+
+impl Drop for OneshotClipboardLease {
+    fn drop(&mut self) {
+        let _ = self.tx.send(ActorCmd::ReleaseOneshotClipboardLease {
+            lease_id: self.lease_id,
+        });
+    }
+}
+
+fn rank_clipboard_freshness(
+    copied_at_ms: Option<i64>,
+    is_unchanged: bool,
+    mime_type: &str,
+    fp: &str,
+) -> ClipboardFreshnessRank {
+    // Lower tuple = fresher / higher priority.
+    // Normalizing every candidate's `age_ms` to a shared monotonic timeline (`copied_at_ms`)
+    // guarantees accurate comparison across sequential passes (live -> oneshot -> Bonjour).
+    // Both `Fetched` and `Unchanged` compete on the same freshness scale so an older desktop can
+    // never overwrite a fresher desktop that returned `Unchanged` on a repeated pull.
+    (
+        u8::from(copied_at_ms.is_none()),
+        std::cmp::Reverse(copied_at_ms.unwrap_or(i64::MIN)),
+        u8::from(!is_unchanged),
+        u8::from(!clipboard_pull::is_image_mime(mime_type)),
+        fp.to_owned(),
+    )
+}
+
+fn content_rank_of_status(status: &DesktopClipboardFetchStatus) -> Option<ClipboardFreshnessRank> {
+    match status {
+        DesktopClipboardFetchStatus::Fetched {
+            mime_type,
+            source_fp,
+            copied_at_ms,
+            ..
+        } => Some(rank_clipboard_freshness(
+            *copied_at_ms,
+            false,
+            mime_type,
+            source_fp,
+        )),
+        DesktopClipboardFetchStatus::Unchanged {
+            mime_type,
+            source_fp,
+            copied_at_ms,
+            ..
+        } => Some(rank_clipboard_freshness(
+            *copied_at_ms,
+            true,
+            mime_type,
+            source_fp,
+        )),
+        _ => None,
+    }
+}
+
+const fn non_content_status_priority(status: &DesktopClipboardFetchStatus) -> u8 {
+    match status {
+        DesktopClipboardFetchStatus::TooLarge { .. } => 4,
+        DesktopClipboardFetchStatus::Denied { .. } => 3,
+        DesktopClipboardFetchStatus::Empty => 2,
+        DesktopClipboardFetchStatus::Offline => 1,
+        DesktopClipboardFetchStatus::Blocked => 0,
+        DesktopClipboardFetchStatus::Fetched { .. }
+        | DesktopClipboardFetchStatus::Unchanged { .. } => 5,
+    }
+}
+
+/// Selects the fresher / higher-priority status between two desktop clipboard fetch results using
+/// the same unified monotonic freshness ordering across `Fetched` and `Unchanged`.
+/// `Blocked` is terminal and always takes precedence over earlier content.
+#[must_use]
+pub fn pick_preferred_clipboard_status(
+    first: DesktopClipboardFetchStatus,
+    second: DesktopClipboardFetchStatus,
+) -> DesktopClipboardFetchStatus {
+    if matches!(first, DesktopClipboardFetchStatus::Blocked)
+        || matches!(second, DesktopClipboardFetchStatus::Blocked)
+    {
+        return DesktopClipboardFetchStatus::Blocked;
+    }
+    match (
+        content_rank_of_status(&first),
+        content_rank_of_status(&second),
+    ) {
+        (Some(r1), Some(r2)) => {
+            if r2 < r1 {
+                second
+            } else {
+                first
+            }
+        }
+        (Some(_), None) => first,
+        (None, Some(_)) => second,
+        (None, None) => {
+            if non_content_status_priority(&second) > non_content_status_priority(&first) {
+                second
+            } else {
+                first
+            }
+        }
+    }
+}
+
+/// Merges two `DesktopClipboardFetchReport`s (for example live-connection + one-shot fallback)
+/// using the unified monotonic freshness comparator.
+#[must_use]
+pub fn merge_desktop_clipboard_reports(
+    first: DesktopClipboardFetchReport,
+    second: DesktopClipboardFetchReport,
+) -> DesktopClipboardFetchReport {
+    let status = pick_preferred_clipboard_status(first.status, second.status);
+    if matches!(status, DesktopClipboardFetchStatus::Blocked) {
+        return DesktopClipboardFetchReport {
+            status: DesktopClipboardFetchStatus::Blocked,
+            responded_fps: Vec::new(),
+            live_fps: Vec::new(),
+            remaining_eligible: 0,
+        };
+    }
+
+    let mut responded_fps = first.responded_fps;
+    responded_fps.extend(second.responded_fps);
+    responded_fps.sort();
+    responded_fps.dedup();
+
+    let mut live_fps = first.live_fps;
+    live_fps.extend(second.live_fps);
+    live_fps.sort();
+    live_fps.dedup();
+
+    DesktopClipboardFetchReport {
+        status,
+        responded_fps,
+        live_fps,
+        remaining_eligible: second.remaining_eligible,
+    }
+}
+
+fn build_clipboard_fetch_report<S: std::hash::BuildHasher>(
+    eligible_fps: &HashSet<String>,
+    excluded_fps: &HashSet<String, S>,
+    responded: Vec<(String, String, ClipboardPullResult, i64)>,
+) -> DesktopClipboardFetchReport {
+    let mut responded_fps: Vec<String> = responded.iter().map(|(fp, ..)| fp.clone()).collect();
+    responded_fps.sort();
+    responded_fps.dedup();
+    let responded_set: HashSet<&str> = responded_fps.iter().map(String::as_str).collect();
+    let remaining_eligible = eligible_fps
+        .iter()
+        .filter(|fp| !excluded_fps.contains(fp.as_str()) && !responded_set.contains(fp.as_str()))
+        .count();
+
+    let mut best_status = DesktopClipboardFetchStatus::Offline;
+    for (fp, name, outcome, observed_now_ms) in responded {
+        let candidate = match outcome {
+            ClipboardPullResult::Fetched {
+                mime_type,
+                bytes,
+                digest,
+                age_ms,
+            } => DesktopClipboardFetchStatus::Fetched {
+                mime_type,
+                bytes,
+                digest,
+                source_fp: fp,
+                source_name: name,
+                age_ms,
+                copied_at_ms: normalize_copied_at_ms(age_ms, observed_now_ms),
+            },
+            ClipboardPullResult::Unchanged {
+                mime_type,
+                digest,
+                byte_len,
+                age_ms,
+            } => DesktopClipboardFetchStatus::Unchanged {
+                mime_type,
+                digest,
+                byte_len,
+                source_fp: fp,
+                source_name: name,
+                age_ms,
+                copied_at_ms: normalize_copied_at_ms(age_ms, observed_now_ms),
+            },
+            ClipboardPullResult::TooLarge { byte_len } => DesktopClipboardFetchStatus::TooLarge {
+                byte_len,
+                source_fp: fp,
+                source_name: name,
+            },
+            ClipboardPullResult::Denied => DesktopClipboardFetchStatus::Denied {
+                source_fp: fp,
+                source_name: name,
+            },
+            ClipboardPullResult::Empty => DesktopClipboardFetchStatus::Empty,
+        };
+        best_status = pick_preferred_clipboard_status(best_status, candidate);
+    }
+
+    DesktopClipboardFetchReport {
+        status: best_status,
+        responded_fps,
+        live_fps: Vec::new(),
+        remaining_eligible,
+    }
+}
+
+/// Ephemeral one-shot QUIC clipboard puller reusing an existing live `PersonalSpace` instance so
+/// revocations, paused peers, and blocked states are strictly enforced.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_desktop_clipboard_oneshot_with_space<
+    H: std::hash::BuildHasher,
+    S: std::hash::BuildHasher,
+>(
+    identity: NodeIdentity,
+    space: PersonalSpace,
+    local: DeviceInfo,
+    prefer: ClipboardPullPreference,
+    known_digests: HashMap<String, String, H>,
+    target_query: Option<String>,
+    max_bytes: u64,
+    extra_nearby: Vec<(String, SocketAddr)>,
+    exclude_fps: HashSet<String, S>,
+    overall_timeout: Duration,
+) -> Result<DesktopClipboardFetchReport> {
+    fetch_desktop_clipboard_oneshot_with_live_guard(
+        identity,
+        space,
+        local,
+        prefer,
+        known_digests,
+        target_query,
+        max_bytes,
+        extra_nearby,
+        exclude_fps,
+        None,
+        overall_timeout,
+    )
+    .await
+}
+
+/// Same as [`fetch_desktop_clipboard_oneshot_with_space`], additionally acquiring an actor-owned
+/// per-fingerprint reservation on `live_guard` covering admission and cleanup (failing closed if
+/// ownership cannot be established) so healthy live sessions are never replaced or disconnected.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn fetch_desktop_clipboard_oneshot_with_live_guard<
+    H: std::hash::BuildHasher,
+    S: std::hash::BuildHasher,
+>(
+    identity: NodeIdentity,
+    space: PersonalSpace,
+    local: DeviceInfo,
+    prefer: ClipboardPullPreference,
+    known_digests: HashMap<String, String, H>,
+    target_query: Option<String>,
+    max_bytes: u64,
+    extra_nearby: Vec<(String, SocketAddr)>,
+    exclude_fps: HashSet<String, S>,
+    live_guard: Option<MobileSpace>,
+    overall_timeout: Duration,
+) -> Result<DesktopClipboardFetchReport> {
+    if !space.joined() || space.is_blocked() {
+        return Ok(DesktopClipboardFetchReport {
+            status: DesktopClipboardFetchStatus::Blocked,
+            responded_fps: Vec::new(),
+            live_fps: Vec::new(),
+            remaining_eligible: 0,
+        });
+    }
+
+    let eligible_fps = select_eligible_clipboard_member_fps(&space, target_query.as_deref());
+    let mut excluded: HashSet<String> = exclude_fps
+        .into_iter()
+        .map(|fp| fp.to_ascii_lowercase())
+        .collect();
+    if eligible_fps.is_empty() {
+        return Ok(DesktopClipboardFetchReport {
+            status: DesktopClipboardFetchStatus::Offline,
+            responded_fps: Vec::new(),
+            live_fps: Vec::new(),
+            remaining_eligible: 0,
+        });
+    }
+
+    let mut live_fps: Vec<String> = Vec::new();
+    let candidate_fps: Vec<String> = eligible_fps
+        .iter()
+        .filter(|fp| !excluded.contains(fp.as_str()) && space.allows(fp))
+        .cloned()
+        .collect();
+
+    // Hold actor-owned per-fingerprint reservation across dialing, admission, transfer, and close.
+    // Fail closed if the actor is busy or stopped so we never race with an active live session.
+    let lease_guard: Option<OneshotClipboardLease> = if let Some(ref live) = live_guard {
+        if candidate_fps.is_empty() {
+            None
+        } else if let Ok(lease) = live
+            .acquire_oneshot_clipboard_lease(candidate_fps.clone())
+            .await
+        {
+            for fp in &lease.busy_or_live {
+                live_fps.push(fp.clone());
+                excluded.insert(fp.clone());
+            }
+            live_fps.sort();
+            live_fps.dedup();
+            Some(lease)
+        } else {
+            // Ownership could not be established -> fail closed and dial zero peers.
+            for fp in candidate_fps {
+                live_fps.push(fp.clone());
+                excluded.insert(fp);
+            }
+            live_fps.sort();
+            live_fps.dedup();
+            let mut report = build_clipboard_fetch_report(&eligible_fps, &excluded, Vec::new());
+            report.live_fps = live_fps;
+            return Ok(report);
+        }
+    } else {
+        None
+    };
+
+    let addr_cache_path = space.path().with_file_name("personal-peer-addrs-v1.json");
+    let mut cached = load_peer_addrs(&addr_cache_path);
+    let mut cache_dirty = false;
+    for (short_code, addr) in extra_nearby {
+        if let Some(fp) = space.reconnect_candidate(&short_code)
+            && space.allows(&fp)
+        {
+            let list = cached.entry(fp).or_default();
+            if list.first() != Some(&addr) {
+                list.retain(|a| *a != addr);
+                list.insert(0, addr);
+                list.truncate(3);
+                cache_dirty = true;
+            }
+        }
+    }
+    if cache_dirty {
+        save_peer_addrs(&addr_cache_path, &cached);
+    }
+
+    let member_meta: HashMap<String, (String, Platform)> = space
+        .devices()
+        .into_iter()
+        .map(|m| (m.fingerprint.to_ascii_lowercase(), (m.name, m.platform)))
+        .collect();
+
+    let targets: Vec<(String, String, Vec<SocketAddr>)> = cached
+        .into_iter()
+        .filter_map(|(fp, addrs)| {
+            let fp_lower = fp.to_ascii_lowercase();
+            let leased = lease_guard
+                .as_ref()
+                .is_none_or(|l| l.acquired.contains(&fp_lower));
+            if !leased
+                || !eligible_fps.contains(&fp_lower)
+                || !space.allows(&fp_lower)
+                || excluded.contains(&fp_lower)
+                || addrs.is_empty()
+            {
+                return None;
+            }
+            let (name, platform) = member_meta
+                .get(&fp_lower)
+                .cloned()
+                .unwrap_or_else(|| (fp_lower.clone(), Platform::Linux));
+            if !is_desktop_platform(platform) {
+                return None;
+            }
+            Some((fp_lower, name, addrs))
+        })
+        .collect();
+
+    let cap = if max_bytes == 0 {
+        DEFAULT_CLIPBOARD_PULL_BYTES
+    } else {
+        max_bytes.clamp(1, MAX_CLIPBOARD_PULL_BYTES)
+    };
+
+    let mut responded = Vec::new();
+    if !targets.is_empty() {
+        let (node, _) = listen(&local, &identity)?;
+        let deadline = Instant::now() + overall_timeout;
+        let mut tasks = JoinSet::new();
+        for (fp, name, addrs) in targets {
+            let node = node.clone();
+            let local = local.clone();
+            let space = space.clone();
+            let known = known_digests.get(&fp).cloned();
+            tasks.spawn(async move {
+                let res = pull_clipboard_from_member(
+                    node, local, space, &fp, addrs, prefer, known, cap, deadline,
+                )
+                .await;
+                res.map(|outcome| (fp, name, outcome, clipboard_monotonic_now_ms()))
+            });
+        }
+
+        while let Ok(Some(joined)) = timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            tasks.join_next(),
+        )
+        .await
+        {
+            if let Ok(Some(item)) = joined {
+                responded.push(item);
+            }
+        }
+        tasks.abort_all();
+        node.close("clipboard pull oneshot done");
+    }
+
+    // Revalidate PersonalSpace status before returning content (e.g. if user left Personal Space
+    // or revoked a desktop while QUIC transfers were in flight).
+    if !space.joined() || space.is_blocked() {
+        return Ok(DesktopClipboardFetchReport {
+            status: DesktopClipboardFetchStatus::Blocked,
+            responded_fps: Vec::new(),
+            live_fps: Vec::new(),
+            remaining_eligible: 0,
+        });
+    }
+    responded.retain(|(fp, ..)| space.allows(fp));
+
+    let mut report = build_clipboard_fetch_report(&eligible_fps, &excluded, responded);
+    report.live_fps = live_fps;
+    Ok(report)
+}
+
+/// Cold-start variant of [`fetch_desktop_clipboard_oneshot_with_space`] opening the persisted
+/// identity and signed roster when no live `MobileSpace` engine is running in this process.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_desktop_clipboard_oneshot_detailed<
+    H: std::hash::BuildHasher,
+    S: std::hash::BuildHasher,
+>(
+    identity_path: &Path,
+    local: DeviceInfo,
+    prefer: ClipboardPullPreference,
+    known_digests: HashMap<String, String, H>,
+    target_query: Option<String>,
+    max_bytes: u64,
+    extra_nearby: Vec<(String, SocketAddr)>,
+    exclude_fps: HashSet<String, S>,
+    overall_timeout: Duration,
+) -> Result<DesktopClipboardFetchReport> {
+    let roster_path = identity_path.with_file_name("personal-space-v1.json");
+    if !roster_path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(DesktopClipboardFetchReport {
+            status: DesktopClipboardFetchStatus::Blocked,
+            responded_fps: Vec::new(),
+            live_fps: Vec::new(),
+            remaining_eligible: 0,
+        });
+    }
+    let identity = NodeIdentity::load_from_file(identity_path).map_err(|e| e.to_string())?;
+    let space = PersonalSpace::open(roster_path, identity.clone())?;
+    fetch_desktop_clipboard_oneshot_with_space(
+        identity,
+        space,
+        local,
+        prefer,
+        known_digests,
+        target_query,
+        max_bytes,
+        extra_nearby,
+        exclude_fps,
+        overall_timeout,
+    )
+    .await
+}
+
+struct AbortTasksOnDrop<T> {
+    handles: Vec<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> Drop for AbortTasksOnDrop<T> {
+    fn drop(&mut self) {
+        for h in &self.handles {
+            h.abort();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_clipboard_from_member(
+    node: QuicNode,
+    local: DeviceInfo,
+    space: PersonalSpace,
+    expected_fp: &str,
+    addrs: Vec<SocketAddr>,
+    prefer: ClipboardPullPreference,
+    known_digest: Option<String>,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Option<ClipboardPullResult> {
+    for addr in addrs.into_iter().take(3) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(200) {
+            return None;
+        }
+        let dial_budget = remaining.min(Duration::from_secs(2));
+        let Ok(Ok(session)) = timeout(
+            dial_budget,
+            node.connect_personal(addr, PersonalLink::Resume),
+        )
+        .await
+        else {
+            continue;
+        };
+        if !session
+            .remote_fingerprint()
+            .full_hex()
+            .eq_ignore_ascii_case(expected_fp)
+            || session.personal_link() != Some(PersonalLink::Resume)
+        {
+            session.close("identity mismatch");
+            continue;
+        }
+        let Ok(Ok(session)) = timeout(
+            deadline.saturating_duration_since(Instant::now()),
+            admit(&local, &space, session),
+        )
+        .await
+        else {
+            continue;
+        };
+        let result =
+            pull_clipboard_on_session(&session, prefer, known_digest.clone(), max_bytes, deadline)
+                .await;
+        session.close("clipboard pull oneshot done");
+        return result;
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+async fn pull_clipboard_on_session(
+    session: &PeerSession,
+    prefer: ClipboardPullPreference,
+    known_digest: Option<String>,
+    max_bytes: u64,
+    deadline: Instant,
+) -> Option<ClipboardPullResult> {
+    let seq = NEXT_ONESHOT_CLIP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nonce = (now_ms().wrapping_shl(12) ^ seq) & 0x0000_ffff_ffff_ffff;
+    let nonce = nonce.max(1);
+    let expected_offer_id = clipboard_pull::pull_payload_id(nonce);
+    let cap = max_bytes.clamp(1, MAX_CLIPBOARD_PULL_BYTES);
+    let req = ClipboardPullRequest {
+        nonce,
+        prefer,
+        known_digest,
+        max_bytes: cap,
+    };
+    if session
+        .send_control(&ControlMessage::TableSyncRequest {
+            circle_id: req.encode(),
+        })
+        .await
+        .is_err()
+    {
+        return None;
+    }
+
+    // Run control-frame reception and clipboard-only bulk reception in independent tasks so
+    // `tokio::select!` never cancels a partially-read control frame or multi-MB PNG stream when
+    // heartbeats or headers arrive concurrently.
+    let (header_tx, mut header_rx) = oneshot::channel::<ClipboardPullHeader>();
+    let (bulk_tx, mut bulk_rx) = oneshot::channel::<std::result::Result<(String, Vec<u8>), u64>>();
+
+    let ctrl_session = session.clone();
+    let ctrl_task = tokio::spawn(async move {
+        while let Ok(Some(msg)) = ctrl_session.recv_control().await {
+            match msg {
+                ControlMessage::TableSyncRequest { circle_id } => {
+                    if let Some(header) = ClipboardPullHeader::parse(&circle_id)
+                        && header.nonce() == nonce
+                    {
+                        let _ = header_tx.send(header);
+                        break;
+                    }
+                }
+                ControlMessage::Heartbeat { sent_at_ms } => {
+                    let _ = ctrl_session
+                        .send_control(&ControlMessage::HeartbeatAck { sent_at_ms })
+                        .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let bulk_session = session.clone();
+    let bulk_task = tokio::spawn(async move {
+        loop {
+            match bulk_session
+                .accept_clipboard_bulk_matching(expected_offer_id, cap)
+                .await
+            {
+                Ok(unbezel_transport::ClipboardBulkMatch::Matched { mime_type, bytes }) => {
+                    let _ = bulk_tx.send(Ok((mime_type, bytes)));
+                    break;
+                }
+                Ok(unbezel_transport::ClipboardBulkMatch::TooLarge { byte_len }) => {
+                    let _ = bulk_tx.send(Err(byte_len));
+                    break;
+                }
+                Ok(unbezel_transport::ClipboardBulkMatch::Ignored) => {}
+                Err(_) => break,
+            }
+        }
+    });
+
+    let _abort_guard = AbortTasksOnDrop {
+        handles: vec![ctrl_task, bulk_task],
+    };
+
+    let mut pending_header: Option<(String, String, u64, Option<u64>)> = None;
+    let mut pending_bulk: Option<(String, Vec<u8>)> = None;
+    let mut header_done = false;
+    let mut bulk_done = false;
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+
+    while !(pending_header.is_some() && pending_bulk.is_some()) {
+        if header_done && pending_header.is_none() {
+            return None;
+        }
+        if bulk_done && pending_bulk.is_none() && pending_header.is_some() {
+            return None;
+        }
+        tokio::select! {
+            () = &mut sleep => return None,
+            res = &mut header_rx, if !header_done => {
+                header_done = true;
+                let Ok(header) = res else {
+                    return None;
+                };
+                match header {
+                    ClipboardPullHeader::Empty { .. } => {
+                        return Some(ClipboardPullResult::Empty);
+                    }
+                    ClipboardPullHeader::TooLarge { byte_len, .. } => {
+                        return Some(ClipboardPullResult::TooLarge { byte_len });
+                    }
+                    ClipboardPullHeader::Denied { .. } => {
+                        return Some(ClipboardPullResult::Denied);
+                    }
+                    ClipboardPullHeader::Unchanged {
+                        digest,
+                        mime_type,
+                        byte_len,
+                        age_ms,
+                        ..
+                    } => {
+                        return Some(ClipboardPullResult::Unchanged {
+                            mime_type,
+                            digest,
+                            byte_len,
+                            age_ms,
+                        });
+                    }
+                    ClipboardPullHeader::Ok {
+                        digest,
+                        mime_type,
+                        byte_len,
+                        age_ms,
+                        ..
+                    } => {
+                        if byte_len > cap {
+                            return Some(ClipboardPullResult::TooLarge { byte_len });
+                        }
+                        pending_header = Some((digest, mime_type, byte_len, age_ms));
+                    }
+                }
+            }
+            res = &mut bulk_rx, if !bulk_done => {
+                bulk_done = true;
+                match res {
+                    Ok(Ok((mime_type, bytes))) => {
+                        if (bytes.len() as u64) > cap {
+                            return Some(ClipboardPullResult::TooLarge {
+                                byte_len: bytes.len() as u64,
+                            });
+                        }
+                        pending_bulk = Some((mime_type, bytes));
+                    }
+                    Ok(Err(byte_len)) => {
+                        return Some(ClipboardPullResult::TooLarge { byte_len });
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    let (digest, mime_type, byte_len, age_ms) = pending_header?;
+    let (bulk_mime, bytes) = pending_bulk?;
+    if (bytes.len() as u64) != byte_len || bulk_mime != mime_type {
+        return None;
+    }
+    let actual = clipboard_pull::compute_clipboard_digest(&mime_type, &bytes);
+    if actual != digest {
+        return None;
+    }
+    Some(ClipboardPullResult::Fetched {
+        mime_type,
+        bytes,
+        digest,
+        age_ms,
+    })
 }
 
 #[cfg(test)]

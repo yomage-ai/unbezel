@@ -8,6 +8,7 @@
 
 pub mod agent_exec;
 pub mod audit;
+pub mod clipboard_pull;
 mod control_writer;
 pub mod crash;
 pub mod diag_bundle;
