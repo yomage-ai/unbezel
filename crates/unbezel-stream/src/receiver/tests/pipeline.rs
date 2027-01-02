@@ -77,6 +77,7 @@ fn roi([path, mask, sharp, pending, left, right, shown_l, shown_r]: [u64; 8]) {
                             capture_ts_us: op,
                             recovered_symbols: 0,
                             is_keyframe: true,
+                            is_resync: true,
                             is_ltr_anchor: false,
                         },
                         DecodedFrame {
@@ -129,6 +130,47 @@ fn a_lost_region_message_shows_the_whole_video_frame() {
 #[ignore = "scripts/verify-usp.py supplies the TLC table"]
 fn tlc_hybrid_roi() {
     replay::check("HybridRoi", roi);
+}
+
+#[test]
+#[ignore = "scripts/verify-usp.py supplies the TLC table"]
+fn tlc_video_recovery() {
+    replay::check("VideoRecovery", |[path, synced, asked]| {
+        for blocks in [1, 2] {
+            let (mut rx, pictures) = reference_receiver();
+            rx.decode_video_block_chain(&video_frame(1, KEYFRAME, blocks))
+                .unwrap();
+            for (n, op) in (1u32..).zip(path.to_string().bytes().map(|b| b - b'0')) {
+                match op {
+                    ORDINARY | RECOVERY | KEYFRAME => {
+                        // The request was sent; this frame may be its answer.
+                        rx.unrecoverable_pending = false;
+                        rx.keyframe_requested_pending = false;
+                        rx.decode_video_block_chain(&video_frame(1 + n * 2, op, blocks))
+                            .unwrap();
+                    }
+                    4 => {
+                        pictures.lock().unwrap().synced = false;
+                        rx.request_video_recovery();
+                    }
+                    5 => *pictures.lock().unwrap() = Pictures::default(),
+                    6 => {}
+                    _ => unreachable!(),
+                }
+            }
+            let request = if rx.keyframe_requested_pending {
+                2
+            } else {
+                u64::from(rx.unrecoverable_pending)
+            };
+            assert_eq!(request, asked, "request {path} in {blocks} blocks");
+            assert_eq!(
+                pictures.lock().unwrap().synced,
+                synced != 0,
+                "picture {path} in {blocks} blocks"
+            );
+        }
+    });
 }
 
 #[test]

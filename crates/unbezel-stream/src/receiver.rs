@@ -197,6 +197,7 @@ struct PendingVideoBlock {
     min_slice_id: u8,
     is_keyframe: bool,
     is_ltr: bool,
+    is_retransmit_hint: bool,
     end_of_slice: bool,
     end_of_frame: bool,
     recovered_symbols: usize,
@@ -224,7 +225,12 @@ struct VideoMeta {
     recovered_symbols: usize,
     is_ltr_anchor: bool,
     is_keyframe: bool,
+    /// Decodable without the frames before it: a keyframe or a recovery frame.
+    is_resync: bool,
 }
+
+/// How long recovery frames may keep failing before only a keyframe will do.
+const VIDEO_RECOVERY_LIMIT: Duration = Duration::from_secs(1);
 
 // Retire the resize stamp on frame progress, never on wall clock alone.
 const RESOLUTION_HISTORY_FRAMES: i32 = 4096;
@@ -382,6 +388,8 @@ pub struct UspReceiver {
     fec_recovered_pending: bool,
     unrecoverable_pending: bool,
     keyframe_requested_pending: bool,
+    /// When the decoder last lost its reference, until it decodes a frame it can resync on.
+    video_recovery_since: Option<Instant>,
     feedback_seq: u16,
     feedback_frame_id: u32,
     vblank_seq: u32,
@@ -558,6 +566,7 @@ impl UspReceiver {
             fec_recovered_pending: false,
             unrecoverable_pending: false,
             keyframe_requested_pending: false,
+            video_recovery_since: None,
             feedback_seq: 0,
             feedback_frame_id: 0,
             vblank_seq: 0,
@@ -1187,10 +1196,7 @@ impl UspReceiver {
             }
         }
         if lost_video {
-            self.unrecoverable_pending = true;
-            if self.last_ltr_frame_id.is_none() {
-                self.keyframe_requested_pending = true;
-            }
+            self.request_video_recovery();
         }
         if lost_desktop {
             self.mark_hybrid_desynced();
@@ -1627,10 +1633,7 @@ impl UspReceiver {
                 if check_video_gap && let Some(prev_fid) = self.last_video_block_fid {
                     let gap = frame_id_diff(completed.frame_id, prev_fid);
                     if gap > 1 && !sm.is_keyframe && !sm.is_retransmit_hint {
-                        self.unrecoverable_pending = true;
-                        if self.last_ltr_frame_id.is_none() {
-                            self.keyframe_requested_pending = true;
-                        }
+                        self.request_video_recovery();
                     }
                 }
                 if self
@@ -2378,6 +2381,23 @@ impl UspReceiver {
         }
     }
 
+    /// Asks for a frame the decoder can continue from: a small one based on the last confirmed
+    /// reference, or a keyframe when there is none or such frames have not helped for a while.
+    fn request_video_recovery(&mut self) {
+        self.unrecoverable_pending = true;
+        let since = *self.video_recovery_since.get_or_insert_with(Instant::now);
+        let overdue = since.elapsed() >= VIDEO_RECOVERY_LIMIT;
+        if overdue {
+            // Give the keyframe its own time to arrive before asking again.
+            self.video_recovery_since = Some(Instant::now());
+        }
+        if overdue || self.last_ltr_frame_id.is_none() {
+            self.keyframe_requested_pending = true;
+        }
+    }
+
+    /// `is_retransmit_hint` marks a recovery frame. When that is what failed, the reference it
+    /// builds on is gone from the decoder, and another one like it would fail the same way.
     fn recover_from_video_decode_error(
         &mut self,
         is_keyframe: bool,
@@ -2393,8 +2413,9 @@ impl UspReceiver {
         }
         if !should_flush && self.last_ltr_frame_id.is_some() && !is_keyframe && !is_retransmit_hint
         {
-            self.unrecoverable_pending = true;
+            self.request_video_recovery();
         } else {
+            self.last_ltr_frame_id = None;
             self.keyframe_requested_pending = true;
         }
         let _ = self.maybe_send_periodic_feedback(true);
@@ -2505,7 +2526,7 @@ impl UspReceiver {
             self.pending_video_blocks
                 .retain(|b| frame_id_diff(completed.frame_id, b.frame_id) <= 0);
             if had_older && !sm.is_keyframe && !sm.is_retransmit_hint {
-                self.unrecoverable_pending = true;
+                self.request_video_recovery();
             }
         }
 
@@ -2528,6 +2549,7 @@ impl UspReceiver {
                 recovered_symbols: completed.recovered_symbols,
                 is_ltr_anchor: sm.is_ltr || sm.is_keyframe,
                 is_keyframe: sm.is_keyframe,
+                is_resync: sm.is_keyframe || sm.is_retransmit_hint,
             },
             outcome,
         );
@@ -2770,6 +2792,7 @@ impl UspReceiver {
             min_slice_id: sm.min_slice_id,
             is_keyframe: sm.is_keyframe,
             is_ltr: sm.is_ltr,
+            is_retransmit_hint: sm.is_retransmit_hint,
             end_of_slice: sm.block_end_of_slice,
             end_of_frame: sm.end_of_frame,
             recovered_symbols: completed.recovered_symbols,
@@ -2780,14 +2803,14 @@ impl UspReceiver {
 
         while self.pending_video_blocks.len() > 32 {
             self.pending_video_blocks.remove(0);
-            self.unrecoverable_pending = true;
+            self.request_video_recovery();
         }
 
         let Some((start, end)) = find_complete_video_chain(&self.pending_video_blocks) else {
             return Ok(());
         };
         if start > 0 {
-            self.unrecoverable_pending = true;
+            self.request_video_recovery();
         }
         let drained: Vec<PendingVideoBlock> = self.pending_video_blocks.drain(0..=end).collect();
         self.decode_video_block_chain(&drained[start..])
@@ -2801,6 +2824,7 @@ impl UspReceiver {
         };
         let is_keyframe = chain.iter().any(|b| b.is_keyframe);
         let is_ltr = chain.iter().any(|b| b.is_ltr);
+        let is_retransmit_hint = chain.iter().any(|b| b.is_retransmit_hint);
         let total_recovered: usize = chain.iter().map(|b| b.recovered_symbols).sum();
         // Count the EXACT flush points below (`end_of_slice || i + 1 == chain.len()`) so
         // `slice_idx` is guaranteed strictly `< slice_count` even if the final block omitted
@@ -2850,7 +2874,7 @@ impl UspReceiver {
                     Ok(Some(frame)) => decoded_out = Some(frame),
                     Ok(None) => {}
                     Err(err) => {
-                        self.recover_from_video_decode_error(is_keyframe, false, &err);
+                        self.recover_from_video_decode_error(is_keyframe, is_retransmit_hint, &err);
                         return Ok(());
                     }
                 }
@@ -2871,6 +2895,7 @@ impl UspReceiver {
                 recovered_symbols: total_recovered,
                 is_ltr_anchor: is_ltr || is_keyframe,
                 is_keyframe,
+                is_resync: is_keyframe || is_retransmit_hint,
             },
             outcome,
         );
@@ -2909,6 +2934,9 @@ impl UspReceiver {
             // Tickets are private to the decoder boundary. Keep the public
             // output and LTR feedback in the original wire frame space.
             decoded.frame_id = u64::from(meta.frame_id);
+            if meta.is_resync {
+                self.video_recovery_since = None;
+            }
             self.finish_decoded_video_frame(meta, decoded);
         }
     }
@@ -2987,6 +3015,7 @@ impl UspReceiver {
             recovered_symbols,
             is_ltr_anchor,
             is_keyframe,
+            is_resync: _,
         } = meta;
         if self.desktop.stale(frame_id) {
             return;
@@ -4098,6 +4127,7 @@ mod tests {
                 min_slice_id: 0,
                 is_keyframe: true,
                 is_ltr: true,
+                is_retransmit_hint: false,
                 end_of_slice: true,
                 end_of_frame: false,
                 recovered_symbols: 0,
@@ -4111,6 +4141,7 @@ mod tests {
                 min_slice_id: 1,
                 is_keyframe: true,
                 is_ltr: true,
+                is_retransmit_hint: false,
                 end_of_slice: false,
                 end_of_frame: true,
                 recovered_symbols: 0,
@@ -4130,6 +4161,153 @@ mod tests {
             .expect("second chain must decode cleanly");
         assert_eq!(rx.video_frames_decoded, 1);
         assert!(rx.deferred_video_surface.is_some());
+    }
+
+    fn video_receiver(decoder: Box<dyn HardwareVideoDecoder>) -> UspReceiver {
+        let (client, _peer) = InMemoryQuicDatagramPair::connected(64, 1500);
+        let transport = Arc::new(QuicDatagramFallback::new(
+            client,
+            QuicDatagramConfig::default(),
+            None,
+        ));
+        let cfg = ReceiverConfig::new(16, 16, 60, StreamMode::UltraLowLatencyVideo);
+        UspReceiver::with_transport(cfg, transport, Some(decoder)).unwrap()
+    }
+
+    /// What a hardware decoder needs to have kept for the next frame to decode.
+    #[derive(Debug, Default)]
+    struct Pictures {
+        /// The previous frame.
+        synced: bool,
+        /// The confirmed reference that recovery frames build on.
+        stored: bool,
+    }
+
+    /// Fails like a hardware decoder whenever a frame needs a picture it does not have.
+    #[derive(Debug)]
+    struct ReferenceMockDecoder {
+        inner: StrictSliceMockDecoder,
+        pictures: Arc<std::sync::Mutex<Pictures>>,
+    }
+
+    const ORDINARY: u8 = 1;
+    const RECOVERY: u8 = 2;
+    const KEYFRAME: u8 = 3;
+
+    fn reference_receiver() -> (UspReceiver, Arc<std::sync::Mutex<Pictures>>) {
+        let pictures = Arc::<std::sync::Mutex<Pictures>>::default();
+        let rx = video_receiver(Box::new(ReferenceMockDecoder {
+            inner: StrictSliceMockDecoder {
+                cfg: DecodeConfig::low_latency(16, 16, VideoCodec::Hevc),
+                fail_once_invalid_input: false,
+                observed_slices: Vec::new(),
+            },
+            pictures: Arc::clone(&pictures),
+        }));
+        (rx, pictures)
+    }
+
+    impl HardwareVideoDecoder for ReferenceMockDecoder {
+        fn config(&self) -> &DecodeConfig {
+            self.inner.config()
+        }
+
+        fn decode_slice(
+            &mut self,
+            slice: &EncodedSlice,
+        ) -> unbezel_stream_hw::HwResult<Option<DecodedFrame>> {
+            {
+                let mut pictures = self.pictures.lock().unwrap();
+                match slice.payload.last() {
+                    Some(&KEYFRAME) => {
+                        *pictures = Pictures {
+                            synced: true,
+                            stored: true,
+                        }
+                    }
+                    Some(&RECOVERY) => pictures.synced = pictures.stored,
+                    _ => {}
+                }
+                if !pictures.synced {
+                    return Err(HwError::Codec("missing reference".into()));
+                }
+            }
+            self.inner.decode_slice(slice)
+        }
+
+        fn flush(&mut self) -> unbezel_stream_hw::HwResult<Vec<DecodedFrame>> {
+            Ok(Vec::new())
+        }
+
+        fn is_hardware_accelerated(&self) -> bool {
+            false
+        }
+    }
+
+    /// A frame of `kind`. Game frames are too large for one FEC block and arrive as several.
+    fn video_frame(frame_id: u32, kind: u8, blocks: u8) -> Vec<PendingVideoBlock> {
+        (0..blocks)
+            .map(|n| PendingVideoBlock {
+                frame_id: frame_id + u32::from(n),
+                codec_mode: CodecMode::Hevc,
+                capture_ts_us: frame_id * 1000,
+                complete_ts_us: u64::from(frame_id) * 1000 + 50,
+                min_slice_id: n,
+                is_keyframe: kind == KEYFRAME,
+                is_ltr: kind == KEYFRAME,
+                is_retransmit_hint: kind == RECOVERY,
+                end_of_slice: n + 1 == blocks,
+                end_of_frame: n + 1 == blocks,
+                recovered_symbols: 0,
+                payload: vec![0, 0, 0, 1, 0x26, kind],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn failed_recovery_frame_spanning_blocks_asks_for_a_keyframe() {
+        let (mut rx, pictures) = reference_receiver();
+        rx.decode_video_block_chain(&video_frame(1, KEYFRAME, 2))
+            .unwrap();
+        assert!(rx.last_ltr_frame_id.is_some());
+
+        *pictures.lock().unwrap() = Pictures::default();
+        rx.decode_video_block_chain(&video_frame(3, ORDINARY, 2))
+            .unwrap();
+        assert!(rx.unrecoverable_pending && !rx.keyframe_requested_pending);
+
+        rx.unrecoverable_pending = false;
+        rx.decode_video_block_chain(&video_frame(5, RECOVERY, 2))
+            .unwrap();
+        assert!(
+            rx.keyframe_requested_pending,
+            "the same reference would fail again and freeze the picture"
+        );
+    }
+
+    #[test]
+    fn recovery_that_keeps_failing_ends_in_a_keyframe() {
+        let (mut rx, _pictures) = reference_receiver();
+        rx.decode_video_block_chain(&video_frame(1, KEYFRAME, 2))
+            .unwrap();
+        rx.request_video_recovery();
+        assert!(!rx.keyframe_requested_pending);
+
+        // A recovery frame that decodes starts the clock afresh.
+        let long_ago = Instant::now().checked_sub(VIDEO_RECOVERY_LIMIT).unwrap();
+        rx.video_recovery_since = Some(long_ago);
+        rx.decode_video_block_chain(&video_frame(3, RECOVERY, 2))
+            .unwrap();
+        rx.request_video_recovery();
+        assert!(!rx.keyframe_requested_pending);
+
+        // Without one, the next failure past the limit escalates, once per limit.
+        rx.video_recovery_since = Some(long_ago);
+        rx.request_video_recovery();
+        assert!(rx.keyframe_requested_pending);
+        rx.keyframe_requested_pending = false;
+        rx.request_video_recovery();
+        assert!(!rx.keyframe_requested_pending);
     }
 
     fn make_solid_tile_payload_at(
@@ -4249,6 +4427,7 @@ mod tests {
                 recovered_symbols: 0,
                 is_ltr_anchor: true,
                 is_keyframe: true,
+                is_resync: true,
             },
             VideoFeedOutcome::Queued,
         );
@@ -4278,6 +4457,7 @@ mod tests {
                 recovered_symbols: 0,
                 is_ltr_anchor: true,
                 is_keyframe: true,
+                is_resync: true,
             },
             VideoFeedOutcome::Queued,
         );
@@ -4561,6 +4741,7 @@ mod tests {
             min_slice_id: 0,
             is_keyframe: false,
             is_ltr: false,
+            is_retransmit_hint: false,
             end_of_slice: false,
             end_of_frame: false,
             recovered_symbols: 0,
@@ -5439,6 +5620,7 @@ mod tests {
                 recovered_symbols: 0,
                 is_ltr_anchor: true,
                 is_keyframe: true,
+                is_resync: true,
             },
             decoded,
         );
@@ -6386,6 +6568,7 @@ mod tests {
                 capture_ts_us: 1000,
                 recovered_symbols: 0,
                 is_keyframe: true,
+                is_resync: true,
                 is_ltr_anchor: false,
             },
             make_solid_decoded(10, 220, 10),
@@ -6410,6 +6593,7 @@ mod tests {
                 capture_ts_us: 2000,
                 recovered_symbols: 0,
                 is_keyframe: false,
+                is_resync: false,
                 is_ltr_anchor: false,
             },
             make_solid_decoded(10, 10, 230),
@@ -6443,6 +6627,7 @@ mod tests {
                 capture_ts_us: 3000,
                 recovered_symbols: 0,
                 is_keyframe: false,
+                is_resync: false,
                 is_ltr_anchor: false,
             },
             make_solid_decoded(90, 90, 90),
@@ -6470,6 +6655,7 @@ mod tests {
                 capture_ts_us: 6000,
                 recovered_symbols: 0,
                 is_keyframe: false,
+                is_resync: false,
                 is_ltr_anchor: false,
             },
             make_solid_decoded(40, 40, 200),

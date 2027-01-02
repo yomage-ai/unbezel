@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | 视频区域、延迟合成 | `HybridRoi.Canvas` | [tlc_hybrid_roi 或 roi](../../crates/unbezel-stream/src/receiver/tests/pipeline.rs) |
 | 编码器空输出、强制关键帧 | `EncoderRecovery.CleanSkip` | [tlc_encoder_recovery](../../crates/unbezel-stream/src/sender/tests/commit.rs) |
+| 视频断档后的恢复请求 | `VideoRecovery.Escalate` | [tlc_video_recovery](../../crates/unbezel-stream/src/receiver/tests/pipeline.rs) |
 | 抢占、延后记账、SACK | `PriorityReorder.NoFalseLoss` | [tlc_priority_reorder](../../crates/unbezel-stream/src/receiver/tests/pipeline.rs) |
 | 采集时钟和静止细化时间戳 | `ClockDomain.SameEpoch` | [tlc_clock_domain](../../crates/unbezel-stream-hw/src/clock_domain.rs) |
 | 拥塞反馈、限速、Quinn 队列 | `CongestionLoop.LocalOnly` | [发送器](../../crates/unbezel-stream/src/sender/tests/commit.rs)或[传输层](../../crates/unbezel-stream-transport/src/fallback.rs)的 `tlc_congestion_loop` |
@@ -52,3 +53,5 @@
 - CongestionLoop.LocalOnly 直连局域网也改用同一批包的离开与确认时刻判断。观看端自身的处理延迟对应模型中的本地积压，不得降低码率；包在路径上排队对应公网拥塞，必须降低。重放把每条轨迹再送入一个不限速的直连发送器，逐步核对这两点，并检查观看端持续繁忙时仅靠少量流量也能恢复。
 - ClockDomain.SameEpoch 送达计时使用包离开的时刻，与采集时间戳同属进程单调时钟。重放增加离开时刻不早于采集时刻的断言。
 - Presentation.Visible 画面稳定后，被视频覆盖的区域先恢复无损，其余图块最后复核。重放增加局部视频在原尺寸与缩放两种读回下只替换自身区域的断言。
+- HybridRoi.Canvas 视频帧的元数据多带一个恢复标记，只用于结束恢复计时，不参与区域与底图的合成。重放的每张视频帧都带上该标记，画布与遮罩的核对结果不变。
+- VideoRecovery.Escalate 新增模型。多块的恢复帧解码失败时，接收端以前把它当普通帧处理，反复要同样的恢复帧，画面定住到下一张关键帧才恢复。现在恢复帧失败就作废已确认参考并要关键帧，持续 1 秒仍未恢复也改要关键帧。

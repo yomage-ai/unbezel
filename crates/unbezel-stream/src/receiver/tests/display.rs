@@ -144,6 +144,7 @@ fn submit_keyframe(
         min_slice_id: 0,
         is_keyframe: true,
         is_ltr: false,
+        is_retransmit_hint: false,
         end_of_slice: true,
         end_of_frame: true,
         recovered_symbols: 0,
@@ -213,6 +214,7 @@ fn decode_epoch(ops: &[u32], [pending, visible, expected_width, watermark, ltr]:
                         recovered_symbols: 0,
                         is_ltr_anchor: true,
                         is_keyframe: false,
+                        is_resync: false,
                     },
                     mock.build_frame(8, 43),
                 );
