@@ -375,6 +375,26 @@ fn tlc_presentation() {
                 50 + epoch as u8
             );
         }
+        // Partial video replaces its own region only, scaled or not.
+        let lossless = vec![200; 64 * 32 * 4];
+        for target in [None, Some((32, 16))] {
+            let (shown, w, _) = read_surface_rgba_for_viewer(
+                &*presentation_surface(epoch as u32, true, &unavailable)
+                    .gpu_surface
+                    .unwrap(),
+                64,
+                32,
+                target,
+                Some(&lossless),
+                Some((&[1, 0], 2, 1, 32)),
+                &mut pool,
+                &mut video,
+                &mut scaler,
+            );
+            let shown = shown.unwrap();
+            assert_eq!(shown[0], 50 + epoch as u8);
+            assert_eq!(shown[(w as usize - 1) * 4], 200, "outside the region");
+        }
         drop(handle);
         assert_eq!(reader.current(), None);
     });

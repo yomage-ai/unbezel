@@ -12,7 +12,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -116,6 +116,24 @@ static STRIPED_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub struct IncomingBulkStream {
     inner: IncomingBulkKind,
+    _in_progress: Option<BulkInProgress>,
+}
+
+/// Counts one bulk transfer for as long as it lives.
+#[derive(Debug)]
+pub(crate) struct BulkInProgress(Arc<AtomicUsize>);
+
+impl BulkInProgress {
+    pub(crate) fn start(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for BulkInProgress {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug)]
@@ -147,6 +165,14 @@ impl IncomingBulkStream {
                 tag: Some(tag),
                 recv,
             },
+            _in_progress: None,
+        }
+    }
+
+    pub(crate) fn counted(self, count: &Arc<AtomicUsize>) -> Self {
+        Self {
+            inner: self.inner,
+            _in_progress: Some(BulkInProgress::start(count)),
         }
     }
 
@@ -163,12 +189,14 @@ impl IncomingBulkStream {
                 stripe_rx,
                 coordinator,
             },
+            _in_progress: None,
         }
     }
 
     pub(crate) fn from_err(err: TransportError) -> Self {
         Self {
             inner: IncomingBulkKind::Error(Some(err)),
+            _in_progress: None,
         }
     }
 

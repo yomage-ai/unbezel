@@ -151,8 +151,17 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           chmod +x scripts/package-mac-app.sh
-          ./scripts/package-mac-app.sh --target aarch64-apple-darwin --dmg --archive
-          ./scripts/package-mac-app.sh --target x86_64-apple-darwin --dmg --archive
+          # Cargo serializes access to its target directory. Overlap signing,
+          # DMG generation and notarization with work on the other architecture.
+          export UNBEZEL_SPLIT_ARCH=1
+          ./scripts/package-mac-app.sh --target aarch64-apple-darwin --dmg --archive &
+          arm=$!
+          ./scripts/package-mac-app.sh --target x86_64-apple-darwin --dmg --archive &
+          intel=$!
+          failed=0
+          wait "$arm" || failed=1
+          wait "$intel" || failed=1
+          exit "$failed"
       - name: Clean up temporary Developer ID keychain
         if: always() && env.UNBEZEL_SIGN_KEYCHAIN != ''
         run: |
@@ -164,6 +173,7 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
         with:
           name: release-darwin
+          compression-level: 0
           path: |
             dist/Unbezel-*-darwin-*.dmg
             dist/Unbezel-*-darwin-*.tar.gz
@@ -182,10 +192,13 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+          save-if: "false"
       - name: Build Windows Desktop & CLI
         env:
           UNBEZEL_UPDATE_PUBKEY_B64: ${{ secrets.UNBEZEL_UPDATE_PUBKEY_B64 }}
-        run: cargo build --release -p unbezel-app -p unbezel-cli
+        run: cargo build --locked --release -p unbezel-app -p unbezel-cli
       - name: Build Windows Per-Machine Installer (Inno Setup) + Zip
         shell: pwsh
         run: |
@@ -257,12 +270,6 @@ jobs:
       pull-requests: read
     if: github.event_name != 'workflow_dispatch' || !inputs.testflight_only
     needs: [release-ready, build-macos, build-windows, build-android]
-    env:
-      RELEASE_NOTES: |-
-        Unbezel v0.3.19
-
-        - 修复 macOS 剪贴板并发轮询与 UI 主线程竞态导致的 `SIGSEGV`（`-[NSPasteboard _updateTypeCacheIfNeeded]`）闪退：新增 Objective-C ARC 桥接 `mac_pasteboard.m`（统一 `@autoreleasepool` + `@try/@catch` 异常隔离与可取消的主队列异步执行器），桌面 GUI 模式下将全部 `generalPasteboard` / `NSPasteboardNameDrag` 访问严格串行到 AppKit 主线程并避免菜单每帧读取剪贴板，非 GUI 模式拆分独立全局通用锁与拖放锁并补齐 `provideDataForType:` 重入守卫及超时晚完成对账（回声抑制与文件租约不丢失）。
-        - 加固 macOS 跨屏拖放与茶几基线状态机：明确区分 macOS 拖放剪贴板与 Windows OLE 路径，手势边界主动失效旧基线并在基线未确认时严格 fail-closed，防止短拖放延迟刷新误放行后续选文字或 `return_drag` 陈旧文件；单次移动后静止指针通过有界重试消费异步主线程刷新，并在跨屏交接中原子校验 token 与文件列表；同步新增并发压测、超时对账与全仓 `.rs`/`.m`/`.mm` 静态不变量门禁。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -288,25 +295,30 @@ jobs:
         run: |
           TAG="$RELEASE_TAG"
           VERSION="${TAG#v}"
+          NOTES="release-notes/$TAG.md"
+          if [[ -s "$NOTES" ]]; then
+            cp "$NOTES" release-body.md
+          else
+            printf 'Unbezel %s\n' "$TAG" > release-body.md
+          fi
           BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          prefix="release-artifacts/Unbezel-$VERSION"
+          for suffix in darwin-aarch64.{dmg,tar.gz} darwin-x86_64.{dmg,tar.gz} windows-x86_64{.zip,-setup.exe} android.apk; do
+            if [[ ! -s "$prefix-$suffix" ]]; then
+              echo "::error::Missing release file $prefix-$suffix"
+              exit 1
+            fi
+          done
           (cd release-artifacts && sha256sum Unbezel-* > SHA256SUMS.txt)
           cat release-artifacts/SHA256SUMS.txt
 
-          # Keep latest.json pointing to .tar.gz / .zip during the transition so v0.2.0~v0.2.3
-          # clients can seamlessly auto-update to v0.2.4 (which adds native .dmg & setup.exe support).
-          ARGS=()
-          for f in release-artifacts/Unbezel-*-darwin-aarch64.tar.gz; do
-            [[ -f "$f" ]] && ARGS+=(--artifact "darwin-aarch64=$f")
-          done
-          for f in release-artifacts/Unbezel-*-darwin-x86_64.tar.gz; do
-            [[ -f "$f" ]] && ARGS+=(--artifact "darwin-x86_64=$f")
-          done
-          for f in release-artifacts/Unbezel-*-windows-x86_64.zip; do
-            [[ -f "$f" ]] && ARGS+=(--artifact "windows-x86_64=$f")
-          done
-          for f in release-artifacts/Unbezel-*-android.apk; do
-            [[ -f "$f" ]] && ARGS+=(--artifact "android-universal=$f")
-          done
+          # Preserve archive-based updates for v0.2.0 through v0.2.3.
+          ARGS=(
+            --artifact "darwin-aarch64=$prefix-darwin-aarch64.tar.gz"
+            --artifact "darwin-x86_64=$prefix-darwin-x86_64.tar.gz"
+            --artifact "windows-x86_64=$prefix-windows-x86_64.zip"
+            --artifact "android-universal=$prefix-android.apk"
+          )
           SIGN_ARGS=()
           if [[ -n "${UNBEZEL_UPDATE_PUBKEY_B64:-}" ]]; then
             SIGN_ARGS+=(--require-signature --expected-pubkey-b64 "${UNBEZEL_UPDATE_PUBKEY_B64}")
@@ -314,7 +326,7 @@ jobs:
           python3 scripts/generate-update-manifest.py \
             --version "${VERSION}" \
             --base-url "${BASE_URL}" \
-            --notes "$RELEASE_NOTES" \
+            --notes-file release-body.md \
             "${SIGN_ARGS[@]}" \
             "${ARGS[@]}" \
             --out release-artifacts/latest.json
@@ -324,7 +336,7 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: Unbezel ${{ env.RELEASE_TAG }}
-          body: ${{ env.RELEASE_NOTES }}
+          body_path: release-body.md
           generate_release_notes: true
           make_latest: true
           files: |

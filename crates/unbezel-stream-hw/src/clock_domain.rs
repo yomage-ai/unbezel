@@ -29,6 +29,8 @@ fn tlc_clock_domain() {
             // Next SettleRefine uses process time. The 32-bit header may wrap between frames.
             let wire_now = (1u64 << 32) + process - 1;
             let video = sck_uptime_ts_to_monotonic_us(captured, now, wire_now);
+            // Delivery is timed from departure, on the same clock as the capture.
+            assert!(video <= wire_now, "a packet left before its capture");
             // WAN deferral can skip several slots before a full video retry
             // permits refinement. Do not re-anchor to the old capture time.
             for slots in [1, 2, 17, 60] {

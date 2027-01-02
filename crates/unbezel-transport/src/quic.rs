@@ -36,7 +36,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -66,10 +66,11 @@ use unbezel_proto::{
 
 use crate::{
     bulk::{
-        BulkPayloadKind, IncomingBulkStream, ReceivedBulkPayload, STREAM_TAG_STRIPED_BULK,
-        STRIPED_MIN_BYTES, SentBulkSummary, StripeCoordinator, StripeDispatch,
-        probe_file_compressible, read_striped_header, write_clipboard_bulk, write_direct_file_bulk,
-        write_screenshot_bulk, write_shelf_file_bulk, write_striped_file_bulk_multi,
+        BulkInProgress, BulkPayloadKind, IncomingBulkStream, ReceivedBulkPayload,
+        STREAM_TAG_STRIPED_BULK, STRIPED_MIN_BYTES, SentBulkSummary, StripeCoordinator,
+        StripeDispatch, probe_file_compressible, read_striped_header, write_clipboard_bulk,
+        write_direct_file_bulk, write_screenshot_bulk, write_shelf_file_bulk,
+        write_striped_file_bulk_multi,
     },
     error::TransportError,
     framing::{
@@ -2565,6 +2566,7 @@ struct PeerSessionExtras {
     transport_path_kind: AtomicU8,
     relay_peer_observed_ip: StdMutex<Option<IpAddr>>,
     relay_socket: StdMutex<Option<Arc<relay::RelaySocket>>>,
+    bulk_in_progress: Arc<AtomicUsize>,
     /// Lock-free shutdown signal for background port-mapping lease renewal. Fired on both
     /// `PeerSession::close()` and `Drop` of the last `Arc<PeerSessionExtras>` clone so the
     /// renewal task never holds a strong `quinn::Connection` clone alive.
@@ -2652,6 +2654,7 @@ impl PeerSession {
                 transport_path_kind: AtomicU8::new(PATH_KIND_UNSET),
                 relay_peer_observed_ip: StdMutex::new(None),
                 relay_socket: StdMutex::new(None),
+                bulk_in_progress: Arc::default(),
                 lease_stop: watch::channel(false).0,
             }),
             protocol,
@@ -3204,6 +3207,15 @@ impl PeerSession {
         read_control_frame(&mut guard).await
     }
 
+    /// Clipboard, screenshot and file payloads being sent or received on this session.
+    pub fn bulk_transfers(&self) -> usize {
+        self.extras.bulk_in_progress.load(Ordering::Acquire)
+    }
+
+    fn bulk_started(&self) -> BulkInProgress {
+        BulkInProgress::start(&self.extras.bulk_in_progress)
+    }
+
     /// Lane 3: Opens a low-priority bulk unidirectional stream and transmits `total_bytes`.
     pub async fn send_bulk_stream(
         &self,
@@ -3211,6 +3223,7 @@ impl PeerSession {
         total_bytes: u64,
         chunk_size: usize,
     ) -> Result<BulkStats, TransportError> {
+        let _in_progress = self.bulk_started();
         let mut send = self.bulk_conn().open_uni().await?;
         let _ = send.set_priority(self.config.bulk_stream_priority);
         write_bulk_stream(&mut send, payload_id, total_bytes, chunk_size).await
@@ -3229,6 +3242,7 @@ impl PeerSession {
         mime_type: String,
         bytes: &[u8],
     ) -> Result<SentBulkSummary, TransportError> {
+        let _in_progress = self.bulk_started();
         let mut send = self.bulk_conn().open_uni().await?;
         let _ = send.set_priority(self.interactive_bulk_priority());
         write_clipboard_bulk(&mut send, offer_id, mime_type, bytes).await
@@ -3242,6 +3256,7 @@ impl PeerSession {
         mime_type: String,
         bytes: &[u8],
     ) -> Result<SentBulkSummary, TransportError> {
+        let _in_progress = self.bulk_started();
         let mut send = self.bulk_conn().open_uni().await?;
         let _ = send.set_priority(self.interactive_bulk_priority());
         let summary = write_clipboard_bulk(&mut send, offer_id, mime_type, bytes).await?;
@@ -3264,6 +3279,7 @@ impl PeerSession {
         relative_path: String,
         source_path: &Path,
     ) -> Result<SentBulkSummary, TransportError> {
+        let _in_progress = self.bulk_started();
         let total_bytes = tokio::fs::metadata(source_path).await?.len();
         if total_bytes >= STRIPED_MIN_BYTES {
             let (framed_v2, shared_file) = probe_file_compressible(source_path, total_bytes).await?;
@@ -3300,6 +3316,7 @@ impl PeerSession {
         &self,
         capture: &CapturedScreen,
     ) -> Result<SentBulkSummary, TransportError> {
+        let _in_progress = self.bulk_started();
         let mut send = self.bulk_conn().open_uni().await?;
         let _ = send.set_priority(self.interactive_bulk_priority());
         write_screenshot_bulk(&mut send, capture).await
@@ -3315,6 +3332,7 @@ impl PeerSession {
         is_pull_reply: bool,
         source_path: &Path,
     ) -> Result<SentBulkSummary, TransportError> {
+        let _in_progress = self.bulk_started();
         let total_bytes = tokio::fs::metadata(source_path).await?.len();
         if total_bytes >= STRIPED_MIN_BYTES {
             let (framed_v2, shared_file) = probe_file_compressible(source_path, total_bytes).await?;
@@ -3362,7 +3380,8 @@ impl PeerSession {
         if let Some(queued) = self.pending_bulk_handles.lock().await.pop_front() {
             return Ok(queued);
         }
-        self.accept_next_logical_bulk().await
+        let stream = self.accept_next_logical_bulk().await?;
+        Ok(stream.counted(&self.extras.bulk_in_progress))
     }
 
     async fn classify_incoming_uni(
@@ -3441,6 +3460,7 @@ impl PeerSession {
                     match accepted {
                         Ok(recv) => match self.classify_incoming_uni(recv).await {
                             Ok(Some(other)) => {
+                                let other = other.counted(&self.extras.bulk_in_progress);
                                 self.pending_bulk_handles.lock().await.push_back(other);
                             }
                             Err(e) if e.is_connection_closed() => {
@@ -3476,7 +3496,11 @@ impl PeerSession {
         let _ = self.extras.lease_stop.send(true);
         self.stripe_coordinator.abort_all();
         let bytes = reason.as_bytes();
-        self.connection.close(VarInt::from_u32(0), bytes);
+        // Closing twice would replace the peer's reason with ours, and a path upgrade is told
+        // from a lost connection by that reason.
+        if self.connection.close_reason().is_none() {
+            self.connection.close(VarInt::from_u32(0), bytes);
+        }
         if let Ok(mut lanes) = self.bulk_lanes.write() {
             for bulk in lanes.drain(..) {
                 bulk.close(VarInt::from_u32(0), bytes);

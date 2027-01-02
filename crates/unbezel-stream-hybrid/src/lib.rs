@@ -583,6 +583,23 @@ impl HybridEncoder {
         }
     }
 
+    /// Marks only `regions` as showing video. Every other tile is sharpened last, as a check.
+    /// Zero heap allocations.
+    pub fn mark_video_regions_for_settle(&mut self, regions: &[Rect]) {
+        if self.config.enable_video_routing {
+            self.classifier
+                .mark_regions_as_video_for_settle(&self.grid, regions);
+        }
+    }
+
+    /// Replaces the per-frame `SettleRefine` byte cap. An unlimited encoder (`0`) stays so.
+    pub fn set_settle_byte_budget(&mut self, bytes: usize) {
+        let cap = &mut self.config.classifier.max_settle_bytes_per_frame;
+        if *cap != 0 {
+            *cap = bytes.max(1);
+        }
+    }
+
     /// Marks all tiles intersecting `rect` for lossless `SettleRefine` after `settle_delay_frames`
     /// stationary frames. Zero heap allocations.
     pub fn mark_rect_for_settle(&mut self, rect: Rect) {
@@ -958,22 +975,25 @@ fn encode_core_fields(
 fn retain_exact_blits(
     scroll: &ScrollDetector,
     grid: &mut TileGrid,
-    classifier: &TileClassifier,
+    classifier: &mut TileClassifier,
     blits: &mut Vec<BlitOp>,
 ) {
     // The detector verifies against the captured pixels. A video source
     // can differ at the viewer, so put the destination back in the dirty
     // grid and encode it against the unmoved canvas instead.
     for planned in scroll.planned_blits() {
-        if classifier.has_active_video()
-            && grid
-                .indices_in(planned.op.src_rect())
-                .any(|i| classifier.may_be_lossy(i))
-        {
+        let source = || grid.indices_in(planned.op.src_rect());
+        if classifier.has_active_video() && source().any(|i| classifier.is_lossy(i)) {
             for i in grid.indices_in(planned.op.dst_rect()) {
                 grid.dirty_flags_mut()[i] = true;
             }
         } else {
+            // The move carries an unconfirmed source along with it.
+            if classifier.has_active_video() && source().any(|i| classifier.needs_recheck(i)) {
+                for i in grid.indices_in(planned.op.dst_rect()) {
+                    classifier.mark_recheck(i);
+                }
+            }
             blits.push(planned.op);
         }
     }

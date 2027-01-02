@@ -247,7 +247,18 @@ struct PendingRoiBatch {
     effective_frame_id: u32,
     clear_all: bool,
     tile_size: u32,
+    /// Announced number of regions, `0` if unknown.
+    region_count: u8,
     regions: Vec<HybridRect>,
+}
+
+impl PendingRoiBatch {
+    /// Showing video in only some of its regions would leave old pixels in the others.
+    fn is_usable(&self) -> bool {
+        !self.clear_all
+            && !self.regions.is_empty()
+            && (self.region_count == 0 || self.regions.len() == usize::from(self.region_count))
+    }
 }
 
 /// Unified USP v1 media receiver supporting `HybridAdaptive`, `UltraLowLatencyVideo`, and
@@ -1134,6 +1145,7 @@ impl UspReceiver {
                 height,
                 tile_size,
                 effective_frame_id,
+                region_count,
             }) => {
                 self.packets_received += 1;
                 let _ = self.record_urgent_packet_seq(hdr.packet_seq, rx_ts_us);
@@ -1146,6 +1158,7 @@ impl UspReceiver {
                     width,
                     height,
                     tile_size,
+                    region_count,
                 );
             }
             _ => {}
@@ -1677,6 +1690,7 @@ impl UspReceiver {
         width: u16,
         height: u16,
         tile_size: u16,
+        region_count: u8,
     ) {
         // Priority-0 `ControlSync::VideoRegionRect` packets routinely overtake bulk media packets.
         // Stage them by `effective_frame_id` instead of mutating live `hybrid_video_regions`
@@ -1710,6 +1724,7 @@ impl UspReceiver {
             .find(|b| b.effective_frame_id == effective_frame_id)
         {
             batch.tile_size = ts;
+            batch.region_count = region_count;
             if clear_all {
                 batch.clear_all = true;
                 batch.regions.clear();
@@ -1718,8 +1733,10 @@ impl UspReceiver {
                     batch.clear_all = false;
                     batch.regions.clear();
                 }
+                // Every region is sent twice.
                 if let Some(r) = rect
                     && batch.regions.len() < 16
+                    && !batch.regions.contains(&r)
                 {
                     batch.regions.push(r);
                 }
@@ -1747,6 +1764,7 @@ impl UspReceiver {
             effective_frame_id,
             clear_all,
             tile_size: ts,
+            region_count,
             regions,
         });
     }
@@ -2929,9 +2947,9 @@ impl UspReceiver {
     ) {
         self.compositor_has_base = false;
         match roi_batch {
-            Some(batch)
-                if had_clean_sharp_base && !batch.clear_all && !batch.regions.is_empty() =>
-            {
+            Some(mut batch) if had_clean_sharp_base && batch.is_usable() => {
+                // Arrival order is not a change.
+                batch.regions.sort_unstable_by_key(|r| (r.y, r.x));
                 // If the active ROI rectangle set changed since the previous deferred video frame,
                 // flush the previous video frame using its OLD ROI mask BEFORE switching to the
                 // new ROI set so newly uncovered tiles receive fresh pixels.
@@ -6356,8 +6374,8 @@ mod tests {
 
         // 1. Stage Priority-0 ROI for fid=1 (left half [0..128]) AND preemptive ROI for fid=2
         //    (right half [128..256]) BEFORE fid=1 even finishes decoding!
-        rx.stage_video_region_rect(1, true, false, 0, 0, 128, 128, 64);
-        rx.stage_video_region_rect(2, true, false, 128, 0, 128, 128, 64);
+        rx.stage_video_region_rect(1, true, false, 0, 0, 128, 128, 64, 1);
+        rx.stage_video_region_rect(2, true, false, 128, 0, 128, 128, 64, 1);
         assert!(rx.hybrid_roi_mask().is_none());
 
         // Decode video fid=1 (solid green [10, 220, 10]) -> activates fid=1 ROI [0..128] only!
@@ -6444,7 +6462,7 @@ mod tests {
         //    invalidate `compositor_sharp_valid` and refuse to overlay stale sharp tiles!
         rx.desktop.decoded(4, 4000, true, true);
         rx.compositor_sharp_valid = true;
-        rx.stage_video_region_rect(6, true, false, 0, 0, 128, 128, 64);
+        rx.stage_video_region_rect(6, true, false, 0, 0, 128, 128, 64, 0);
         rx.finish_decoded_video_frame(
             VideoMeta {
                 frame_id: 6,

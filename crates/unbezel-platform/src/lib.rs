@@ -47,11 +47,12 @@ pub use latency::{
 };
 pub use mock::MockPlatform;
 pub use privacy::{
-    DEFAULT_TRIPLE_ESC_WINDOW, DisplaySleepAssertionGuard, HostSleepPolicy, HostWakeLockController,
-    PRIVACY_CURTAIN_HINT, PixelRect, PrivacyCurtainConfig, PrivacyCurtainGuard,
-    PrivacyEscapeCallback, ScreenPowerState, SystemSleepAssertionGuard, TripleEscTracker,
-    WakeDisplayOutcome, is_display_asleep, is_on_ac_power, local_screen_state, lock_screen,
-    should_hold_system_sleep_assertion, wake_display, wake_display_and_wait, wake_display_detailed,
+    DEFAULT_TRIPLE_ESC_WINDOW, DisplaySleepAssertionGuard, FineTimerGuard, HostSleepPolicy,
+    HostWakeLockController, PRIVACY_CURTAIN_HINT, PixelRect, PrivacyCurtainConfig,
+    PrivacyCurtainGuard, PrivacyEscapeCallback, ScreenPowerState, SystemSleepAssertionGuard,
+    TripleEscTracker, WakeDisplayOutcome, is_display_asleep, is_on_ac_power, local_screen_state,
+    lock_screen, should_hold_system_sleep_assertion, wake_display, wake_display_and_wait,
+    wake_display_detailed,
 };
 pub use shortcut::{
     GlobalShortcut, GlobalShortcutCallback, GlobalShortcutEvent, GlobalShortcutId,
@@ -120,9 +121,12 @@ pub fn play_otp_chime() {
         let _ = std::thread::Builder::new()
             .name("unbezel-otp-chime".to_owned())
             .spawn(|| {
-                let sound = ["/System/Library/Sounds/Tink.aiff", "/System/Library/Sounds/Pop.aiff"]
-                    .into_iter()
-                    .find(|p| std::path::Path::new(p).exists());
+                let sound = [
+                    "/System/Library/Sounds/Tink.aiff",
+                    "/System/Library/Sounds/Pop.aiff",
+                ]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).exists());
                 if let Some(path) = sound {
                     let _ = std::process::Command::new("/usr/bin/afplay")
                         .args(["-v", "0.35", path])
@@ -348,8 +352,7 @@ pub(crate) fn classify_windows_external_drag(probe: &WindowsDragProbe) -> bool {
         if origin.menu_or_move_size || origin.capture_pid == Some(probe.self_pid) {
             return false;
         }
-        if origin.capture_is_ole_drag
-            && origin.capture_pid.is_some_and(|pid| pid != probe.self_pid)
+        if origin.capture_is_ole_drag && origin.capture_pid.is_some_and(|pid| pid != probe.self_pid)
         {
             return true;
         }
@@ -378,8 +381,7 @@ pub(crate) fn classify_windows_external_drag(probe: &WindowsDragProbe) -> bool {
         return true;
     }
     probe.foreground.is_none()
-        && (probe.foreground_window_pid == Some(img_pid)
-            || probe.press_origin_pid == Some(img_pid))
+        && (probe.foreground_window_pid == Some(img_pid) || probe.press_origin_pid == Some(img_pid))
 }
 
 pub const SUPPORTS_FILE_DRAG: bool = cfg!(any(target_os = "macos", windows));
@@ -523,7 +525,10 @@ pub fn stop_windows_input_service(max_wait: std::time::Duration) -> bool {
 }
 
 /// Launches an executable elevated via Windows `ShellExecuteExW("runas")` without waiting.
-pub fn run_windows_elevated_detached(exe: &std::path::Path, args: &str) -> Result<(), PlatformError> {
+pub fn run_windows_elevated_detached(
+    exe: &std::path::Path,
+    args: &str,
+) -> Result<(), PlatformError> {
     #[cfg(target_os = "windows")]
     {
         win_elevated::shell_execute_runas_detached(exe, args).map_err(PlatformError::Os)
@@ -571,7 +576,9 @@ pub fn request_windows_signed_service_update(
     #[cfg(target_os = "windows")]
     {
         win_elevated::request_signed_service_update(req, wait_timeout).map_err(|err| match err {
-            win_elevated::ConnectElevatedError::Outdated(msg) => PlatformError::PermissionDenied(msg),
+            win_elevated::ConnectElevatedError::Outdated(msg) => {
+                PlatformError::PermissionDenied(msg)
+            }
             win_elevated::ConnectElevatedError::Other(msg) => PlatformError::Os(msg),
         })
     }

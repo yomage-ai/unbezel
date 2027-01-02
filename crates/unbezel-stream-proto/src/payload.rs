@@ -1116,6 +1116,9 @@ pub enum ControlSync {
         tile_size: u16,
         /// 24-bit `frame_id` of the hardware video frame to which this ROI mask applies.
         effective_frame_id: u32,
+        /// How many rectangles that frame has, so a lost one is noticed. `0` if the sender
+        /// predates this field. Older receivers ignore it.
+        region_count: u8,
     },
     /// Selective negative acknowledgement (NACK) requesting retransmission of missing source
     /// symbols `base_sym_idx + bit_index` for `frame_id`.
@@ -1331,6 +1334,7 @@ const fn control_sync_to_fields(
             height,
             tile_size,
             effective_frame_id,
+            region_count,
         } => {
             let subflag = (reset_regions as u8) | ((clear_all as u8) << 1);
             let p0 = (y as u32) | ((width as u32) << 16);
@@ -1341,7 +1345,7 @@ const fn control_sync_to_fields(
                 x,
                 p0,
                 p1,
-                mask_frame_id(effective_frame_id),
+                mask_frame_id(effective_frame_id) | ((region_count as u32) << 24),
             ))
         }
         ControlSync::Nack {
@@ -1520,6 +1524,7 @@ pub fn decode_control_sync(buf: &[u8]) -> Result<ControlSync, ProtoError> {
                 height: (p1 & 0xFFFF) as u16,
                 tile_size: (p1 >> 16) as u16,
                 effective_frame_id: mask_frame_id(p2),
+                region_count: (p2 >> 24) as u8,
             })
         }
         ControlSyncKind::Nack => {

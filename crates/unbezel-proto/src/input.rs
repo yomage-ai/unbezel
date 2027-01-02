@@ -253,6 +253,10 @@ pub enum WanP2pSignal {
         attempt_id: u64,
         reason: String,
     },
+    /// The first message in each direction on a new connection that is about to replace the
+    /// current one: "I am ready to switch" from the side that answered, then "I have switched"
+    /// from the side that offered. Gated by [`crate::ControlCapabilities::PATH_HANDOFF`].
+    Ready,
 }
 
 /// Reliable high-priority control plane message.

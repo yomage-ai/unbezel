@@ -1,6 +1,8 @@
 //! Synthetic desktop for cross-machine verification. Compiled only with
 //! verify-stream. No native input, clipboard or screen access.
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unbezel_platform::{InputInjector, PlatformError};
 use unbezel_proto::{ButtonState, KeyCode, KeyState, MouseButton};
@@ -164,10 +166,138 @@ fn grid_errors(data: &[u8], (w, h): (u32, u32), stride: usize, id: u8) -> (usize
     (checked, wrong)
 }
 
+/// Every colour the synthetic code pane is drawn with, in BGR order. The background is first.
+const PANE: [[u8; 3]; 6] = [
+    [32, 26, 24],
+    [240, 210, 150],
+    [160, 225, 165],
+    [140, 185, 245],
+    [225, 225, 225],
+    [195, 235, 175],
+];
+/// Share of the pane, in permille, that must have its exact colour for the text to count as sharp.
+/// Chroma subsampling alone moves every glyph edge off these colours.
+const SHARP_PERMILLE: usize = 995;
+
+/// How much of the code pane shows its exact colours, in permille. `None` while the scene covers
+/// the pane with motion, or shows the grid. Either channel order is accepted.
+fn pane_sharpness(data: &[u8], stride: usize) -> Option<usize> {
+    sharpness_in(data, stride, [0, 1, 2]).or_else(|| sharpness_in(data, stride, [2, 1, 0]))
+}
+
+fn sharpness_in(data: &[u8], stride: usize, order: [usize; 3]) -> Option<usize> {
+    let rows = data.len() / 4 / stride.max(1);
+    if stride < 256 || rows < 128 {
+        return None;
+    }
+    let close =
+        |px: &[u8], colour: [u8; 3], by: u8| (0..3).all(|i| px[order[i]].abs_diff(colour[i]) <= by);
+    let (mut total, mut background, mut exact) = (0_usize, 0_usize, 0_usize);
+    for y in (rows / 4..rows - 32).step_by(3) {
+        for x in 8..stride / 2 - 16 {
+            let px = &data[(y * stride + x) * 4..][..4];
+            total += 1;
+            background += usize::from(close(px, PANE[0], 5));
+            exact += usize::from(PANE.iter().any(|&colour| close(px, colour, 2)));
+        }
+    }
+    (background * 2 > total).then(|| exact * 1000 / total)
+}
+
+/// Writes the newest report of each file on its own thread. An atomic write waits while a virus
+/// scanner holds the file, and on the receive thread that wait would freeze the picture under test.
+struct Reports(mpsc::Sender<(&'static str, String)>);
+
+impl Default for Reports {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel::<(&'static str, String)>();
+        std::thread::spawn(move || {
+            while let Ok((name, text)) = rx.recv() {
+                let mut newest = BTreeMap::from([(name, text)]);
+                newest.extend(rx.try_iter());
+                for (name, text) in newest {
+                    let _ = storage::write_atomic(&storage::data_dir().join(name), text.as_bytes());
+                }
+            }
+        });
+        Self(tx)
+    }
+}
+
+/// How long still text was not shown sharply.
+#[derive(Default)]
+struct Clarity {
+    frames: u64,
+    sharp: u64,
+    worst: Option<usize>,
+    blurred_us: u128,
+    longest_us: u128,
+    seen_us: u128,
+    last: Option<(u128, bool)>,
+    streak_us: u128,
+    written_us: u128,
+    /// Start, length and worst value of each soft spell, to line up with the sender's log.
+    spells: Vec<(u128, u128, usize)>,
+}
+
+impl Clarity {
+    /// Returns a report from time to time.
+    fn frame(&mut self, now: u128, permille: Option<usize>) -> Option<String> {
+        if let Some((at, sharp)) = self.last.take() {
+            let shown = now.saturating_sub(at);
+            self.seen_us += shown;
+            if !sharp {
+                self.blurred_us += shown;
+                self.streak_us += shown;
+                self.longest_us = self.longest_us.max(self.streak_us);
+                if let Some(spell) = self.spells.last_mut() {
+                    spell.1 = self.streak_us;
+                }
+            }
+        }
+        let Some(permille) = permille else {
+            self.streak_us = 0;
+            return None;
+        };
+        let sharp = permille >= SHARP_PERMILLE;
+        if sharp {
+            self.streak_us = 0;
+        } else if self.streak_us == 0 && self.spells.len() < 64 {
+            self.spells.push((now, 0, permille));
+        } else if let Some(spell) = self.spells.last_mut() {
+            spell.2 = spell.2.min(permille);
+        }
+        self.frames += 1;
+        self.sharp += u64::from(sharp);
+        self.worst = Some(self.worst.map_or(permille, |worst| worst.min(permille)));
+        self.last = Some((now, sharp));
+        (now.saturating_sub(self.written_us) >= 250_000).then(|| {
+            self.written_us = now;
+            let spells: Vec<_> = self
+                .spells
+                .iter()
+                .map(|&(at, us, worst)| (at / 1000, us / 1000, worst))
+                .collect();
+            serde_json::json!({
+                "frames": self.frames,
+                "sharp": self.sharp,
+                "worst_permille": self.worst,
+                "shown_ms": self.seen_us / 1000,
+                "blurred_ms": self.blurred_us / 1000,
+                "longest_blur_ms": self.longest_us / 1000,
+                "spells_ms": spells,
+            })
+            .to_string()
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Observer {
     last: Option<(u8, usize, usize)>,
     scratch: Vec<u8>,
+    clarity: Clarity,
+    reports: Reports,
 }
 
 impl Observer {
@@ -194,24 +324,25 @@ impl Observer {
         } else {
             (rgba, presented as usize)
         };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros();
+        // Scaling for display blends colours, which says nothing about the stream.
+        let sharpness = (stride == source.0 as usize)
+            .then(|| pane_sharpness(pixels, stride))
+            .flatten();
+        if let Some(report) = self.clarity.frame(now, sharpness) {
+            let _ = self.reports.0.send(("virtual-clarity.json", report));
+        }
         if let Some(id) = decode(pixels, source.0 as usize, stride) {
             let (checked, wrong) = grid_errors(pixels, source, stride, id);
             if self.last == Some((id, checked, wrong)) {
                 return;
             }
-            let ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_micros();
-            let path = storage::data_dir().join("virtual-echo.txt");
-            if storage::write_atomic(
-                &path,
-                format!("{session} {id} {ts} {checked} {wrong}").as_bytes(),
-            )
-            .is_ok()
-            {
-                self.last = Some((id, checked, wrong));
-            }
+            let report = format!("{session} {id} {now} {checked} {wrong}");
+            let _ = self.reports.0.send(("virtual-echo.txt", report));
+            self.last = Some((id, checked, wrong));
         }
     }
 }
@@ -242,6 +373,63 @@ mod tests {
                 assert_eq!(super::grid_errors(&pixels, (320, 180), 320, 254), (50, 1));
             }
         }
+    }
+
+    #[test]
+    fn tells_sharp_text_from_softened_text() {
+        use unbezel_stream_hw::{SyntheticCaptureSource, VideoCaptureSource};
+        let (w, h) = (640_u32, 360_u32);
+        let mut src = SyntheticCaptureSource::with_resolution(w, h, 60).unwrap();
+        src.exercise_transitions();
+        src.start().unwrap();
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        // Seconds 0 to 4 keep the code pane on screen, the last two beside a moving region.
+        for _ in 0..240 {
+            let frame = src.next_frame(std::time::Duration::ZERO).unwrap();
+            frame.surface.read_bgra_into(&mut pixels).unwrap();
+            assert_eq!(super::pane_sharpness(&pixels, w as usize), Some(1000));
+        }
+        let soft: Vec<u8> = (0..pixels.len())
+            .map(|i| pixels[i].midpoint(*pixels.get(i + 4).unwrap_or(&0)))
+            .collect();
+        assert!(super::pane_sharpness(&soft, w as usize).unwrap() < super::SHARP_PERMILLE);
+        let swapped: Vec<u8> = pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[b, g, r, a]| [r, g, b, a])
+            .collect();
+        assert_eq!(super::pane_sharpness(&swapped, w as usize), Some(1000));
+        // Motion covers everything from here on.
+        for _ in 0..60 {
+            let frame = src.next_frame(std::time::Duration::ZERO).unwrap();
+            frame.surface.read_bgra_into(&mut pixels).unwrap();
+            assert_eq!(super::pane_sharpness(&pixels, w as usize), None);
+        }
+    }
+
+    #[test]
+    fn counts_how_long_text_was_soft() {
+        let mut clarity = super::Clarity::default();
+        for (at, permille) in [
+            (0, Some(1000)),
+            (100, Some(900)),
+            (200, Some(950)),
+            (300, Some(1000)),
+            (400, Some(900)),
+            (450, None),
+            (500, Some(1000)),
+        ] {
+            clarity.frame(at, permille);
+        }
+        assert_eq!(
+            (clarity.blurred_us, clarity.longest_us, clarity.seen_us),
+            (250, 200, 450)
+        );
+        assert_eq!(
+            (clarity.frames, clarity.sharp, clarity.worst),
+            (6, 3, Some(900))
+        );
     }
 
     #[test]

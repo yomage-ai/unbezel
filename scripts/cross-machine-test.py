@@ -499,6 +499,9 @@ def view(
                 ]
             }
             inst.record(mode, "-grid.json").write_text(json.dumps(result["grid"]), encoding="utf-8")
+            clarity = inst.home / "virtual-clarity.json"
+            if clarity.exists():
+                result["clarity"] = json.loads(clarity.read_text(encoding="utf-8"))
             echo_sample(inst, peer, stream["session_id"], 0, "type")
         if os.name == "nt" and source == "mixed":
             _, mod = instance(name)

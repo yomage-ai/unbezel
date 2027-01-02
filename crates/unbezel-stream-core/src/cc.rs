@@ -1357,6 +1357,44 @@ impl UspCc {
         self.last_control_ts_us = recv_ts_us;
     }
 
+    /// Moves the target for a caller that judged the path itself, from its own packets.
+    ///
+    /// `delivered_bps` is what the path carried in the judged window. While packets wait on the
+    /// path that is its capacity, so an overused path drops to just below it and no further.
+    pub fn on_path_state(&mut self, now_us: u64, state: BandwidthState, delivered_bps: u64) {
+        let dt_us = if self.last_control_ts_us == 0 {
+            self.config.control_interval_us
+        } else {
+            now_us.saturating_sub(self.last_control_ts_us)
+        };
+        self.last_control_ts_us = now_us;
+        self.delivery_rate_bps = delivered_bps;
+        self.state = state;
+        match state {
+            BandwidthState::Overusing => {
+                let floor = self.config.min_bitrate_bps;
+                let drain = (delivered_bps / 25 * 22).max(self.target_bitrate_bps / 2);
+                self.target_bitrate_bps = drain.max(floor).min(self.target_bitrate_bps);
+                self.last_cut_ts_us = now_us;
+            }
+            // Hold while the receiver's decode queue is backed up.
+            BandwidthState::Underusing if self.decode_fps_divisor == 1 => {
+                self.probe_up((dt_us as f64 / 1_000_000.0).clamp(0.0, 0.25));
+            }
+            _ => self.state = BandwidthState::Normal,
+        }
+    }
+
+    fn probe_up(&mut self, dt_sec: f64) {
+        let mult_inc = (self.target_bitrate_bps as f64) * self.config.probe_gain_per_sec * dt_sec;
+        let add_inc = 1_200_000.0 * dt_sec; // minimum 1.2 Mbps/s smooth additive recovery
+        let next_bps = self
+            .target_bitrate_bps
+            .saturating_add(mult_inc.max(add_inc) as u64);
+        self.target_bitrate_bps =
+            next_bps.clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
+    }
+
     /// Applies sender-side feedback received in a USP `FeedbackAck` packet.
     ///
     /// Propagates delay gradient, delivery rate, loss rate, and burst telemetry
@@ -1482,14 +1520,7 @@ impl UspCc {
                 self.state = BandwidthState::Normal;
             } else {
                 self.state = BandwidthState::Underusing;
-                let mult_inc =
-                    (self.target_bitrate_bps as f64) * self.config.probe_gain_per_sec * dt_sec;
-                let add_inc = 1_200_000.0 * dt_sec; // minimum 1.2 Mbps/s smooth additive recovery
-                let next_bps = self
-                    .target_bitrate_bps
-                    .saturating_add(mult_inc.max(add_inc) as u64);
-                self.target_bitrate_bps =
-                    next_bps.clamp(self.config.min_bitrate_bps, self.config.max_bitrate_bps);
+                self.probe_up(dt_sec);
                 self.suggested_qp_delta = (self.suggested_qp_delta - 1).max(-4);
             }
         } else {

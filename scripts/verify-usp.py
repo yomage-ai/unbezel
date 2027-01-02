@@ -83,7 +83,7 @@ MODELS = {
     "QuicPacing": (6, {"unpaced": "NoSelfEviction", "headroom": "NoSelfEviction",
                        "blind": "NoQueueOverflow", "oversize": "BoundedSettle"}),
     "HybridRoi": (8, {"early": "FrameBound", "late": "FrameBound", "sticky": "FrameBound",
-                      "gap": "FrameBound", "switch": "Canvas"}),
+                      "gap": "FrameBound", "switch": "Canvas", "partial": "FrameBound"}),
     "EncoderRecovery": (5, {"skip": "CleanSkip", "unsafe": "Reference", "spiral": "Recovery"}),
     "PriorityReorder": (4, {"eager": "NoFalseLoss", "forever": "Expiry"}),
     "ClockDomain": (4, {"raw": "SameEpoch", "unbounded": "BoundedAge"}),
@@ -161,7 +161,9 @@ def check(jar, model, mode, prop=None, width=None):
     else:
         code, expected = 12, f"Invariant {prop} is violated"
     expected_width = MODELS[model][0] if width is None else width
-    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+    # A virus scanner may still hold a state file when TLC exits. That is not a model failure.
+    tmp = tempfile.mkdtemp(dir=OUT)
+    try:
         directory = Path(tmp)
         shutil.copyfile(MODEL / f"{model}.tla", directory / f"{model}.tla")
         config = (MODEL / f"{model}.cfg").read_text(encoding="utf-8").replace('"fixed"', f'"{mode}"')
@@ -212,6 +214,8 @@ def check(jar, model, mode, prop=None, width=None):
             table = OUT / "transitions.txt" if model == "Desktop" else dest / f"{model}{suffix}.txt"
             table.write_text("\n".join(sorted(rows)) + "\n", encoding="utf-8")
             return table, len(rows)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def replay(target, test, env, messages, package="unbezel-stream"):

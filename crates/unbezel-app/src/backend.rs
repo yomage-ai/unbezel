@@ -3325,9 +3325,23 @@ impl BackendState {
     }
 
     fn activate_peer_session(&mut self, session: PeerSession, inbound_listener_gen: Option<u64>) {
+        if !self.admit_peer_session(&session) {
+            return;
+        }
+        self.register_peer_session(&session, inbound_listener_gen);
+        if let Some(ref hub) = self.hub_client {
+            let _ = hub.send(HubCommand::AddPeer {
+                session,
+                preferred_edge: Some(self.peer_side),
+                origin_mm: None,
+            });
+        }
+    }
+
+    /// Closes `session` and returns `false` unless it belongs to one of the user's own devices.
+    fn admit_peer_session(&mut self, session: &PeerSession) -> bool {
         let peer_id = session.remote_device().id.as_str().to_owned();
         let fp = session.peer_key();
-        let code = session.remote_fingerprint().short_code();
         if session.is_closed()
             || session.personal_link().is_none()
             || !self.personal.allows(&fp)
@@ -3346,8 +3360,16 @@ impl BackendState {
                 self.revoke_pending_relay_circuit_if_matches(&fp_lower, circuit_id);
             }
             session.close("identity changed or personal admission required");
-            return;
+            return false;
         }
+        true
+    }
+
+    /// Everything that follows the peer's connection, apart from the hub itself.
+    fn register_peer_session(&mut self, session: &PeerSession, inbound_listener_gen: Option<u64>) {
+        let peer_id = session.remote_device().id.as_str().to_owned();
+        let fp = session.peer_key();
+        let code = session.remote_fingerprint().short_code();
         let _ = self.clear_pending_inbound_for_fp(&code, "peer session activated");
         self.version_mismatches.retain(|m| m.peer_id != peer_id);
         self.peer_fingerprints.insert(peer_id.clone(), fp.clone());
@@ -3384,11 +3406,6 @@ impl BackendState {
             let _ = hub.set_peer_policy(DeviceId::new(peer_id.as_str()), policy);
             let mode = self.effective_crossing_mode(&peer_id, Some(&fp), via_wan);
             let _ = hub.set_peer_crossing_mode(DeviceId::new(peer_id.as_str()), mode);
-            let _ = hub.send(HubCommand::AddPeer {
-                session,
-                preferred_edge: Some(self.peer_side),
-                origin_mm: None,
-            });
         }
     }
 }
@@ -7375,6 +7392,13 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 let _ = hub.record_p2p_attempt(*record);
             }
             match result {
+                Ok((session, strategy))
+                    if session
+                        .negotiated_capabilities()
+                        .contains(unbezel_proto::ControlCapabilities::PATH_HANDOFF) =>
+                {
+                    st.begin_p2p_handoff(fp, &peer_id, session, strategy);
+                }
                 Ok((session, strategy)) => {
                     if st.is_fp_user_busy(&fp, Some(peer_id.as_str())) {
                         // Mirror mobile `wan_relay`: defer adopting a completed P2P session if the
@@ -7638,7 +7662,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     let keep = live_relay_circuits.get(&fp).copied();
                     st.revoke_tracked_relay_circuit(&fp, keep);
                 }
-                st.relay.p2p_capable_fps.retain(|fp| {
+                st.relay.p2p_capable_fps.retain(|fp, _| {
                     st.connected_peers
                         .iter()
                         .any(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(fp))
@@ -8270,9 +8294,13 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             }
             HubNotification::WanP2pReady {
                 full_fingerprint_hex,
+                supports_handoff,
                 ..
             } => {
-                st.on_peer_wan_p2p_ready(&full_fingerprint_hex);
+                st.on_peer_wan_p2p_ready(&full_fingerprint_hex, supports_handoff);
+            }
+            HubNotification::PathUpgradeFinished { peer_id, result } => {
+                st.handle_path_upgrade_finished(&peer_id, result);
             }
             HubNotification::WanP2pSignalReceived {
                 from,

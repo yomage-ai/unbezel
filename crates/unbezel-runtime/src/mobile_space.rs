@@ -3611,6 +3611,7 @@ impl Actor {
             HubNotification::WanP2pReady {
                 peer_id,
                 full_fingerprint_hex,
+                ..
             } => {
                 let fp = full_fingerprint_hex.to_ascii_lowercase();
                 if let Some(route) = self

@@ -20,7 +20,7 @@ use std::{
 
 use ring::hkdf;
 
-use crate::{error::TransportError, udp::bind_tuned_udp_socket};
+use crate::{error::TransportError, recv_wait::recv_from, udp::bind_tuned_udp_socket};
 
 /// RFC 5389 STUN fixed 20-byte header size.
 pub const STUN_HEADER_LEN: usize = 20;
@@ -263,7 +263,7 @@ pub fn discover_reflexive_addr(
             }
             last_send = Instant::now();
         }
-        match socket.recv_from(&mut rx_buf) {
+        match recv_from(socket, &mut rx_buf) {
             Ok((n, src)) if src == stun_server => {
                 if let Ok(mapped) = decode_stun_binding_response(&rx_buf[..n], tx_id) {
                     result = Ok(mapped);
@@ -354,7 +354,7 @@ pub fn punch_udp_hole(
             last_blast = Instant::now();
         }
 
-        match socket.recv_from(&mut rx_buf) {
+        match recv_from(socket, &mut rx_buf) {
             Ok((n, src)) => {
                 if let Some(op) = decode_punch_packet(&rx_buf[..n], punch_token) {
                     verified_peer = Some(src);
@@ -421,7 +421,7 @@ impl StunResponder {
             .spawn(move || {
                 let mut buf = [0u8; 256];
                 while !stop_bg.load(Ordering::Acquire) {
-                    match socket.recv_from(&mut buf) {
+                    match recv_from(&socket, &mut buf) {
                         Ok((n, peer)) if n >= STUN_HEADER_LEN => {
                             let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
                             let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);

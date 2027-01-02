@@ -438,8 +438,19 @@ fn is_valid_sha256_hex(raw: &str) -> bool {
 
 /// Streams the update archive to `~/.unbezel/updates/<version>/`, computes SHA-256 on the fly,
 /// verifies the digest and optional Ed25519 signature, and extracts & validates the staged payload.
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn download_verify_and_stage<F>(
+    release: &AvailableRelease,
+    on_progress: F,
+) -> Result<StagedPayload, String>
+where
+    F: FnMut(u64, u64) + Send,
+{
+    download_verify_and_stage_in(&updates_root_dir(), release, on_progress).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn download_verify_and_stage_in<F>(
+    updates_root: &Path,
     release: &AvailableRelease,
     mut on_progress: F,
 ) -> Result<StagedPayload, String>
@@ -447,7 +458,7 @@ where
     F: FnMut(u64, u64) + Send,
 {
     let target = detect_install_target()?;
-    let version_dir = updates_root_dir().join(format!("v{}", release.version));
+    let version_dir = updates_root.join(format!("v{}", release.version));
     let _ = fs::remove_dir_all(&version_dir);
     fs::create_dir_all(&version_dir).map_err(|e| format!("创建更新缓存目录失败: {e}"))?;
 
@@ -2195,13 +2206,16 @@ mod tests {
         assert_eq!(release.version, "99.0.0");
 
         let mut last_received = 0u64;
-        let staged = download_verify_and_stage(&release, |got, _total| {
+        let updates_root = temp_root.join("updates");
+        let staged = download_verify_and_stage_in(&updates_root, &release, |got, _total| {
             last_received = got;
         })
         .await
         .expect("download and stage");
         assert!(last_received > 0);
         assert!(staged.staged_primary.exists());
+        // A test must never write to the data folder of the installed app.
+        assert!(staged.staged_primary.starts_with(&updates_root));
 
         server_task.abort();
         let _ = fs::remove_dir_all(&temp_root);

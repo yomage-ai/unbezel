@@ -1141,7 +1141,7 @@ impl UspStreamManager {
         let spawn_res = std::thread::Builder::new()
             .name(format!("unbezel-usp-tx-{session_id}"))
             .spawn(move || {
-                let _guard = WorkerCountGuard(active_workers);
+                let _guard = WorkerCountGuard::new(active_workers);
                 let _done = FinishFlagGuard(finished_for_thread);
                 run_remote_sender_lifecycle(
                     lifecycle_params,

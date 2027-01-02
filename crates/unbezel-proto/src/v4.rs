@@ -138,8 +138,12 @@ impl ControlCapabilities {
     /// and [`TLV_TAG_WOL_MAC_ADDRS`]).
     pub const WAKE_ON_LAN: Self = Self(1 << 20);
 
+    /// Agrees with the peer on when to switch connections (`WanP2pSignal::Ready`), so a better
+    /// path can replace the relay while the peer is being viewed.
+    pub const PATH_HANDOFF: Self = Self(1 << 21);
+
     /// Mask of all capability bits currently assigned in Control Protocol v4.
-    const ALL_KNOWN_BITS: u128 = (1 << 21) - 1;
+    const ALL_KNOWN_BITS: u128 = (1 << 22) - 1;
 
     /// Constructs a capability bitmask from raw `u128` bits, preserving unknown future bits.
     #[must_use]
@@ -228,14 +232,15 @@ impl ControlCapabilities {
     /// Default Control Protocol v4 capability set advertised by a hub running on `platform`.
     ///
     /// Matches the exact platform matrix previously advertised via v3 probe packets:
-    /// - Desktop OSes (`Windows`, `MacOs`, `Linux`) advertise [`Self::TASKS`]; mobile OSes do not.
+    /// - Desktop OSes (`Windows`, `MacOs`, `Linux`) advertise [`Self::TASKS`] and
+    ///   [`Self::PATH_HANDOFF`]; mobile OSes do not.
     /// - `MacOs` and `Windows` additionally advertise [`Self::FILE_DRAG`] and [`Self::FILE_CLIPBOARD`].
     /// - [`Self::MOBILE_TABLE`] is intentionally opt-in and never set by default.
     #[must_use]
     pub const fn for_platform(platform: Platform) -> Self {
         let mut bits = Self::hub_base().0;
         if !matches!(platform, Platform::Ios | Platform::Android) {
-            bits |= Self::TASKS.0;
+            bits |= Self::TASKS.0 | Self::PATH_HANDOFF.0;
         }
         if matches!(platform, Platform::MacOs | Platform::Windows) {
             bits |= Self::FILE_DRAG.0 | Self::FILE_CLIPBOARD.0;
@@ -249,7 +254,8 @@ impl ControlCapabilities {
     /// - [`HandshakeMode::PersonalPair`] and [`HandshakeMode::PersonalResume`] clear legacy
     ///   [`Self::SPACE_SYNC`] (signed personal links use the dedicated roster stream).
     /// - Non-personal links (`Standard`, `CircleInvite`, `SpaceAttest`) clear
-    ///   [`Self::MULTI_MONITOR`], [`Self::WAN_P2P`], and [`Self::WAN_P2P_SYMMETRIC_V2`].
+    ///   [`Self::MULTI_MONITOR`], [`Self::WAN_P2P`], [`Self::WAN_P2P_SYMMETRIC_V2`], and
+    ///   [`Self::PATH_HANDOFF`].
     #[must_use]
     pub const fn scoped_for_mode(self, mode: HandshakeMode) -> Self {
         match mode {
@@ -262,6 +268,7 @@ impl ControlCapabilities {
                     Self::MULTI_MONITOR.0
                         | Self::WAN_P2P.0
                         | Self::WAN_P2P_SYMMETRIC_V2.0
+                        | Self::PATH_HANDOFF.0
                         | Self::WAKE_ON_LAN.0,
                 ))
             }

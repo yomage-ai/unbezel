@@ -39,6 +39,7 @@ use crate::{
     error::TransportError,
     fallback::{MediaDatagramTransport, TransportKind},
     pool::{PacketBuf, PacketPool},
+    recv_wait::{recv_from, wait_readable},
     udp::{
         BoundedRing, NoopPacer, PacerHook, PriorityTxQueue, RX_BURST_MAX, ReceivedPacket,
         TelemetrySnapshot, TransportTelemetry, TxQueueWaitRing, UDP_SOCKET_BUFFER_TARGETS,
@@ -682,7 +683,10 @@ fn spawn_ubr3_rx_thread(args: RxThreadArgs) -> Result<JoinHandle<()>, std::io::E
             while !shutdown.load(Ordering::Acquire) {
                 let (n, stride, src) = if let Some(ref state) = udp_state {
                     let mut io_slices = [IoSliceMut::new(&mut raw)];
-                    match state.recv(UdpSockRef::from(&socket), &mut io_slices, &mut metas) {
+                    let received = wait_readable(&socket).and_then(|()| {
+                        state.recv(UdpSockRef::from(&socket), &mut io_slices, &mut metas)
+                    });
+                    match received {
                         Ok(0) => continue,
                         Ok(_) => {
                             let meta = metas[0];
@@ -693,7 +697,7 @@ fn spawn_ubr3_rx_thread(args: RxThreadArgs) -> Result<JoinHandle<()>, std::io::E
                         Err(_) => break,
                     }
                 } else {
-                    match socket.recv_from(&mut raw) {
+                    match recv_from(&socket, &mut raw) {
                         Ok((n, src)) => (n, n, src),
                         Err(e) if is_transient_rx_error(&e) => continue,
                         Err(_) => break,

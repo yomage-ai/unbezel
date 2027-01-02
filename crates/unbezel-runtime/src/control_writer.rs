@@ -122,6 +122,8 @@ pub(crate) const fn is_high_priority(msg: &ControlMessage) -> bool {
             | ControlMessage::RemoteCommandDone(_)
             | ControlMessage::RemoteCommandCancel { .. }
             | ControlMessage::DiagnosticsResponse(_)
+            // `Ready` must be the first message on a connection that replaces another.
+            | ControlMessage::WanP2pSignal(_)
     )
 }
 
