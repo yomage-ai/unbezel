@@ -2784,7 +2784,7 @@ async fn oneshot_large_png_survives_interleaved_heartbeats_and_ignores_shelf_fil
         let bulk_session = srv_session.clone();
         let bulk_task = tokio::spawn(async move {
             let _ = bulk_session
-                .send_clipboard_bulk(offer_id, "image/png".to_owned(), &big_png)
+                .send_clipboard_bulk_confirmed(offer_id, "image/png".to_owned(), &big_png)
                 .await;
         });
 
@@ -2804,7 +2804,9 @@ async fn oneshot_large_png_survives_interleaved_heartbeats_and_ignores_shelf_fil
             .expect("send header");
 
         let _ = tokio::join!(hb_task, bulk_task);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Keep the server endpoint and session alive until the client finishes reading and closes
+        // the session (instead of a fixed sleep that can race under loaded CI runners).
+        let _ = tokio::time::timeout(Duration::from_secs(12), srv_session.closed()).await;
     });
 
     let cli_session = cli_node
