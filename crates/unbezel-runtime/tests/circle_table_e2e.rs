@@ -1664,6 +1664,25 @@ async fn clipboard_files_are_lazy_private_repeatable_and_scoped_to_personal_peer
         .await
         .unwrap()
         .unwrap();
+    let HubNotification::FilePasteStarted(paste_progress) = recv_until(&mut hb, PATIENCE, |n| {
+        matches!(n, HubNotification::FilePasteStarted(_))
+    })
+    .await
+    .unwrap() else {
+        unreachable!()
+    };
+    assert_eq!(paste_progress.total, 5);
+    assert_eq!(
+        paste_progress
+            .meter
+            .bytes
+            .load(std::sync::atomic::Ordering::Acquire),
+        5
+    );
+    assert_eq!(
+        paste_progress.outcome.get(),
+        Some(&unbezel_platform::traits::FilePasteOutcome::Delivered)
+    );
     assert_eq!(std::fs::read(first.join("note.txt")).unwrap(), b"hello");
     assert!(first.join("empty").is_dir());
     assert!(!first.starts_with(dir.path().join("receiver")));

@@ -2464,6 +2464,7 @@ fn check_mac_pasteboard_encapsulation(
         "fn file_clipboard_sequence(",
         "fn read_local_files(",
         "fn install_file_clipboard(",
+        "fn install_tracked_file_clipboard(",
         "fn read_local_meta(",
         "fn read_local_bytes(",
         "fn write_local_bytes(",
@@ -2731,6 +2732,7 @@ const VALID_SYNTHETIC_MAC_PASTEBOARD: &str = r#"
         fn file_clipboard_sequence(&self) -> Option<u64> { let _ = self.acquire_pasteboard(); None }
         fn read_local_files(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
         fn install_file_clipboard(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
+        fn install_tracked_file_clipboard(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
         fn read_local_meta(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
         fn read_local_bytes(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
         fn write_local_bytes(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }

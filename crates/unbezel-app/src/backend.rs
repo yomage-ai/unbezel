@@ -355,6 +355,7 @@ pub(crate) enum UiPushEvent {
     },
     OpenUpdateDialog,
     QuitForUpdate,
+    FilePaste(Arc<unbezel_runtime::FilePasteProgress>),
     OtpHud(OtpHudEvent),
     NotifyHud(Box<NotifyHudEvent>),
     NotifyHudDismiss(NotifyHudDismissEvent),
@@ -7902,6 +7903,18 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     device_id: device_id.as_str().to_owned(),
                     is_local,
                     state,
+                });
+            }
+            HubNotification::FilePasteStarted(progress) => {
+                let proxy = st.proxy.clone();
+                tokio::spawn(async move {
+                    // Avoid flashing a window on an ordinary instant paste.
+                    time::sleep(Duration::from_millis(250)).await;
+                    if progress.outcome.get()
+                        != Some(&unbezel_platform::traits::FilePasteOutcome::Delivered)
+                    {
+                        let _ = proxy.send_event(UiPushEvent::FilePaste(progress));
+                    }
                 });
             }
             HubNotification::ClipboardOfferReceived(offer) => {

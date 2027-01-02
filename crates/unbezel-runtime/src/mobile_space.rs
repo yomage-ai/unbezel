@@ -4462,6 +4462,7 @@ impl Actor {
                 }
                 return;
             }
+            HubNotification::FilePasteStarted(_) => {}
             HubNotification::ClipboardOfferReceived(offer) => {
                 let Some(route) = self.peers.values().find(|r| r.id == offer.source) else {
                     return;

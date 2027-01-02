@@ -1222,6 +1222,7 @@ pub enum HubNotification {
         state: PrivacyCurtainState,
     },
     ClipboardOfferReceived(PayloadOffer),
+    FilePasteStarted(Arc<crate::FilePasteProgress>),
     ClipboardMaterialized {
         offer_id: PayloadId,
         mime_type: String,

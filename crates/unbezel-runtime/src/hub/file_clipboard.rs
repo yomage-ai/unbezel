@@ -51,6 +51,7 @@ pub(super) enum Event {
         source: DeviceId,
         generation: u64,
         id: PayloadId,
+        meter: Arc<crate::TableMeter>,
         reply: DropReply,
     },
 }
@@ -260,9 +261,12 @@ impl DeskHubRuntime {
                 source,
                 generation,
                 id,
+                meter,
                 reply,
             } => {
-                if let Err(error) = self.request_files(&source, generation, id, reply.clone()) {
+                if let Err(error) =
+                    self.request_files(&source, generation, id, &meter, reply.clone())
+                {
                     let _ = reply.send(Err(error));
                 }
             }
@@ -274,6 +278,7 @@ impl DeskHubRuntime {
         source: &DeviceId,
         generation: u64,
         id: PayloadId,
+        meter: &Arc<crate::TableMeter>,
         reply: DropReply,
     ) -> Result<(), String> {
         let stale = "文件剪贴板已失效，请重新复制";
@@ -300,6 +305,7 @@ impl DeskHubRuntime {
             },
             reply,
         )?;
+        peer.table_drops.track(id, meter);
         if entries.iter().any(|e| !e.is_dir)
             && let Err(err) = self.enqueue_control(
                 source,
@@ -332,16 +338,24 @@ impl DeskHubRuntime {
         let id = offer.id;
         let tx = self.wire_tx.clone();
         let peer = source.clone();
+        let progress = Arc::new(crate::FilePasteProgress {
+            total: offer.total_bytes,
+            meter: Arc::default(),
+            outcome: Arc::default(),
+        });
+        let outcome = progress.outcome.clone();
         let cache = OnceLock::new();
         let notify = self.notify_tx.clone();
         let prepare: unbezel_platform::PrepareDroppedFile = Arc::new(move |path| {
             let result: &Result<crate::table_drop::StagedTableFiles, String> =
                 cache.get_or_init(|| {
+                    let _ = notify.send(HubNotification::FilePasteStarted(progress.clone()));
                     let (reply, rx) = std::sync::mpsc::channel();
                     tx.send(PeerWireEvent::FileClipboard(Event::Paste {
                         source: peer.clone(),
                         generation,
                         id,
+                        meter: progress.meter.clone(),
                         reply,
                     }))
                     .map_err(|_| "来源已断开".to_owned())?;
@@ -360,7 +374,11 @@ impl DeskHubRuntime {
                 .map_err(Clone::clone)
         });
         self.begin_local_clipboard_write();
-        if let Err(e) = self.clipboard.install_file_clipboard(&paths, prepare) {
+        if let Err(e) = self
+            .clipboard
+            .clone()
+            .install_tracked_file_clipboard(&paths, prepare, outcome)
+        {
             let _ = self.notify_tx.send(HubNotification::Warning(e.to_string()));
             return;
         }

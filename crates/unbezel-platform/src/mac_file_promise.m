@@ -154,30 +154,11 @@ static NSString *const ClipMarker = @"com.unbezel.remote-file";
     unbezel_mac_pb_provider_enter();
     @autoreleasepool {
         @try {
-            // AppKit can ask on the main thread. Let the application continue to
-            // dispatch events while the provider waits for verified bulk data.
-            __block NSString *path = nil;
-            void (^resolve)(void) = ^{
-                @autoreleasepool {
-                    @try {
-                        bool ok = false;
-                        const char *value = self.prepare(self.context, &ok);
-                        if (ok && value) path = [NSString stringWithUTF8String:value];
-                    } @catch (NSException *exception) { (void)exception; }
-                }
-            };
-            if ([NSThread isMainThread]) {
-                dispatch_group_t work = dispatch_group_create();
-                dispatch_group_async(work, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), resolve);
-                while (dispatch_group_wait(work, DISPATCH_TIME_NOW) != 0) {
-                    @autoreleasepool {
-                        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
-                                               beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
-                    }
-                }
-            } else {
-                resolve();
-            }
+            // The tracked Rust provider has a single bounded wait per batch.
+            // Never spin a nested AppKit loop inside a synchronous Finder read.
+            bool ok = false;
+            const char *value = self.prepare(self.context, &ok);
+            NSString *path = ok && value ? [NSString stringWithUTF8String:value] : nil;
             if (path) [item setString:[NSURL fileURLWithPath:path].absoluteString forType:type];
         } @catch (NSException *exception) { (void)exception; }
         @finally {

@@ -18,6 +18,14 @@ use unbezel_transport::{ReceivedBulkPayload, TransportError, sanitize_relative_p
 pub type StagedTableFiles = Arc<TempDir>;
 pub type DropReply = Sender<Result<StagedTableFiles, String>>;
 
+/// One native paste, shared with the desktop without polling the hub or sending per-chunk events.
+#[derive(Debug)]
+pub struct FilePasteProgress {
+    pub total: u64,
+    pub meter: Arc<TableMeter>,
+    pub outcome: unbezel_platform::traits::FilePasteResult,
+}
+
 #[derive(Debug, Default)]
 pub struct TableMeter {
     pub started: std::sync::OnceLock<Instant>,

@@ -1091,6 +1091,7 @@ int32_t unbezel_mac_pb_read_files(
 
 int32_t unbezel_mac_pb_install_file_promises(
     void *test_pb,
+    int64_t expected,
     void *const *contexts,
     size_t count,
     PrepareFile prepare,
@@ -1143,6 +1144,11 @@ int32_t unbezel_mac_pb_install_file_promises(
                     NSPasteboard *pb = resolve_target_pasteboard(test_pb, false);
                     if (pb == nil) {
                         return UNBEZEL_PB_UNAVAILABLE;
+                    }
+                    // Check ownership on the same serialized AppKit turn as the write.
+                    // A slow download must never replace a subsequent user copy.
+                    if (expected != INT64_MIN && pb.changeCount != expected) {
+                        return UNBEZEL_PB_FAILED;
                     }
                     UnbezelPbPromiseBatch *b = out.promiseBatch;
                     if (b == nil) {
