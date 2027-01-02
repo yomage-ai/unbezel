@@ -717,8 +717,8 @@ async fn run_wan_relay_unify_features_e2e() {
     .await
     .expect("timed out waiting for relayed layout projection and native_file_drag");
 
-    // Verify initial unconfigured WAN defaults: physical_capable + can_demote_to_physical +
-    // native_file_drag are all true, while crossing_mode safely defaults to SlideScreen.
+    // Verify initial unconfigured WAN defaults: physical_capable + native_file_drag are true,
+    // while crossing_mode safely defaults to SlideScreen and can_demote_to_physical is false.
     let initial_peers = viewer_hub.client().list_peers().await.unwrap();
     let queried_snap = initial_peers
         .iter()
@@ -726,7 +726,10 @@ async fn run_wan_relay_unify_features_e2e() {
         .expect("sender peer present");
     assert!(queried_snap.via_relay());
     assert!(queried_snap.physical_capable);
-    assert!(queried_snap.can_demote_to_physical);
+    assert!(
+        !queried_snap.can_demote_to_physical,
+        "unconfigured WAN peer must not expose can_demote_to_physical"
+    );
     assert!(
         queried_snap.native_file_drag,
         "signed personal peer over Relay must enable native_file_drag even with shared_table=false"
@@ -839,6 +842,7 @@ async fn run_wan_relay_unify_features_e2e() {
             let s = viewer_hub.client().snapshot().await.unwrap();
             let p = s.peers.iter().find(|p| p.device.id == sender_id).unwrap();
             if s.active_focus == viewer_id && p.crossing_mode == CrossingMode::SlideScreen {
+                assert!(!p.can_demote_to_physical);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -891,7 +895,7 @@ async fn run_wan_relay_unify_features_e2e() {
         .find(|p| p.device.id == sender_id)
         .unwrap();
     assert!(restored_snap.physical_capable);
-    assert!(restored_snap.can_demote_to_physical);
+    assert!(!restored_snap.can_demote_to_physical);
     assert!(restored_snap.native_file_drag);
 
     // 3. End-to-end native file drag (`DropOnViewer` + bulk fetch) over Relay with shared_table=false.

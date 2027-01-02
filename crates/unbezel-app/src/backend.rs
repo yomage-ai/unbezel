@@ -1495,6 +1495,7 @@ struct BackendState {
     personal: PersonalSpace,
     tea: tea::Tea,
     personal_revision: (u64, u64),
+    personal_was_joined: bool,
     personal_attempts: HashMap<String, personal::Retry>,
     proxy: UiEventSink,
     config: AppConfig,
@@ -1714,6 +1715,7 @@ async fn run_backend(
         tea,
         personal,
         personal_revision: (u64::MAX, u64::MAX),
+        personal_was_joined: false,
         personal_attempts: HashMap::new(),
         proxy,
         config,
@@ -1823,6 +1825,9 @@ async fn run_backend(
 
     let mut update_tick = background_update_timer(time::Instant::now());
 
+    if st.personal.joined() && !st.personal.is_blocked() {
+        st.finalize_post_admit_bootstrap_relay();
+    }
     st.refresh_personal();
     st.reconcile_relay_if_effective_changed();
     st.push_diag_log(
@@ -4551,12 +4556,9 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             st.personal_result(st.personal.remove(&fingerprint));
         }
         UiCommand::LeavePersonal => {
-            let had_ws_relay = st.personal.workspace_relay().is_some();
-            if had_ws_relay {
-                st.config.relay.enabled = false;
-                let _ = st.persist_config();
-            }
-            st.personal_result(st.personal.leave());
+            let leave_res = st.personal.leave();
+            st.purge_local_bootstrap_relay();
+            st.personal_result(leave_res);
         }
         UiCommand::RetryPersonalSave => st.personal_result(st.personal.retry_save()),
         UiCommand::DisconnectPeer { device_id } => {
@@ -6735,6 +6737,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             {
                 st.revoke_pending_relay_circuit_if_matches(&fp_lower, cid);
             }
+            if result.is_ok() {
+                st.finalize_post_admit_bootstrap_relay();
+            }
             st.refresh_personal();
             match result {
                 Ok(session) => st.activate_peer_session(session, listener_gen),
@@ -7310,6 +7315,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             match result {
                 Ok(session) => {
                     st.finish_relay_dial_success(&fp_lower, lease_meta);
+                    st.finalize_post_admit_bootstrap_relay();
                     st.refresh_personal();
                     st.activate_peer_session(session, None);
                     st.push_state();

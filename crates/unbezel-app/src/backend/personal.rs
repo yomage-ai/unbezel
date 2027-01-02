@@ -79,12 +79,16 @@ impl BackendState {
     }
 
     pub(super) fn refresh_personal(&mut self) {
-        let mut revision = (self.personal.revision(), self.personal.relay_revision());
+        let is_joined = self.personal.joined() && !self.personal.is_blocked();
+        if self.personal_was_joined && !is_joined {
+            self.purge_local_bootstrap_relay();
+        }
+        self.personal_was_joined = is_joined;
+
+        let revision = (self.personal.revision(), self.personal.relay_revision());
         if revision == self.personal_revision {
             return;
         }
-        self.maybe_promote_bootstrap_relay();
-        revision = (self.personal.revision(), self.personal.relay_revision());
         self.personal_revision = revision;
         self.publish_personal_update();
         self.tea.engine.reconcile();

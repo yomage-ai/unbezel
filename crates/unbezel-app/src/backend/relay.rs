@@ -222,6 +222,10 @@ pub(super) struct RelayState {
     applied_enabled_mode: Option<(bool, String)>,
     applied_presence_card: Option<RelayDiscoveryCard>,
     pub(super) in_flight_pair_handshakes: HashSet<String>,
+    /// In-memory-only UI draft toggle when a joined user flips "启用跨网连接" before entering
+    /// `control_addr` + `tls_sha256_pin` (never persisted to disk).
+    pending_ui_enable_draft: bool,
+    pending_ui_mode_draft: Option<String>,
 }
 
 impl RelayState {
@@ -279,6 +283,8 @@ impl RelayState {
             applied_enabled_mode: None,
             applied_presence_card: None,
             in_flight_pair_handshakes: HashSet::new(),
+            pending_ui_enable_draft: false,
+            pending_ui_mode_draft: None,
         }
     }
 }
@@ -293,82 +299,109 @@ impl BackendState {
     }
 
     pub(super) fn effective_relay_enabled(&self) -> bool {
-        self.effective_workspace_relay()
-            .map_or(self.config.relay.enabled, |ws| ws.enabled)
+        if self.personal.joined() && !self.personal.is_blocked() {
+            self.personal
+                .workspace_relay()
+                .map_or(self.relay.pending_ui_enable_draft, |ws| ws.enabled)
+        } else {
+            self.config.relay.enabled
+        }
     }
 
     pub(super) fn effective_relay_mode(&self) -> String {
-        self.effective_workspace_relay()
-            .map_or_else(|| self.config.relay.mode.clone(), |ws| ws.mode)
+        if self.personal.joined() && !self.personal.is_blocked() {
+            self.personal.workspace_relay().map_or_else(
+                || {
+                    self.relay
+                        .pending_ui_mode_draft
+                        .clone()
+                        .unwrap_or_else(|| "custom".to_owned())
+                },
+                |ws| ws.mode,
+            )
+        } else {
+            self.config.relay.mode.clone()
+        }
     }
 
     pub(super) fn effective_relay_control_addr(&self) -> String {
-        self.effective_workspace_relay().map_or_else(
-            || self.config.relay.control_addr.clone(),
-            |ws| ws.control_addr,
-        )
+        if self.personal.joined() && !self.personal.is_blocked() {
+            self.personal
+                .workspace_relay()
+                .map_or_else(String::new, |ws| ws.control_addr)
+        } else {
+            self.config.relay.control_addr.clone()
+        }
     }
 
     pub(super) fn effective_relay_tls_pin(&self) -> String {
-        self.effective_workspace_relay().map_or_else(
-            || self.config.relay.tls_sha256_pin.clone(),
-            |ws| ws.tls_sha256_pin,
-        )
+        if self.personal.joined() && !self.personal.is_blocked() {
+            self.personal
+                .workspace_relay()
+                .map_or_else(String::new, |ws| ws.tls_sha256_pin)
+        } else {
+            self.config.relay.tls_sha256_pin.clone()
+        }
     }
 
     pub(super) fn effective_relay_node_name(&self) -> String {
-        self.effective_workspace_relay()
-            .map_or_else(|| self.config.relay.node_name.clone(), |ws| ws.node_name)
+        if self.personal.joined() && !self.personal.is_blocked() {
+            self.personal
+                .workspace_relay()
+                .map_or_else(String::new, |ws| ws.node_name)
+        } else {
+            self.config.relay.node_name.clone()
+        }
     }
 
     pub(super) fn effective_relay_enable_p2p(&self) -> bool {
-        self.effective_workspace_relay()
-            .map_or(self.config.relay.enable_p2p, |ws| ws.enable_p2p)
+        if self.personal.joined() && !self.personal.is_blocked() {
+            self.personal
+                .workspace_relay()
+                .map_or(self.config.relay.enable_p2p, |ws| ws.enable_p2p)
+        } else {
+            self.config.relay.enable_p2p
+        }
     }
 
     pub(super) fn effective_relay_bearer_token(&self) -> String {
-        if self.personal.joined()
-            && !self.personal.is_blocked()
-            && self.personal.workspace_relay().is_some()
-        {
+        if self.personal.joined() && !self.personal.is_blocked() {
             self.personal.workspace_relay_secret().unwrap_or_default()
         } else {
             self.relay.secret.bearer_token.clone()
         }
     }
 
-    /// Promotes a valid pre-join local relay bootstrap configuration into `PersonalSpace`
-    /// (`counter = 1`) as soon as this device joins a space that has no `WorkspaceRelayRecord` yet.
-    pub(super) fn maybe_promote_bootstrap_relay(&mut self) {
-        if !self.personal.joined()
-            || self.personal.is_blocked()
-            || self.personal.workspace_relay().is_some()
-        {
-            return;
+    /// Clears local bootstrap relay endpoint fields and deletes `relay-secret.json` while
+    /// preserving machine-local preferences (`on_demand_only`, `auto_upgrade_lan`).
+    pub(super) fn purge_local_bootstrap_relay(&mut self) {
+        self.relay.pending_ui_enable_draft = false;
+        self.relay.pending_ui_mode_draft = None;
+        let changed =
+            clear_local_bootstrap_relay_fields(&mut self.config.relay, &mut self.relay.secret);
+        let _ = self.relay.secret.save();
+        if changed {
+            let _ = self.persist_config();
         }
-        let has_valid_custom = self.config.relay.mode == "custom"
-            && self.config.relay.is_control_addr_valid()
-            && self.config.relay.is_pin_valid()
-            && self.relay.secret.has_token();
-        let has_official = self.config.relay.enabled && self.config.relay.mode == "official";
-        if !has_valid_custom && !has_official {
-            return;
+    }
+
+    /// Promotes a valid pre-join/upgrade local relay bootstrap configuration into `PersonalSpace`
+    /// ONLY after `admit()` has finished exchanging initial `RelaySync` (or on startup when already
+    /// joined on disk), and unconditionally consumes & purges the local bootstrap fields + secret
+    /// so stale credentials can never overwrite an existing workspace or leak into a future space.
+    pub(super) fn finalize_post_admit_bootstrap_relay(&mut self) {
+        self.relay.pending_ui_enable_draft = false;
+        self.relay.pending_ui_mode_draft = None;
+        let outcome = consume_or_promote_bootstrap_relay(
+            &self.personal,
+            &mut self.config.relay,
+            &mut self.relay.secret,
+        );
+        if outcome.purged_local {
+            let _ = self.relay.secret.save();
+            let _ = self.persist_config();
         }
-        let input = WorkspaceRelayInput {
-            enabled: self.config.relay.enabled,
-            mode: self.config.relay.mode.clone(),
-            control_addr: self.config.relay.control_addr.clone(),
-            tls_sha256_pin: self.config.relay.tls_sha256_pin.clone(),
-            node_name: self.config.relay.node_name.clone(),
-            enable_p2p: self.config.relay.enable_p2p,
-            bearer_token: self
-                .relay
-                .secret
-                .has_token()
-                .then(|| self.relay.secret.bearer_token.clone()),
-            clear_token: false,
-        };
-        if let Ok(true) = self.personal.seed_workspace_relay_if_absent(input) {
+        if outcome.promoted {
             self.push_diag_log(
                 "ok",
                 "relay",
@@ -523,6 +556,16 @@ impl BackendState {
                     ws.has_token,
                     ws.enable_p2p,
                 )
+            } else if self.personal.joined() && !self.personal.is_blocked() {
+                (
+                    self.effective_relay_enabled(),
+                    self.effective_relay_mode(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    false,
+                    self.config.relay.enable_p2p,
+                )
             } else {
                 (
                     self.config.relay.enabled,
@@ -550,10 +593,7 @@ impl BackendState {
     }
 
     pub(super) fn build_relay_endpoint(&self) -> Option<RelayControlEndpoint> {
-        if self.personal.joined()
-            && !self.personal.is_blocked()
-            && self.personal.workspace_relay().is_some()
-        {
+        if self.personal.joined() && !self.personal.is_blocked() {
             return self.personal.workspace_relay_endpoint();
         }
         if !self.config.relay.enabled || self.config.relay.mode != "custom" {
@@ -2707,43 +2747,10 @@ impl BackendState {
         let prev_eff_name = self.effective_relay_node_name();
         let prev_eff_p2p = self.effective_relay_enable_p2p();
 
+        let is_joined = self.personal.joined() && !self.personal.is_blocked();
         let mut presence_dirty = false;
         let mut policy_dirty = false;
 
-        if let Some(v) = enabled {
-            if self.config.relay.enabled != v || prev_eff_enabled != v {
-                presence_dirty = true;
-            }
-            self.config.relay.enabled = v;
-        }
-        if let Some(ref v) = mode {
-            let norm = if v.trim().eq_ignore_ascii_case("official") {
-                "official".to_owned()
-            } else {
-                "custom".to_owned()
-            };
-            if self.config.relay.mode != norm || prev_eff_mode != norm {
-                self.config.relay.mode = norm;
-                presence_dirty = true;
-            }
-        }
-        if let Some(ref v) = control_addr {
-            let trimmed = v.trim().to_owned();
-            if self.config.relay.control_addr != trimmed || prev_eff_addr != trimmed {
-                self.config.relay.control_addr = trimmed;
-                presence_dirty = true;
-            }
-        }
-        if let Some(ref v) = tls_sha256_pin {
-            let norm = v.trim().to_ascii_lowercase();
-            if self.config.relay.tls_sha256_pin != norm || prev_eff_pin != norm {
-                self.config.relay.tls_sha256_pin = norm;
-                presence_dirty = true;
-            }
-        }
-        if let Some(ref v) = node_name {
-            v.trim().clone_into(&mut self.config.relay.node_name);
-        }
         let mut enabled_on_demand = false;
         if let Some(v) = on_demand_only {
             enabled_on_demand = v && !self.config.relay.on_demand_only;
@@ -2765,7 +2772,6 @@ impl BackendState {
                 self.relay.p2p_attempts.clear();
             }
         }
-        self.config.relay.normalize();
 
         let mut validated_token_update: Option<String> = None;
         let mut token_invalid = false;
@@ -2780,80 +2786,130 @@ impl BackendState {
                     None,
                 );
             } else {
-                if self.relay.secret.bearer_token != trimmed {
-                    self.relay.secret.bearer_token.clone_from(&trimmed);
-                    presence_dirty = true;
-                }
-                if let Err(err) = self.relay.secret.save() {
-                    self.push_toast("error", "保存中继凭据失败", &err, None);
-                }
                 validated_token_update = Some(trimmed);
             }
         }
 
         let mut workspace_save_failed = false;
-        if !token_invalid && self.personal.joined() && !self.personal.is_blocked() {
-            let has_ws = self.personal.workspace_relay().is_some();
-            let touches_ws = enabled.is_some()
-                || mode.is_some()
-                || control_addr.is_some()
-                || tls_sha256_pin.is_some()
-                || node_name.is_some()
-                || enable_p2p.is_some()
-                || validated_token_update.is_some();
-            if touches_ws {
-                let next_enabled = enabled.unwrap_or(prev_eff_enabled);
-                let next_mode = mode.map_or(prev_eff_mode, |m| {
-                    if m.trim().eq_ignore_ascii_case("official") {
-                        "official".to_owned()
+        if is_joined {
+            // Joined mode: store workspace relay config & secret EXCLUSIVELY in `PersonalSpace`
+            // and ensure no stale local bootstrap fields or `relay-secret.json` remain on disk.
+            if clear_local_bootstrap_relay_fields(&mut self.config.relay, &mut self.relay.secret) {
+                let _ = self.relay.secret.save();
+            }
+            if !token_invalid {
+                let has_ws = self.personal.workspace_relay().is_some();
+                let touches_ws = enabled.is_some()
+                    || mode.is_some()
+                    || control_addr.is_some()
+                    || tls_sha256_pin.is_some()
+                    || node_name.is_some()
+                    || enable_p2p.is_some()
+                    || validated_token_update.is_some();
+                if touches_ws {
+                    let next_enabled = enabled.unwrap_or(prev_eff_enabled);
+                    let next_mode = mode.map_or(prev_eff_mode, |m| {
+                        if m.trim().eq_ignore_ascii_case("official") {
+                            "official".to_owned()
+                        } else {
+                            "custom".to_owned()
+                        }
+                    });
+                    let next_addr = control_addr.map_or(prev_eff_addr, |v| v.trim().to_owned());
+                    let next_pin =
+                        tls_sha256_pin.map_or(prev_eff_pin, |v| v.trim().to_ascii_lowercase());
+                    let next_name = node_name.map_or(prev_eff_name, |v| v.trim().to_owned());
+                    let next_p2p = enable_p2p.unwrap_or(prev_eff_p2p);
+
+                    let incomplete_initial_toggle = !has_ws
+                        && !saved_node_fields
+                        && next_enabled
+                        && next_mode == "custom"
+                        && (next_addr.is_empty() || next_pin.len() != 64);
+
+                    if incomplete_initial_toggle {
+                        self.relay.pending_ui_enable_draft = next_enabled;
+                        self.relay.pending_ui_mode_draft = Some(next_mode);
+                        presence_dirty = true;
                     } else {
-                        "custom".to_owned()
-                    }
-                });
-                let next_addr = control_addr.map_or(prev_eff_addr, |v| v.trim().to_owned());
-                let next_pin =
-                    tls_sha256_pin.map_or(prev_eff_pin, |v| v.trim().to_ascii_lowercase());
-                let next_name = node_name.map_or(prev_eff_name, |v| v.trim().to_owned());
-                let next_p2p = enable_p2p.unwrap_or(prev_eff_p2p);
-
-                let incomplete_initial_toggle = !has_ws
-                    && !saved_node_fields
-                    && next_enabled
-                    && next_mode == "custom"
-                    && (next_addr.is_empty() || next_pin.len() != 64);
-
-                if !incomplete_initial_toggle {
-                    let (supplied_token, clear_token) = match validated_token_update {
-                        Some(ref tok) if tok.is_empty() => (None, true),
-                        Some(tok) => (Some(tok), false),
-                        None if !has_ws && self.relay.secret.has_token() => {
-                            (Some(self.relay.secret.bearer_token.clone()), false)
-                        }
-                        None => (None, false),
-                    };
-                    let input = WorkspaceRelayInput {
-                        enabled: next_enabled,
-                        mode: next_mode,
-                        control_addr: next_addr,
-                        tls_sha256_pin: next_pin,
-                        node_name: next_name,
-                        enable_p2p: next_p2p,
-                        bearer_token: supplied_token,
-                        clear_token,
-                    };
-                    match self.personal.set_workspace_relay(input) {
-                        Ok(()) => {
-                            self.personal_revision =
-                                (self.personal.revision(), self.personal.relay_revision());
-                            presence_dirty = true;
-                        }
-                        Err(err) => {
-                            workspace_save_failed = true;
-                            if saved_node_fields {
-                                self.push_toast("warn", "节点参数尚未完整", &err, None);
+                        let (supplied_token, clear_token) = match validated_token_update {
+                            Some(ref tok) if tok.is_empty() => (None, true),
+                            Some(tok) => (Some(tok), false),
+                            None => (None, false),
+                        };
+                        let input = WorkspaceRelayInput {
+                            enabled: next_enabled,
+                            mode: next_mode,
+                            control_addr: next_addr,
+                            tls_sha256_pin: next_pin,
+                            node_name: next_name,
+                            enable_p2p: next_p2p,
+                            bearer_token: supplied_token,
+                            clear_token,
+                        };
+                        match self.personal.set_workspace_relay(input) {
+                            Ok(()) => {
+                                self.relay.pending_ui_enable_draft = false;
+                                self.relay.pending_ui_mode_draft = None;
+                                self.personal_revision =
+                                    (self.personal.revision(), self.personal.relay_revision());
+                                presence_dirty = true;
+                            }
+                            Err(err) => {
+                                workspace_save_failed = true;
+                                if saved_node_fields {
+                                    self.push_toast("warn", "节点参数尚未完整", &err, None);
+                                }
                             }
                         }
                     }
+                }
+            }
+        } else {
+            // Unjoined pre-pair bootstrap mode: persist locally for same-relay discovery &
+            // post-`admit()` promotion.
+            if let Some(v) = enabled {
+                if self.config.relay.enabled != v {
+                    presence_dirty = true;
+                }
+                self.config.relay.enabled = v;
+            }
+            if let Some(v) = mode {
+                let norm = if v.trim().eq_ignore_ascii_case("official") {
+                    "official".to_owned()
+                } else {
+                    "custom".to_owned()
+                };
+                if self.config.relay.mode != norm {
+                    self.config.relay.mode = norm;
+                    presence_dirty = true;
+                }
+            }
+            if let Some(v) = control_addr {
+                let trimmed = v.trim().to_owned();
+                if self.config.relay.control_addr != trimmed {
+                    self.config.relay.control_addr = trimmed;
+                    presence_dirty = true;
+                }
+            }
+            if let Some(v) = tls_sha256_pin {
+                let norm = v.trim().to_ascii_lowercase();
+                if self.config.relay.tls_sha256_pin != norm {
+                    self.config.relay.tls_sha256_pin = norm;
+                    presence_dirty = true;
+                }
+            }
+            if let Some(v) = node_name {
+                v.trim().clone_into(&mut self.config.relay.node_name);
+            }
+            self.config.relay.normalize();
+            if let Some(trimmed) = validated_token_update {
+                if self.relay.secret.bearer_token != trimmed {
+                    self.relay.secret.bearer_token = trimmed;
+                    presence_dirty = true;
+                }
+                if let Err(err) = self.relay.secret.save() {
+                    self.push_toast("error", "保存中继凭据失败", &err, None);
                 }
             }
         }
@@ -2937,35 +2993,37 @@ impl BackendState {
                 return;
             }
         };
-        "custom".clone_into(&mut self.config.relay.mode);
-        self.config.relay.control_addr = parsed.control_addr;
-        self.config.relay.tls_sha256_pin = parsed.tls_sha256_pin;
-        self.config.relay.node_name = parsed.name.unwrap_or_default();
-        self.config.relay.normalize();
-
-        self.relay.secret.bearer_token = parsed.bearer_token;
-        if let Err(err) = self.relay.secret.save() {
-            self.push_toast("error", "保存中继凭据失败", &err, None);
-            return;
-        }
         if self.personal.joined() && !self.personal.is_blocked() {
             let input = WorkspaceRelayInput {
                 enabled: self.effective_relay_enabled(),
                 mode: "custom".to_owned(),
-                control_addr: self.config.relay.control_addr.clone(),
-                tls_sha256_pin: self.config.relay.tls_sha256_pin.clone(),
-                node_name: self.config.relay.node_name.clone(),
+                control_addr: parsed.control_addr.trim().to_owned(),
+                tls_sha256_pin: parsed.tls_sha256_pin.trim().to_ascii_lowercase(),
+                node_name: parsed.name.unwrap_or_default().trim().to_owned(),
                 enable_p2p: self.effective_relay_enable_p2p(),
-                bearer_token: Some(self.relay.secret.bearer_token.clone()),
+                bearer_token: Some(parsed.bearer_token),
                 clear_token: false,
             };
             if let Err(err) = self.personal.set_workspace_relay(input) {
                 self.push_toast("error", "同步工作空间中继配置失败", &err, None);
                 return;
             }
+            self.purge_local_bootstrap_relay();
             self.personal_revision = (self.personal.revision(), self.personal.relay_revision());
+        } else {
+            "custom".clone_into(&mut self.config.relay.mode);
+            self.config.relay.control_addr = parsed.control_addr;
+            self.config.relay.tls_sha256_pin = parsed.tls_sha256_pin;
+            self.config.relay.node_name = parsed.name.unwrap_or_default();
+            self.config.relay.normalize();
+
+            self.relay.secret.bearer_token = parsed.bearer_token;
+            if let Err(err) = self.relay.secret.save() {
+                self.push_toast("error", "保存中继凭据失败", &err, None);
+                return;
+            }
+            let _ = self.persist_config();
         }
-        let _ = self.persist_config();
         self.reconcile_relay_client();
         self.push_diag_log("ok", "relay", "已通过配置链接导入自建中继节点参数");
         self.push_event("relay_uri_imported", &json!({ "ok": true }));
@@ -3978,6 +4036,86 @@ impl BackendState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BootstrapRelayOutcome {
+    pub(super) promoted: bool,
+    pub(super) purged_local: bool,
+}
+
+/// Clears local bootstrap relay endpoint fields and in-memory bearer token while preserving
+/// machine-local preferences (`on_demand_only`, `auto_upgrade_lan`).
+pub(super) fn clear_local_bootstrap_relay_fields(
+    relay_cfg: &mut crate::config::RelayConfig,
+    secret: &mut RelaySecretStore,
+) -> bool {
+    let had_fields = relay_cfg.enabled
+        || relay_cfg.mode != "custom"
+        || !relay_cfg.control_addr.is_empty()
+        || !relay_cfg.tls_sha256_pin.is_empty()
+        || !relay_cfg.node_name.is_empty()
+        || !secret.bearer_token.is_empty();
+    relay_cfg.enabled = false;
+    "custom".clone_into(&mut relay_cfg.mode);
+    relay_cfg.control_addr.clear();
+    relay_cfg.tls_sha256_pin.clear();
+    relay_cfg.node_name.clear();
+    secret.bearer_token.clear();
+    had_fields
+}
+
+/// Atomically promotes a valid local bootstrap relay profile into `personal` if and only if
+/// `personal` is joined and has no existing `WorkspaceRelayRecord`, and unconditionally consumes
+/// & clears local bootstrap endpoint fields + secret once joined.
+pub(super) fn consume_or_promote_bootstrap_relay(
+    personal: &unbezel_runtime::personal::PersonalSpace,
+    relay_cfg: &mut crate::config::RelayConfig,
+    secret: &mut RelaySecretStore,
+) -> BootstrapRelayOutcome {
+    if !personal.joined() || personal.is_blocked() {
+        return BootstrapRelayOutcome {
+            promoted: false,
+            purged_local: false,
+        };
+    }
+    if personal.workspace_relay().is_some() {
+        let purged_local = clear_local_bootstrap_relay_fields(relay_cfg, secret);
+        return BootstrapRelayOutcome {
+            promoted: false,
+            purged_local,
+        };
+    }
+    let has_valid_custom = relay_cfg.mode == "custom"
+        && relay_cfg.is_control_addr_valid()
+        && relay_cfg.is_pin_valid()
+        && secret.has_token();
+    let has_official = relay_cfg.enabled && relay_cfg.mode == "official";
+    if !has_valid_custom && !has_official {
+        let purged_local = clear_local_bootstrap_relay_fields(relay_cfg, secret);
+        return BootstrapRelayOutcome {
+            promoted: false,
+            purged_local,
+        };
+    }
+    let input = WorkspaceRelayInput {
+        enabled: relay_cfg.enabled,
+        mode: relay_cfg.mode.clone(),
+        control_addr: relay_cfg.control_addr.clone(),
+        tls_sha256_pin: relay_cfg.tls_sha256_pin.clone(),
+        node_name: relay_cfg.node_name.clone(),
+        enable_p2p: relay_cfg.enable_p2p,
+        bearer_token: secret.has_token().then(|| secret.bearer_token.clone()),
+        clear_token: false,
+    };
+    let promoted = personal
+        .seed_workspace_relay_if_absent(input)
+        .unwrap_or(false);
+    let purged_local = clear_local_bootstrap_relay_fields(relay_cfg, secret);
+    BootstrapRelayOutcome {
+        promoted,
+        purged_local,
+    }
+}
+
 pub(super) fn should_trigger_metadata_sync(
     local_fp_lower: &str,
     remote_fp_lower: &str,
@@ -4893,5 +5031,358 @@ mod tests {
         handle_b.stop();
         handle_s.stop();
         server.shutdown().await;
+    }
+
+    async fn loopback_pair_sessions(
+        id_left: &unbezel_transport::NodeIdentity,
+        dev_left: &unbezel_proto::DeviceInfo,
+        id_right: &unbezel_transport::NodeIdentity,
+        dev_right: &unbezel_proto::DeviceInfo,
+    ) -> (
+        unbezel_transport::QuicNode,
+        unbezel_transport::QuicNode,
+        PeerSession,
+        PeerSession,
+    ) {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use unbezel_transport::{QuicConfig, QuicNode, TrustStore};
+
+        let server_cfg = QuicConfig {
+            require_signed_links: true,
+            accept_personal_links: true,
+            accept_table_links: false,
+            ..QuicConfig::mesh()
+        };
+        let client_cfg = QuicConfig {
+            require_signed_links: true,
+            ..QuicConfig::mesh()
+        };
+        let node_right = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_right.clone(),
+            id_right.clone(),
+            TrustStore::allow_pairing_tofu(),
+            server_cfg,
+        )
+        .unwrap();
+        let addr_right = node_right.local_addr().unwrap();
+        let node_left = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_left.clone(),
+            id_left.clone(),
+            TrustStore::allow_pairing_tofu(),
+            client_cfg,
+        )
+        .unwrap();
+
+        let (sess_left, sess_right) = tokio::join!(
+            node_left.connect_personal(addr_right, PersonalLink::Pair),
+            async {
+                node_right
+                    .accept()
+                    .await
+                    .expect("listener open")
+                    .expect("accept ok")
+            }
+        );
+        (
+            node_left,
+            node_right,
+            sess_left.expect("connect_personal ok"),
+            sess_right,
+        )
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn bootstrap_relay_consumed_on_promotion_and_purged_on_leave_no_leak() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
+        };
+        use unbezel_runtime::personal::PersonalSpace;
+        use unbezel_transport::NodeIdentity;
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_peer_a = tempfile::tempdir().unwrap();
+        let dir_peer_b = tempfile::tempdir().unwrap();
+
+        let id_a = NodeIdentity::generate("roaming-mac").unwrap();
+        let id_peer_a = NodeIdentity::generate("space-a-win").unwrap();
+        let id_peer_b = NodeIdentity::generate("space-b-linux").unwrap();
+
+        let mk_dev = |name: &str, plat: Platform| {
+            DeviceInfo::new(
+                DeviceId::new(name),
+                name,
+                plat,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let dev_a = mk_dev("roaming-mac", Platform::MacOs);
+        let dev_peer_a = mk_dev("space-a-win", Platform::Windows);
+        let dev_peer_b = mk_dev("space-b-linux", Platform::Linux);
+
+        let space_a =
+            PersonalSpace::open(dir_a.path().join("personal-space-v1.json"), id_a.clone()).unwrap();
+        let space_peer_a = PersonalSpace::open(
+            dir_peer_a.path().join("personal-space-v1.json"),
+            id_peer_a.clone(),
+        )
+        .unwrap();
+        let space_peer_b = PersonalSpace::open(
+            dir_peer_b.path().join("personal-space-v1.json"),
+            id_peer_b.clone(),
+        )
+        .unwrap();
+
+        // 1. Pre-join bootstrap relay configured on device A (persisted in relay-secret.json).
+        let tok_a = "tok_space_a_must_never_leak_to_b";
+        let pin_a = "aa".repeat(32);
+        let secret_path_a = RelaySecretStore::path_in(dir_a.path());
+        let mut relay_cfg_a = crate::config::RelayConfig {
+            enabled: false, // Even when `enabled == false`, bootstrap promotion promotes valid config!
+            mode: "custom".to_owned(),
+            control_addr: "198.51.100.10:44781".to_owned(),
+            tls_sha256_pin: pin_a.clone(),
+            node_name: "Workspace-A-Relay".to_owned(),
+            on_demand_only: true,
+            sync_clipboard_over_wan: true,
+            auto_upgrade_lan: false,
+            enable_p2p: true,
+        };
+        let mut secret_a = RelaySecretStore {
+            bearer_token: tok_a.to_owned(),
+        };
+        secret_a.save_to(&secret_path_a).unwrap();
+        assert!(secret_path_a.is_file());
+
+        // 2. Pair device A into Workspace A; post-`admit()` promotion seeds Workspace A AND
+        //    consumes/deletes local bootstrap fields + `relay-secret.json` while keeping local prefs.
+        let (n1, n2, s_a, s_pa) =
+            loopback_pair_sessions(&id_a, &dev_a, &id_peer_a, &dev_peer_a).await;
+        let (r1, r2) = tokio::join!(
+            space_a.admit(&s_a, &dev_a),
+            space_peer_a.admit(&s_pa, &dev_peer_a),
+        );
+        r1.unwrap();
+        r2.unwrap();
+
+        let outcome = consume_or_promote_bootstrap_relay(&space_a, &mut relay_cfg_a, &mut secret_a);
+        if outcome.purged_local {
+            secret_a.save_to(&secret_path_a).unwrap();
+        }
+        assert!(outcome.promoted);
+        assert!(outcome.purged_local);
+        assert_eq!(
+            space_a.workspace_relay_secret().as_deref(),
+            Some(tok_a),
+            "Workspace A must hold the promoted secret"
+        );
+        assert!(relay_cfg_a.control_addr.is_empty());
+        assert!(relay_cfg_a.tls_sha256_pin.is_empty());
+        assert!(relay_cfg_a.node_name.is_empty());
+        assert!(!relay_cfg_a.enabled);
+        assert!(
+            relay_cfg_a.on_demand_only,
+            "machine-local on_demand_only preserved"
+        );
+        assert!(
+            !relay_cfg_a.auto_upgrade_lan,
+            "machine-local auto_upgrade_lan preserved"
+        );
+        assert!(!secret_a.has_token());
+        assert!(
+            !secret_path_a.exists(),
+            "relay-secret.json must be deleted once consumed into PersonalSpace"
+        );
+
+        s_a.close("leave space A");
+        s_pa.close("leave space A");
+        n1.close("leave space A");
+        n2.close("leave space A");
+
+        // 3. Leave Workspace A -> purge local fallback relay state, then pair into fresh Workspace B.
+        space_a.leave().unwrap();
+        let _ = clear_local_bootstrap_relay_fields(&mut relay_cfg_a, &mut secret_a);
+        secret_a.save_to(&secret_path_a).unwrap();
+        assert!(!space_a.joined());
+        assert!(space_a.workspace_relay().is_none());
+        assert!(space_a.workspace_relay_secret().is_none());
+
+        let (n3, n4, s_a2, s_pb) =
+            loopback_pair_sessions(&id_a, &dev_a, &id_peer_b, &dev_peer_b).await;
+        let (r3, r4) = tokio::join!(
+            space_a.admit(&s_a2, &dev_a),
+            space_peer_b.admit(&s_pb, &dev_peer_b),
+        );
+        r3.unwrap();
+        r4.unwrap();
+
+        let outcome_b =
+            consume_or_promote_bootstrap_relay(&space_a, &mut relay_cfg_a, &mut secret_a);
+        assert!(!outcome_b.promoted);
+        assert!(
+            space_a.workspace_relay().is_none(),
+            "Workspace B must NOT inherit Workspace A's relay config"
+        );
+        assert!(
+            space_a.workspace_relay_secret().is_none(),
+            "Workspace B must NOT inherit Workspace A's bearer token"
+        );
+        assert!(space_peer_b.workspace_relay().is_none());
+        assert!(space_peer_b.workspace_relay_secret().is_none());
+
+        s_a2.close("done");
+        s_pb.close("done");
+        n3.close("done");
+        n4.close("done");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn post_admit_bootstrap_promotion_preserves_existing_workspace_relay() {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
+        };
+        use unbezel_runtime::personal::PersonalSpace;
+        use unbezel_transport::NodeIdentity;
+
+        // Deterministically choose identities so `newcomer` has a HIGHER fingerprint hex than
+        // `founder`, meaning a premature mid-handshake `counter = 1` seed from `newcomer` would
+        // win `(1, writer_newcomer) > (1, writer_founder)` if promotion ran before `RelaySync`!
+        let mut ids = [
+            NodeIdentity::generate("cand-1").unwrap(),
+            NodeIdentity::generate("cand-2").unwrap(),
+        ];
+        ids.sort_by_key(|id| id.fingerprint().full_hex());
+        let [id_founder, id_newcomer] = ids;
+        assert!(id_newcomer.fingerprint().full_hex() > id_founder.fingerprint().full_hex());
+        let id_member2 = NodeIdentity::generate("existing-peer").unwrap();
+
+        let mk_dev = |name: &str, plat: Platform| {
+            DeviceInfo::new(
+                DeviceId::new(name),
+                name,
+                plat,
+                DeviceRole::Control,
+                DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let dev_founder = mk_dev("founder-mac", Platform::MacOs);
+        let dev_member2 = mk_dev("existing-win", Platform::Windows);
+        let dev_newcomer = mk_dev("newcomer-linux", Platform::Linux);
+
+        let dir_founder = tempfile::tempdir().unwrap();
+        let dir_member2 = tempfile::tempdir().unwrap();
+        let dir_newcomer = tempfile::tempdir().unwrap();
+
+        let space_founder = PersonalSpace::open(
+            dir_founder.path().join("personal-space-v1.json"),
+            id_founder.clone(),
+        )
+        .unwrap();
+        let space_member2 = PersonalSpace::open(
+            dir_member2.path().join("personal-space-v1.json"),
+            id_member2.clone(),
+        )
+        .unwrap();
+        let space_newcomer = PersonalSpace::open(
+            dir_newcomer.path().join("personal-space-v1.json"),
+            id_newcomer.clone(),
+        )
+        .unwrap();
+
+        // 1. Form existing Workspace A (`founder` + `member2`) and configure `counter = 1` relay R1.
+        let (n1, n2, s_f, s_m2) =
+            loopback_pair_sessions(&id_founder, &dev_founder, &id_member2, &dev_member2).await;
+        let (r1, r2) = tokio::join!(
+            space_founder.admit(&s_f, &dev_founder),
+            space_member2.admit(&s_m2, &dev_member2),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        s_f.close("setup done");
+        s_m2.close("setup done");
+        n1.close("setup done");
+        n2.close("setup done");
+
+        let pin_r1 = "11".repeat(32);
+        let tok_r1 = "tok_existing_workspace_r1_authoritative";
+        space_founder
+            .set_workspace_relay(WorkspaceRelayInput {
+                enabled: true,
+                mode: "custom".to_owned(),
+                control_addr: "198.51.100.10:44781".to_owned(),
+                tls_sha256_pin: pin_r1.clone(),
+                node_name: "Authoritative-R1".to_owned(),
+                enable_p2p: true,
+                bearer_token: Some(tok_r1.to_owned()),
+                clear_token: false,
+            })
+            .unwrap();
+        assert_eq!(space_founder.workspace_relay().unwrap().counter, 1);
+
+        // 2. Newcomer N has a DIFFERENT local bootstrap relay R2 on disk before pairing into Workspace A.
+        let secret_path_n = RelaySecretStore::path_in(dir_newcomer.path());
+        let mut relay_cfg_n = crate::config::RelayConfig {
+            enabled: true,
+            mode: "custom".to_owned(),
+            control_addr: "203.0.113.99:44781".to_owned(),
+            tls_sha256_pin: "22".repeat(32),
+            node_name: "Newcomer-Stale-R2".to_owned(),
+            ..crate::config::RelayConfig::default()
+        };
+        let mut secret_n = RelaySecretStore {
+            bearer_token: "tok_newcomer_r2_should_be_discarded".to_owned(),
+        };
+        secret_n.save_to(&secret_path_n).unwrap();
+
+        // 3. Pair Newcomer N into Workspace A (`admit()` completes initial `RelaySync` BEFORE
+        //    `finalize_post_admit_bootstrap_relay()` runs!).
+        let (n3, n4, s_new, s_f2) =
+            loopback_pair_sessions(&id_newcomer, &dev_newcomer, &id_founder, &dev_founder).await;
+        let (r3, r4) = tokio::join!(
+            space_newcomer.admit(&s_new, &dev_newcomer),
+            space_founder.admit(&s_f2, &dev_founder),
+        );
+        r3.unwrap();
+        r4.unwrap();
+
+        let outcome_n =
+            consume_or_promote_bootstrap_relay(&space_newcomer, &mut relay_cfg_n, &mut secret_n);
+        if outcome_n.purged_local {
+            secret_n.save_to(&secret_path_n).unwrap();
+        }
+        assert!(
+            !outcome_n.promoted,
+            "newcomer must NOT promote R2 when existing workspace already delivered R1"
+        );
+        assert!(outcome_n.purged_local);
+        assert!(!secret_path_n.exists());
+        assert!(!secret_n.has_token());
+        assert!(relay_cfg_n.control_addr.is_empty());
+
+        let ws_founder = space_founder.workspace_relay().unwrap();
+        let ws_newcomer = space_newcomer.workspace_relay().unwrap();
+        assert_eq!(ws_founder.control_addr, "198.51.100.10:44781");
+        assert_eq!(ws_founder.node_name, "Authoritative-R1");
+        assert_eq!(ws_newcomer.control_addr, "198.51.100.10:44781");
+        assert_eq!(ws_newcomer.node_name, "Authoritative-R1");
+        assert_eq!(
+            space_newcomer.workspace_relay_secret().as_deref(),
+            Some(tok_r1)
+        );
+        assert_eq!(
+            space_founder.workspace_relay_secret().as_deref(),
+            Some(tok_r1)
+        );
+
+        s_new.close("done");
+        s_f2.close("done");
+        n3.close("done");
+        n4.close("done");
     }
 }

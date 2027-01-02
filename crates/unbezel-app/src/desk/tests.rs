@@ -1912,7 +1912,9 @@ fn wan_desktop_peer_allows_manual_physical_crossing_toggle_in_desk_mode() {
     );
     wan_peer.generation = 2;
     wan_peer.physical_capable = true;
-    wan_peer.can_demote_to_physical = false;
+    // Even if an incoming snapshot had `can_demote_to_physical = true`, `AppSnapshot` must gate
+    // `can_demote_to_physical` on explicit `physical_screen_peers` for WAN peers!
+    wan_peer.can_demote_to_physical = true;
     wan_peer.crossing_mode = unbezel_runtime::CrossingMode::SlideScreen;
     wan_peer.configured_crossing_mode = unbezel_runtime::CrossingMode::SlideScreen;
     wan_peer.connection_path = unbezel_transport::ConnectionPath::Relay {
@@ -1935,8 +1937,9 @@ fn wan_desktop_peer_allows_manual_physical_crossing_toggle_in_desk_mode() {
     });
     desk.render();
 
-    // Unconfigured WAN desktop peer safely defaults to SlideScreen.
+    // Unconfigured WAN desktop peer safely defaults to SlideScreen and NEVER exposes 放回原屏.
     assert!(desk.app.snap.is_slide_screen("DeskHotspotWin"));
+    assert!(!desk.app.snap.can_demote_to_physical("DeskHotspotWin"));
 
     // Select the WAN desktop peer and click 「实体邻屏」 in the quick position dock.
     desk.app.selected_peer_id = Some("DeskHotspotWin".into());

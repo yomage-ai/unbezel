@@ -829,12 +829,12 @@ impl AppSnapshot {
             return false;
         }
         self.connected_peers.iter().any(|p| {
+            let wan_allowed =
+                !p.connection_path.is_wan() || self.is_explicit_physical_peer(device_id);
             p.connected
                 && p.device.id.as_str() == device_id
-                && (p.can_demote_to_physical
-                    || (p.physical_capable
-                        && (!p.connection_path.is_wan()
-                            || self.is_explicit_physical_peer(device_id))))
+                && wan_allowed
+                && (p.can_demote_to_physical || p.physical_capable)
         })
     }
 
