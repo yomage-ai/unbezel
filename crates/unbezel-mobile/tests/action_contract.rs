@@ -113,7 +113,8 @@ fn extract_quoted_call_first_arg(src: &str, call_prefix: &str) -> BTreeSet<Strin
 #[test]
 fn mobile_action_contract_covers_all_rust_variants_and_matches_ios_and_android_callers() {
     let root = workspace_root();
-    let fixture_path = root.join("crates/unbezel-mobile/tests/fixtures/mobile_action_contract.json");
+    let fixture_path =
+        root.join("crates/unbezel-mobile/tests/fixtures/mobile_action_contract.json");
     let raw = fs::read_to_string(&fixture_path).expect("read mobile_action_contract.json");
     let doc: Value = serde_json::from_str(&raw).expect("parse mobile_action_contract.json");
     let actions = doc["actions"]
@@ -135,8 +136,8 @@ fn mobile_action_contract_covers_all_rust_variants_and_matches_ios_and_android_c
         );
     }
 
-    let projection_src =
-        fs::read_to_string(root.join("crates/unbezel-mobile/src/projection.rs")).expect("read projection.rs");
+    let projection_src = fs::read_to_string(root.join("crates/unbezel-mobile/src/projection.rs"))
+        .expect("read projection.rs");
     let rust_variants = extract_mobile_action_variants(&projection_src);
     assert!(
         rust_variants.len() >= 50,
@@ -156,8 +157,8 @@ fn mobile_action_contract_covers_all_rust_variants_and_matches_ios_and_android_c
     );
 
     // Cross-check Swift (`UnbezelStore.swift`) and Kotlin (`MobileUiModels.kt`) dispatched actions.
-    let swift_src =
-        fs::read_to_string(root.join("ios/UnbezelIOS/UnbezelStore.swift")).expect("read UnbezelStore.swift");
+    let swift_src = fs::read_to_string(root.join("ios/UnbezelIOS/UnbezelStore.swift"))
+        .expect("read UnbezelStore.swift");
     let swift_actions = extract_quoted_call_first_arg(&swift_src, "dispatchAction(\"");
     assert!(
         swift_actions.len() >= 20,
@@ -170,9 +171,10 @@ fn mobile_action_contract_covers_all_rust_variants_and_matches_ios_and_android_c
         "iOS UnbezelStore.swift dispatches unknown MobileAction names: {unknown_swift:?}"
     );
 
-    let kotlin_src =
-        fs::read_to_string(root.join("android/app/src/main/java/com/yomage/unbezel/MobileUiModels.kt"))
-            .expect("read MobileUiModels.kt");
+    let kotlin_src = fs::read_to_string(
+        root.join("android/app/src/main/java/com/yomage/unbezel/MobileUiModels.kt"),
+    )
+    .expect("read MobileUiModels.kt");
     let kotlin_actions = extract_quoted_call_first_arg(&kotlin_src, "dispatch(\"");
     assert!(
         kotlin_actions.len() >= 20,
@@ -184,4 +186,67 @@ fn mobile_action_contract_covers_all_rust_variants_and_matches_ios_and_android_c
         unknown_kotlin.is_empty(),
         "Android MobileUiModels.kt dispatches unknown MobileAction names: {unknown_kotlin:?}"
     );
+}
+
+#[test]
+fn cross_relay_pair_and_unified_relay_clipboard_default_preserve_mobile_abi_contract() {
+    use serde_json::json;
+    use unbezel_mobile::{MobileUiConfig, MobileUiStore};
+
+    // Omitting `sync_clipboard_over_wan` in `save_relay_config` defaults to `true` (unified
+    // personal clipboard), while explicit `false` remains honored for backward compatibility.
+    let omitted: MobileAction = serde_json::from_value(json!({
+        "action": "save_relay_config",
+        "enabled": true,
+        "mode": "custom",
+        "control_addr": "relay.example.com:44781",
+        "tls_sha256_pin": "aa".repeat(32),
+        "node_name": "Workspace",
+    }))
+    .expect("deserialize save_relay_config without sync_clipboard_over_wan");
+    let mut store = MobileUiStore::new(MobileUiConfig::ios(), "SELF-CODE".into());
+    let fwd_default = store
+        .prepare_action(omitted)
+        .forward_request
+        .expect("forward save_relay_config");
+    assert_eq!(fwd_default["sync_clipboard_over_wan"], true);
+
+    // Same-relay `NearbyPeerUi` renders with `addr: ""` and dispatches existing `pair_peer` action
+    // from Swift/Kotlin without requiring any new FFI symbol or MobileAction variant.
+    let relay_fp = "ab".repeat(32);
+    store.apply_runtime_event(&json!({
+        "type": "personal",
+        "event": "roster",
+        "joined": false,
+        "members": [],
+        "relay_discovered": [{
+            "fingerprint": relay_fp,
+            "short_code": "1234-5678-9ABC",
+            "device_id": "remote-mac",
+            "name": "Remote Mac",
+            "platform": "macOS",
+            "protocol_version": 4,
+            "app_version": "0.3.19",
+            "supports_tables": true
+        }]
+    }));
+    let snap = store.snapshot();
+    assert_eq!(snap.nearby_peers.len(), 1);
+    let peer = &snap.nearby_peers[0];
+    assert_eq!(peer.addr, "");
+
+    let pair_action: MobileAction = serde_json::from_value(json!({
+        "action": "pair_peer",
+        "id": peer.id,
+        "code": peer.fingerprint,
+        "addr": peer.addr,
+    }))
+    .expect("deserialize pair_peer with empty addr");
+    let fwd_pair = store
+        .prepare_action(pair_action)
+        .forward_request
+        .expect("forward cross-relay pair");
+    assert_eq!(fwd_pair["action"], "pair");
+    assert_eq!(fwd_pair["code"], "1234-5678-9ABC");
+    assert_eq!(fwd_pair["relay_fingerprint"], relay_fp);
 }
