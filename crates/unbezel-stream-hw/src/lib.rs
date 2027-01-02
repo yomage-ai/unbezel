@@ -41,6 +41,12 @@ pub mod win;
 #[cfg(target_os = "windows")]
 pub mod win_av;
 
+#[cfg(target_os = "windows")]
+mod win_gpu_priority;
+
+#[cfg(target_os = "windows")]
+mod win_shared;
+
 #[cfg(target_os = "ios")]
 pub mod ios;
 
@@ -470,5 +476,19 @@ pub fn create_hardware_audio_renderer() -> HwResult<Box<dyn AudioRenderSink>> {
         Err(HwError::Unsupported(
             "no native audio renderer on this OS; use NullAudioRenderSink".to_owned(),
         ))
+    }
+}
+
+/// Name, scheduling mode and priority class of the GPU capturing this screen, for diagnostics.
+/// `None` while nothing is captured, and on platforms without GPU priority classes.
+#[must_use]
+pub fn capture_gpu_summary() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        win_gpu_priority::summary()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }

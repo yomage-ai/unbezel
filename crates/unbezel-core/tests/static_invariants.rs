@@ -1140,6 +1140,58 @@ fn business_persistence_paths_converge_to_storage_data_dir() {
 }
 
 // ============================================================================
+// 4. GPU Textures Shared Between D3D11 Devices
+// ============================================================================
+
+/// The only file that may hand a texture from one D3D11 device to another.
+const SHARED_TEXTURE_MODULE: &str = "crates/unbezel-stream-hw/src/win_shared.rs";
+
+/// `Flush` only submits work; a second device that opens the texture by handle can still read the
+/// previous frame. Every raw handle therefore stays in the module that pairs it with a fence.
+fn scan_raw_shared_textures(rel_path: &str, src: &str) -> Vec<String> {
+    const RAW_APIS: &[&str] = &[
+        "GetSharedHandle",
+        "CreateSharedHandle",
+        "OpenSharedResource",
+        "D3D11_RESOURCE_MISC_SHARED",
+    ];
+    if rel_path == SHARED_TEXTURE_MODULE {
+        return Vec::new();
+    }
+    let code = sanitize_rust(src, true);
+    RAW_APIS
+        .iter()
+        .flat_map(|api| code.match_indices(api))
+        .map(|(at, api)| {
+            format!(
+                "{rel_path}:{}: `{api}` bypasses `SharedTexture`, which makes readers wait for the writer's GPU work",
+                line_number_at(&code, at)
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn textures_cross_d3d11_devices_only_through_shared_texture() {
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    collect_files_with_ext(&root.join("crates"), &["rs"], &mut rs_files);
+    let this_file = Path::new(file!()).file_name();
+    let violations: Vec<String> = rs_files
+        .iter()
+        .filter(|path| path.file_name() != this_file)
+        .flat_map(|path| scan_raw_shared_textures(&rel_path_unix(&root, path), &read_utf8(path)))
+        .collect();
+    assert!(violations.is_empty(), "{}", violations.join("\n"));
+
+    let module = read_utf8(&root.join(SHARED_TEXTURE_MODULE));
+    assert!(
+        !scan_raw_shared_textures("elsewhere.rs", &module).is_empty(),
+        "the detector no longer recognizes the calls it guards"
+    );
+}
+
+// ============================================================================
 // 4a. Windows High-Version API Runtime Guards & Safe Degradation
 // ============================================================================
 

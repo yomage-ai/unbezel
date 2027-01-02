@@ -889,7 +889,7 @@ mod ffi {
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::Instant;
 
-    use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, RECT};
+    use windows::Win32::Foundation::{HMODULE, HWND, RECT};
     use windows::Win32::Graphics::Direct3D::Fxc::{
         D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile,
     };
@@ -903,10 +903,10 @@ mod ffi {
         D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_FLOAT32_MAX,
         D3D11_FORMAT_SUPPORT_TYPED_UNORDERED_ACCESS_VIEW, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_RESOURCE_MISC_SHARED, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
-        D3D11_TEX2D_UAV, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE_ADDRESS_CLAMP,
-        D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+        D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+        D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEX2D_VPIV,
+        D3D11_TEX2D_VPOV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+        D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
         D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
         D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -939,7 +939,7 @@ mod ffi {
         CreateDXGIFactory1, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
         DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
         DXGI_USAGE_UNORDERED_ACCESS, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
-        IDXGIFactory2, IDXGIResource, IDXGISwapChain1,
+        IDXGIFactory2, IDXGISwapChain1,
     };
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
     use windows_core::{Interface, s};
@@ -952,6 +952,7 @@ mod ffi {
     use crate::error::{HwError, HwResult};
     use crate::types::{FrameSurface, GpuComposeTiming, PixelFormat};
     use crate::win::WinDxgiSurface;
+    use crate::win_shared::{GpuTimeline, SharedRead, SharedTexture};
 
     fn map_win_err(ctx: &str, err: &windows_core::Error) -> HwError {
         HwError::Backend {
@@ -1461,11 +1462,9 @@ mod ffi {
 
     struct RingOutputSlot {
         uav: ID3D11UnorderedAccessView,
-        texture: ID3D11Texture2D,
-        shared_handle: usize,
+        frame: Arc<SharedTexture>,
         width: u32,
         height: u32,
-        token: Arc<()>,
     }
 
     struct ComposerScratch {
@@ -1500,6 +1499,7 @@ mod ffi {
         sampler_linear: ID3D11SamplerState,
         cbuffer: ID3D11Buffer,
         compute_shader: ID3D11ComputeShader,
+        timeline: Arc<GpuTimeline>,
         context: Arc<Mutex<ID3D11DeviceContext>>,
         device: ID3D11Device,
         adapter_luid: u64,
@@ -1625,6 +1625,7 @@ mod ffi {
                 sampler_linear,
                 cbuffer,
                 compute_shader,
+                timeline: GpuTimeline::new(&bundle.device),
                 context: bundle.context,
                 device: bundle.device,
                 adapter_luid: bundle.adapter_luid,
@@ -1659,48 +1660,24 @@ mod ffi {
             scratch.out_ring.clear();
         }
 
-        /// Resolves `surface` into an `ID3D11Texture2D` accessible on `self.device` with zero CPU
-        /// copy (direct borrow on same device, or `OpenSharedResource` across devices on the same
-        /// adapter).
-        fn resolve_source_texture(
-            &self,
-            surface: &WinDxgiSurface,
-        ) -> HwResult<(ID3D11Texture2D, D3D11_TEXTURE2D_DESC, bool)> {
-            let same_device = surface.d3d11_device().as_raw() == self.device.as_raw();
-            let tex = if same_device {
-                surface.d3d11_texture().clone()
-            } else {
-                let handle = surface.shared_handle();
-                if handle == 0 {
-                    return Err(HwError::Unsupported(
-                        "WinDxgiSurface lacks a DXGI shared handle for cross-device zero-copy binding"
-                            .to_owned(),
-                    ));
-                }
-                if surface.adapter_luid() != 0
-                    && self.adapter_luid != 0
-                    && surface.adapter_luid() != self.adapter_luid
-                {
-                    return Err(HwError::Unsupported(format!(
-                        "WinDxgiSurface adapter LUID {:#x} differs from presenter adapter {:#x}",
-                        surface.adapter_luid(),
-                        self.adapter_luid
-                    )));
-                }
-                let mut opened: Option<ID3D11Texture2D> = None;
-                // SAFETY: `handle` is a live `D3D11_RESOURCE_MISC_SHARED` handle owned by `surface`
-                // on the same adapter LUID.
-                unsafe {
-                    self.device.OpenSharedResource::<ID3D11Texture2D>(
-                        HANDLE(handle as *mut c_void),
-                        &raw mut opened,
-                    )
-                }
-                .map_err(|e| map_win_err("ID3D11Device::OpenSharedResource failed", &e))?;
-                opened.ok_or_else(|| {
-                    HwError::Surface("OpenSharedResource succeeded with null texture".to_owned())
-                })?
-            };
+        /// Opens `surface` on `self.device` with zero CPU copy. The result must outlive the
+        /// commands that sample it.
+        fn resolve_source_texture<'a>(
+            &'a self,
+            surface: &'a WinDxgiSurface,
+            ctx: &'a ID3D11DeviceContext,
+        ) -> HwResult<(SharedRead<'a>, D3D11_TEXTURE2D_DESC)> {
+            if surface.adapter_luid() != 0
+                && self.adapter_luid != 0
+                && surface.adapter_luid() != self.adapter_luid
+            {
+                return Err(HwError::Unsupported(format!(
+                    "WinDxgiSurface adapter LUID {:#x} differs from presenter adapter {:#x}",
+                    surface.adapter_luid(),
+                    self.adapter_luid
+                )));
+            }
+            let tex = surface.frame().read_on(&self.timeline, ctx)?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             // SAFETY: Valid COM pointer.
             unsafe { tex.GetDesc(&raw mut desc) };
@@ -1713,7 +1690,7 @@ mod ffi {
                     surface.height(),
                 )));
             }
-            Ok((tex, desc, true))
+            Ok((tex, desc))
         }
 
         /// Binds input plane SRVs `(plane0_srv, plane1_srv, effective_pixel_format)` directly over
@@ -1856,7 +1833,7 @@ mod ffi {
             let ctx = self.context.lock().unwrap_or_else(PoisonError::into_inner);
 
             let bind_start = Instant::now();
-            let (src_tex, src_desc, zero_copy) = self.resolve_source_texture(surface)?;
+            let (src_tex, src_desc) = self.resolve_source_texture(surface, &ctx)?;
             let (plane0_srv, plane1_srv, effective_fmt) = self.bind_input_srvs(
                 &mut scratch,
                 &ctx,
@@ -1982,6 +1959,7 @@ mod ffi {
                 ctx.CSSetShaderResources(0, Some(&null_srvs));
                 ctx.CSSetShader(None, None);
             }
+            drop(src_tex);
             let gpu_compose_us = u64::try_from(gpu_start.elapsed().as_micros()).unwrap_or(u64::MAX);
 
             let mut readback_us = 0u64;
@@ -2068,8 +2046,8 @@ mod ffi {
                 total_us,
                 width,
                 height,
-                surface_id: (surface.shared_handle() & 0xFFFF_FFFF) as u32,
-                zero_copy,
+                surface_id: (surface.surface_seq() & 0xFFFF_FFFF) as u32,
+                zero_copy: true,
                 cas_applied: uniforms.cas_applied(),
                 hybrid_mask_applied: hybrid.is_some(),
                 sharp_tiles,
@@ -2148,7 +2126,7 @@ mod ffi {
                 ));
             }
 
-            let (slot_tex, slot_uav, shared_handle, token) = {
+            let (frame, slot_uav) = {
                 let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
                 if scratch
                     .out_ring
@@ -2160,65 +2138,42 @@ mod ffi {
                 if let Some(slot) = scratch
                     .out_ring
                     .iter()
-                    .find(|s| Arc::strong_count(&s.token) == 1)
+                    .find(|s| Arc::strong_count(&s.frame) == 1)
                 {
-                    (
-                        slot.texture.clone(),
-                        slot.uav.clone(),
-                        slot.shared_handle,
-                        Some(Arc::clone(&slot.token)),
-                    )
+                    (Arc::clone(&slot.frame), slot.uav.clone())
                 } else {
-                    let bind =
-                        (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32;
-                    let (tex, shared_ok) = match create_default_tex2d(
-                        &self.device,
-                        width,
-                        height,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        bind,
-                        D3D11_RESOURCE_MISC_SHARED.0 as u32,
-                    ) {
-                        Ok(t) => (t, true),
-                        Err(_) => (
-                            create_default_tex2d(
-                                &self.device,
-                                width,
-                                height,
-                                DXGI_FORMAT_B8G8R8A8_UNORM,
-                                bind,
-                                0,
-                            )?,
-                            false,
-                        ),
+                    let desc = D3D11_TEXTURE2D_DESC {
+                        Width: width,
+                        Height: height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0)
+                            as u32,
+                        CPUAccessFlags: 0,
+                        MiscFlags: 0,
                     };
-                    let uav = create_uav_2d(&self.device, &tex, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-                    let shared_handle = if shared_ok {
-                        tex.cast::<IDXGIResource>()
-                            .ok()
-                            // SAFETY: Texture created with `D3D11_RESOURCE_MISC_SHARED`.
-                            .and_then(|r| unsafe { r.GetSharedHandle() }.ok())
-                            .map_or(0, |h| h.0 as usize)
-                    } else {
-                        0
-                    };
+                    let frame = SharedTexture::create(&self.timeline, &desc, desc.BindFlags)?;
+                    let uav =
+                        create_uav_2d(&self.device, frame.local(), DXGI_FORMAT_B8G8R8A8_UNORM)?;
                     if scratch.out_ring.len() < MAX_RING_SLOTS {
-                        let token = Arc::new(());
                         scratch.out_ring.push(RingOutputSlot {
                             uav: uav.clone(),
-                            texture: tex.clone(),
-                            shared_handle,
+                            frame: Arc::clone(&frame),
                             width,
                             height,
-                            token: Arc::clone(&token),
                         });
-                        (tex, uav, shared_handle, Some(token))
-                    } else {
-                        (tex, uav, shared_handle, None)
                     }
+                    (frame, uav)
                 }
             };
 
+            frame.begin_write(&self.context.lock().unwrap_or_else(PoisonError::into_inner));
             let timing = self.dispatch_into_uav(
                 surface,
                 hybrid,
@@ -2228,22 +2183,16 @@ mod ffi {
                 None,
             )?;
 
-            if shared_handle != 0 {
-                let ctx = self.context.lock().unwrap_or_else(PoisonError::into_inner);
-                // SAFETY: Flush so cross-device shared texture consumers observe completed writes.
-                unsafe { ctx.Flush() };
-            }
+            frame.publish(&self.context.lock().unwrap_or_else(PoisonError::into_inner));
 
-            let composed = WinDxgiSurface::from_d3d11_texture(
-                slot_tex,
+            let composed = WinDxgiSurface::from_shared_texture(
+                frame,
                 Arc::clone(&self.context),
                 self.device.clone(),
                 width,
                 height,
                 PixelFormat::Bgra8,
                 self.adapter_luid,
-                shared_handle,
-                token,
             );
             Ok((composed, timing))
         }
@@ -2788,7 +2737,7 @@ mod ffi {
                     total_us: 0,
                     width: surface.width(),
                     height: surface.height(),
-                    surface_id: (surface.shared_handle() & 0xFFFF_FFFF) as u32,
+                    surface_id: (surface.surface_seq() & 0xFFFF_FFFF) as u32,
                     zero_copy: true,
                     cas_applied: cas_sharpness > CAS_ACTIVE_EPSILON,
                     hybrid_mask_applied: false,

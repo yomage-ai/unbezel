@@ -2960,7 +2960,7 @@ impl ReceiverPipeline {
                     cas_sharpness,
                 )
                 .ok()?;
-            if out_surf.shared_handle() == 0 {
+            if !out_surf.is_shareable() {
                 return None;
             }
             let surf: Arc<dyn unbezel_stream_hw::FrameSurface> = Arc::new(out_surf);
@@ -3637,8 +3637,8 @@ pub(super) fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHand
 /// - Hybrid frames (`has_hybrid_overlay`) MUST succeed through `compose_to_surface` (never passing
 ///   through the raw un-composited video surface if composition fails).
 /// - Pure hardware video frames prefer `compose_to_surface` when CAS sharpening is requested, and
-///   otherwise pass `surface` through directly zero-copy when it carries a non-zero DXGI shared
-///   handle (`NativeSurfaceHandle::WindowsDxgi { shared_handle != 0 }`).
+///   otherwise pass `surface` through directly zero-copy when other D3D11 devices can read it
+///   (`NativeSurfaceHandle::WindowsDxgi { shareable: true }`).
 /// - Unshared or non-DXGI surfaces return `None` so callers fall back cleanly to CPU RGBA.
 #[cfg(any(target_os = "windows", test))]
 fn try_windows_zero_copy_handoff<F>(
@@ -3664,9 +3664,9 @@ where
         && matches!(
             surface.native_handle(),
             unbezel_stream_hw::NativeSurfaceHandle::WindowsDxgi {
-                shared_handle,
+                shareable: true,
                 ..
-            } if shared_handle != 0
+            }
         )
     {
         return Some(SurfacePresentOutput {
@@ -3713,19 +3713,19 @@ mod windows_gpu_handoff_tests {
         }
     }
 
-    fn dxgi_surface(shared_handle: usize) -> Arc<dyn FrameSurface> {
+    fn dxgi_surface(shareable: bool) -> Arc<dyn FrameSurface> {
         Arc::new(MockDxgiSurface {
             handle: NativeSurfaceHandle::WindowsDxgi {
                 adapter_luid: 0x1234,
-                shared_handle,
+                shareable,
             },
         })
     }
 
     #[test]
     fn hybrid_frame_requires_composer_and_never_passes_raw_video_on_failure() {
-        let raw = dxgi_surface(0xABCD);
-        let composed = dxgi_surface(0xDEAD);
+        let raw = dxgi_surface(true);
+        let composed = dxgi_surface(true);
 
         let ok =
             try_windows_zero_copy_handoff(&raw, true, 0.18, || Some((Arc::clone(&composed), true)))
@@ -3743,8 +3743,8 @@ mod windows_gpu_handoff_tests {
 
     #[test]
     fn pure_video_uses_composer_when_available_and_falls_back_to_direct_dxgi_passthrough() {
-        let raw = dxgi_surface(0xBEEF);
-        let composed = dxgi_surface(0xCAFE);
+        let raw = dxgi_surface(true);
+        let composed = dxgi_surface(true);
 
         // 4:2:0 CAS succeeds -> emits composed GPU surface with `used_cas = true`.
         let cas_out = try_windows_zero_copy_handoff(&raw, false, 0.18, || {
@@ -3774,8 +3774,8 @@ mod windows_gpu_handoff_tests {
         assert!(!direct.used_cas);
         assert!(Arc::ptr_eq(direct.gpu_surface.as_ref().unwrap(), &raw));
 
-        // Unshared DXGI surface (`shared_handle == 0`) must fall back to CPU RGBA.
-        let unshared = dxgi_surface(0);
+        // A DXGI surface other devices cannot read must fall back to CPU RGBA.
+        let unshared = dxgi_surface(false);
         assert!(try_windows_zero_copy_handoff(&unshared, false, 0.0, || None).is_none());
     }
 }

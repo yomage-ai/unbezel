@@ -2726,7 +2726,7 @@ impl unbezel_stream_hw::FrameSurface for CountingMockGpuSurface {
     fn native_handle(&self) -> unbezel_stream_hw::NativeSurfaceHandle {
         unbezel_stream_hw::NativeSurfaceHandle::WindowsDxgi {
             adapter_luid: 1,
-            shared_handle: 1,
+            shareable: true,
         }
     }
 

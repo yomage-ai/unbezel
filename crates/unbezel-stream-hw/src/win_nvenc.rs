@@ -283,9 +283,9 @@ mod ffi {
     use std::mem::{ManuallyDrop, zeroed};
     use std::ptr;
     use std::slice;
+    use std::sync::Arc;
     use std::time::Instant;
 
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
         D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -314,6 +314,7 @@ mod ffi {
     use crate::win::ffi::{
         D3d11SurfaceInner, create_d3d11_device, ensure_thread_com_initialized, map_win_err,
     };
+    use crate::win_shared::GpuTimeline;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1358,6 +1359,7 @@ mod ffi {
         bitstream_buf: *mut c_void,
         input_slots: Vec<NvencInputSlot>,
         vp: Option<NvencGpuVp>,
+        timeline: Arc<GpuTimeline>,
         context: ID3D11DeviceContext,
         device: ID3D11Device,
         _lib: NvencLibrary,
@@ -1751,6 +1753,7 @@ mod ffi {
                 bitstream_buf: ptr::null_mut(),
                 input_slots: Vec::new(),
                 vp: None,
+                timeline: GpuTimeline::new(&device),
                 context,
                 device,
                 _lib: lib,
@@ -2177,16 +2180,7 @@ mod ffi {
             slot_idx: usize,
             surf: &D3d11SurfaceInner,
         ) -> HwResult<bool> {
-            if surf.shared_handle() == 0 {
-                return Ok(false);
-            }
-            let mut shared_tex: Option<ID3D11Texture2D> = None;
-            // SAFETY: Opens cross-device shared texture produced on the same adapter.
-            let open_res = unsafe {
-                self.device
-                    .OpenSharedResource(HANDLE(surf.shared_handle() as *mut _), &raw mut shared_tex)
-            };
-            let (Ok(()), Some(shared_tex)) = (open_res, shared_tex) else {
+            let Ok(shared_tex) = surf.frame().read_on(&self.timeline, &self.context) else {
                 return Ok(false);
             };
 
@@ -2201,8 +2195,7 @@ mod ffi {
                 // SAFETY: Matching dimensions and DXGI formats on `self.device`.
                 unsafe {
                     self.context
-                        .CopyResource(&self.input_slots[slot_idx].texture, &shared_tex);
-                    self.context.Flush();
+                        .CopyResource(&self.input_slots[slot_idx].texture, &*shared_tex);
                 }
                 return Ok(true);
             }
@@ -2224,7 +2217,7 @@ mod ffi {
             // SAFETY: Valid shared texture and VP enumerator on `self.device`.
             let iv_res = unsafe {
                 vp.video_device.CreateVideoProcessorInputView(
-                    &shared_tex,
+                    &*shared_tex,
                     &vp.enumerator,
                     &raw const iv_desc,
                     Some(&raw mut iv),
@@ -2232,8 +2225,6 @@ mod ffi {
             };
             if let (Ok(()), Some(iv)) = (iv_res, iv) {
                 vp.blt(&iv, ov)?;
-                // SAFETY: Flush so NVENC sees completed VP writes in VRAM.
-                unsafe { self.context.Flush() };
                 return Ok(true);
             }
             Ok(false)

@@ -506,8 +506,8 @@ pub enum NativeSurfaceHandle {
     WindowsDxgi {
         /// Adapter LUID packed as `(high << 32) | low`.
         adapter_luid: u64,
-        /// Shared NT / DXGI resource handle value (`0` if unshared staging surface).
-        shared_handle: usize,
+        /// Whether another D3D11 device can read the texture without a CPU copy.
+        shareable: bool,
     },
     /// iOS in-process `IOSurface`-backed `CVPixelBuffer` (for zero-copy `CAMetalLayer` / Metal binding).
     Ios {
