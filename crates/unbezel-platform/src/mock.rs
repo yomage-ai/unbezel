@@ -415,6 +415,11 @@ impl ClipboardBackend for MockPlatform {
         state.file_polls += 1;
         Some(state.clipboard_seq)
     }
+    fn local_clipboard_sequence(&self) -> Option<u64> {
+        let state = self.state.lock().expect("lock");
+        (!state.clipboard_data.is_empty() || !state.file_paths.is_empty())
+            .then_some(state.clipboard_seq)
+    }
     fn read_local_files(&self) -> Result<Vec<std::path::PathBuf>, PlatformError> {
         Ok(self.state.lock().expect("lock").file_paths.clone())
     }

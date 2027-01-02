@@ -15,6 +15,8 @@
 //    `@autoreleasepool` and `@try/@catch`, and unlocks every acquired lock in `@finally`.
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dispatch/dispatch.h>
 
 #include <stdatomic.h>
@@ -95,6 +97,7 @@ static void init_pb_state_once(void) {
 @property(nonatomic) BOOL hasText;
 @property(nonatomic) uint64_t textLen;
 @property(nonatomic, strong) NSData *bytesData;
+@property(nonatomic, strong) NSData *tiffData;
 @property(nonatomic, strong) NSArray<NSString *> *paths;
 @property(nonatomic, strong) UnbezelPbPromiseBatch *promiseBatch;
 @property(nonatomic, strong) UnbezelPbReconcileBox *reconcileBox;
@@ -394,6 +397,100 @@ static bool pasteboard_types_have_files(NSArray<NSPasteboardType> *types) {
     return false;
 }
 
+// Extracts PNG bytes from the pasteboard, falling back to `NSPasteboardTypeTIFF` -> PNG when no
+// file URLs are present (Finder attaches a file-icon TIFF alongside `public.file-url`, whereas
+// macOS screenshot tools, WeChat, and Feishu provide explicit `public.png` or standalone `public.tiff`).
+// Captures raw PNG or raw TIFF bytes inside the pasteboard executor without doing any expensive
+// image decoding or PNG re-encoding on the macOS main thread.
+static void capture_raw_image_on_executor(
+    NSPasteboard *pb,
+    NSArray<NSPasteboardType> *types,
+    bool has_files,
+    UnbezelPbWaiter *out
+) {
+    if (pb == nil || types == nil || out == nil) {
+        return;
+    }
+    if ([types containsObject:NSPasteboardTypePNG]) {
+        NSData *png = [pb dataForType:NSPasteboardTypePNG];
+        if (png != nil && png.length > 0) {
+            out.bytesData = png;
+            return;
+        }
+    }
+    if (!has_files && [types containsObject:NSPasteboardTypeTIFF]) {
+        NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+        // Bound raw TIFF decode input at 64 MiB so malformed huge buffers cannot exhaust memory.
+        if (tiff != nil && tiff.length > 0 && tiff.length <= (64u * 1024u * 1024u)) {
+            out.tiffData = tiff;
+        }
+    }
+}
+
+// Converts raw TIFF screenshot bytes to PNG via thread-safe CoreGraphics / ImageIO completely off
+// the macOS main thread (no AppKit calls).
+static NSData *convert_tiff_to_png_off_main_thread(NSData *tiff) {
+    if (tiff == nil || tiff.length == 0 || tiff.length > (64u * 1024u * 1024u)) {
+        return nil;
+    }
+    CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)tiff, NULL);
+    if (src == NULL) {
+        return nil;
+    }
+    NSData *result = nil;
+    CGImageRef image = NULL;
+    CGImageDestinationRef dest = NULL;
+    @try {
+        CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+        NSInteger width = 0;
+        NSInteger height = 0;
+        if (props != NULL) {
+            CFNumberRef wNum = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+            CFNumberRef hNum = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+            if (wNum != NULL) {
+                CFNumberGetValue(wNum, kCFNumberNSIntegerType, &width);
+            }
+            if (hNum != NULL) {
+                CFNumberGetValue(hNum, kCFNumberNSIntegerType, &height);
+            }
+            CFRelease(props);
+        }
+        if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
+            image = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+            if (image != NULL) {
+                size_t iw = CGImageGetWidth(image);
+                size_t ih = CGImageGetHeight(image);
+                if (iw == 0 || ih == 0 || iw > 16384 || ih > 16384) {
+                    CGImageRelease(image);
+                    image = NULL;
+                }
+            }
+        } else {
+            image = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        }
+        if (image != NULL) {
+            NSMutableData *pngBuf = [NSMutableData data];
+            CFStringRef pngType = (__bridge CFStringRef)UTTypePNG.identifier;
+            dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)pngBuf, pngType, 1, NULL);
+            if (dest != NULL) {
+                CGImageDestinationAddImage(dest, image, NULL);
+                if (CGImageDestinationFinalize(dest) && pngBuf.length > 0) {
+                    result = pngBuf;
+                }
+            }
+        }
+    } @finally {
+        if (dest != NULL) {
+            CFRelease(dest);
+        }
+        if (image != NULL) {
+            CGImageRelease(image);
+        }
+        CFRelease(src);
+    }
+    return result;
+}
+
 static void collect_clip_path_into_array(void *context, const char *path) {
     if (context == NULL || path == NULL) {
         return;
@@ -650,6 +747,8 @@ int32_t unbezel_mac_pb_read_meta(
     bool *out_changed,
     bool *out_has_png,
     uint64_t *out_png_len,
+    uint8_t **out_png_buf,
+    size_t *out_png_buf_len,
     bool *out_has_text,
     uint64_t *out_text_len
 ) {
@@ -658,6 +757,12 @@ int32_t unbezel_mac_pb_read_meta(
             if (!out_count || !out_changed || !out_has_png || !out_png_len || !out_has_text ||
                 !out_text_len) {
                 return UNBEZEL_PB_FAILED;
+            }
+            if (out_png_buf) {
+                *out_png_buf = NULL;
+            }
+            if (out_png_buf_len) {
+                *out_png_buf_len = 0;
             }
             UnbezelPbWaiter *waiter = [[UnbezelPbWaiter alloc] init];
             int32_t st = run_on_pb_executor(
@@ -676,18 +781,12 @@ int32_t unbezel_mac_pb_read_meta(
                     out.changed = YES;
 
                     NSArray<NSPasteboardType> *types = pb.types;
-                    if (types == nil || pasteboard_types_have_files(types)) {
+                    if (types == nil) {
                         return UNBEZEL_PB_OK;
                     }
-
-                    if ([types containsObject:NSPasteboardTypePNG]) {
-                        NSData *data = [pb dataForType:NSPasteboardTypePNG];
-                        if (data != nil && data.length > 0) {
-                            out.hasPng = YES;
-                            out.pngLen = (uint64_t)data.length;
-                        }
-                    }
-                    if ([types containsObject:NSPasteboardTypeString]) {
+                    bool has_files = pasteboard_types_have_files(types);
+                    capture_raw_image_on_executor(pb, types, has_files, out);
+                    if (!has_files && [types containsObject:NSPasteboardTypeString]) {
                         NSString *str = [pb stringForType:NSPasteboardTypeString];
                         if (str != nil) {
                             NSUInteger utf8_len =
@@ -702,6 +801,23 @@ int32_t unbezel_mac_pb_read_meta(
                 },
                 nil);
             if (st == UNBEZEL_PB_OK) {
+                NSData *pngData = waiter.bytesData;
+                if (pngData == nil && waiter.tiffData != nil) {
+                    // Off-main-thread TIFF -> PNG conversion via ImageIO.
+                    pngData = convert_tiff_to_png_off_main_thread(waiter.tiffData);
+                }
+                if (pngData != nil && pngData.length > 0) {
+                    waiter.hasPng = YES;
+                    waiter.pngLen = (uint64_t)pngData.length;
+                    if (out_png_buf != NULL && out_png_buf_len != NULL) {
+                        uint8_t *copy = (uint8_t *)malloc(pngData.length);
+                        if (copy != NULL) {
+                            memcpy(copy, pngData.bytes, pngData.length);
+                            *out_png_buf = copy;
+                            *out_png_buf_len = (size_t)pngData.length;
+                        }
+                    }
+                }
                 *out_count = waiter.changeCount;
                 *out_changed = waiter.changed ? true : false;
                 *out_has_png = waiter.hasPng ? true : false;
@@ -720,6 +836,7 @@ int32_t unbezel_mac_pb_read_meta(
 int32_t unbezel_mac_pb_read_bytes(
     void *test_pb,
     bool is_png,
+    int64_t *out_count,
     uint8_t **out_buf,
     size_t *out_len
 ) {
@@ -730,6 +847,9 @@ int32_t unbezel_mac_pb_read_bytes(
             }
             *out_buf = NULL;
             *out_len = 0;
+            if (out_count != NULL) {
+                *out_count = 0;
+            }
 
             UnbezelPbWaiter *waiter = [[UnbezelPbWaiter alloc] init];
             int32_t st = run_on_pb_executor(
@@ -739,10 +859,12 @@ int32_t unbezel_mac_pb_read_bytes(
                     if (pb == nil) {
                         return UNBEZEL_PB_UNAVAILABLE;
                     }
-                    NSData *data = nil;
+                    out.changeCount = (int64_t)pb.changeCount;
                     if (is_png) {
-                        data = [pb dataForType:NSPasteboardTypePNG];
-                        if (data == nil) {
+                        NSArray<NSPasteboardType> *types = pb.types;
+                        bool has_files = pasteboard_types_have_files(types);
+                        capture_raw_image_on_executor(pb, types, has_files, out);
+                        if (out.bytesData == nil && out.tiffData == nil) {
                             return UNBEZEL_PB_NOT_FOUND;
                         }
                     } else {
@@ -750,25 +872,38 @@ int32_t unbezel_mac_pb_read_bytes(
                         if (str == nil) {
                             return UNBEZEL_PB_NOT_FOUND;
                         }
-                        data = [str dataUsingEncoding:NSUTF8StringEncoding];
+                        NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
                         if (data == nil) {
                             return UNBEZEL_PB_FAILED;
                         }
+                        out.bytesData = data;
                     }
-                    out.bytesData = data;
                     return UNBEZEL_PB_OK;
                 },
                 nil);
-            if (st == UNBEZEL_PB_OK && waiter.bytesData != nil) {
-                NSUInteger len = waiter.bytesData.length;
-                if (len > 0) {
-                    uint8_t *copy = (uint8_t *)malloc(len);
-                    if (copy == NULL) {
-                        return UNBEZEL_PB_FAILED;
+            if (st == UNBEZEL_PB_OK) {
+                NSData *finalData = waiter.bytesData;
+                if (is_png && finalData == nil && waiter.tiffData != nil) {
+                    // Off-main-thread TIFF -> PNG conversion via ImageIO.
+                    finalData = convert_tiff_to_png_off_main_thread(waiter.tiffData);
+                    if (finalData == nil) {
+                        return UNBEZEL_PB_NOT_FOUND;
                     }
-                    memcpy(copy, waiter.bytesData.bytes, len);
-                    *out_buf = copy;
-                    *out_len = (size_t)len;
+                }
+                if (out_count != NULL) {
+                    *out_count = waiter.changeCount;
+                }
+                if (finalData != nil) {
+                    NSUInteger len = finalData.length;
+                    if (len > 0) {
+                        uint8_t *copy = (uint8_t *)malloc(len);
+                        if (copy == NULL) {
+                            return UNBEZEL_PB_FAILED;
+                        }
+                        memcpy(copy, finalData.bytes, len);
+                        *out_buf = copy;
+                        *out_len = (size_t)len;
+                    }
                 }
             }
             return st;
@@ -1330,6 +1465,75 @@ bool unbezel_mac_pb_test_write_file_and_filename(
                                ? [NSData dataWithBytes:payload length:payload_len]
                                : [NSData data];
             return [pb setData:data forType:uti] ? true : false;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return false;
+        }
+    }
+}
+
+bool unbezel_mac_pb_test_write_tiff_from_png(
+    void *raw_pb,
+    const uint8_t *png_bytes,
+    size_t png_len,
+    bool also_add_file_url
+) {
+    @autoreleasepool {
+        @try {
+            if (raw_pb == NULL || png_bytes == NULL || png_len == 0) {
+                return false;
+            }
+            NSPasteboard *pb = (__bridge NSPasteboard *)raw_pb;
+            NSData *pngData = [NSData dataWithBytes:png_bytes length:png_len];
+            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:pngData];
+            NSData *tiffData = (rep != nil) ? [rep TIFFRepresentation] : nil;
+            if (tiffData == nil || tiffData.length == 0) {
+                return false;
+            }
+            [pb clearContents];
+            if (![pb setData:tiffData forType:NSPasteboardTypeTIFF]) {
+                return false;
+            }
+            if (also_add_file_url) {
+                [pb addTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeString] owner:nil];
+                NSData *urlData = [@"file:///tmp/demo.pdf" dataUsingEncoding:NSUTF8StringEncoding];
+                [pb setData:urlData forType:NSPasteboardTypeFileURL];
+                [pb setString:@"demo.pdf" forType:NSPasteboardTypeString];
+            }
+            return true;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return false;
+        }
+    }
+}
+
+bool unbezel_mac_pb_test_write_png_and_file_url(
+    void *raw_pb,
+    const uint8_t *png_bytes,
+    size_t png_len,
+    const char *file_url_utf8
+) {
+    @autoreleasepool {
+        @try {
+            if (raw_pb == NULL || png_bytes == NULL || png_len == 0 || file_url_utf8 == NULL) {
+                return false;
+            }
+            NSPasteboard *pb = (__bridge NSPasteboard *)raw_pb;
+            NSData *pngData = [NSData dataWithBytes:png_bytes length:png_len];
+            NSString *urlStr = [NSString stringWithUTF8String:file_url_utf8];
+            NSData *urlData = [urlStr dataUsingEncoding:NSUTF8StringEncoding];
+            if (urlData == nil) {
+                return false;
+            }
+            [pb clearContents];
+            if (![pb setData:pngData forType:NSPasteboardTypePNG]) {
+                return false;
+            }
+            [pb addTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeString] owner:nil];
+            [pb setData:urlData forType:NSPasteboardTypeFileURL];
+            [pb setString:@"screenshot.png" forType:NSPasteboardTypeString];
+            return true;
         } @catch (NSException *ex) {
             (void)ex;
             return false;

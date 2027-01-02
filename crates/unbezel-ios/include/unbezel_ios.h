@@ -92,6 +92,27 @@ char * _Nonnull unbezel_ios_push_otp_oneshot(
     uint32_t timeout_ms
 );
 
+/// Pulls the freshest desktop clipboard snapshot (screenshot image or plain text) via the live
+/// engine if connected, or falls back to an ephemeral one-shot QUIC resume dial using cached and
+/// discovered LAN addresses (for iOS Shortcuts `AppIntent` automations).
+/// Image payloads are written atomically under `output_dir` and returned by `file_path` in JSON.
+/// `known_digests_json` is an optional JSON object mapping lowercase hex peer fingerprint -> digest.
+/// Returns JSON `{"ok":true,"status":"fetched|unchanged|empty|too_large|denied|offline|blocked",...}`
+/// or `{"ok":false,"error":"..."}` (free with `unbezel_ios_free_string`).
+char * _Nonnull unbezel_ios_fetch_desktop_clipboard_oneshot(
+    const char * _Nonnull inbox_dir,
+    const char * _Nonnull output_dir,
+    const char * _Nonnull device_id,
+    const char * _Nonnull device_name,
+    const char * _Nullable preference,
+    const char * _Nullable known_digests_json,
+    const char * _Nullable target_query,
+    const char * _Nullable nearby_json,
+    const char * _Nullable exclude_fps_json,
+    uint64_t max_bytes,
+    uint32_t timeout_ms
+);
+
 /// Updates whether remote peers/AI agents may inspect state or capture this app's window.
 void unbezel_ios_set_allow_agent(bool allow_agent);
 

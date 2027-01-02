@@ -681,6 +681,15 @@ pub enum HubCommand {
     RequestRemoteClipboardPaste {
         mime_type: String,
     },
+    /// Pulls a snapshot of a remote personal peer's current clipboard (image or text) with
+    /// optional BLAKE3 digest deduplication so unchanged clipboards transfer zero payload bytes.
+    PullRemoteClipboard {
+        target: DeviceId,
+        prefer: crate::clipboard_pull::ClipboardPullPreference,
+        known_digest: Option<String>,
+        max_bytes: u64,
+        reply: oneshot::Sender<Result<crate::clipboard_pull::ClipboardPullResult, String>>,
+    },
     DropFilesToEdge {
         edge: Edge,
         paths: Vec<PathBuf>,
@@ -1529,6 +1538,29 @@ impl DeskHubClient {
             .await
             .map_err(|_| "remote screenshot timed out after 20s".to_owned())?
             .map_err(|_| "hub closed before remote screenshot reply".to_owned())?
+    }
+
+    /// Pulls a remote personal peer's current clipboard (image or text) on demand.
+    pub async fn pull_remote_clipboard(
+        &self,
+        target: DeviceId,
+        prefer: crate::clipboard_pull::ClipboardPullPreference,
+        known_digest: Option<String>,
+        max_bytes: u64,
+        budget: Duration,
+    ) -> Result<crate::clipboard_pull::ClipboardPullResult, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::PullRemoteClipboard {
+            target,
+            prefer,
+            known_digest,
+            max_bytes,
+            reply: tx,
+        })?;
+        tokio::time::timeout(budget, rx)
+            .await
+            .map_err(|_| "pull remote clipboard timed out".to_owned())?
+            .map_err(|_| "hub closed before clipboard pull reply".to_owned())?
     }
 
     pub async fn start_usp_stream(
@@ -2502,6 +2534,17 @@ enum PeerWireEvent {
     },
     FileDrag(file_drag::Event),
     FileClipboard(file_clipboard::Event),
+    ClipboardPullSnapshotReady {
+        peer_id: DeviceId,
+        conn_gen: u64,
+        observed_write_epoch: u64,
+        request: crate::clipboard_pull::ClipboardPullRequest,
+        snapshot: crate::clipboard_pull::LocalClipboardSnapshot,
+    },
+    LocalClipboardSequenceSampled {
+        observed_write_epoch: u64,
+        os_seq: Option<u64>,
+    },
     Datagram {
         peer_id: DeviceId,
         conn_gen: u64,
@@ -2878,6 +2921,21 @@ struct PendingUspCapStart {
     deadline: Instant,
 }
 
+struct PendingClipboardPullMeta {
+    digest: String,
+    mime_type: String,
+    byte_len: u64,
+    age_ms: Option<u64>,
+}
+
+struct PendingClipboardPull {
+    deadline: Instant,
+    max_bytes: u64,
+    header: Option<PendingClipboardPullMeta>,
+    bulk: Option<(String, Vec<u8>)>,
+    reply: oneshot::Sender<Result<crate::clipboard_pull::ClipboardPullResult, String>>,
+}
+
 /// Persistent multi-peer Desk Space runtime orchestrating arbitrary simultaneous peers.
 pub struct DeskHubRuntime {
     personal_desk: Option<screens::Desk>,
@@ -2921,6 +2979,13 @@ pub struct DeskHubRuntime {
     local_inline_offers: HashMap<PayloadId, String>,
     pending_inline_acks: HashMap<(DeviceId, u64, PayloadId), (Instant, oneshot::Sender<bool>)>,
     pending_legacy_otp_acks: HashMap<(DeviceId, u64, PayloadId), (Instant, oneshot::Sender<bool>)>,
+    pending_clipboard_pulls: HashMap<(DeviceId, u64, PayloadId), PendingClipboardPull>,
+    next_clipboard_pull_nonce: u64,
+    local_clipboard_changed_at: Option<Instant>,
+    local_clipboard_os_seq_baselined: bool,
+    local_clipboard_observed_os_seq: Option<u64>,
+    local_clipboard_observed_meta_seq: Option<u64>,
+    local_clipboard_observed_file_seq: Option<u64>,
     shelf_count: usize,
     staged_files: HashMap<PayloadId, StagedOffer>,
     active_shelf_sends: Arc<OrderedMutex<HashSet<(DeviceId, PayloadId)>>>,
@@ -3188,6 +3253,13 @@ impl DeskHubRuntime {
             local_inline_offers: HashMap::new(),
             pending_inline_acks: HashMap::new(),
             pending_legacy_otp_acks: HashMap::new(),
+            pending_clipboard_pulls: HashMap::new(),
+            next_clipboard_pull_nonce: 1,
+            local_clipboard_changed_at: None,
+            local_clipboard_os_seq_baselined: false,
+            local_clipboard_observed_os_seq: None,
+            local_clipboard_observed_meta_seq: None,
+            local_clipboard_observed_file_seq: None,
             shelf_count: 0,
             staged_files: HashMap::new(),
             active_shelf_sends: Arc::new(OrderedMutex::new(
@@ -3418,31 +3490,65 @@ impl DeskHubRuntime {
                         }
                     }
                 }
-                _ = cb_tick.tick(), if self.config.poll_local_clipboard && self.config.device_mode != DeviceMode::Shared && !self.peers.is_empty() => {
-                    self.poll_file_clipboard();
-                    if cb_inflight
+                _ = cb_tick.tick(), if self.config.poll_local_clipboard && self.config.device_mode != DeviceMode::Shared && (!self.peers.is_empty() || self.is_desktop_host()) => {
+                    if !self.peers.is_empty() {
+                        self.poll_file_clipboard();
+                        if cb_inflight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let clipboard = Arc::clone(&self.clipboard);
+                            let tx = self.cb_tx.clone();
+                            let wire_tx = self.wire_tx.clone();
+                            let observed_gen = self.next_conn_gen;
+                            let previous_seq = self.last_clipboard_seq;
+                            let observed_write_epoch = self.clipboard_write_epoch;
+                            let inflight = Arc::clone(&cb_inflight);
+                            tokio::spawn(async move {
+                                let (os_seq, res) = tokio::task::spawn_blocking(move || {
+                                    let seq = clipboard.local_clipboard_sequence();
+                                    let meta = clipboard.read_local_meta();
+                                    (seq, meta)
+                                })
+                                .await
+                                .map_or((None, Err(())), |(seq, meta)| (seq, meta.map_err(|_| ())));
+                                inflight.store(false, Ordering::Release);
+                                let _ = wire_tx.send(PeerWireEvent::LocalClipboardSequenceSampled {
+                                    observed_write_epoch,
+                                    os_seq,
+                                });
+                                if let Ok(sample) = res {
+                                    let _ = tx.send(ClipboardSampleResult {
+                                        observed_gen,
+                                        previous_seq,
+                                        observed_write_epoch,
+                                        expected_sequence: None,
+                                        advance_baseline: true,
+                                        sample,
+                                    });
+                                }
+                            });
+                        }
+                    } else if cb_inflight
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                         .is_ok()
                     {
                         let clipboard = Arc::clone(&self.clipboard);
-                        let tx = self.cb_tx.clone();
-                        let observed_gen = self.next_conn_gen;
-                        let previous_seq = self.last_clipboard_seq;
+                        let wire_tx = self.wire_tx.clone();
                         let observed_write_epoch = self.clipboard_write_epoch;
                         let inflight = Arc::clone(&cb_inflight);
                         tokio::spawn(async move {
-                            let res = tokio::task::spawn_blocking(move || clipboard.read_local_meta()).await;
+                            let os_seq = tokio::task::spawn_blocking(move || {
+                                clipboard.local_clipboard_sequence()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
                             inflight.store(false, Ordering::Release);
-                            if let Ok(Ok(sample)) = res {
-                                let _ = tx.send(ClipboardSampleResult {
-                                    observed_gen,
-                                    previous_seq,
-                                    observed_write_epoch,
-                                    expected_sequence: None,
-                                    advance_baseline: true,
-                                    sample,
-                                });
-                            }
+                            let _ = wire_tx.send(PeerWireEvent::LocalClipboardSequenceSampled {
+                                observed_write_epoch,
+                                os_seq,
+                            });
                         });
                     }
                 }
@@ -4309,6 +4415,16 @@ impl DeskHubRuntime {
                 let _ = tx.send(false);
             }
         }
+        let expired_pulls: Vec<(DeviceId, u64, PayloadId)> = self
+            .pending_clipboard_pulls
+            .iter()
+            .filter_map(|(k, entry)| (entry.deadline <= now).then_some(k.clone()))
+            .collect();
+        for key in expired_pulls {
+            if let Some(entry) = self.pending_clipboard_pulls.remove(&key) {
+                let _ = entry.reply.send(Err("clipboard pull timed out".to_owned()));
+            }
+        }
         if self
             .pending_inline_clipboard
             .as_ref()
@@ -4339,6 +4455,19 @@ impl DeskHubRuntime {
         for key in legacy_keys {
             if let Some((_, tx)) = self.pending_legacy_otp_acks.remove(&key) {
                 let _ = tx.send(false);
+            }
+        }
+        let pull_keys: Vec<(DeviceId, u64, PayloadId)> = self
+            .pending_clipboard_pulls
+            .keys()
+            .filter(|(id, _, _)| id == peer_id)
+            .cloned()
+            .collect();
+        for key in pull_keys {
+            if let Some(entry) = self.pending_clipboard_pulls.remove(&key) {
+                let _ = entry
+                    .reply
+                    .send(Err("peer disconnected during clipboard pull".to_owned()));
             }
         }
     }
@@ -4638,6 +4767,27 @@ impl DeskHubRuntime {
             }
             PeerWireEvent::FileDrag(event) => self.on_drag_event(event),
             PeerWireEvent::FileClipboard(event) => self.handle_file_clipboard(event),
+            PeerWireEvent::ClipboardPullSnapshotReady {
+                peer_id,
+                conn_gen,
+                observed_write_epoch,
+                request,
+                snapshot,
+            } => {
+                self.finish_clipboard_pull_request(
+                    &peer_id,
+                    conn_gen,
+                    observed_write_epoch,
+                    &request,
+                    snapshot,
+                );
+            }
+            PeerWireEvent::LocalClipboardSequenceSampled {
+                observed_write_epoch,
+                os_seq,
+            } => {
+                self.observe_local_clipboard_os_seq(observed_write_epoch, os_seq);
+            }
             PeerWireEvent::Datagram {
                 peer_id,
                 conn_gen,
@@ -5723,6 +5873,15 @@ impl DeskHubRuntime {
                     requester,
                     mime_type,
                 });
+            }
+            HubCommand::PullRemoteClipboard {
+                target,
+                prefer,
+                known_digest,
+                max_bytes,
+                reply,
+            } => {
+                self.start_clipboard_pull(&target, prefer, known_digest, max_bytes, reply);
             }
             HubCommand::DropFilesToEdge { edge, paths } => {
                 self.stage_and_park_files(edge, paths, now_ms).await;
@@ -7847,6 +8006,15 @@ impl DeskHubRuntime {
                     }
                     return;
                 }
+                if let Some(req) = crate::clipboard_pull::ClipboardPullRequest::parse(&circle_id) {
+                    self.handle_clipboard_pull_request(peer_id, conn_gen, req);
+                    return;
+                }
+                if let Some(header) = crate::clipboard_pull::ClipboardPullHeader::parse(&circle_id)
+                {
+                    self.handle_clipboard_pull_response(peer_id, conn_gen, header);
+                    return;
+                }
                 if self.peer_shares_active_circle(peer_id, &circle_id) {
                     let now = now_epoch_ms();
                     let items: Vec<SharedTableItem> = self
@@ -8107,6 +8275,16 @@ impl DeskHubRuntime {
                 blake3_hex,
                 elapsed,
             } => {
+                if crate::clipboard_pull::is_clipboard_pull_payload(offer_id) {
+                    self.flight.record_bulk_rx(
+                        now_ms,
+                        peer_id.as_str(),
+                        bytes.len() as u64,
+                        "clipboard_pull",
+                    );
+                    self.handle_clipboard_pull_bulk(peer_id, conn_gen, offer_id, mime_type, bytes);
+                    return;
+                }
                 let is_personal_link = self
                     .peers
                     .get(peer_id)
@@ -10023,6 +10201,7 @@ impl DeskHubRuntime {
 
     fn begin_local_clipboard_write(&mut self) {
         self.clipboard_write_epoch = self.clipboard_write_epoch.wrapping_add(1);
+        self.local_clipboard_changed_at = None;
         let mut guard = self
             .clipboard_guard
             .lock()
@@ -10057,6 +10236,25 @@ impl DeskHubRuntime {
         }
         self.pending_inline_clipboard = None;
         self.last_materialized_clipboard = None;
+        if force {
+            self.local_clipboard_observed_meta_seq = Some(sequence);
+            self.local_clipboard_changed_at = Some(Instant::now());
+        } else if !self.local_clipboard_os_seq_baselined {
+            // Fallback when the platform backend does not provide a lightweight OS sequence:
+            // track changes via metadata sequence without fabricating an age on first observation.
+            if let Some(prev) = self.local_clipboard_observed_meta_seq {
+                if prev != sequence {
+                    self.local_clipboard_observed_meta_seq = Some(sequence);
+                    self.local_clipboard_changed_at = Some(Instant::now());
+                }
+            } else {
+                self.local_clipboard_observed_meta_seq = Some(sequence);
+            }
+        } else {
+            // OS sequence is authoritative (including disconnected copies); associate this
+            // metadata sequence without resetting the already-recorded change timestamp.
+            self.local_clipboard_observed_meta_seq = Some(sequence);
+        }
         self.last_clipboard_seq = sequence;
         self.dispatch_engine(EngineInput::LocalClipboardChanged {
             mime_types,
@@ -10538,7 +10736,7 @@ impl DeskHubRuntime {
                         }
                     }
                     if signed {
-                        match clipboard.read_local_meta()? {
+                        match clipboard.read_current_local_meta()? {
                             Some(m) if m.sequence == expected_sequence => {}
                             _ => {
                                 return Err(unbezel_platform::PlatformError::Clipboard(
@@ -10619,6 +10817,493 @@ impl DeskHubRuntime {
                 }
             }
         });
+    }
+
+    const fn is_desktop_host(&self) -> bool {
+        matches!(
+            self.local_device.platform,
+            Platform::MacOs | Platform::Windows | Platform::Linux
+        )
+    }
+
+    fn observe_local_clipboard_os_seq(&mut self, observed_write_epoch: u64, os_seq: Option<u64>) {
+        if observed_write_epoch != self.clipboard_write_epoch {
+            return;
+        }
+        if !self.local_clipboard_os_seq_baselined {
+            self.local_clipboard_os_seq_baselined = true;
+            self.local_clipboard_observed_os_seq = os_seq;
+            return;
+        }
+        if let Some(seq) = os_seq
+            && self.local_clipboard_observed_os_seq != Some(seq)
+        {
+            self.local_clipboard_observed_os_seq = Some(seq);
+            self.local_clipboard_changed_at = Some(Instant::now());
+        }
+    }
+
+    fn clipboard_pull_peer_allowed(&self, peer_id: &DeviceId, conn_gen: u64) -> bool {
+        if !self.is_desktop_host() || self.config.device_mode == DeviceMode::Shared {
+            return false;
+        }
+        let Some(peer) = self.peers.get(peer_id) else {
+            return false;
+        };
+        if peer.conn_gen != conn_gen
+            || peer.session.is_closed()
+            || peer.session.table_only()
+            || peer.session.personal_link().is_none()
+        {
+            return false;
+        }
+        let policy = self.effective_peer_policy(peer_id);
+        policy.relation == PeerRelation::Personal && policy.allows_clipboard_fetch()
+    }
+
+    fn clipboard_pull_file_fallback_allowed(&self, peer_id: &DeviceId, conn_gen: u64) -> bool {
+        self.clipboard_pull_peer_allowed(peer_id, conn_gen)
+            && self.config.file_clipboard
+            && self.config.device_mode == DeviceMode::Personal
+            && self.config.auto_materialize_clipboard_max_bytes > 0
+            && self
+                .effective_peer_policy(peer_id)
+                .allows_clipboard_auto_sync()
+            && !self.file_clipboard.has_remote()
+    }
+
+    fn start_clipboard_pull(
+        &mut self,
+        target: &DeviceId,
+        prefer: crate::clipboard_pull::ClipboardPullPreference,
+        known_digest: Option<String>,
+        max_bytes: u64,
+        reply: oneshot::Sender<Result<crate::clipboard_pull::ClipboardPullResult, String>>,
+    ) {
+        let Some(peer) = self.peers.get(target) else {
+            let _ = reply.send(Err("目标设备未连接".to_owned()));
+            return;
+        };
+        if peer.session.is_closed()
+            || peer.session.table_only()
+            || peer.session.personal_link().is_none()
+            || !self.effective_peer_policy(target).allows_clipboard_fetch()
+        {
+            let _ = reply.send(Err("该设备不允许同步剪贴板".to_owned()));
+            return;
+        }
+        let conn_gen = peer.conn_gen;
+        let nonce = self.next_clipboard_pull_nonce & 0x0000_ffff_ffff_ffff;
+        self.next_clipboard_pull_nonce = self.next_clipboard_pull_nonce.wrapping_add(1).max(1);
+        let offer_id = crate::clipboard_pull::pull_payload_id(nonce);
+        let cap = max_bytes.clamp(1, crate::clipboard_pull::MAX_CLIPBOARD_PULL_BYTES);
+        let req = crate::clipboard_pull::ClipboardPullRequest {
+            nonce,
+            prefer,
+            known_digest,
+            max_bytes: cap,
+        };
+        if let Err(err) = self.enqueue_control(
+            target,
+            ControlMessage::TableSyncRequest {
+                circle_id: req.encode(),
+            },
+        ) {
+            let _ = reply.send(Err(err));
+            return;
+        }
+        self.pending_clipboard_pulls.insert(
+            (target.clone(), conn_gen, offer_id),
+            PendingClipboardPull {
+                deadline: Instant::now() + Duration::from_secs(10),
+                max_bytes: cap,
+                header: None,
+                bulk: None,
+                reply,
+            },
+        );
+    }
+
+    fn handle_clipboard_pull_request(
+        &mut self,
+        peer_id: &DeviceId,
+        conn_gen: u64,
+        request: crate::clipboard_pull::ClipboardPullRequest,
+    ) {
+        if !self.clipboard_pull_peer_allowed(peer_id, conn_gen) {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: crate::clipboard_pull::ClipboardPullHeader::Denied {
+                        nonce: request.nonce,
+                    }
+                    .encode(),
+                },
+            );
+            return;
+        }
+        let clipboard = Arc::clone(&self.clipboard);
+        let tx = self.wire_tx.clone();
+        let peer_id = peer_id.clone();
+        let observed_write_epoch = self.clipboard_write_epoch;
+        let allow_file_fallback = self.clipboard_pull_file_fallback_allowed(&peer_id, conn_gen);
+        tokio::spawn(async move {
+            let prefer = request.prefer;
+            let max_bytes = request.max_bytes;
+            let snapshot = tokio::task::spawn_blocking(move || {
+                crate::clipboard_pull::read_local_clipboard_snapshot(
+                    clipboard.as_ref(),
+                    prefer,
+                    max_bytes,
+                    allow_file_fallback,
+                )
+            })
+            .await
+            .unwrap_or(crate::clipboard_pull::LocalClipboardSnapshot::Empty);
+            let _ = tx.send(PeerWireEvent::ClipboardPullSnapshotReady {
+                peer_id,
+                conn_gen,
+                observed_write_epoch,
+                request,
+                snapshot,
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn finish_clipboard_pull_request(
+        &mut self,
+        peer_id: &DeviceId,
+        conn_gen: u64,
+        observed_write_epoch: u64,
+        request: &crate::clipboard_pull::ClipboardPullRequest,
+        snapshot: crate::clipboard_pull::LocalClipboardSnapshot,
+    ) {
+        if !self.clipboard_pull_peer_allowed(peer_id, conn_gen) {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: crate::clipboard_pull::ClipboardPullHeader::Denied {
+                        nonce: request.nonce,
+                    }
+                    .encode(),
+                },
+            );
+            return;
+        }
+        if observed_write_epoch != self.clipboard_write_epoch {
+            // A remote clipboard write intervened while reading; never echo it back.
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::TableSyncRequest {
+                    circle_id: crate::clipboard_pull::ClipboardPullHeader::Empty {
+                        nonce: request.nonce,
+                    }
+                    .encode(),
+                },
+            );
+            return;
+        }
+        let Some(session) = self.peers.get(peer_id).map(|p| p.session.clone()) else {
+            return;
+        };
+        match snapshot {
+            crate::clipboard_pull::LocalClipboardSnapshot::Empty => {
+                let _ = self.enqueue_control(
+                    peer_id,
+                    ControlMessage::TableSyncRequest {
+                        circle_id: crate::clipboard_pull::ClipboardPullHeader::Empty {
+                            nonce: request.nonce,
+                        }
+                        .encode(),
+                    },
+                );
+            }
+            crate::clipboard_pull::LocalClipboardSnapshot::TooLarge {
+                byte_len,
+                from_file,
+            } => {
+                if from_file && !self.clipboard_pull_file_fallback_allowed(peer_id, conn_gen) {
+                    let header = if self.file_clipboard.has_remote() {
+                        crate::clipboard_pull::ClipboardPullHeader::Empty {
+                            nonce: request.nonce,
+                        }
+                    } else {
+                        crate::clipboard_pull::ClipboardPullHeader::Denied {
+                            nonce: request.nonce,
+                        }
+                    };
+                    let _ = self.enqueue_control(
+                        peer_id,
+                        ControlMessage::TableSyncRequest {
+                            circle_id: header.encode(),
+                        },
+                    );
+                    return;
+                }
+                let _ = self.enqueue_control(
+                    peer_id,
+                    ControlMessage::TableSyncRequest {
+                        circle_id: crate::clipboard_pull::ClipboardPullHeader::TooLarge {
+                            nonce: request.nonce,
+                            byte_len,
+                        }
+                        .encode(),
+                    },
+                );
+            }
+            crate::clipboard_pull::LocalClipboardSnapshot::Ready {
+                mime_type,
+                bytes,
+                digest,
+                meta_seq,
+                os_seq,
+                file_seq,
+                from_file,
+            } => {
+                if from_file && !self.clipboard_pull_file_fallback_allowed(peer_id, conn_gen) {
+                    let header = if self.file_clipboard.has_remote() {
+                        crate::clipboard_pull::ClipboardPullHeader::Empty {
+                            nonce: request.nonce,
+                        }
+                    } else {
+                        crate::clipboard_pull::ClipboardPullHeader::Denied {
+                            nonce: request.nonce,
+                        }
+                    };
+                    let _ = self.enqueue_control(
+                        peer_id,
+                        ControlMessage::TableSyncRequest {
+                            circle_id: header.encode(),
+                        },
+                    );
+                    return;
+                }
+                if os_seq.is_some() || self.local_clipboard_os_seq_baselined {
+                    // OS sequence is authoritative: record meta/file sequences without resetting
+                    // the timestamp captured when the actual OS copy occurred (even while offline).
+                    self.observe_local_clipboard_os_seq(observed_write_epoch, os_seq);
+                    if let Some(seq) = meta_seq {
+                        self.local_clipboard_observed_meta_seq = Some(seq);
+                    }
+                    if let Some(seq) = file_seq {
+                        self.local_clipboard_observed_file_seq = Some(seq);
+                    }
+                } else if let Some(seq) = meta_seq {
+                    if let Some(prev) = self.local_clipboard_observed_meta_seq {
+                        if prev != seq {
+                            self.local_clipboard_observed_meta_seq = Some(seq);
+                            self.local_clipboard_changed_at = Some(Instant::now());
+                        }
+                    } else {
+                        self.local_clipboard_observed_meta_seq = Some(seq);
+                    }
+                } else if let Some(seq) = file_seq {
+                    if let Some(prev) = self.local_clipboard_observed_file_seq {
+                        if prev != seq {
+                            self.local_clipboard_observed_file_seq = Some(seq);
+                            self.local_clipboard_changed_at = Some(Instant::now());
+                        }
+                    } else {
+                        self.local_clipboard_observed_file_seq = Some(seq);
+                    }
+                }
+                let age_ms = self
+                    .local_clipboard_changed_at
+                    .map(|t| t.elapsed().as_millis() as u64);
+                let byte_len = bytes.len() as u64;
+                if request.known_digest.as_deref() == Some(digest.as_str()) {
+                    let _ = self.enqueue_control(
+                        peer_id,
+                        ControlMessage::TableSyncRequest {
+                            circle_id: crate::clipboard_pull::ClipboardPullHeader::Unchanged {
+                                nonce: request.nonce,
+                                digest,
+                                mime_type,
+                                byte_len,
+                                age_ms,
+                            }
+                            .encode(),
+                        },
+                    );
+                    return;
+                }
+                let header = crate::clipboard_pull::ClipboardPullHeader::Ok {
+                    nonce: request.nonce,
+                    digest,
+                    mime_type: mime_type.clone(),
+                    byte_len,
+                    age_ms,
+                };
+                if self
+                    .enqueue_control(
+                        peer_id,
+                        ControlMessage::TableSyncRequest {
+                            circle_id: header.encode(),
+                        },
+                    )
+                    .is_err()
+                {
+                    return;
+                }
+                let offer_id = crate::clipboard_pull::pull_payload_id(request.nonce);
+                let bulk_tx_counter = self.flight.bulk_bytes_tx_counter();
+                tokio::spawn(async move {
+                    if session
+                        .send_clipboard_bulk_confirmed(offer_id, mime_type, &bytes)
+                        .await
+                        .is_ok()
+                    {
+                        bulk_tx_counter.fetch_add(byte_len, Ordering::Relaxed);
+                    }
+                });
+            }
+        }
+    }
+
+    fn handle_clipboard_pull_response(
+        &mut self,
+        peer_id: &DeviceId,
+        conn_gen: u64,
+        header: crate::clipboard_pull::ClipboardPullHeader,
+    ) {
+        let key = (
+            peer_id.clone(),
+            conn_gen,
+            crate::clipboard_pull::pull_payload_id(header.nonce()),
+        );
+        match header {
+            crate::clipboard_pull::ClipboardPullHeader::Unchanged {
+                digest,
+                mime_type,
+                byte_len,
+                age_ms,
+                ..
+            } => {
+                if let Some(entry) = self.pending_clipboard_pulls.remove(&key) {
+                    let _ = entry.reply.send(Ok(
+                        crate::clipboard_pull::ClipboardPullResult::Unchanged {
+                            mime_type,
+                            digest,
+                            byte_len,
+                            age_ms,
+                        },
+                    ));
+                }
+            }
+            crate::clipboard_pull::ClipboardPullHeader::Empty { .. } => {
+                if let Some(entry) = self.pending_clipboard_pulls.remove(&key) {
+                    let _ = entry
+                        .reply
+                        .send(Ok(crate::clipboard_pull::ClipboardPullResult::Empty));
+                }
+            }
+            crate::clipboard_pull::ClipboardPullHeader::TooLarge { byte_len, .. } => {
+                if let Some(entry) = self.pending_clipboard_pulls.remove(&key) {
+                    let _ = entry.reply.send(Ok(
+                        crate::clipboard_pull::ClipboardPullResult::TooLarge { byte_len },
+                    ));
+                }
+            }
+            crate::clipboard_pull::ClipboardPullHeader::Denied { .. } => {
+                if let Some(entry) = self.pending_clipboard_pulls.remove(&key) {
+                    let _ = entry
+                        .reply
+                        .send(Ok(crate::clipboard_pull::ClipboardPullResult::Denied));
+                }
+            }
+            crate::clipboard_pull::ClipboardPullHeader::Ok {
+                digest,
+                mime_type,
+                byte_len,
+                age_ms,
+                ..
+            } => {
+                let Some(entry) = self.pending_clipboard_pulls.get_mut(&key) else {
+                    return;
+                };
+                if byte_len > entry.max_bytes {
+                    if let Some(entry) = self.pending_clipboard_pulls.remove(&key) {
+                        let _ = entry.reply.send(Ok(
+                            crate::clipboard_pull::ClipboardPullResult::TooLarge { byte_len },
+                        ));
+                    }
+                    return;
+                }
+                entry.header = Some(PendingClipboardPullMeta {
+                    digest,
+                    mime_type,
+                    byte_len,
+                    age_ms,
+                });
+                if entry.bulk.is_some() {
+                    self.complete_pending_clipboard_pull(&key);
+                }
+            }
+        }
+    }
+
+    fn handle_clipboard_pull_bulk(
+        &mut self,
+        peer_id: &DeviceId,
+        conn_gen: u64,
+        offer_id: PayloadId,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) {
+        let key = (peer_id.clone(), conn_gen, offer_id);
+        let Some(entry) = self.pending_clipboard_pulls.get_mut(&key) else {
+            return;
+        };
+        if (bytes.len() as u64) > entry.max_bytes {
+            if let Some(entry) = self.pending_clipboard_pulls.remove(&key) {
+                let _ =
+                    entry
+                        .reply
+                        .send(Ok(crate::clipboard_pull::ClipboardPullResult::TooLarge {
+                            byte_len: bytes.len() as u64,
+                        }));
+            }
+            return;
+        }
+        entry.bulk = Some((mime_type, bytes));
+        if entry.header.is_some() {
+            self.complete_pending_clipboard_pull(&key);
+        }
+    }
+
+    fn complete_pending_clipboard_pull(&mut self, key: &(DeviceId, u64, PayloadId)) {
+        let Some(entry) = self.pending_clipboard_pulls.remove(key) else {
+            return;
+        };
+        let (Some(meta), Some((bulk_mime, bytes))) = (entry.header, entry.bulk) else {
+            let _ = entry
+                .reply
+                .send(Err("incomplete clipboard pull".to_owned()));
+            return;
+        };
+        if (bytes.len() as u64) != meta.byte_len || bulk_mime != meta.mime_type {
+            let _ = entry
+                .reply
+                .send(Err("clipboard pull metadata mismatch".to_owned()));
+            return;
+        }
+        let actual_digest =
+            crate::clipboard_pull::compute_clipboard_digest(&meta.mime_type, &bytes);
+        if actual_digest != meta.digest {
+            let _ = entry
+                .reply
+                .send(Err("clipboard pull digest mismatch".to_owned()));
+            return;
+        }
+        let _ = entry
+            .reply
+            .send(Ok(crate::clipboard_pull::ClipboardPullResult::Fetched {
+                mime_type: meta.mime_type,
+                bytes,
+                digest: meta.digest,
+                age_ms: meta.age_ms,
+            }));
     }
 
     fn serve_shelf_take(&mut self, peer_id: &DeviceId, payload_id: PayloadId) {
@@ -13166,6 +13851,9 @@ impl DeskHubRuntime {
         }
         for (_, (_, tx)) in self.pending_legacy_otp_acks.drain() {
             let _ = tx.send(false);
+        }
+        for (_, entry) in self.pending_clipboard_pulls.drain() {
+            let _ = entry.reply.send(Err("hub shut down".to_owned()));
         }
         self.pending_clipboard_fetches.clear();
         self.pending_inline_clipboard = None;

@@ -19,9 +19,9 @@ pub mod space;
 pub mod storage;
 
 pub use bulk::{
-    BulkPayloadKind, IncomingBulkStream, ReceivedBulkPayload, STREAM_TAG_STRIPED_BULK,
-    STREAM_TAG_TYPED_BULK, STREAM_TAG_TYPED_BULK_V2, STRIPE_COUNT, STRIPED_MIN_BYTES,
-    SentBulkSummary, sanitize_relative_path,
+    BulkPayloadKind, ClipboardBulkMatch, IncomingBulkStream, ReceivedBulkPayload,
+    STREAM_TAG_STRIPED_BULK, STREAM_TAG_TYPED_BULK, STREAM_TAG_TYPED_BULK_V2, STRIPE_COUNT,
+    STRIPED_MIN_BYTES, SentBulkSummary, sanitize_relative_path,
 };
 
 pub use discovery::{
