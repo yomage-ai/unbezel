@@ -1666,3 +1666,494 @@ async fn inflight_clipboard_fetch_aborted_on_remote_write_never_restores_stale_s
 
 mod screens;
 mod updates;
+
+const TEST_PIN_A: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+const TEST_PIN_B: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+fn sample_relay_input(addr: &str, pin: &str, name: &str, token: &str) -> WorkspaceRelayInput {
+    WorkspaceRelayInput {
+        enabled: true,
+        mode: "custom".to_owned(),
+        control_addr: addr.to_owned(),
+        tls_sha256_pin: pin.to_owned(),
+        node_name: name.to_owned(),
+        enable_p2p: true,
+        bearer_token: Some(token.to_owned()),
+        clear_token: false,
+    }
+}
+
+async fn wait_workspace_relay(peer: &Peer, expected_counter: u64, expected_token: Option<&str>) {
+    let mut updates = peer.space.state.subscribe();
+    timeout(PATIENCE, async {
+        loop {
+            let view_ok = peer.space.workspace_relay().is_some_and(|v| {
+                v.counter == expected_counter && v.has_token == expected_token.is_some()
+            });
+            let secret_ok = peer.space.workspace_relay_secret().as_deref() == expected_token;
+            if view_ok && secret_ok {
+                return;
+            }
+            updates.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{} did not converge on workspace_relay(counter={expected_counter}): view={:?}",
+            peer.info.id,
+            peer.space.workspace_relay()
+        )
+    });
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn multi_hop_offline_gossip_a_to_c_to_b_forwards_signed_record_and_verified_0600_secret() {
+    use PersonalLink::{Pair, Resume};
+
+    let a = Peer::new("node-a", Platform::MacOs);
+    let c = Peer::new("node-c", Platform::Windows);
+    let b = Peer::new("node-b", Platform::Android);
+
+    // Debug formatting of WorkspaceRelayInput must never leak raw bearer tokens.
+    let raw_token = "multihop-secret-token-a-c-b-90210";
+    let input = sample_relay_input(
+        "relay-hop.example.com:44781",
+        TEST_PIN_A,
+        "Hop Relay",
+        raw_token,
+    );
+    assert!(
+        !format!("{input:?}").contains(raw_token),
+        "WorkspaceRelayInput Debug must redact bearer_token"
+    );
+
+    // Unjoined space rejects relay configuration before first Pair.
+    assert!(a.space.set_workspace_relay(input.clone()).is_err());
+    assert!(
+        a.space
+            .seed_workspace_relay_if_absent(input.clone())
+            .is_err()
+    );
+
+    // Pair A <-> C and C <-> B, then disconnect both links so B is completely offline while A edits.
+    let (ac1, ca1) = a.connect(&c, Pair).await.unwrap();
+    let (cb1, bc1) = c.connect(&b, Pair).await.unwrap();
+    a.wait(2).await;
+    b.wait(2).await;
+    ac1.close("disconnect A-C");
+    ca1.close("disconnect C-A");
+    cb1.close("disconnect C-B");
+    bc1.close("disconnect B-C");
+
+    // Reconnect ONLY A <-> C while B stays offline; seed once, then update on A.
+    let (ac2, ca2) = a.connect(&c, Resume).await.unwrap();
+    assert!(
+        a.space
+            .seed_workspace_relay_if_absent(sample_relay_input(
+                "seed.example.com:44781",
+                TEST_PIN_A,
+                "Seed",
+                "seed-tok-1"
+            ))
+            .unwrap()
+    );
+    assert!(
+        !a.space
+            .seed_workspace_relay_if_absent(input.clone())
+            .unwrap(),
+        "seed_workspace_relay_if_absent must not overwrite existing WorkspaceRelayRecord"
+    );
+    wait_workspace_relay(&c, 1, Some("seed-tok-1")).await;
+
+    // Now A updates workspace relay to counter = 2; wait for C to ingest AND ack published revision.
+    let prev_relay_rev = a.space.relay_revision();
+    a.space.set_workspace_relay(input).unwrap();
+    assert!(a.space.relay_revision() > prev_relay_rev);
+    wait_workspace_relay(&c, 2, Some(raw_token)).await;
+    eventually(|| {
+        a.space.peer_published_revision(&c.space.owner) == Some(a.space.workspace_revision())
+    })
+    .await;
+
+    // Disconnect A completely! C reloads from disk and connects to B (`A -> C -> B` offline relay).
+    ac2.close("A goes offline");
+    ca2.close("A offline from C");
+    let c_reloaded_space = c.reload();
+    assert_eq!(
+        c_reloaded_space.workspace_relay_secret().as_deref(),
+        Some(raw_token)
+    );
+
+    let (cb2, bc2) = c.connect(&b, Resume).await.unwrap();
+    wait_workspace_relay(&b, 2, Some(raw_token)).await;
+
+    let view_b = b
+        .space
+        .workspace_relay()
+        .expect("B received workspace relay");
+    assert_eq!(view_b.writer, a.space.owner);
+    assert_eq!(view_b.counter, 2);
+    assert_eq!(view_b.control_addr, "relay-hop.example.com:44781");
+    assert_eq!(view_b.tls_sha256_pin, TEST_PIN_A);
+    assert_eq!(view_b.node_name, "Hop Relay");
+    assert!(view_b.has_token);
+    assert_eq!(view_b.token_blake3, Some(relay_token_blake3(raw_token)));
+
+    let ep_b = b
+        .space
+        .workspace_relay_endpoint()
+        .expect("B endpoint ready");
+    assert_eq!(ep_b.control_addr, "relay-hop.example.com:44781");
+    assert_eq!(ep_b.bearer_token, raw_token);
+
+    // Ensure zero plaintext token in roster files and 0600 permissions on secret files across A, C, B.
+    for peer in [&a, &c, &b] {
+        let roster_raw = std::fs::read_to_string(&peer.space.path).unwrap();
+        assert!(
+            !roster_raw.contains(raw_token) && !roster_raw.contains("seed-tok-1"),
+            "roster JSON on {} must contain zero plaintext bearer tokens",
+            peer.info.id
+        );
+        let secret_file = peer
+            .space
+            .path
+            .with_file_name("workspace-relay-secret.json");
+        assert!(secret_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&secret_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    cb2.close("done");
+    bc2.close("done");
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn lamport_conflict_resolution_tamper_rejection_removed_writer_and_leave_cleanup() {
+    use PersonalLink::{Pair, Resume};
+
+    let a = Peer::new("lamport-a", Platform::MacOs);
+    let b = Peer::new("lamport-b", Platform::Windows);
+    let r = Peer::new("removed-r", Platform::Linux);
+
+    let (ab, ba) = a.connect(&b, Pair).await.unwrap();
+    let (ar, ra) = a.connect(&r, Pair).await.unwrap();
+    b.wait(2).await;
+    r.wait(2).await;
+    ab.close("partition");
+    ba.close("partition");
+    ar.close("partition");
+    ra.close("partition");
+
+    // 1. Concurrent counter = 1 edits on partitioned A and B converge deterministically to higher `(1, writer)`.
+    a.space
+        .set_workspace_relay(sample_relay_input(
+            "a-node.example.com:44781",
+            TEST_PIN_A,
+            "From A",
+            "token-from-a",
+        ))
+        .unwrap();
+    b.space
+        .set_workspace_relay(sample_relay_input(
+            "b-node.example.com:44781",
+            TEST_PIN_B,
+            "From B",
+            "token-from-b",
+        ))
+        .unwrap();
+
+    let (expected_addr, expected_tok, expected_writer) = if a.space.owner > b.space.owner {
+        (
+            "a-node.example.com:44781",
+            "token-from-a",
+            a.space.owner.clone(),
+        )
+    } else {
+        (
+            "b-node.example.com:44781",
+            "token-from-b",
+            b.space.owner.clone(),
+        )
+    };
+
+    let (ab2, ba2) = a.connect(&b, Resume).await.unwrap();
+    wait_workspace_relay(&a, 1, Some(expected_tok)).await;
+    wait_workspace_relay(&b, 1, Some(expected_tok)).await;
+    assert_eq!(
+        a.space.workspace_relay().unwrap().control_addr,
+        expected_addr
+    );
+    assert_eq!(
+        b.space.workspace_relay().unwrap().control_addr,
+        expected_addr
+    );
+    assert_eq!(a.space.workspace_relay().unwrap().writer, expected_writer);
+    assert_eq!(b.space.workspace_relay().unwrap().writer, expected_writer);
+
+    // 2. Subsequent edit increments counter to 2 and wins regardless of writer fingerprint order.
+    let loser = if a.space.owner < b.space.owner {
+        &a
+    } else {
+        &b
+    };
+    loser
+        .space
+        .set_workspace_relay(sample_relay_input(
+            "v2-winner.example.com:44781",
+            TEST_PIN_A,
+            "Counter 2",
+            "token-counter-2",
+        ))
+        .unwrap();
+    wait_workspace_relay(&a, 2, Some("token-counter-2")).await;
+    wait_workspace_relay(&b, 2, Some("token-counter-2")).await;
+
+    // 3. Tampered token digest (mismatched token with valid record OR standalone wrong token) is rejected.
+    let valid_rec = a.space.state.borrow().workspace_relay.clone().unwrap();
+    assert!(
+        a.space
+            .commit(|s| {
+                s.apply_workspace_relay(Some(valid_rec.clone()), Some("forged-token-xyz".into()))
+            })
+            .is_err(),
+        "mismatched token digest paired with signed record must be rejected"
+    );
+    assert!(
+        a.space
+            .commit(|s| s.apply_workspace_relay(None, Some("forged-token-xyz".into())))
+            .is_err(),
+        "standalone token failing active token_blake3 check must be rejected"
+    );
+    assert_eq!(
+        a.space.workspace_relay_secret().as_deref(),
+        Some("token-counter-2")
+    );
+
+    // 4. Tampered signed body field (`counter` bumped without valid signature) is rejected.
+    let mut forged_val = serde_json::to_value(&valid_rec).unwrap();
+    forged_val["body"]["counter"] = serde_json::json!(99);
+    let forged_rec: WorkspaceRelayRecord = serde_json::from_value(forged_val).unwrap();
+    assert!(
+        a.space
+            .commit(|s| s.apply_workspace_relay(Some(forged_rec), None))
+            .is_err(),
+        "tampered WorkspaceRelayRecord body must fail Ed25519 verification"
+    );
+
+    // 5. Removed member `R` signing a higher-counter record on its stale partition is strictly rejected!
+    for _ in 0..3 {
+        r.space
+            .set_workspace_relay(sample_relay_input(
+                "hijack.example.com:44781",
+                TEST_PIN_B,
+                "Hijack",
+                &format!("hijack-tok-{}", r.space.relay_revision()),
+            ))
+            .unwrap();
+    }
+    let removed_rec = r.space.state.borrow().workspace_relay.clone().unwrap();
+    assert!(removed_rec.body.counter > a.space.workspace_relay().unwrap().counter);
+
+    a.space.remove(&r.space.owner).unwrap();
+    b.wait(1).await;
+    assert!(
+        a.space
+            .commit(|s| {
+                s.apply_workspace_relay(Some(removed_rec.clone()), r.space.workspace_relay_secret())
+            })
+            .is_err(),
+        "removed member signature must be rejected even with higher Lamport counter"
+    );
+    assert_eq!(
+        a.space.workspace_relay().unwrap().control_addr,
+        "v2-winner.example.com:44781"
+    );
+
+    // Even if R is re-admitted via a fresh Pair (new admission ID), its old pre-removal record stays rejected.
+    let (ar_re, ra_re) = a.connect(&r, Pair).await.unwrap();
+    assert!(
+        a.space
+            .commit(|s| s.apply_workspace_relay(Some(removed_rec), None))
+            .is_err(),
+        "record signed under pre-removal writer_admission must remain rejected after re-admission"
+    );
+    ar_re.close("done");
+    ra_re.close("done");
+    ab2.close("done");
+    ba2.close("done");
+
+    // 6. `leave()` clears in-memory workspace_relay + secret AND deletes `workspace-relay-secret.json`.
+    let b_secret_path = b.space.path.with_file_name("workspace-relay-secret.json");
+    assert!(b_secret_path.is_file());
+    b.space.leave().unwrap();
+    assert!(b.space.workspace_relay().is_none());
+    assert!(b.space.workspace_relay_secret().is_none());
+    assert!(b.space.workspace_relay_endpoint().is_none());
+    assert!(
+        !b_secret_path.exists(),
+        "leave() must purge workspace-relay-secret.json from disk"
+    );
+    let b_reloaded = b.reload();
+    assert!(b_reloaded.workspace_relay().is_none());
+    assert!(b_reloaded.workspace_relay_secret().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn five_plus_one_topology_single_relay_import_gossips_and_connects_all_members_to_remote_x() {
+    use PersonalLink::Pair;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use unbezel_relay::{DynamicConfig, RelayServer, ServerConfig, TlsMode};
+
+    let relay_token = "five-plus-one-overlay-token-0123456789abcdef";
+    let server = RelayServer::start(ServerConfig {
+        udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        public_host: Some("127.0.0.1".to_owned()),
+        control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_listen: None,
+        workers: 1,
+        dynamic: DynamicConfig::default(),
+        default_ttl_secs: 180,
+        admin_token: None,
+        account_tokens: vec![(1, relay_token.to_owned())],
+        tls: TlsMode::SelfSignedEphemeral {
+            sans: vec!["127.0.0.1".to_owned(), "localhost".to_owned()],
+        },
+    })
+    .await
+    .expect("start in-process RelayServer");
+
+    let control_addr = server.control_addr().to_string();
+    let tls_pin = server.tls_sha256_hex().to_owned();
+
+    // 5 LAN nodes {A, B, C, D, E} chained across multiple hops + 1 remote WAN node X.
+    let lan_a = Peer::new("lan-a", Platform::MacOs);
+    let lan_b = Peer::new("lan-b", Platform::Windows);
+    let lan_c = Peer::new("lan-c", Platform::Linux);
+    let lan_d = Peer::new("lan-d", Platform::Android);
+    let lan_e = Peer::new("lan-e", Platform::Ios);
+    let wan_x = Peer::new("wan-x", Platform::Windows);
+
+    // Pair X with A first, then sever direct A <-> X link so X is isolated on WAN (connected only to relay).
+    let (ax, xa) = lan_a.connect(&wan_x, Pair).await.unwrap();
+    wan_x
+        .space
+        .set_workspace_relay(sample_relay_input(
+            &control_addr,
+            &tls_pin,
+            "Overlay Relay",
+            relay_token,
+        ))
+        .unwrap();
+    wait_workspace_relay(&lan_a, 1, Some(relay_token)).await;
+    ax.close("X moves to external WAN");
+    xa.close("X moves to external WAN");
+
+    // Now build the 5-node LAN chain A - B - C - D - E and rotate/re-save relay config ONLY ONCE on A!
+    let _ab = lan_a.connect(&lan_b, Pair).await.unwrap();
+    let _bc = lan_b.connect(&lan_c, Pair).await.unwrap();
+    let _cd = lan_c.connect(&lan_d, Pair).await.unwrap();
+    let _de = lan_d.connect(&lan_e, Pair).await.unwrap();
+
+    for peer in [&lan_a, &lan_b, &lan_c, &lan_d, &lan_e] {
+        peer.wait(5).await;
+    }
+
+    // Configure updated relay settings ONLY on A (counter = 2); verify B, C, D, E all converge automatically!
+    lan_a
+        .space
+        .set_workspace_relay(sample_relay_input(
+            &control_addr,
+            &tls_pin,
+            "Workspace Shared Relay",
+            relay_token,
+        ))
+        .unwrap();
+
+    for peer in [&lan_b, &lan_c, &lan_d, &lan_e] {
+        wait_workspace_relay(peer, 2, Some(relay_token)).await;
+        let view = peer.space.workspace_relay().unwrap();
+        assert_eq!(view.node_name, "Workspace Shared Relay");
+        assert_eq!(view.writer, lan_a.space.owner);
+    }
+
+    // Sync X's roster via A over the relay first so X knows B..E's admissions, then prove EVERY
+    // LAN peer B, C, D, E (which never had manual relay config!) can connect directly to WAN X
+    // over the real RelayServer using its gossiped `workspace_relay_endpoint()`!
+    let make_relayed_node = |peer: &Peer| {
+        let trust = TrustStore::pinned_only();
+        trust.sync_approved_codes(peer.space.devices().into_iter().map(|d| d.fingerprint));
+        let mut cfg = crate::relay_node_quic_config();
+        cfg.heartbeat_interval = Duration::from_millis(300);
+        cfg.idle_timeout = Duration::from_secs(6);
+        (
+            QuicNode::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                peer.info.clone(),
+                (*peer.space.identity).clone(),
+                trust,
+                cfg,
+            )
+            .unwrap(),
+            peer.space
+                .workspace_relay_endpoint()
+                .expect("gossiped relay endpoint"),
+        )
+    };
+
+    for lan_peer in [&lan_a, &lan_b, &lan_c, &lan_d, &lan_e] {
+        // Refresh X's approved pins as X learns new members from the space gossip.
+        let (node_lan, ep_lan) = make_relayed_node(lan_peer);
+        let (node_x, ep_x) = make_relayed_node(&wan_x);
+        let ((sess_lan, _), (sess_x, _)) = tokio::try_join!(
+            node_lan.resume_via_public_relay(
+                &ep_lan,
+                wan_x.space.local_fingerprint(),
+                Some(60),
+                false,
+                Duration::from_secs(10),
+            ),
+            node_x.resume_via_public_relay(
+                &ep_x,
+                lan_peer.space.local_fingerprint(),
+                Some(60),
+                false,
+                Duration::from_secs(10),
+            ),
+        )
+        .unwrap_or_else(|e| {
+            panic!(
+                "relayed Resume between {} and X failed: {e}",
+                lan_peer.info.id
+            )
+        });
+
+        tokio::try_join!(
+            lan_peer.space.admit(&sess_lan, &lan_peer.info),
+            wan_x.space.admit(&sess_x, &wan_x.info),
+        )
+        .expect("relayed PersonalSpace admit");
+
+        // After A <-> X syncs, X immediately knows all 5 LAN members {A, B, C, D, E} + updated relay record!
+        wan_x.wait(5).await;
+        wait_workspace_relay(&wan_x, 2, Some(relay_token)).await;
+
+        sess_lan.close("verified relayed link");
+        sess_x.close("verified relayed link");
+        node_lan.close("done");
+        node_x.close("done");
+    }
+
+    server.shutdown().await;
+}

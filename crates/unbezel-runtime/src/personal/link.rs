@@ -10,6 +10,7 @@ use unbezel_transport::{PeerSession, PersonalLink};
 use super::{
     MAX_BYTES, PersonalSpace, Receipts, Result, State,
     layout::{Geometry, Position},
+    relay::WorkspaceRelayRecord,
     roster::{Device, Ids, Record, Records, Roster, encode},
     updates::Report,
 };
@@ -32,8 +33,19 @@ struct Saved {
     /// Optional client-to-client ingest acknowledgement support (backward compatible with v0.3.0).
     #[serde(default)]
     acks: bool,
+    /// Optional workspace-scoped relay configuration & mTLS secret gossip support.
+    #[serde(default)]
+    relay_config: bool,
     accepted: bool,
     receipts: Receipts,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct RelaySync {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_relay: Option<WorkspaceRelayRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_relay_token: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -44,6 +56,10 @@ struct Delta {
     positions: Vec<Position>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     geometries: Vec<Geometry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_relay: Option<WorkspaceRelayRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_relay_token: Option<String>,
     /// Monotonic sender sequence number requesting a durable ingest ACK when both sides support `acks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seq: Option<u64>,
@@ -61,6 +77,7 @@ struct Published {
     positions: Option<Arc<State>>,
     geometries: Option<Arc<State>>,
     reports: Option<Arc<State>>,
+    relay: Option<Arc<State>>,
 }
 
 async fn send(tx: &mut SendStream, value: &impl Serialize) -> Result<()> {
@@ -147,10 +164,11 @@ impl PersonalSpace {
             PersonalLink::Resume => {}
         }
 
-        let (sent, layouts, reports, acks, roster) =
+        let (sent, layouts, reports, acks, relay_config, roster) =
             self.synchronize(&fp, &mut tx, &mut rx).await?;
         // The initial membership exchange may carry a revocation. Never send
-        // layout until *both* sides have confirmed current membership.
+        // layout or workspace relay credentials until *both* sides have confirmed
+        // current membership.
         let positions = if layouts {
             let snapshot = self.state.borrow().clone();
             let ours: Vec<_> = snapshot.layout.positions.values().collect();
@@ -166,11 +184,32 @@ impl PersonalSpace {
         } else {
             None
         };
+        let relay = if relay_config {
+            let snapshot = self.state.borrow().clone();
+            let ours = RelaySync {
+                workspace_relay: snapshot.workspace_relay.clone(),
+                workspace_relay_token: snapshot.matched_relay_token(),
+            };
+            let ((), incoming): ((), RelaySync) =
+                tokio::try_join!(send(&mut tx, &ours), read(&mut rx))?;
+            if incoming.workspace_relay.is_some() || incoming.workspace_relay_token.is_some() {
+                self.ingest(Delta {
+                    workspace_relay: incoming.workspace_relay,
+                    workspace_relay_token: incoming.workspace_relay_token,
+                    ..Delta::default()
+                })
+                .await?;
+            }
+            Some(snapshot)
+        } else {
+            None
+        };
         let published = Published {
             roster,
             positions,
             geometries: layouts.then(Arc::default),
             reports: reports.then(Arc::default),
+            relay,
         };
         let admitted = self.state.borrow().clone();
         let link_id = self.alloc_link_id(&fp);
@@ -261,7 +300,7 @@ impl PersonalSpace {
         fp: &str,
         tx: &mut SendStream,
         rx: &mut RecvStream,
-    ) -> Result<(Ids, bool, bool, bool, Arc<State>)> {
+    ) -> Result<(Ids, bool, bool, bool, bool, Arc<State>)> {
         // A newcomer can introduce itself to a device that has not yet
         // received its admission. Unknown peers never receive our roster.
         let before = self.state.borrow().clone();
@@ -281,6 +320,8 @@ impl PersonalSpace {
         if !incoming.positions.is_empty()
             || !incoming.reports.is_empty()
             || !incoming.geometries.is_empty()
+            || incoming.workspace_relay.is_some()
+            || incoming.workspace_relay_token.is_some()
         {
             return Err("成员确认前不能同步设备状态".into());
         }
@@ -302,6 +343,7 @@ impl PersonalSpace {
             layouts: true,
             reports: true,
             acks: true,
+            relay_config: true,
             accepted,
             receipts: current
                 .receipts
@@ -336,6 +378,7 @@ impl PersonalSpace {
             reply.layouts,
             reply.reports,
             reply.acks,
+            reply.relay_config,
             if known { before } else { current },
         ))
     }
@@ -351,7 +394,8 @@ impl PersonalSpace {
                 s.apply_receipts(delta.receipts)?;
                 s.apply_positions(delta.positions)?;
                 s.apply_geometries(delta.geometries)?;
-                s.apply_reports(delta.reports)
+                s.apply_reports(delta.reports)?;
+                s.apply_workspace_relay(delta.workspace_relay, delta.workspace_relay_token)
             })
         })
         .await
@@ -373,6 +417,7 @@ impl PersonalSpace {
         let fp = &session.remote_fingerprint().full_hex();
         let layouts = published.positions.is_some();
         let reports = published.reports.is_some();
+        let relay_config = published.relay.is_some();
         let mut updates = self.state.subscribe();
         let (peer_ack_tx, mut peer_ack_rx) = mpsc::unbounded_channel::<u64>();
         let (reply_ack_tx, mut reply_ack_rx) = mpsc::unbounded_channel::<u64>();
@@ -472,6 +517,9 @@ impl PersonalSpace {
                 let mut delta: Delta = read(&mut rx).await?;
                 if (!layouts && (!delta.positions.is_empty() || !delta.geometries.is_empty()))
                     || (!reports && !delta.reports.is_empty())
+                    || (!relay_config
+                        && (delta.workspace_relay.is_some()
+                            || delta.workspace_relay_token.is_some()))
                 {
                     return Err("双方尚未协商设备状态同步".into());
                 }
@@ -516,6 +564,8 @@ impl Delta {
             && self.positions.is_empty()
             && self.geometries.is_empty()
             && self.reports.is_empty()
+            && self.workspace_relay.is_none()
+            && self.workspace_relay_token.is_none()
     }
 }
 
@@ -569,6 +619,17 @@ impl Published {
                     .filter(|(fp, r)| previous.reports.get(*fp) != Some(*r))
                     .map(|(_, r)| r.clone())
                     .collect();
+            }
+            *previous = state.clone();
+        }
+        if let Some(previous) = &mut self.relay {
+            let record_changed = previous.workspace_relay != state.workspace_relay;
+            let secret_changed = previous.workspace_relay_secret != state.workspace_relay_secret;
+            if (previous.relay_revision != state.relay_revision || record_changed || secret_changed)
+                && state.workspace_relay.is_some()
+            {
+                delta.workspace_relay.clone_from(&state.workspace_relay);
+                delta.workspace_relay_token = state.matched_relay_token();
             }
             *previous = state.clone();
         }
@@ -628,6 +689,7 @@ mod tests {
             positions: Some(state.clone()),
             geometries: Some(state.clone()),
             reports: Some(state.clone()),
+            relay: Some(state.clone()),
         };
         let mut sent = Ids::new();
         Arc::make_mut(&mut state).layout_revision += 1;
