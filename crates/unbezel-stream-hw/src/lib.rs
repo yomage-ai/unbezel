@@ -21,6 +21,7 @@
 
 #[cfg(any(test, target_os = "macos"))]
 mod clock_domain;
+pub(crate) mod dxgi_lease;
 pub mod error;
 pub(crate) mod mf_geometry;
 pub(crate) mod mf_ltr;
@@ -72,6 +73,7 @@ pub use android_audio::AndroidAudioRenderSink;
 pub use android_gles::AndroidGlesPresenter;
 #[cfg(target_os = "android")]
 pub use android_vsync::AndroidChoreographerVsync;
+pub use dxgi_lease::with_capture_cancel_hook;
 pub use error::{HwError, HwResult};
 #[cfg(target_os = "ios")]
 pub use ios::{

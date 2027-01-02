@@ -536,7 +536,7 @@ fn start_platform_capture_bridge(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_and_start_capture(
-    stop: &WorkerStop,
+    stop: &Arc<WorkerStop>,
     mode: UspCaptureMode,
     screen_capture: Arc<dyn ScreenCapture>,
     display_index: u32,
@@ -589,7 +589,12 @@ pub(super) fn build_and_start_capture(
                 #[cfg(not(target_os = "windows"))]
                 let mut hw = hw;
                 stop.admit_capture()?;
-                match hw.start() {
+                let stop_for_cancel = Arc::clone(stop);
+                let start_res = unbezel_stream_hw::with_capture_cancel_hook(
+                    Arc::new(move || stop_for_cancel.stopped()),
+                    || hw.start(),
+                );
+                match start_res {
                     Ok(()) => Ok((hw, mode)),
                     Err(HwError::PermissionDenied(msg)) => Err(format!(
                         "missing_os_permission: 缺少系统屏幕录制权限（{msg}）"
@@ -856,6 +861,7 @@ pub(super) struct SenderLifecycleParams {
     pub(super) peer_relayed: bool,
     pub(super) speculative_prewarm: bool,
     pub(super) pending_resize: PendingSenderResize,
+    pub(super) retiring_sender_exits: Vec<Arc<super::types::WorkerExitSignal>>,
     pub(super) diag: Arc<UspDiagnosticsRegistry>,
     pub(super) log_store: Option<Arc<UnbezelLogStore>>,
 }
@@ -1809,7 +1815,7 @@ struct FinalizedStandardSender {
 #[allow(clippy::too_many_arguments)]
 fn setup_standard_sender_capture(
     params: &SenderLifecycleParams,
-    stop: &WorkerStop,
+    stop: &Arc<WorkerStop>,
     accept: &StreamAccept,
     eff_display_index: u32,
     width: u32,
@@ -1942,6 +1948,9 @@ fn prepare_standard_sender_session(
         Ok(f) => f,
         Err(reason) => {
             let _ = bundle.capture.stop();
+            if stop.stopped() {
+                return Ok(None);
+            }
             return Err(reason);
         }
     };
@@ -1975,6 +1984,17 @@ pub(super) fn run_remote_sender_lifecycle<F>(
             q.shutdown();
         }
         return;
+    }
+
+    let handover_deadline = Instant::now() + super::types::SENDER_CAPTURE_HANDOVER_TIMEOUT;
+    for retiring in params.retiring_sender_exits.drain(..) {
+        let remaining = handover_deadline.saturating_duration_since(Instant::now());
+        if !retiring.wait_until_exited_or_stopped(stop, remaining) && stop.stopped() {
+            if let Some(q) = quic_fallback {
+                q.shutdown();
+            }
+            return;
+        }
     }
 
     let (eff_display_index, selected_display, logical_origin_x, logical_origin_y) =
@@ -2331,6 +2351,10 @@ fn finalize_standard_sender(
     if let Some(codec) = wire_to_video_codec(accept.selected_video_codec) {
         sender_cfg.video_codec = codec;
     }
+    if stop.stopped() {
+        resolved_tx.transport.shutdown();
+        return Err("sender stopped".to_owned());
+    }
 
     let sender_encoder_setup_ms =
         u64::try_from(offer_rx_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2487,6 +2511,7 @@ pub(super) struct SenderWorkerArgs {
     pub(super) audio_capture: Option<Box<dyn AudioCaptureSource>>,
     pub(super) sender: UspSender,
     pub(super) stop: Arc<WorkerStop>,
+    pub(super) exit_signal: Arc<super::types::WorkerExitSignal>,
     pub(super) active_workers: Arc<AtomicUsize>,
     pub(super) on_fatal_error: Option<Box<dyn Fn(String) + Send>>,
 }
@@ -2498,6 +2523,7 @@ pub(super) fn spawn_sender_worker(args: SenderWorkerArgs) -> Result<JoinHandle<(
         .name(format!("unbezel-usp-tx-{}", args.session_id))
         .spawn(move || {
             let _guard = WorkerCountGuard::new(active_workers);
+            let _exit = super::types::WorkerExitGuard(args.exit_signal);
             let _ = run_sender_loop(
                 args.target_width,
                 args.target_height,
