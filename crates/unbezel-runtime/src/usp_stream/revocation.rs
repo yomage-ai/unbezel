@@ -103,6 +103,7 @@ fn sender(capture_mode: UspCaptureMode, mode: StreamMode) -> Arc<Probe> {
                 LockRank::LEAF,
                 "usp_stream::revocation::pending_resize",
             )),
+            retiring_sender_exits: Vec::new(),
             diag: Arc::new(UspDiagnosticsRegistry::new()),
             log_store: None,
         },

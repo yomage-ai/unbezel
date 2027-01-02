@@ -43,6 +43,39 @@ pub(crate) struct PeerControlTx {
     disconnect_signaled: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
+pub(crate) struct TestPeerControlRx {
+    high_rx: mpsc::Receiver<QueuedControl>,
+    normal_rx: mpsc::Receiver<QueuedControl>,
+}
+
+#[cfg(test)]
+impl TestPeerControlRx {
+    pub(crate) fn try_recv(&mut self) -> Option<ControlMessage> {
+        self.high_rx
+            .try_recv()
+            .or_else(|_| self.normal_rx.try_recv())
+            .ok()
+            .map(|q| q.msg)
+    }
+}
+
+#[cfg(test)]
+impl PeerControlTx {
+    pub(crate) fn for_test_channel() -> (Self, TestPeerControlRx) {
+        let (high_tx, high_rx) = mpsc::channel(HIGH_PRIORITY_CONTROL_CAP);
+        let (normal_tx, normal_rx) = mpsc::channel(NORMAL_PRIORITY_CONTROL_CAP);
+        (
+            Self {
+                high_tx,
+                normal_tx,
+                disconnect_signaled: Arc::new(AtomicBool::new(false)),
+            },
+            TestPeerControlRx { high_rx, normal_rx },
+        )
+    }
+}
+
 impl PeerControlTx {
     /// Attempts to enqueue `msg` onto the appropriate priority lane without blocking.
     ///
@@ -484,7 +517,11 @@ pub(crate) fn coalesce_platform_event_with_count(
                     Err(_) => break,
                 }
             }
-            (PlatformEvent::Scroll { dx, dy, now_ms }, next_unmatched, merged)
+            (
+                PlatformEvent::Scroll { dx, dy, now_ms },
+                next_unmatched,
+                merged,
+            )
         }
         other => (other, None, 1),
     }

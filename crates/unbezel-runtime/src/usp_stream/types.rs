@@ -587,6 +587,86 @@ impl Drop for FinishFlagGuard {
     }
 }
 
+/// Maximum time an incoming sender waits for a retiring sender on the same host to finish
+/// unwinding and drop its capture source (`IDXGIOutputDuplication` / `SCStream`).
+pub(super) const SENDER_CAPTURE_HANDOVER_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(2);
+
+/// Completion fence signaled strictly after a retiring sender thread has dropped its capture source.
+pub(super) struct WorkerExitSignal {
+    exited: OrderedMutex<bool>,
+    cvar: std::sync::Condvar,
+}
+
+impl WorkerExitSignal {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            exited: OrderedMutex::new(
+                false,
+                unbezel_core::LockRank::LEAF,
+                "WorkerExitSignal::exited",
+            ),
+            cvar: std::sync::Condvar::new(),
+        })
+    }
+
+    pub(super) fn mark_exited(&self) {
+        let mut guard = self
+            .exited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = true;
+        drop(guard);
+        self.cvar.notify_all();
+    }
+
+    pub(super) fn is_exited(&self) -> bool {
+        *self
+            .exited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits up to `max_wait` for the retiring worker to drop its capture source, returning
+    /// `false` early if `stop` is cancelled on the incoming worker or `max_wait` elapses.
+    pub(super) fn wait_until_exited_or_stopped(
+        &self,
+        stop: &WorkerStop,
+        max_wait: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + max_wait;
+        let mut guard = self
+            .exited
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*guard {
+            if stop.stopped() {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let slice = remaining.min(std::time::Duration::from_millis(20));
+            let (next, _) = guard
+                .wait_condvar_timeout(&self.cvar, slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+        }
+        true
+    }
+}
+
+pub(super) struct WorkerExitGuard(pub(super) Arc<WorkerExitSignal>);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.mark_exited();
+    }
+}
+
 pub(super) fn is_error_stop_reason(reason: &str) -> bool {
     reason.starts_with("user_denied")
         || reason.starts_with("permission_revoked")

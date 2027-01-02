@@ -4136,7 +4136,7 @@ pub(crate) fn render_remote_status_card(
 
     ui.column()
         .p(20)
-        .max_w(388)
+        .max_w(416)
         .gap(10)
         .rounded(16)
         .bg(Color::hex(0x171D2B))
@@ -4250,7 +4250,7 @@ pub(crate) fn render_remote_status_card(
                         {
                             single_frame = true;
                         }
-                        if ui.button("返回本机").ghost().small().clicked() {
+                        if ui.button("返回本机").outline().small().clicked() {
                             viewer.pending_return_to_local = true;
                         }
                     });
@@ -7285,6 +7285,13 @@ mod tests {
             } if id == "Studio-Win"
                 && modifiers.as_slice() == [KeyCode::ControlLeft, KeyCode::AltLeft]
         )));
+
+        assert!(!app.viewer.pending_return_to_local);
+        click_label(&mut ctx, &mut surface, &mut app, "返回本机");
+        assert!(
+            app.viewer.pending_return_to_local,
+            "error status card outline '返回本机' button must trigger return to local"
+        );
     }
 
     #[test]

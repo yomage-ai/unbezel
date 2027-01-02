@@ -335,6 +335,7 @@ fn udp_to_quic_datagram_fallback_negotiation_delivers_live_rgba_frames() {
                 LockRank::LEAF,
                 "usp_stream::test::pending_resize",
             )),
+            retiring_sender_exits: Vec::new(),
             diag: Arc::new(UspDiagnosticsRegistry::new()),
             log_store: None,
         };
@@ -712,6 +713,7 @@ fn wan_encrypted_relay_handshake_streams_end_to_end_and_reports_relay_telemetry(
             LockRank::LEAF,
             "usp_stream::test::pending_resize",
         )),
+        retiring_sender_exits: Vec::new(),
         diag: Arc::new(UspDiagnosticsRegistry::new()),
         log_store: None,
     };
@@ -1042,6 +1044,7 @@ fn external_encoded_h264_stream_delivers_live_usp_frames_end_to_end() {
                     LockRank::LEAF,
                     "usp_stream::test::pending_resize",
                 )),
+                retiring_sender_exits: Vec::new(),
                 diag: Arc::new(UspDiagnosticsRegistry::new()),
                 log_store: None,
             },
@@ -1352,6 +1355,7 @@ fn mid_stream_reconfigure_sender_resolution_updates_viewer_dimensions_live() {
                 peer_relayed: false,
                 speculative_prewarm: false,
                 pending_resize: pending_resize_for_sender,
+                retiring_sender_exits: Vec::new(),
                 diag: Arc::new(UspDiagnosticsRegistry::new()),
                 log_store: None,
             },
@@ -3751,4 +3755,283 @@ fn first_frame_wake_recovery_survives_initial_normalization_error() {
         "wake recovery must stay armed after a failed frame-0 normalization and fire on subsequent timeouts"
     );
     assert!(wire_bytes.load(Ordering::Acquire) > 0);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rapid_prewarm_stop_and_deliberate_offer_waits_for_retiring_capture_drop() {
+    use unbezel_platform::PlatformError;
+    use unbezel_proto::{CapturedScreen, ScreenCaptureRequest};
+
+    #[derive(Debug)]
+    struct ExclusiveOutputState {
+        active_duplications: AtomicUsize,
+        overlap_failures: AtomicUsize,
+        first_session_acquired: AtomicBool,
+        png_bytes: Vec<u8>,
+    }
+
+    #[derive(Debug)]
+    struct SessionExclusiveCapture {
+        state: Arc<ExclusiveOutputState>,
+        acquired: AtomicBool,
+        delay_on_start_ms: u64,
+    }
+
+    impl Drop for SessionExclusiveCapture {
+        fn drop(&mut self) {
+            if self.acquired.swap(false, Ordering::AcqRel) {
+                self.state
+                    .active_duplications
+                    .fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    impl unbezel_platform::ScreenCapture for SessionExclusiveCapture {
+        fn capture_screen(
+            &self,
+            req: &ScreenCaptureRequest,
+        ) -> Result<CapturedScreen, PlatformError> {
+            if !self.acquired.swap(true, Ordering::AcqRel) {
+                let prev = self
+                    .state
+                    .active_duplications
+                    .fetch_add(1, Ordering::AcqRel);
+                if prev != 0 {
+                    self.acquired.store(false, Ordering::Release);
+                    self.state
+                        .active_duplications
+                        .fetch_sub(1, Ordering::AcqRel);
+                    self.state.overlap_failures.fetch_add(1, Ordering::AcqRel);
+                    return Err(PlatformError::Os(
+                        "IDXGIOutput1::DuplicateOutput failed: 参数错误。 (0x80070057)".to_owned(),
+                    ));
+                }
+                self.state
+                    .first_session_acquired
+                    .store(true, Ordering::Release);
+                if self.delay_on_start_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(self.delay_on_start_ms));
+                }
+            }
+            Ok(CapturedScreen {
+                request_id: req.request_id,
+                width: 64,
+                height: 64,
+                logical_width: 64,
+                logical_height: 64,
+                scale_factor: 1.0,
+                mime_type: "image/png".to_owned(),
+                bytes: self.state.png_bytes.clone(),
+            })
+        }
+    }
+
+    // Encode a tiny valid 64x64 RGBA PNG once for `PlatformScreenCaptureBridge`.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 64, 64);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&vec![0x80u8; 64 * 64 * 4]).unwrap();
+    }
+    let exclusive_state = Arc::new(ExclusiveOutputState {
+        active_duplications: AtomicUsize::new(0),
+        overlap_failures: AtomicUsize::new(0),
+        first_session_acquired: AtomicBool::new(false),
+        png_bytes,
+    });
+
+    let (viewer_notify_tx, mut viewer_notify_rx) = mpsc::unbounded_channel();
+    let (sender_notify_tx, _sender_notify_rx) = mpsc::unbounded_channel();
+    let mut viewer_mgr = UspStreamManager::new(viewer_notify_tx);
+    viewer_mgr.set_use_null_audio_sink(true);
+    let mut sender_mgr = UspStreamManager::new(sender_notify_tx);
+    sender_mgr.set_use_null_audio_sink(true);
+
+    let viewer_id = DeviceId::new("mac-slide-viewer");
+    let sender_id = DeviceId::new("win-dxgi-host");
+    let sender_fp = unbezel_transport::PeerFingerprint([0x42u8; 32]);
+    let sender_fp_hex = sender_fp.full_hex();
+    let disp = DisplaySpec::from_diagonal_inches(640, 360, 24.0, 1.0);
+
+    // 1. Viewer sends speculative edge-approach prewarm (`speculative_prewarm = true`).
+    let (reply1_tx, _reply1_rx) = tokio::sync::oneshot::channel();
+    let offer1 = viewer_mgr
+        .start_remote_offer(RemoteOfferParams {
+            viewer_id: viewer_id.clone(),
+            target_peer: sender_id.clone(),
+            target_display: disp,
+            target_monitors: Vec::new(),
+            target_is_phone: false,
+            remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)),
+            remote_cert_fp: sender_fp,
+            initial_rtt_us: 12_000,
+            request: UspStreamRequest {
+                request_id: 101,
+                mode: StreamMode::SharpDesktop,
+                max_width: 640,
+                target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
+            },
+            speculative_prewarm: true,
+            reply: reply1_tx,
+        })
+        .expect("build prewarm offer");
+
+    let (ctl1_tx, mut ctl1_rx) = crate::control_writer::PeerControlTx::for_test_channel();
+    sender_mgr.handle_incoming_offer(super::types::IncomingOfferParams {
+        viewer_peer: viewer_id.clone(),
+        viewer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        viewer_udp_port: offer1.udp_port,
+        session_id: offer1.session_id,
+        offer_bytes: offer1.offer_bytes,
+        local_device_id: sender_id.clone(),
+        local_display: disp,
+        local_monitors: Vec::new(),
+        local_fingerprint: sender_fp_hex.clone(),
+        capture_mode: UspCaptureMode::PlatformScreenCapture,
+        screen_capture: Arc::new(SessionExclusiveCapture {
+            state: Arc::clone(&exclusive_state),
+            acquired: AtomicBool::new(false),
+            delay_on_start_ms: 80,
+        }),
+        control: ctl1_tx,
+    });
+
+    // Wait until the prewarm sender thread acquires the exclusive output duplication and enters its
+    // 80ms startup window (mirroring NVENC init holding `IDXGIOutputDuplication` on Windows).
+    let acquire_deadline = Instant::now() + Duration::from_secs(2);
+    while !exclusive_state
+        .first_session_acquired
+        .load(Ordering::Acquire)
+    {
+        assert!(
+            Instant::now() < acquire_deadline,
+            "prewarm sender must acquire capture"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // 2. Viewer immediately slides across the edge before frame 0 arrives: cancels the prewarm via
+    //    `StreamStop(offer1.session_id)` and dispatches deliberate `StreamOffer(offer2)`.
+    let (reply2_tx, _reply2_rx) = tokio::sync::oneshot::channel();
+    let offer2 = viewer_mgr
+        .start_remote_offer(RemoteOfferParams {
+            viewer_id: viewer_id.clone(),
+            target_peer: sender_id.clone(),
+            target_display: disp,
+            target_monitors: Vec::new(),
+            target_is_phone: false,
+            remote_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 9000)),
+            remote_cert_fp: sender_fp,
+            initial_rtt_us: 12_000,
+            request: UspStreamRequest {
+                request_id: 102,
+                mode: StreamMode::SharpDesktop,
+                max_width: 640,
+                target_fps: 30,
+                display_index: 0,
+                enable_audio: false,
+            },
+            speculative_prewarm: false,
+            reply: reply2_tx,
+        })
+        .expect("build deliberate replacement offer");
+
+    sender_mgr.handle_incoming_stop(
+        &viewer_id,
+        offer1.session_id,
+        Some("replaced by new stream".to_owned()),
+    );
+    let (ctl2_tx, mut ctl2_rx) = crate::control_writer::PeerControlTx::for_test_channel();
+    sender_mgr.handle_incoming_offer(super::types::IncomingOfferParams {
+        viewer_peer: viewer_id.clone(),
+        viewer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        viewer_udp_port: offer2.udp_port,
+        session_id: offer2.session_id,
+        offer_bytes: offer2.offer_bytes,
+        local_device_id: sender_id.clone(),
+        local_display: disp,
+        local_monitors: Vec::new(),
+        local_fingerprint: sender_fp_hex,
+        capture_mode: UspCaptureMode::PlatformScreenCapture,
+        screen_capture: Arc::new(SessionExclusiveCapture {
+            state: Arc::clone(&exclusive_state),
+            acquired: AtomicBool::new(false),
+            delay_on_start_ms: 0,
+        }),
+        control: ctl2_tx,
+    });
+
+    // Deliberate session MUST wait for the retiring prewarm sender to release capture and emit
+    // `StreamAccept` with zero `0x80070057` overlap errors.
+    let accept_deadline = Instant::now() + Duration::from_secs(3);
+    let mut accepted = None;
+    while Instant::now() < accept_deadline && accepted.is_none() {
+        if let Some(msg) = ctl2_rx.try_recv() {
+            match msg {
+                ControlMessage::StreamAccept {
+                    session_id,
+                    udp_port,
+                    accept_bytes,
+                } => {
+                    accepted = Some((session_id, udp_port, accept_bytes));
+                }
+                other => panic!("expected StreamAccept for deliberate session, got {other:?}"),
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let (acc_sid, sender_udp_port, accept_bytes) =
+        accepted.expect("deliberate session must emit StreamAccept after retiring prewarm exits");
+    assert_eq!(acc_sid, offer2.session_id);
+    assert_eq!(
+        exclusive_state.overlap_failures.load(Ordering::Acquire),
+        0,
+        "incoming sender must never overlap capture ownership with a retiring prewarm sender"
+    );
+    // Cancelled prewarm must not emit a late `StreamAccept` after `handle_incoming_stop`.
+    while let Some(msg) = ctl1_rx.try_recv() {
+        assert!(
+            !matches!(msg, ControlMessage::StreamAccept { .. }),
+            "cancelled prewarm must not emit StreamAccept: {msg:?}"
+        );
+    }
+
+    assert!(
+        viewer_mgr
+            .handle_incoming_accept(&sender_id, acc_sid, sender_udp_port, &accept_bytes)
+            .unwrap()
+    );
+    let frame_deadline = Instant::now() + Duration::from_secs(3);
+    let mut got_frame = false;
+    while Instant::now() < frame_deadline && !got_frame {
+        while let Ok(ev) = viewer_notify_rx.try_recv() {
+            if let HubNotification::UspStreamFrame(frame) = ev
+                && frame.session_id == offer2.session_id
+            {
+                got_frame = true;
+                break;
+            }
+        }
+        if !got_frame {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        got_frame,
+        "deliberate replacement session must deliver frames"
+    );
+
+    viewer_mgr.shutdown_all();
+    sender_mgr.shutdown_all();
+    assert_eq!(
+        exclusive_state.active_duplications.load(Ordering::Acquire),
+        0
+    );
 }

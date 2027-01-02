@@ -1213,7 +1213,8 @@ mod ffi {
     }
 
     pub(super) struct DxgiCaptureInner {
-        // Drop order: duplication -> pool/staging/scaler -> context -> device (children before parent device).
+        // Drop order: duplication -> pool/staging/scaler -> context -> device -> _output_lease
+        // (children before parent device, and COM teardown before waking any waiting handover).
         duplication: IDXGIOutputDuplication,
         desktop_pool: Vec<DxgiDesktopSlot>,
         staging_cache: StagingTextureCache,
@@ -1223,6 +1224,7 @@ mod ffi {
         adapter_luid: u64,
         dirty_buf: Vec<RECT>,
         move_buf: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+        _output_lease: crate::dxgi_lease::DxgiOutputLeaseGuard,
     }
 
     // SAFETY: Unique ownership (`&mut self`); shared immediate context is mutex-guarded via `Arc<Mutex<_>>`.
@@ -1235,9 +1237,16 @@ mod ffi {
         pub(super) is_idle: bool,
     }
 
+    struct OpenedDxgiOutput {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        adapter_luid: u64,
+        output1: IDXGIOutput1,
+        output_origin: (i32, i32),
+    }
+
     impl DxgiCaptureInner {
-        pub(super) fn start(display_index: u32) -> HwResult<Self> {
-            ensure_thread_com_initialized();
+        fn open_d3d11_and_output1(display_index: u32) -> HwResult<OpenedDxgiOutput> {
             let (device, context, adapter_luid) = create_d3d11_device()?;
 
             let dxgi_dev: IDXGIDevice = device
@@ -1261,7 +1270,8 @@ mod ffi {
                             && desc.DesktopCoordinates.right > desc.DesktopCoordinates.left
                             && desc.DesktopCoordinates.bottom > desc.DesktopCoordinates.top
                         {
-                            coords.push((desc.DesktopCoordinates.left, desc.DesktopCoordinates.top));
+                            coords
+                                .push((desc.DesktopCoordinates.left, desc.DesktopCoordinates.top));
                             outputs.push(out);
                         }
                     }
@@ -1273,13 +1283,66 @@ mod ffi {
                     .ok_or_else(|| {
                         HwError::Capture("IDXGIAdapter::EnumOutputs returned no displays".into())
                     })?;
+            let output_origin = coords[selected_idx];
             let output = outputs.swap_remove(selected_idx);
             let output1: IDXGIOutput1 = output
                 .cast()
                 .map_err(|e| map_win_err("IDXGIOutput -> IDXGIOutput1 failed", &e))?;
-            // SAFETY: `device` belongs to `adapter` that owns `output1`.
-            let duplication = unsafe { output1.DuplicateOutput(&device) }
-                .map_err(|e| map_win_err("IDXGIOutput1::DuplicateOutput failed", &e))?;
+            Ok(OpenedDxgiOutput {
+                device,
+                context,
+                adapter_luid,
+                output1,
+                output_origin,
+            })
+        }
+
+        pub(super) fn start_with_handover(
+            display_index: u32,
+            handover_budget: Duration,
+        ) -> HwResult<Self> {
+            ensure_thread_com_initialized();
+            let deadline = Instant::now() + handover_budget;
+            let preopened = Self::open_d3d11_and_output1(display_index)?;
+            let mut leased_origin = preopened.output_origin;
+            let leases = crate::dxgi_lease::global_dxgi_output_leases();
+
+            let (initial_lease, mut cached_open) =
+                if let Some(lease) = leases.try_acquire(leased_origin) {
+                    (lease, Some(preopened))
+                } else {
+                    // Release our probe D3D11/DXGI handles while waiting for the retiring capture
+                    // on this output to drop its `IDXGIOutputDuplication`.
+                    drop(preopened);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let lease = leases.acquire_with_budget(leased_origin, remaining)?;
+                    (lease, None)
+                };
+            let mut output_lease = Some(initial_lease);
+
+            let (duplication, device, context, adapter_luid) =
+                crate::dxgi_lease::retry_duplicate_output_until(deadline, |_| {
+                    let opened = match cached_open.take() {
+                        Some(opened) => opened,
+                        None => Self::open_d3d11_and_output1(display_index)?,
+                    };
+                    if opened.output_origin != leased_origin {
+                        // Release old lease before acquiring the hotplugged/re-ordered output lease.
+                        output_lease.take();
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let next_lease =
+                            leases.acquire_with_budget(opened.output_origin, remaining)?;
+                        leased_origin = opened.output_origin;
+                        output_lease = Some(next_lease);
+                    }
+                    // SAFETY: `opened.device` belongs to the adapter that owns `opened.output1`.
+                    let dup = unsafe { opened.output1.DuplicateOutput(&opened.device) }
+                        .map_err(|e| map_win_err("IDXGIOutput1::DuplicateOutput failed", &e))?;
+                    Ok((dup, opened.device, opened.context, opened.adapter_luid))
+                })?;
+            let output_lease = output_lease.ok_or_else(|| {
+                HwError::Capture("DXGI output lease missing after handover".into())
+            })?;
 
             Ok(Self {
                 duplication,
@@ -1291,6 +1354,7 @@ mod ffi {
                 adapter_luid,
                 dirty_buf: Vec::with_capacity(64),
                 move_buf: Vec::with_capacity(32),
+                _output_lease: output_lease,
             })
         }
 
@@ -4536,6 +4600,7 @@ pub struct WinDxgiCaptureSource {
     inner: Option<ffi::DxgiCaptureInner>,
     desktop_sync: ffi::CaptureDesktopSync,
     started: bool,
+    has_started_before: bool,
     recover_after: Option<Instant>,
     next_frame_id: u64,
 }
@@ -4560,6 +4625,7 @@ impl WinDxgiCaptureSource {
             inner: None,
             desktop_sync: ffi::CaptureDesktopSync::new(),
             started: false,
+            has_started_before: false,
             recover_after: None,
             next_frame_id: 0,
         })
@@ -4567,7 +4633,10 @@ impl WinDxgiCaptureSource {
 
     fn try_reattach(&mut self) -> bool {
         let _ = self.desktop_sync.sync_to_input_desktop();
-        if let Ok(inner) = ffi::DxgiCaptureInner::start(self.config.display_index) {
+        if let Ok(inner) = ffi::DxgiCaptureInner::start_with_handover(
+            self.config.display_index,
+            crate::dxgi_lease::DXGI_REATTACH_HANDOVER_BUDGET,
+        ) {
             self.inner = Some(inner);
             self.recover_after = None;
             true
@@ -4583,8 +4652,14 @@ impl VideoCaptureSource for WinDxgiCaptureSource {
         if self.started && self.inner.is_some() {
             return Ok(());
         }
+        let budget = if self.has_started_before {
+            crate::dxgi_lease::DXGI_REATTACH_HANDOVER_BUDGET
+        } else {
+            crate::dxgi_lease::DXGI_INITIAL_START_HANDOVER_BUDGET
+        };
+        self.has_started_before = true;
         let _ = self.desktop_sync.sync_to_input_desktop();
-        let inner = ffi::DxgiCaptureInner::start(self.config.display_index)?;
+        let inner = ffi::DxgiCaptureInner::start_with_handover(self.config.display_index, budget)?;
         self.inner = Some(inner);
         self.started = true;
         self.recover_after = None;

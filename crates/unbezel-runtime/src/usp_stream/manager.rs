@@ -60,11 +60,11 @@ use super::{
         StartedLocalStream, USP_PREWARM_SKIPPED_DISPLAY_ASLEEP, UdpBindPolicy, UspCaptureMode,
         UspStreamRequest, WAN_RELAY_DEFAULT_MAX_WIDTH, WAN_RELAY_HIGH_RTT_MAX_FPS,
         WAN_RELAY_HIGH_RTT_THRESHOLD_US, WireStreamAcceptPayload, WireStreamOfferPayload,
-        WorkerCountGuard, WorkerHandle, codec_mode_label, compute_stream_dimensions,
-        decode_wire_stream_offer, derive_usp_exporter_secret, encode_wire_stream_offer,
-        is_error_stop_reason, local_viewer_usp_capabilities, random_bytes_16, random_bytes_32,
-        resolve_display_selection, resolve_viewer_offer_mode, stream_mode_label,
-        transport_kind_label,
+        WorkerCountGuard, WorkerExitGuard, WorkerExitSignal, WorkerHandle, codec_mode_label,
+        compute_stream_dimensions, decode_wire_stream_offer, derive_usp_exporter_secret,
+        encode_wire_stream_offer, is_error_stop_reason, local_viewer_usp_capabilities,
+        random_bytes_16, random_bytes_32, resolve_display_selection, resolve_viewer_offer_mode,
+        stream_mode_label, transport_kind_label,
     },
     worker_stop::WorkerStop,
 };
@@ -121,6 +121,7 @@ pub(super) struct ActiveViewerStream {
     pub(super) first_frame_received: Arc<AtomicBool>,
     pub(super) finished: Arc<AtomicBool>,
     pub(super) presentation: ViewerPresentationHandle,
+    pub(super) local_tx_exit: Option<Arc<WorkerExitSignal>>,
     pub(super) worker: WorkerHandle,
 }
 
@@ -129,6 +130,7 @@ struct ActiveSenderStream {
     display_index: u32,
     audio_enabled: bool,
     finished: Arc<AtomicBool>,
+    exit_signal: Arc<WorkerExitSignal>,
     pending_resize: PendingSenderResize,
     worker: WorkerHandle,
 }
@@ -141,6 +143,7 @@ pub(crate) struct UspStreamManager {
     pub(super) pending_viewers: HashMap<DeviceId, PendingViewerStream>,
     pub(super) active_viewers: HashMap<u64, ActiveViewerStream>,
     active_senders: HashMap<DeviceId, ActiveSenderStream>,
+    retiring_sender_exits: Vec<Arc<WorkerExitSignal>>,
     use_null_audio_sink: bool,
     active_workers: Arc<AtomicUsize>,
     decoder_cache: ReceiverDecoderCache,
@@ -179,6 +182,7 @@ impl UspStreamManager {
             pending_viewers: HashMap::new(),
             active_viewers: HashMap::new(),
             active_senders: HashMap::new(),
+            retiring_sender_exits: Vec::new(),
             use_null_audio_sink: false,
             active_workers: Arc::new(AtomicUsize::new(0)),
             decoder_cache: Arc::new(OrderedMutex::new(
@@ -319,7 +323,29 @@ impl UspStreamManager {
         pruned
     }
 
+    fn prune_retiring_sender_exits(&mut self) {
+        self.retiring_sender_exits.retain(|sig| !sig.is_exited());
+    }
+
+    fn snapshot_retiring_sender_exits(&mut self) -> Vec<Arc<WorkerExitSignal>> {
+        self.prune_retiring_sender_exits();
+        self.retiring_sender_exits.clone()
+    }
+
+    fn record_retiring_sender_exit(&mut self, exit_signal: &Arc<WorkerExitSignal>) {
+        self.prune_retiring_sender_exits();
+        if !exit_signal.is_exited() {
+            self.retiring_sender_exits.push(Arc::clone(exit_signal));
+        }
+    }
+
+    fn retire_sender_stream(&mut self, sender: ActiveSenderStream) {
+        self.record_retiring_sender_exit(&sender.exit_signal);
+        sender.worker.stop_in_background();
+    }
+
     pub(crate) fn prune_finished_senders(&mut self) -> Vec<DeviceId> {
+        self.prune_retiring_sender_exits();
         let finished_ids: Vec<DeviceId> = self
             .active_senders
             .iter()
@@ -354,7 +380,7 @@ impl UspStreamManager {
         for entry in stopped_entries {
             if let Some(sender) = self.active_senders.remove(&entry.peer_id) {
                 stopped.push((entry.peer_id, sender.session_id));
-                sender.worker.stop_in_background();
+                self.retire_sender_stream(sender);
             }
         }
         stopped
@@ -528,6 +554,7 @@ impl UspStreamManager {
         let rtt_us = Arc::new(AtomicU64::new(350));
         let audio_muted = Arc::new(AtomicBool::new(false));
         let audio_sink = build_audio_render_sink(capture_mode, request.enable_audio);
+        let tx_exit = WorkerExitSignal::new();
         let tx_thread = spawn_sender_worker(SenderWorkerArgs {
             session_id,
             target_width: width,
@@ -538,6 +565,7 @@ impl UspStreamManager {
             audio_capture,
             sender,
             stop: Arc::clone(&stop),
+            exit_signal: Arc::clone(&tx_exit),
             active_workers: Arc::clone(&self.active_workers),
             on_fatal_error: None,
         })?;
@@ -620,6 +648,7 @@ impl UspStreamManager {
             first_frame_received,
             finished,
             presentation,
+            local_tx_exit: Some(tx_exit),
             worker: WorkerHandle {
                 stop,
                 threads: vec![tx_thread, rx_thread],
@@ -1101,13 +1130,16 @@ impl UspStreamManager {
 
         if let Some(prev) = self.active_senders.remove(&viewer_peer) {
             let _ = self.machine.prune_sender(&viewer_peer);
-            prev.worker.stop_in_background();
+            self.retire_sender_stream(prev);
         }
+        let retiring_sender_exits = self.snapshot_retiring_sender_exits();
 
         let stop = Arc::new(WorkerStop::default());
         let stop_for_thread = Arc::clone(&stop);
         let finished = Arc::new(AtomicBool::new(false));
         let finished_for_thread = Arc::clone(&finished);
+        let exit_signal = WorkerExitSignal::new();
+        let exit_signal_for_thread = Arc::clone(&exit_signal);
         let pending_resize: PendingSenderResize = Arc::new(OrderedMutex::new(
             None,
             LockRank::LEAF,
@@ -1133,6 +1165,7 @@ impl UspStreamManager {
             peer_relayed,
             speculative_prewarm,
             pending_resize: pending_resize_for_thread,
+            retiring_sender_exits,
             diag: Arc::clone(&self.diag),
             log_store: self.log_store.clone(),
         };
@@ -1143,6 +1176,7 @@ impl UspStreamManager {
             .spawn(move || {
                 let _guard = WorkerCountGuard::new(active_workers);
                 let _done = FinishFlagGuard(finished_for_thread);
+                let _exit = WorkerExitGuard(exit_signal_for_thread);
                 run_remote_sender_lifecycle(
                     lifecycle_params,
                     &payload,
@@ -1155,19 +1189,14 @@ impl UspStreamManager {
 
         match spawn_res {
             Ok(thread) => {
-                let _ = self.machine.register_sender(ActiveSenderEntry {
-                    session_id,
-                    peer_id: viewer_peer.clone(),
-                    display_index,
-                    audio_enabled,
-                });
-                self.active_senders.insert(
+                self.commit_active_sender(
                     viewer_peer,
                     ActiveSenderStream {
                         session_id,
                         display_index,
                         audio_enabled,
                         finished,
+                        exit_signal,
                         pending_resize,
                         worker: WorkerHandle {
                             stop,
@@ -1188,6 +1217,16 @@ impl UspStreamManager {
                 )));
             }
         }
+    }
+
+    fn commit_active_sender(&mut self, viewer_peer: DeviceId, sender: ActiveSenderStream) {
+        let _ = self.machine.register_sender(ActiveSenderEntry {
+            session_id: sender.session_id,
+            peer_id: viewer_peer.clone(),
+            display_index: sender.display_index,
+            audio_enabled: sender.audio_enabled,
+        });
+        self.active_senders.insert(viewer_peer, sender);
     }
 
     pub(crate) fn handle_incoming_accept(
@@ -1438,6 +1477,7 @@ impl UspStreamManager {
             first_frame_received,
             finished,
             presentation: pending.presentation,
+            local_tx_exit: None,
             worker: WorkerHandle {
                 stop,
                 threads: vec![rx_thread],
@@ -1544,7 +1584,7 @@ impl UspStreamManager {
         if outcome.sender.is_some()
             && let Some(sender) = self.active_senders.remove(peer_id)
         {
-            sender.worker.stop_in_background();
+            self.retire_sender_stream(sender);
         }
         if outcome.pending.is_some()
             && let Some(mut pending) = self.pending_viewers.remove(peer_id)
@@ -1573,6 +1613,9 @@ impl UspStreamManager {
         {
             let msg = reason.unwrap_or_else(|| "remote peer stopped stream".to_owned());
             let is_error = is_error_stop_reason(&msg);
+            if let Some(ref tx_exit) = active.local_tx_exit {
+                self.record_retiring_sender_exit(tx_exit);
+            }
             active.worker.stop_in_background();
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                 request_id: active.request_id,
@@ -1677,13 +1720,16 @@ impl UspStreamManager {
     }
 
     fn finish_stopped_active_viewer(
-        &self,
+        &mut self,
         active: ActiveViewerStream,
         reason: &str,
         emit_stopped: bool,
     ) -> Option<(DeviceId, u64)> {
         let sid = active.session_id;
         let target = active.target.clone();
+        if let Some(ref tx_exit) = active.local_tx_exit {
+            self.record_retiring_sender_exit(tx_exit);
+        }
         active.worker.stop_in_background();
         if emit_stopped {
             let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
@@ -1702,7 +1748,7 @@ impl UspStreamManager {
         if outcome.stopped_sender.is_some()
             && let Some(sender) = self.active_senders.remove(peer_id)
         {
-            sender.worker.stop_in_background();
+            self.retire_sender_stream(sender);
         }
         if outcome.stopped_pending.is_some()
             && let Some(mut pending) = self.pending_viewers.remove(peer_id)
@@ -1725,6 +1771,9 @@ impl UspStreamManager {
         }
         for entry in outcome.stopped_active {
             if let Some(active) = self.active_viewers.remove(&entry.session_id) {
+                if let Some(ref tx_exit) = active.local_tx_exit {
+                    self.record_retiring_sender_exit(tx_exit);
+                }
                 active.worker.stop_in_background();
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                     request_id: active.request_id,
@@ -1746,7 +1795,7 @@ impl UspStreamManager {
         for entry in revoked_entries {
             if let Some(sender) = self.active_senders.remove(&entry.peer_id) {
                 stopped.push((entry.peer_id, sender.session_id));
-                sender.worker.stop_in_background();
+                self.retire_sender_stream(sender);
             }
         }
         stopped
@@ -1791,6 +1840,12 @@ impl UspStreamManager {
         }
         for (_, sender) in self.active_senders.drain() {
             sender.worker.stop_and_join();
+        }
+        let never_stop = WorkerStop::default();
+        let shutdown_deadline = Instant::now() + super::types::SENDER_CAPTURE_HANDOVER_TIMEOUT;
+        for retiring in self.retiring_sender_exits.drain(..) {
+            let remaining = shutdown_deadline.saturating_duration_since(Instant::now());
+            let _ = retiring.wait_until_exited_or_stopped(&never_stop, remaining);
         }
         let cached = if let Ok(mut guard) = self.decoder_cache.lock() {
             std::mem::take(&mut *guard)
