@@ -14,8 +14,8 @@ pub(crate) fn window() -> Window {
     Window::named("unbezel_file_paste")
 }
 
-const WIDTH: f32 = 340.0;
-const HEIGHT: f32 = 90.0;
+const WIDTH: f32 = 392.0;
+const HEIGHT: f32 = 116.0;
 
 fn position(area: Rect) -> (f32, f32) {
     (
@@ -37,6 +37,25 @@ pub(crate) fn options(snap: &AppSnapshot) -> Options {
         .resizable(false)
         .focused(false)
         .skip_taskbar(true)
+}
+
+fn transfer_detail(received: u64, total: u64, elapsed: Duration) -> Option<String> {
+    if elapsed < Duration::from_millis(300) || received == 0 || received >= total {
+        return None;
+    }
+    let rate = received as f64 / elapsed.as_secs_f64();
+    let seconds = ((total - received) as f64 / rate).ceil() as u64;
+    let eta = if seconds >= 3600 {
+        format!("约 {} 小时 {} 分钟", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("约 {} 分钟 {} 秒", seconds / 60, seconds % 60)
+    } else {
+        format!("约 {seconds} 秒")
+    };
+    Some(format!(
+        "{}/s · 剩余{eta}",
+        format_bytes(rate.round() as u64)
+    ))
 }
 
 pub(crate) struct PasteHud {
@@ -61,11 +80,14 @@ impl PasteHud {
             Some(FilePasteOutcome::ReadyToPaste) => {
                 ("文件已就绪，请在目标位置再按一次 ⌘V".into(), Some(1.0))
             }
+            Some(FilePasteOutcome::Saved) => ("已粘贴到原来的访达文件夹".into(), Some(1.0)),
+            Some(FilePasteOutcome::Partial) => ("部分文件未保存，请检查目标文件夹".into(), None),
+            Some(FilePasteOutcome::Cancelled) => ("已取消粘贴".into(), None),
             Some(FilePasteOutcome::Delivered) => ("文件已接收".into(), Some(1.0)),
             Some(FilePasteOutcome::Replaced) => ("剪贴板已更新，已取消本次粘贴".into(), None),
             Some(FilePasteOutcome::Failed) => ("接收失败，请在来源设备重新复制".into(), None),
             None if total == 0 || received == 0 => ("正在准备粘贴文件…".into(), None),
-            None if received == total => ("正在校验文件…".into(), Some(1.0)),
+            None if received == total => ("正在校验和保存文件…".into(), Some(1.0)),
             None => (
                 format!(
                     "正在接收文件  {} / {}",
@@ -79,9 +101,27 @@ impl PasteHud {
 
     pub(crate) fn content(&self, ui: &mut Ui<'_>) {
         let (label, fraction) = self.status();
-        ui.text(label).font_semibold().text_size(14).truncate();
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.column().w_fill().children(|ui| {
+                ui.text(label).font_semibold().text_size(14).truncate();
+            });
+            if self.progress.outcome.can_cancel() && ui.button("取消").small().outline().clicked()
+            {
+                self.progress.outcome.cancel();
+            }
+        });
         if fraction.is_some() || self.progress.outcome.get().is_none() {
             ui.progress(fraction).w_fill();
+            if self.progress.outcome.get().is_none() {
+                let bytes = self.progress.meter.bytes.load(Ordering::Relaxed);
+                if let Some(start) = self.progress.meter.started.get()
+                    && let Some(detail) =
+                        transfer_detail(bytes, self.progress.total, start.elapsed())
+                {
+                    ui.text(detail).text_sm().muted();
+                }
+                ui.request_repaint_after(Duration::from_millis(100));
+            }
         }
     }
 
@@ -133,12 +173,55 @@ mod tests {
     }
 
     #[test]
+    fn cancel_button_stops_the_active_paste() {
+        let mut theme = crate::unbezel_theme();
+        theme.motion = 0.0;
+        let mut ctx = cpui::Context::new(theme);
+        let mut surface = cpui::Offscreen::new(WIDTH, HEIGHT, 1.0).unwrap();
+        let progress = Arc::new(FilePasteProgress {
+            total: 4096,
+            meter: Arc::default(),
+            outcome: Arc::default(),
+        });
+        progress.meter.bytes.store(1024, Ordering::Relaxed);
+        progress
+            .meter
+            .started
+            .set(Instant::now().checked_sub(Duration::from_secs(1)).unwrap())
+            .unwrap();
+        let mut hud = PasteHud::new(progress.clone());
+        for down in [false, false, true, false, false] {
+            ctx.input.pointer = Some((WIDTH - 48.0, 34.0));
+            ctx.input.pressed = down && !ctx.input.down;
+            ctx.input.released = !down && ctx.input.down;
+            ctx.input.down = down;
+            ctx.frame(&mut surface, &mut hud);
+        }
+        assert!(progress.outcome.cancelled());
+        assert!(!progress.outcome.can_cancel());
+        assert!(progress.outcome.set(FilePasteOutcome::Saved).is_err());
+    }
+
+    #[test]
+    fn speed_and_eta_require_an_active_sample() {
+        assert_eq!(transfer_detail(0, 4096, Duration::from_secs(2)), None);
+        assert_eq!(transfer_detail(4096, 4096, Duration::from_secs(2)), None);
+        assert_eq!(
+            transfer_detail(2048, 4096, Duration::from_secs(2)).as_deref(),
+            Some("1.0 KiB/s · 剩余约 2 秒")
+        );
+    }
+
+    #[test]
     fn progress_tracks_bytes_until_verified_and_only_prompts_on_deferred_paste() {
         let mut ctx = cpui::Context::new(crate::unbezel_theme());
         let mut surface = cpui::Offscreen::new(WIDTH, HEIGHT, 1.0).unwrap();
         for outcome in [
             FilePasteOutcome::ReadyToPaste,
             FilePasteOutcome::Replaced,
+            FilePasteOutcome::Saved,
+            FilePasteOutcome::Partial,
+            FilePasteOutcome::Cancelled,
             FilePasteOutcome::Delivered,
             FilePasteOutcome::Failed,
         ] {

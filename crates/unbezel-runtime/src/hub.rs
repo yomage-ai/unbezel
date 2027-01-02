@@ -14261,58 +14261,64 @@ fn spawn_peer_bulk_reader(
                         let mut meter = None;
                         let mut shelf_payload_id: Option<PayloadId> = None;
                         let mut progress_task: Option<JoinHandle<()>> = None;
-                        let result = stream
-                            .receive_with_shelf_dir(&dir, |id, name| {
-                                meter = drops.meter(id);
-                                if let Some(meter) = &meter {
-                                    meter.started.get_or_init(Instant::now);
-                                }
-                                staged = drops.route(id, name)?.map(|dir| (id, dir));
-                                if staged.is_none() && id.is_private_files() {
-                                    return Err(unbezel_transport::TransportError::Handshake(
-                                        "expired private file request".into(),
-                                    ));
-                                }
-                                let received_counter = if let Some(m) = &meter {
-                                    Some(m.bytes.clone())
-                                } else if staged.is_none() {
-                                    shelf_payload_id = Some(id);
-                                    let counter = Arc::new(AtomicU64::new(0));
-                                    let watch_counter = Arc::clone(&counter);
-                                    let watch_tx = tx.clone();
-                                    let watch_pid = pid.clone();
-                                    progress_task = Some(tokio::spawn(async move {
-                                        let mut last = 0u64;
-                                        let mut interval =
-                                            tokio::time::interval(Duration::from_secs(2));
+                        let (stop, stopped) = tokio::sync::oneshot::channel();
+                        let receive = stream.receive_with_shelf_dir(&dir, |id, name| {
+                            meter = drops.meter(id);
+                            if let Some(meter) = &meter {
+                                meter.started.get_or_init(Instant::now);
+                            }
+                            let route = if id.is_clipboard_files() {
+                                drops.route_reader(id, name, Some(stop))?
+                            } else {
+                                drops.route(id, name)?
+                            };
+                            staged = route.map(|dir| (id, dir));
+                            if staged.is_none() && id.is_private_files() {
+                                return Err(unbezel_transport::TransportError::Handshake(
+                                    "expired private file request".into(),
+                                ));
+                            }
+                            let received_counter = if let Some(m) = &meter {
+                                Some(m.bytes.clone())
+                            } else if staged.is_none() {
+                                shelf_payload_id = Some(id);
+                                let counter = Arc::new(AtomicU64::new(0));
+                                let watch_counter = Arc::clone(&counter);
+                                let watch_tx = tx.clone();
+                                let watch_pid = pid.clone();
+                                progress_task = Some(tokio::spawn(async move {
+                                    let mut last = 0u64;
+                                    let mut interval =
+                                        tokio::time::interval(Duration::from_secs(2));
+                                    interval.tick().await;
+                                    loop {
                                         interval.tick().await;
-                                        loop {
-                                            interval.tick().await;
-                                            let cur = watch_counter.load(Ordering::Relaxed);
-                                            if cur > last {
-                                                last = cur;
-                                                let _ =
-                                                    watch_tx.send(PeerWireEvent::ShelfProgress {
-                                                        peer_id: watch_pid.clone(),
-                                                        conn_gen,
-                                                        payload_id: id,
-                                                        bytes: cur,
-                                                    });
-                                            }
+                                        let cur = watch_counter.load(Ordering::Relaxed);
+                                        if cur > last {
+                                            last = cur;
+                                            let _ = watch_tx.send(PeerWireEvent::ShelfProgress {
+                                                peer_id: watch_pid.clone(),
+                                                conn_gen,
+                                                payload_id: id,
+                                                bytes: cur,
+                                            });
                                         }
-                                    }));
-                                    Some(counter)
-                                } else {
-                                    None
-                                };
-                                Ok(unbezel_transport::bulk::ShelfDestination {
-                                    directory: staged
-                                        .as_ref()
-                                        .map(|(_, temp)| temp.path().to_owned()),
-                                    received: received_counter,
-                                })
+                                    }
+                                }));
+                                Some(counter)
+                            } else {
+                                None
+                            };
+                            Ok(unbezel_transport::bulk::ShelfDestination {
+                                directory: staged.as_ref().map(|(_, temp)| temp.path().to_owned()),
+                                received: received_counter,
                             })
-                            .await;
+                        });
+                        // Dropping the receive future also stops the underlying bulk stream.
+                        let result = tokio::select! {
+                            result = receive => result,
+                            Ok(()) = stopped => return,
+                        };
                         if let Some(task) = progress_task {
                             task.abort();
                         }

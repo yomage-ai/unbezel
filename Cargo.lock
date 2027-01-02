@@ -3741,6 +3741,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.28",
  "unbezel-proto",
  "windows",

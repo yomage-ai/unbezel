@@ -11,6 +11,8 @@
 
 #[path = "mac_app_alert.rs"]
 pub(crate) mod app_alert;
+#[path = "mac_finder.rs"]
+mod finder;
 #[path = "mac_foreground.rs"]
 mod foreground;
 #[path = "mac_workspace.rs"]
@@ -1391,6 +1393,26 @@ fn run_mac_event_tap(ready_tx: &mpsc::SyncSender<Result<usize, String>>) {
     }
 }
 
+unsafe fn observe_finder_paste(event_type: u32, event: CGEventRef) {
+    // SAFETY: Called only during a tap callback on its borrowed event.
+    unsafe {
+        if event_type == K_CG_EVENT_KEY_DOWN {
+            let flags = CGEventGetFlags(event);
+            let modifiers = K_CG_EVENT_FLAG_MASK_COMMAND
+                | K_CG_EVENT_FLAG_MASK_CONTROL
+                | K_CG_EVENT_FLAG_MASK_SHIFT
+                | K_CG_EVENT_FLAG_MASK_ALTERNATE;
+            let key = CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE) as u16;
+            finder::observe(
+                mac_cgkeycode_to_keycode(key) == KeyCode::KeyV
+                    && flags & modifiers == K_CG_EVENT_FLAG_MASK_COMMAND,
+            );
+        } else if event_type == K_CG_EVENT_LEFT_MOUSE_DOWN {
+            finder::observe(false);
+        }
+    }
+}
+
 unsafe extern "C" fn mac_passive_tap_callback(
     _proxy: CGEventTapProxy,
     event_type: u32,
@@ -1421,6 +1443,7 @@ unsafe extern "C" fn mac_passive_tap_callback(
         let now_ms = g.origin.elapsed().as_millis() as u64;
         // SAFETY: `event` is a valid CoreGraphics event pointer during the callback.
         unsafe {
+            observe_finder_paste(event_type, event);
             if CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA) == UNBEZEL_EVENT_TAG {
                 return event;
             }
@@ -4064,6 +4087,150 @@ struct MacClipboardBackend {
 }
 
 impl MacClipboardBackend {
+    fn install_bounded_roots<F>(
+        self: &Arc<Self>,
+        pb: &locked_pasteboard::PasteboardAccess<'_>,
+        entries: &[(std::path::PathBuf, bool)],
+        prepare: crate::PrepareDroppedFile,
+        outcome: crate::traits::FilePasteResult,
+        candidate: impl Fn() -> Option<F> + Send + Sync + 'static,
+    ) -> Result<(), PlatformError>
+    where
+        F: FnOnce() -> Option<finder::Capture>,
+    {
+        use crate::traits::FilePasteOutcome;
+        let owner = Arc::new(AtomicIsize::new(isize::MIN));
+        let expected = owner.clone();
+        let backend = Arc::downgrade(self);
+        let roots: Vec<_> = entries
+            .iter()
+            .filter(|(name, _)| name.components().count() == 1)
+            .cloned()
+            .collect();
+        // A single deadline covers *all* Finder items. Once deferred, none of the
+        // original providers can return a partial selection, even on a later read.
+        let first = OnceLock::new();
+        let bounded: crate::PrepareDroppedFile = Arc::new(move |name| {
+            let ready = first.get_or_init(|| {
+                let (tx, rx) = mpsc::sync_channel(0);
+                let capture = candidate();
+                let (target_tx, target_rx) = mpsc::channel::<Option<finder::Capture>>();
+                let backend = backend.clone();
+                let expected = expected.clone();
+                let roots = roots.clone();
+                let prepare = prepare.clone();
+                let completion = outcome.clone();
+                let worker = std::thread::Builder::new()
+                    .name("clipboard-files".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            roots
+                                .iter()
+                                .map(|(root, _)| prepare(root).map(|path| (root.clone(), path)))
+                                .collect::<Result<std::collections::HashMap<_, _>, _>>()
+                        }))
+                        .unwrap_or_else(|_| Err("文件接收失败".into()));
+                        // Rendezvous distinguishes a fast paste from an expired request
+                        // without racing the timeout against a separate flag.
+                        let Err(mpsc::SendError(result)) = tx.send(result) else {
+                            return;
+                        };
+                        let Ok(paths) = result else {
+                            let _ = completion.set(FilePasteOutcome::Failed);
+                            return;
+                        };
+                        let target = target_rx
+                            .recv()
+                            .ok()
+                            .flatten()
+                            .and_then(|rx| rx.recv_timeout(Duration::from_secs(3)).ok());
+                        if let Some(backend) = backend.upgrade() {
+                            backend.finish_deferred_paste(
+                                target,
+                                paths,
+                                &roots,
+                                prepare,
+                                expected,
+                                &completion,
+                            );
+                        } else {
+                            let _ = completion.set(FilePasteOutcome::Replaced);
+                        }
+                    });
+                match worker.map(|_| rx.recv_timeout(Duration::from_millis(300))) {
+                    Ok(Ok(Ok(paths))) => outcome
+                        .set(FilePasteOutcome::Delivered)
+                        .ok()
+                        .map(|()| paths),
+                    Ok(Err(mpsc::RecvTimeoutError::Timeout)) => {
+                        // Capture now, never after network completion. Finder can process
+                        // the Apple event once this provider returns.
+                        let _ = target_tx.send(capture.and_then(|resolve| resolve()));
+                        None
+                    }
+                    _ => {
+                        let _ = outcome.set(FilePasteOutcome::Failed);
+                        None
+                    }
+                }
+            });
+            ready
+                .as_ref()
+                .and_then(|paths| paths.get(name))
+                .cloned()
+                .ok_or_else(|| "文件尚未就绪".to_owned())
+        });
+        self.install_roots(pb, entries, bounded, owner, None)
+    }
+
+    fn finish_deferred_paste(
+        &self,
+        target: Option<finder::Destination>,
+        paths: std::collections::HashMap<std::path::PathBuf, std::path::PathBuf>,
+        roots: &[(std::path::PathBuf, bool)],
+        prepare: crate::PrepareDroppedFile,
+        expected: Arc<AtomicIsize>,
+        completion: &crate::traits::FilePasteControl,
+    ) {
+        use crate::traits::FilePasteOutcome;
+        let batch = target.and_then(|target| {
+            target
+                .stage(&paths, completion)
+                .ok()
+                .map(|batch| (target, batch))
+        });
+        let _ = completion.finish_with(|| {
+            // Publish the captured destination independently of subsequent clipboard writes.
+            let saved = batch.map(|(target, batch)| target.publish(&batch));
+            locked_pasteboard::wait_for_provider_exit();
+            let count = expected.load(Ordering::Acquire);
+            let cached: crate::PrepareDroppedFile = Arc::new(move |path| {
+                let _lease = &prepare;
+                paths
+                    .get(path)
+                    .cloned()
+                    .ok_or_else(|| "文件不在清单中".to_owned())
+            });
+            let refreshed = count != isize::MIN
+                && self
+                    .acquire_pasteboard()
+                    .and_then(|pb| self.install_roots(&pb, roots, cached, expected, Some(count)))
+                    .is_ok();
+            match saved {
+                Some(FilePasteOutcome::Saved) => FilePasteOutcome::Saved,
+                Some(FilePasteOutcome::Partial) => FilePasteOutcome::Partial,
+                _ if refreshed => FilePasteOutcome::ReadyToPaste,
+                _ if self
+                    .file_clipboard_sequence()
+                    .is_some_and(|seq| seq != count.cast_unsigned() as u64) =>
+                {
+                    FilePasteOutcome::Replaced
+                }
+                _ => FilePasteOutcome::Failed,
+            }
+        });
+    }
+
     fn install_roots(
         &self,
         pb: &locked_pasteboard::PasteboardAccess<'_>,
@@ -4195,104 +4362,20 @@ impl ClipboardBackend for MacClipboardBackend {
         prepare: crate::PrepareDroppedFile,
         outcome: crate::traits::FilePasteResult,
     ) -> Result<(), PlatformError> {
-        use crate::traits::FilePasteOutcome;
-        let owner = Arc::new(AtomicIsize::new(isize::MIN));
-        let expected = owner.clone();
-        let backend = Arc::downgrade(&self);
-        let roots: Vec<_> = entries
-            .iter()
-            .filter(|(name, _)| name.components().count() == 1)
-            .cloned()
-            .collect();
-        // A single deadline covers *all* Finder items. Once deferred, none of the
-        // original providers can return a partial selection, even on a later read.
-        let first = OnceLock::new();
-        let bounded: crate::PrepareDroppedFile = Arc::new(move |name| {
-            let ready = first.get_or_init(|| {
-                let (tx, rx) = mpsc::sync_channel(0);
-                let backend = backend.clone();
-                let expected = expected.clone();
-                let roots = roots.clone();
-                let prepare = prepare.clone();
-                let completion = outcome.clone();
-                let worker = std::thread::Builder::new()
-                    .name("clipboard-files".into())
-                    .spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            roots
-                                .iter()
-                                .map(|(root, _)| prepare(root).map(|path| (root.clone(), path)))
-                                .collect::<Result<std::collections::HashMap<_, _>, _>>()
-                        }))
-                        .unwrap_or_else(|_| Err("文件接收失败".into()));
-                        // Rendezvous distinguishes a fast paste from an expired request
-                        // without racing the timeout against a separate flag.
-                        let Err(mpsc::SendError(result)) = tx.send(result) else {
-                            return;
-                        };
-                        let Ok(paths) = result else {
-                            let _ = completion.set(FilePasteOutcome::Failed);
-                            return;
-                        };
-                        locked_pasteboard::wait_for_provider_exit();
-                        let status = if let Some(backend) = backend.upgrade() {
-                            let count = expected.load(Ordering::Acquire);
-                            // Keep the staged directory alive, but never invoke the resolver again.
-                            let cached: crate::PrepareDroppedFile = Arc::new(move |path| {
-                                let _lease = &prepare;
-                                paths
-                                    .get(path)
-                                    .cloned()
-                                    .ok_or_else(|| "文件不在清单中".to_owned())
-                            });
-                            if count == isize::MIN {
-                                FilePasteOutcome::Replaced
-                            } else if backend
-                                .acquire_pasteboard()
-                                .and_then(|pb| {
-                                    backend.install_roots(
-                                        &pb,
-                                        &roots,
-                                        cached,
-                                        expected,
-                                        Some(count),
-                                    )
-                                })
-                                .is_ok()
-                            {
-                                FilePasteOutcome::ReadyToPaste
-                            } else if backend
-                                .file_clipboard_sequence()
-                                .is_some_and(|seq| seq != count.cast_unsigned() as u64)
-                            {
-                                FilePasteOutcome::Replaced
-                            } else {
-                                FilePasteOutcome::Failed
-                            }
-                        } else {
-                            FilePasteOutcome::Replaced
-                        };
-                        let _ = completion.set(status);
-                    });
-                match worker.map(|_| rx.recv_timeout(Duration::from_millis(300))) {
-                    Ok(Ok(Ok(paths))) => {
-                        let _ = outcome.set(FilePasteOutcome::Delivered);
-                        Some(paths)
-                    }
-                    Ok(Err(mpsc::RecvTimeoutError::Timeout)) => None,
-                    _ => {
-                        let _ = outcome.set(FilePasteOutcome::Failed);
-                        None
-                    }
-                }
-            });
-            ready
-                .as_ref()
-                .and_then(|paths| paths.get(name))
-                .cloned()
-                .ok_or_else(|| "文件尚未就绪".to_owned())
-        });
-        self.install_roots(&self.acquire_pasteboard()?, entries, bounded, owner, None)
+        let installed = finder::now();
+        #[cfg(test)]
+        let installed = if self.test_pasteboard.is_some() {
+            u64::MAX
+        } else {
+            installed
+        };
+        self.install_bounded_roots(
+            &self.acquire_pasteboard()?,
+            entries,
+            prepare,
+            outcome,
+            move || finder::candidate(installed).map(|token| move || finder::capture(token)),
+        )
     }
 
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
@@ -4944,6 +5027,72 @@ mod tests {
     }
 
     #[test]
+    fn one_slow_finder_read_saves_to_captured_folder_despite_another_copy() {
+        use crate::traits::FilePasteOutcome;
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let writer = Arc::new(MacClipboardBackend::new_unique_for_test().unwrap());
+        let reader = writer.attach_test_peer().unwrap();
+        let outcome: crate::traits::FilePasteResult = Arc::default();
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let first = target.path().join("note.txt");
+        std::fs::write(&first, "old").unwrap();
+        std::fs::write(source.path().join("note.txt"), "new").unwrap();
+        std::fs::create_dir_all(source.path().join("资料/空目录")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let rx = Mutex::new(rx);
+        let dir = target.path().to_owned();
+        writer
+            .install_bounded_roots(
+                &writer.acquire_pasteboard().unwrap(),
+                &[("note.txt".into(), false), ("资料".into(), true)],
+                Arc::new(move |name| {
+                    if name == std::path::Path::new("note.txt") {
+                        rx.lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(4))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Ok(source.path().join(name))
+                }),
+                outcome.clone(),
+                move || {
+                    let dir = dir.clone();
+                    Some(move || {
+                        let (send, receive) = mpsc::channel();
+                        send.send(finder::Destination::open(&dir).unwrap()).unwrap();
+                        Some(receive)
+                    })
+                },
+            )
+            .unwrap();
+        assert!(
+            !reader
+                .acquire_pasteboard()
+                .unwrap()
+                .read_raw_file_url_data()
+        );
+        reader.write_local_bytes("text/plain", b"new copy").unwrap();
+        tx.send(()).unwrap();
+        let start = Instant::now();
+        while outcome.get().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(outcome.get(), Some(&FilePasteOutcome::Saved));
+        assert_eq!(std::fs::read(first).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(target.path().join("note (2).txt")).unwrap(),
+            b"new"
+        );
+        assert!(target.path().join("资料/空目录").is_dir());
+        assert_eq!(writer.read_local_bytes("text/plain").unwrap(), b"new copy");
+        assert!(!outcome.cancel());
+    }
+
+    #[test]
     fn tracked_file_paste_defers_slow_download_and_preserves_new_copies() {
         use crate::traits::FilePasteOutcome;
         let _harness = PASTEBOARD_TEST_HARNESS_LOCK
@@ -4952,7 +5101,7 @@ mod tests {
         for replace in [false, true] {
             let writer = Arc::new(MacClipboardBackend::new_unique_for_test().unwrap());
             let reader = writer.attach_test_peer().unwrap();
-            let outcome = Arc::new(OnceLock::new());
+            let outcome: crate::traits::FilePasteResult = Arc::default();
             let (tx, rx) = mpsc::channel();
             let rx = Mutex::new(rx);
             let count = Arc::new(AtomicUsize::new(0));
@@ -5015,7 +5164,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let writer = Arc::new(MacClipboardBackend::new_unique_for_test().unwrap());
-        let outcome = Arc::new(OnceLock::new());
+        let outcome: crate::traits::FilePasteResult = Arc::default();
         let reader = writer.attach_test_peer().unwrap();
         let calls = Arc::new(AtomicU64::new(0));
         let counter = calls.clone();

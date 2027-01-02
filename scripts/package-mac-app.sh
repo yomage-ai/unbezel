@@ -106,6 +106,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
   <true/>
   <key>NSHumanReadableCopyright</key>
   <string>Copyright © 2026 Shanghai Yomage Intelligent Technology Co., Ltd.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>在访达粘贴跨设备文件时，读取当前目标文件夹，以便后台下载完成后自动保存。</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Unbezel uses the local network (mDNS + QUIC) to discover and connect your nearby computers.</string>
   <key>NSBonjourServices</key>
@@ -142,15 +144,15 @@ fi
 echo "Using signing identity: ${SIGN_IDENTITY} (Developer ID=${IS_DEVELOPER_ID})"
 if [[ "${SIGN_IDENTITY}" == "-" ]]; then
   codesign --force --sign - --identifier "com.yomage.unbezel.cli" "${APP_DIR}/Contents/MacOS/unbezel-cli"
-  codesign --force --deep --sign - --identifier "com.yomage.unbezel" "${APP_DIR}"
+  codesign --force --sign - --entitlements scripts/macos/app.entitlements --identifier "com.yomage.unbezel" "${APP_DIR}"
 elif [[ "${IS_DEVELOPER_ID}" == "1" ]]; then
   # Apple notarization requires Hardened Runtime + secure timestamp on every Mach-O binary.
   codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel.cli" "${APP_DIR}/Contents/MacOS/unbezel-cli"
-  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel" "${APP_DIR}/Contents/MacOS/Unbezel"
-  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel" "${APP_DIR}"
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" --entitlements scripts/macos/app.entitlements --identifier "com.yomage.unbezel" "${APP_DIR}/Contents/MacOS/Unbezel"
+  codesign --force --options runtime --timestamp --sign "${SIGN_IDENTITY}" --entitlements scripts/macos/app.entitlements --identifier "com.yomage.unbezel" "${APP_DIR}"
 else
   codesign --force --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel.cli" "${APP_DIR}/Contents/MacOS/unbezel-cli"
-  codesign --force --deep --sign "${SIGN_IDENTITY}" --identifier "com.yomage.unbezel" "${APP_DIR}"
+  codesign --force --sign "${SIGN_IDENTITY}" --entitlements scripts/macos/app.entitlements --identifier "com.yomage.unbezel" "${APP_DIR}"
 fi
 codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
 

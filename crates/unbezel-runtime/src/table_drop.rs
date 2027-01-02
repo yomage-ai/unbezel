@@ -48,6 +48,7 @@ struct Pending {
     in_flight: usize,
     deadline: Instant,
     reply: DropReply,
+    readers: Vec<tokio::sync::oneshot::Sender<()>>,
 }
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -123,6 +124,7 @@ impl TableDrops {
                 in_flight: 0,
                 deadline: Instant::now() + IDLE_TIMEOUT,
                 reply,
+                readers: Vec::new(),
             },
         );
         Ok(())
@@ -139,6 +141,9 @@ impl TableDrops {
     pub(crate) fn fail(&self, id: PayloadId, reason: String) {
         self.fail_meter(id);
         if let Some(drop) = self.pending.lock().expect("table drops").remove(&id) {
+            for reader in drop.readers {
+                let _ = reader.send(());
+            }
             let _ = drop.reply.send(Err(reason));
         }
     }
@@ -173,12 +178,25 @@ impl TableDrops {
         id: PayloadId,
         name: &str,
     ) -> Result<Option<StagedTableFiles>, TransportError> {
+        self.route_reader(id, name, None)
+    }
+
+    pub(crate) fn route_reader(
+        &self,
+        id: PayloadId,
+        name: &str,
+        cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<Option<StagedTableFiles>, TransportError> {
         let mut pending = self.pending.lock().expect("table drops");
         let Some(drop) = pending.get_mut(&id) else {
             return Ok(None);
         };
         if !drop.remaining.remove(name) {
             return Err(TransportError::Handshake("unexpected table file".into()));
+        }
+        if let Some(cancel) = cancel {
+            drop.readers.retain(|reader| !reader.is_closed());
+            drop.readers.push(cancel);
         }
         drop.in_flight += 1;
         drop.deadline = Instant::now() + Duration::from_secs(3600);
@@ -233,6 +251,36 @@ impl TableDrops {
 mod tests {
     use super::*;
     use unbezel_proto::FileEntry;
+
+    #[test]
+    fn cancelling_clipboard_stops_live_bulk_readers_and_rejects_late_files() {
+        let drops = TableDrops::default();
+        let id = PayloadId::clipboard_files(12);
+        let files = SharedTableKind::Files {
+            entries: ["a", "b", "c"]
+                .into_iter()
+                .map(|name| FileEntry {
+                    relative_path: name.into(),
+                    is_dir: false,
+                    size_bytes: 1,
+                })
+                .collect(),
+        };
+        let (reply, result) = std::sync::mpsc::channel();
+        drops.begin(id, &files, reply).unwrap();
+        let (a, mut first) = tokio::sync::oneshot::channel();
+        let (b, mut second) = tokio::sync::oneshot::channel();
+        let temp = drops.route_reader(id, "a", Some(a)).unwrap().unwrap();
+        let path = temp.path().to_owned();
+        drops.route_reader(id, "b", Some(b)).unwrap().unwrap();
+        drops.fail(id, "cancelled".into());
+        first.try_recv().unwrap();
+        second.try_recv().unwrap();
+        assert!(result.try_recv().unwrap().is_err());
+        assert!(drops.route(id, "c").unwrap().is_none());
+        drop(temp);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn drop_routes_only_expected_files_and_releases_staging_on_timeout() {

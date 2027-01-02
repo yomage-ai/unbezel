@@ -47,6 +47,12 @@ pub(super) enum Event {
         sequence: Option<u64>,
         batch: Result<Option<super::FileBatch>, String>,
     },
+    Cancel {
+        source: DeviceId,
+        generation: u64,
+        id: PayloadId,
+        meter: Arc<crate::TableMeter>,
+    },
     Paste {
         source: DeviceId,
         generation: u64,
@@ -257,6 +263,14 @@ impl DeskHubRuntime {
                         self.enqueue_control(&id, ControlMessage::ClipboardOffer(offer.clone()));
                 }
             }
+            Event::Cancel {
+                source,
+                generation,
+                id,
+                meter,
+            } => {
+                self.cancel_paste(&source, generation, id, &meter);
+            }
             Event::Paste {
                 source,
                 generation,
@@ -270,6 +284,24 @@ impl DeskHubRuntime {
                     let _ = reply.send(Err(error));
                 }
             }
+        }
+    }
+
+    fn cancel_paste(
+        &self,
+        source: &DeviceId,
+        generation: u64,
+        id: PayloadId,
+        meter: &Arc<crate::TableMeter>,
+    ) {
+        if let Some(peer) = self.peers.get(source)
+            && peer.conn_gen == generation
+            && peer
+                .table_drops
+                .meter(id)
+                .is_some_and(|current| Arc::ptr_eq(&current, meter))
+        {
+            peer.table_drops.fail(id, "已取消粘贴".into());
         }
     }
 
@@ -359,9 +391,28 @@ impl DeskHubRuntime {
                         reply,
                     }))
                     .map_err(|_| "来源已断开".to_owned())?;
-                    let result = rx
-                        .recv_timeout(Duration::from_secs(3600))
-                        .unwrap_or_else(|_| Err("文件接收超时或来源已断开".into()));
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+                    let result = loop {
+                        if progress.outcome.cancelled() || std::time::Instant::now() >= deadline {
+                            let _ = tx.send(PeerWireEvent::FileClipboard(Event::Cancel {
+                                source: peer.clone(),
+                                generation,
+                                id,
+                                meter: progress.meter.clone(),
+                            }));
+                            if progress.outcome.cancelled() {
+                                return Err("已取消粘贴".into());
+                            }
+                            break Err("文件接收超时".into());
+                        }
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(result) => break result,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                break Err("来源已断开".into());
+                            }
+                        }
+                    };
                     if let Err(error) = &result {
                         let _ =
                             notify.send(HubNotification::Warning(format!("无法粘贴文件：{error}")));
