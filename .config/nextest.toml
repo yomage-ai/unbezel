@@ -1,0 +1,19 @@
+# Local cargo-nextest configuration for `scripts/gate.sh` / `scripts/gate.ps1`.
+# Uses `threads-required = "num-test-threads"` to enforce TRUE global exclusivity for
+# RSS/FD/thread soak tests, zero-alloc hot-path assertions, and timing-sensitive UDP/relay
+# tests, while letting the rest of the workspace run at full CPU concurrency.
+
+[profile.default]
+fail-fast = true
+
+[profile.gate]
+fail-fast = true
+test-threads = "num-cpus"
+
+[[profile.gate.overrides]]
+filter = 'package(unbezel-perf) & (binary(soak_micro) | binary(soak_runtime) | binary(deterministic_gates))'
+threads-required = "num-test-threads"
+
+[[profile.gate.overrides]]
+filter = 'binary(zero_alloc) | binary(zero_alloc_hot_path) | binary(zero_alloc_perf) | binary(udp_benchmarks) | (package(unbezel-stream) & binary(e2e_pipeline)) | package(unbezel-stream-transport) | package(unbezel-relay)'
+threads-required = "num-test-threads"

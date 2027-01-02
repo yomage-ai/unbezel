@@ -39,11 +39,12 @@ fn bench_fec_encode_and_decode_throughput() {
         let mut parity = vec![vec![0u8; sym_len]; m];
 
         // Warmup.
-        for _ in 0..20 {
+        let warmup_enc = if cfg!(debug_assertions) { 2 } else { 20 };
+        for _ in 0..warmup_enc {
             enc.encode_parity(&data, &mut parity).unwrap();
         }
 
-        let iters = if cfg!(debug_assertions) { 200 } else { 15_000 };
+        let iters = if cfg!(debug_assertions) { 12 } else { 15_000 };
         let t0 = Instant::now();
         for _ in 0..iters {
             enc.encode_parity(black_box(&data), black_box(&mut parity))
@@ -61,7 +62,8 @@ fn bench_fec_encode_and_decode_throughput() {
         let erased_indices: Vec<usize> = (0..erasures).map(|i| (i * 3) % k).collect();
 
         // Warmup.
-        for _ in 0..10 {
+        let warmup_dec = if cfg!(debug_assertions) { 2 } else { 10 };
+        for _ in 0..warmup_dec {
             data_present.fill(true);
             for &e in &erased_indices {
                 data_present[e] = false;

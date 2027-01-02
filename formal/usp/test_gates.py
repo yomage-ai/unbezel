@@ -556,6 +556,153 @@ class Gates(unittest.TestCase):
         self.exercise_local_gate(["pwsh", "-NoProfile", "-File"], "gate.ps1")
         self.exercise_local_gate(["pwsh", "-NoProfile", "-File"], "gate.ps1", fail_format=True)
 
+    def test_verify_usp_tlc_cache_invalidates_on_tamper_or_missing_files(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("verify_usp", ROOT / "scripts" / "verify-usp.py")
+        vusp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vusp)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            # Rebind OUT and phase dirs so expected_tlc_artifacts() maps directly into tmp.
+            phase_patches = {
+                "OUT": out,
+                **{f"PHASE{i}": out / f"phase{i}" for i in range(2, 13)},
+            }
+            new_dirs = {
+                model: out / path.relative_to(vusp.OUT)
+                for model, path in vusp.MODEL_DIRS.items()
+            }
+            with patch.multiple(vusp, **phase_patches, MODEL_DIRS=new_dirs):
+                exp_tables, exp_ext, exp_logs = vusp.expected_tlc_artifacts()
+                self.assertEqual(len(exp_tables), len(vusp.MODELS))
+                self.assertEqual(len(exp_ext), len(vusp.EXTENDED_MODES))
+                self.assertEqual(
+                    len(exp_logs),
+                    len(vusp.MODELS)
+                    + sum(len(v[1]) for v in vusp.MODELS.values())
+                    + len(vusp.EXTENDED_MODES),
+                )
+                tables = {}
+                for model, rel in exp_tables.items():
+                    p = out / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("1,0\n", encoding="utf-8")
+                    tables[model] = (p, 1)
+                extended = {}
+                for model, rel in exp_ext.items():
+                    p = out / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("1,0\n", encoding="utf-8")
+                    extended[model] = (p, 1)
+                logs = []
+                for rel in sorted(exp_logs):
+                    p = out / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text("ok\n", encoding="utf-8")
+                    logs.append(p)
+
+                vusp.save_tlc_cache("key-a", tables, extended, logs)
+                self.assertIsNotNone(vusp.load_tlc_cache("key-a"))
+                self.assertIsNone(vusp.load_tlc_cache("key-b"))
+
+                # Dropping the entire logs field or any negative-control log must invalidate cache.
+                cache_path = out / ".tlc-cache.json"
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                no_logs = dict(raw)
+                del no_logs["logs"]
+                cache_path.write_text(json.dumps(no_logs), encoding="utf-8")
+                self.assertIsNone(vusp.load_tlc_cache("key-a"))
+
+                one_missing = json.loads(json.dumps(raw))
+                del one_missing["logs"]["orphan.log"]
+                cache_path.write_text(json.dumps(one_missing), encoding="utf-8")
+                self.assertIsNone(vusp.load_tlc_cache("key-a"))
+
+                # Malformed or mismatched row counts (0, -1, bool, or wrong positive count) must be rejected.
+                for bad_rows in (0, -1, True, 2):
+                    bad = json.loads(json.dumps(raw))
+                    bad["tables"]["Desktop"][1] = bad_rows
+                    cache_path.write_text(json.dumps(bad), encoding="utf-8")
+                    self.assertIsNone(vusp.load_tlc_cache("key-a"))
+
+                # Restore valid manifest, then verify file tampering and deletion invalidate cache.
+                cache_path.write_text(json.dumps(raw), encoding="utf-8")
+                self.assertIsNotNone(vusp.load_tlc_cache("key-a"))
+                (out / "transitions.txt").write_text("9,9\n", encoding="utf-8")
+                self.assertIsNone(vusp.load_tlc_cache("key-a"))
+                (out / "transitions.txt").write_text("1,0\n", encoding="utf-8")
+                self.assertIsNotNone(vusp.load_tlc_cache("key-a"))
+                (out / "orphan.log").unlink()
+                self.assertIsNone(vusp.load_tlc_cache("key-a"))
+
+    def test_parallel_workspace_runner_isolation_parsing_and_fail_fast(self):
+        import run_workspace_tests
+        for pkg, target in [
+            ("unbezel-perf", "soak_micro"),
+            ("unbezel-perf", "soak_runtime"),
+            ("unbezel-perf", "deterministic_gates"),
+            ("unbezel-stream", "e2e_pipeline"),
+            ("unbezel-stream", "zero_alloc_hot_path"),
+            ("unbezel-stream-transport", "udp_benchmarks"),
+            ("unbezel-stream-transport", "unbezel_stream_transport"),
+            ("unbezel-relay", "session"),
+        ]:
+            self.assertTrue(
+                run_workspace_tests.is_exclusive({"package": pkg, "target": target}),
+                f"expected {pkg}::{target} to run exclusively",
+            )
+        self.assertFalse(
+            run_workspace_tests.is_exclusive({"package": "unbezel-app", "target": "unbezel-app"})
+        )
+
+        # Nextest config must enforce true global exclusivity for the same sensitive suites.
+        nextest_cfg = (ROOT / ".config" / "nextest.toml").read_text(encoding="utf-8")
+        self.assertIn('threads-required = "num-test-threads"', nextest_cfg)
+        self.assertNotIn("[test-groups]", nextest_cfg)
+        for token in (
+            "binary(soak_micro)",
+            "binary(soak_runtime)",
+            "binary(deterministic_gates)",
+            "binary(e2e_pipeline)",
+            "binary(zero_alloc_hot_path)",
+            "binary(udp_benchmarks)",
+            "package(unbezel-stream-transport)",
+            "package(unbezel-relay)",
+        ):
+            self.assertIn(token, nextest_cfg)
+
+        # Empty or malformed Cargo JSON must fail closed, while Unicode line separators
+        # inside a valid JSON string path must NOT split the record.
+        with self.assertRaises(SystemExit):
+            run_workspace_tests.parse_cargo_test_artifacts("")
+        with self.assertRaises(SystemExit):
+            run_workspace_tests.parse_cargo_test_artifacts("{not-valid-json\n")
+        record = {
+            "reason": "compiler-artifact",
+            "profile": {"test": True},
+            "executable": "/tmp/dir\u2028name/中文/bin",
+            "manifest_path": str(ROOT / "crates" / "unbezel-core" / "Cargo.toml"),
+            "target": {"name": "unbezel_core", "kind": ["lib"]},
+        }
+        parsed = run_workspace_tests.parse_cargo_test_artifacts(json.dumps(record, ensure_ascii=False) + "\n")
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0]["exe"], "/tmp/dir\u2028name/中文/bin")
+
+        # Fail-fast cancellation must preserve the original failure without raising CancelledError.
+        bins = [
+            {"package": "pkg-a", "target": "t1", "kind": "test", "exe": "a", "cwd": "."},
+            {"package": "pkg-b", "target": "t2", "kind": "test", "exe": "b", "cwd": "."},
+            {"package": "pkg-c", "target": "t3", "kind": "test", "exe": "c", "cwd": "."},
+        ]
+        def fake_runner(entry, _threads):
+            rc = 1 if entry["package"] == "pkg-a" else 0
+            return {**entry, "returncode": rc, "elapsed": 0.01, "passed": 1 - rc, "ignored": 0, "output": "boom"}
+        with patch("builtins.print"):
+            _passed, _ignored, failures = run_workspace_tests.execute_parallel_binaries(
+                bins, jobs=1, per_bin_threads=2, runner=fake_runner
+            )
+        self.assertEqual([f["package"] for f in failures], ["pkg-a"])
+
 
 if __name__ == "__main__":
     unittest.main()
