@@ -191,8 +191,14 @@ fn enqueue_bulk_packets(
 fn replay_row(
     scene: &[u8],
     two_tile_budget: usize,
-    [path, expected_txq, expected_qbuf, expected_settle, expected_add_pkts, expected_can_pump]: [u64;
-        6],
+    [
+        path,
+        expected_txq,
+        expected_qbuf,
+        expected_settle,
+        expected_add_pkts,
+        expected_can_pump,
+    ]: [u64; 6],
 ) {
     let view = FrameView::new(scene, SCENE_WIDTH, SCENE_HEIGHT, PixelFormat::Bgra8).unwrap();
     let backend = BoundedEvictingQuicBackend::new(QUIC_CAP_PACKETS, PKT_WIRE_LEN);

@@ -49,6 +49,7 @@ use crate::packetizer::{
 use crate::session::{
     SendFrameReport, SenderConfig, SenderStats, SessionCredentials, video_codec_to_wire,
 };
+use crate::wan_budget::{DeliveryMeter, WanMediaBudget};
 
 /// Dedicated 4-bit wire `slice_id` domain tag for low-latency `PacketType::AudioFrame` packets
 /// (provides deterministic AEAD nonce domain separation from video/hybrid `slice_id`s `0..=13`).
@@ -239,101 +240,6 @@ impl PrevAudioRedFrame {
     }
 }
 
-/// A local pacer can hide a bottleneck from delay-based CC. Limit source
-/// production only after repeated backlog with fresh delivery samples. Leave
-/// the transport rate unchanged so queued data drains and probes can recover.
-#[derive(Default)]
-struct WanMediaBudget {
-    last_us: Option<u64>,
-    congested: bool,
-    peak_queued: usize,
-    last_relay_bytes: Option<u64>,
-    limit: Option<u64>,
-    video_probe: Option<u64>,
-}
-
-impl WanMediaBudget {
-    // Polling feedback immediately after enqueue sees our own fresh burst.
-    // Only packets still present at the next capture indicate a backlog.
-    fn begin_capture(&mut self, queued: usize) {
-        self.peak_queued = self.peak_queued.max(queued);
-    }
-
-    fn observe(
-        &mut self,
-        now: u64,
-        delivered: u64,
-        target: u64,
-        floor: u64,
-        relay_bytes: Option<u64>,
-    ) {
-        let elapsed = self
-            .last_us
-            .map_or(u64::MAX, |last| now.saturating_sub(last));
-        if elapsed < 200_000 || delivered == 0 {
-            return;
-        }
-        self.last_us = Some(now);
-        // A relay may accept packets faster than it can forward them. A
-        // locally empty queue then hides sustained oversupply downstream.
-        // Compare two complete windows, never application-limited text alone.
-        let relay_overfed = relay_bytes
-            .zip(self.last_relay_bytes)
-            .is_some_and(|(total, prev)| {
-                let offered = total.saturating_sub(prev).saturating_mul(8_000_000) / elapsed;
-                elapsed < 1_000_000 && offered > delivered.max(floor) * 5 / 4
-            });
-        self.last_relay_bytes = relay_bytes;
-        let queued = std::mem::take(&mut self.peak_queued);
-        let pressure =
-            (relay_overfed || (queued >= 12 && delivered >= floor)) && delivered < target * 3 / 4;
-        if pressure && self.congested && elapsed < 1_000_000 {
-            // One delivery sample can straddle a scene cut or IDR burst.
-            // A large downward step fills the hardware encoder's leaky
-            // bucket for many frames. Bound each *local* cut to 20% per
-            // window. A lower network CC target still applies immediately.
-            let step = self.video_target(target) * 4 / 5;
-            self.limit = Some((delivered * 9 / 10).max(step).max(floor));
-        } else if !pressure && let Some(limit) = self.limit {
-            let next = limit + (limit / 16).max(200_000);
-            self.limit = (elapsed < 1_000_000 && next < target).then_some(next);
-        }
-        // A text-only interval can leave the CC target far above the last
-        // *tested* throughput. Don't spend that entire headroom on the first
-        // full-motion burst. Probe progressively when video fills the link,
-        // without limiting the pacer, lossless tiles or low-rate recovery.
-        if let Some(probe) = self.video_probe {
-            let cap = self.apply(target);
-            let next = if !pressure && delivered >= probe * 3 / 4 {
-                probe + (probe / 16).max(200_000)
-            } else {
-                probe
-            };
-            self.video_probe = Some(next.min(cap).max(floor));
-        }
-        self.congested = pressure;
-    }
-
-    fn video_target(&self, target: u64) -> u64 {
-        self.apply(self.video_probe.unwrap_or(target).min(target))
-    }
-
-    fn apply(&self, target: u64) -> u64 {
-        self.limit.map_or(target, |limit| target.min(limit))
-    }
-
-    // The QUIC receive rate includes lossless updates and FEC. Spending
-    // the entire probed wire rate again on H.26x bursts starves those
-    // packets on mixed desktop/video transitions. Apply the reservation
-    // only to the probe, never compound it with a lower CC/local cap.
-    fn hybrid_quic_video_target(&self, target: u64, overhead: f64) -> u64 {
-        let probe = self.video_probe.map_or(target, |rate| {
-            (rate as f64 / (1.0 + overhead.clamp(0.0, 1.0))) as u64
-        });
-        self.apply(probe.min(target))
-    }
-}
-
 /// Unified USP v1 media sender supporting `HybridAdaptive`, `UltraLowLatencyVideo`, and
 /// `SharpDesktop` modes over encrypted UDP or QUIC datagrams.
 pub struct UspSender {
@@ -348,6 +254,7 @@ pub struct UspSender {
     cc: UspCc,
     twcc: SendTimestampTracker,
     last_twcc_rtt_us: Option<u64>,
+    last_rtt_seq: Option<u16>,
     decode_skip_counter: u64,
     decode_backpressure_skips: u64,
     wan_queue_skips: u64,
@@ -379,6 +286,8 @@ pub struct UspSender {
     last_sender_jitter_us: u32,
     last_recv_rate_kbps: u32,
     media_budget: WanMediaBudget,
+    /// Only paced WAN paths need it. LAN feedback goes straight to `cc`.
+    delivery: Option<DeliveryMeter>,
     last_congestion_warning: bool,
     last_encoder_bitrate_bps: u64,
     last_fec_parity_m: u8,
@@ -562,6 +471,7 @@ impl UspSender {
             cc,
             twcc: SendTimestampTracker::new(),
             last_twcc_rtt_us: None,
+            last_rtt_seq: None,
             decode_skip_counter: 0,
             decode_backpressure_skips: 0,
             wan_queue_skips: 0,
@@ -588,11 +498,12 @@ impl UspSender {
             last_cal_owd_us: 0,
             last_sender_jitter_us: 0,
             last_recv_rate_kbps: 0,
-            media_budget: WanMediaBudget {
-                video_probe: (config.cc.profile == LinkProfile::WanRelay)
-                    .then_some(initial_bitrate),
-                ..WanMediaBudget::default()
+            media_budget: if config.cc.profile == LinkProfile::WanRelay {
+                WanMediaBudget::probing_from(initial_bitrate)
+            } else {
+                WanMediaBudget::default()
             },
+            delivery: (config.cc.profile == LinkProfile::WanRelay).then(DeliveryMeter::default),
             last_congestion_warning: false,
             last_encoder_bitrate_bps: initial_encoder_bitrate,
             last_fec_parity_m: config.min_fec_parity_m,
@@ -3069,8 +2980,12 @@ impl UspSender {
         let pkts = usize::from(summary.data_k) + usize::from(summary.parity_m);
         if pkts > 0 {
             let start_seq = self.next_packet_seq.wrapping_sub(pkts as u16);
+            let now_us = monotonic_now_us();
             self.twcc
-                .record_range(start_seq, pkts, capture_ts_us, monotonic_now_us());
+                .record_range(start_seq, pkts, capture_ts_us, now_us);
+            if let Some(delivery) = self.delivery.as_mut() {
+                delivery.record(start_seq, pkts, summary.wire_bytes, now_us);
+            }
         }
         report.frame_id = Some(frame_id);
         report.packets_sent += pkts;
@@ -3181,8 +3096,24 @@ impl UspSender {
             now_us,
             |seq| transport.tx_queue_wait_us(seq),
         );
-        if let Some(rtt_us) = twcc_cal.tx_rtt_us {
+        // Heartbeats on a still screen repeat the last ACK. Its age is not an RTT.
+        if let Some(rtt_us) = twcc_cal.tx_rtt_us
+            && self.last_rtt_seq != twcc_cal.matched_media_seq
+        {
+            self.last_rtt_seq = twcc_cal.matched_media_seq;
             self.last_twcc_rtt_us = Some(rtt_us);
+        }
+        let losses = self.cc.loss_tracker();
+        let losses = (losses.total_lost(), losses.total_delivered());
+        if let Some(path) = self.delivery.as_mut().and_then(|delivery| {
+            delivery.on_ack(&ack, now_us, losses, |seq| transport.tx_queue_wait_us(seq))
+        }) {
+            self.media_budget.observe(
+                now_us,
+                path,
+                self.cc.target_bitrate_bps(),
+                self.config.cc.min_bitrate_bps,
+            );
         }
         let queue_delay_us = twcc_cal.calibrated_queue_delay_us;
         let congestion_warning = ack.flags.contains(FeedbackFlags::CONGESTION_WARNING);
@@ -3224,17 +3155,6 @@ impl UspSender {
             _ => true,
         };
         if is_fresh_media_feedback {
-            if self.config.cc.profile == LinkProfile::WanRelay {
-                self.media_budget.observe(
-                    now_us,
-                    delivery_rate_bps,
-                    self.cc.target_bitrate_bps(),
-                    self.config.cc.min_bitrate_bps,
-                    (self.transport.kind()
-                        == unbezel_stream_transport::TransportKind::EncryptedRelay)
-                        .then_some(self.wire_bytes_sent),
-                );
-            }
             self.last_cc_feedback_sig = Some((
                 twcc_cal.matched_media_seq,
                 media_metrics.0,
@@ -3688,94 +3608,6 @@ mod tests {
     use unbezel_stream_transport::{
         InMemoryQuicDatagramPair, QuicDatagramConfig, QuicDatagramFallback,
     };
-
-    #[test]
-    fn relay_rate_mismatch_limits_media_even_with_empty_local_queue() {
-        let mut budget = WanMediaBudget::default();
-        let target = 32_000_000;
-        let mut bytes = 1_000_000;
-        let mut sample = |now, increment| {
-            bytes += increment;
-            budget.observe(now, 4_000_000, target, 2_000_000, Some(bytes));
-            budget.apply(target)
-        };
-        assert_eq!(sample(0, 0), target);
-        // Fully delivered 4 Mbps, then a short burst and a pause.
-        assert_eq!(sample(200_000, 100_000), target);
-        assert_eq!(sample(400_000, 300_000), target);
-        assert_eq!(sample(600_000, 0), target);
-        assert_eq!(sample(800_000, 300_000), target);
-        assert_eq!(sample(1_000_000, 300_000), 25_600_000);
-        assert!(sample(1_200_000, 300_000) < 25_600_000);
-        assert_eq!(sample(3_000_000, 0), target);
-    }
-
-    #[test]
-    fn hybrid_quic_reserves_overhead_once_and_never_exceeds_cc() {
-        let mut budget = WanMediaBudget {
-            video_probe: Some(13_500_000),
-            ..WanMediaBudget::default()
-        };
-        assert_eq!(
-            budget.hybrid_quic_video_target(32_000_000, 0.35),
-            10_000_000
-        );
-        assert_eq!(budget.video_target(32_000_000), 13_500_000);
-        assert_eq!(budget.hybrid_quic_video_target(8_000_000, 0.35), 8_000_000);
-        budget.limit = Some(5_000_000);
-        assert_eq!(budget.hybrid_quic_video_target(32_000_000, 0.35), 5_000_000);
-    }
-
-    #[test]
-    fn wan_video_only_probes_on_demonstrated_throughput() {
-        let mut budget = WanMediaBudget {
-            video_probe: Some(8_000_000),
-            ..WanMediaBudget::default()
-        };
-        let target = 32_000_000;
-        for n in 0..20 {
-            budget.observe(n * 200_000, 1_500_000, target, 2_000_000, None);
-        }
-        assert_eq!(budget.video_target(target), 8_000_000);
-        assert_eq!(budget.apply(target), target);
-        for n in 20..50 {
-            budget.observe(n * 200_000, target, target, 2_000_000, None);
-            if n == 20 {
-                assert_eq!(budget.video_target(target), 8_500_000);
-            }
-        }
-        assert_eq!(budget.video_target(target), target);
-        assert_eq!(budget.video_target(2_000_000), 2_000_000);
-        assert_eq!(WanMediaBudget::default().video_target(target), target);
-    }
-
-    #[test]
-    fn wan_media_budget_requires_sustained_backlog_and_recovers() {
-        let mut budget = WanMediaBudget::default();
-        let target = 32_000_000;
-        let sample = |budget: &mut WanMediaBudget, now, queue, rate| {
-            budget.begin_capture(queue);
-            budget.observe(now, rate, target, 2_000_000, None);
-            budget.apply(target)
-        };
-        // A low delivery rate alone can mean an easy-to-compress scene.
-        for n in 0..10 {
-            budget.observe(n * 250_000, 4_000_000, target, 2_000_000, None);
-            assert_eq!(budget.apply(target), target);
-        }
-        let mut budget = WanMediaBudget::default();
-        assert_eq!(sample(&mut budget, 0, 30, 8_000_000), target);
-        assert_eq!(sample(&mut budget, 30_000, 30, 8_000_000), target);
-        assert_eq!(sample(&mut budget, 250_000, 30, 8_000_000), 25_600_000);
-        assert_eq!(budget.apply(2_000_000), 2_000_000);
-        for n in 2..=7 {
-            sample(&mut budget, n * 250_000, 30, 8_000_000);
-        }
-        assert_eq!(budget.apply(target), 7_200_000);
-        assert!(sample(&mut budget, 2_000_000, 0, 8_000_000) > 7_200_000);
-        assert_eq!(sample(&mut budget, 3_500_000, 0, 1_000), target);
-        assert_eq!(sample(&mut budget, 3_750_000, 20, 1_000), target);
-    }
 
     #[test]
     fn sack_checkpoints_for_one_capture_do_not_throttle_decode() {

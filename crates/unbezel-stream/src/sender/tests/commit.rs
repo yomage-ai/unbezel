@@ -792,19 +792,24 @@ fn tlc_congestion_loop() {
         // path rate, drain rate and TWCC state must remain network-derived.
         let target = rate * 1000;
         let budget = &mut sender.media_budget;
+        let steady = |delivered_bps| crate::wan_budget::PathSample {
+            delivered_bps,
+            overfed: false,
+            queue_us: 0,
+        };
         let now = 1_u64 << 34;
         budget.begin_capture(30);
-        budget.observe(now, 2_100_000, target, 2_000_000, None);
+        budget.observe(now, steady(2_100_000), target, 2_000_000);
         assert_eq!(budget.apply(target), target);
         budget.begin_capture(30);
-        budget.observe(now + 250_000, 2_100_000, target, 2_000_000, None);
+        budget.observe(now + 250_000, steady(2_100_000), target, 2_000_000);
         let limited = budget.apply(target);
         assert!((2_000_000..=target).contains(&limited));
         if target > 2_800_000 {
             assert!(limited < target, "sustained backlog {path}");
         }
         budget.begin_capture(0);
-        budget.observe(now + 1_500_000, target, target, 2_000_000, None);
+        budget.observe(now + 1_500_000, steady(target), target, 2_000_000);
         assert_eq!(budget.apply(target), target);
         assert_eq!(sender.cc.target_bitrate_bps(), rate * 1000, "rate {path}");
         assert_eq!(pacer.target_bps(), pacing * 1000, "pacer {path}");

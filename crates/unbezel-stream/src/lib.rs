@@ -23,6 +23,7 @@ pub mod receiver;
 mod replay;
 pub mod sender;
 pub mod session;
+mod wan_budget;
 
 pub use audio::{
     AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_HAS_RED, AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT,
