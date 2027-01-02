@@ -67,6 +67,7 @@ fn incoming_accept_rejects_cipher_stream_id_and_dimension_mismatches() {
                     display_index: 0,
                     enable_audio: false,
                 },
+                speculative_prewarm: false,
                 reply: reply_tx,
             })
             .expect("prepare offer");
@@ -290,6 +291,7 @@ fn udp_to_quic_datagram_fallback_negotiation_delivers_live_rgba_frames() {
                         display_index: 0,
                         enable_audio: false,
                     },
+                    speculative_prewarm: false,
                     reply: reply_tx,
                 },
                 viewer_policy,
@@ -327,6 +329,7 @@ fn udp_to_quic_datagram_fallback_negotiation_delivers_live_rgba_frames() {
             wan_relay_server: None,
             prebound_ubr3: None,
             peer_relayed: false,
+            speculative_prewarm: false,
             pending_resize: Arc::new(OrderedMutex::new(
                 None,
                 LockRank::LEAF,
@@ -459,6 +462,7 @@ fn udp_to_quic_datagram_fallback_negotiation_delivers_live_rgba_frames() {
                 display_index: 0,
                 enable_audio: false,
             },
+            speculative_prewarm: false,
             reply: reply_tx,
         })
         .unwrap();
@@ -509,6 +513,7 @@ fn udp_fallback_peer_cache_promotes_only_when_quic_transport_attached() {
                 display_index: 0,
                 enable_audio: false,
             },
+            speculative_prewarm: false,
             reply: reply_tx,
         }
     };
@@ -619,6 +624,7 @@ fn multi_display_selection_maps_secondary_monitor_and_clamps_out_of_range() {
                 display_index: 1,
                 enable_audio: false,
             },
+            speculative_prewarm: false,
             reply: reply_tx,
         })
         .unwrap();
@@ -673,6 +679,7 @@ fn wan_encrypted_relay_handshake_streams_end_to_end_and_reports_relay_telemetry(
                     display_index: 0,
                     enable_audio: false,
                 },
+                speculative_prewarm: false,
                 reply: reply_tx,
             },
             UdpBindPolicy::EncryptedRelayOnly,
@@ -699,6 +706,7 @@ fn wan_encrypted_relay_handshake_streams_end_to_end_and_reports_relay_telemetry(
         wan_relay_server: Some(relay_server.local_addr()),
         prebound_ubr3: None,
         peer_relayed: true,
+        speculative_prewarm: false,
         pending_resize: Arc::new(OrderedMutex::new(
             None,
             LockRank::LEAF,
@@ -999,6 +1007,7 @@ fn external_encoded_h264_stream_delivers_live_usp_frames_end_to_end() {
                 display_index: 0,
                 enable_audio: false,
             },
+            speculative_prewarm: false,
             reply: reply_tx,
         })
         .unwrap();
@@ -1027,6 +1036,7 @@ fn external_encoded_h264_stream_delivers_live_usp_frames_end_to_end() {
                 wan_relay_server: None,
                 prebound_ubr3: None,
                 peer_relayed: false,
+                speculative_prewarm: false,
                 pending_resize: Arc::new(OrderedMutex::new(
                     None,
                     LockRank::LEAF,
@@ -1237,6 +1247,7 @@ fn mid_stream_reconfigure_sender_resolution_idle_dpi_refreshes_last_pixels() {
         decoder_cache_slot: None,
         presentation_reader: None,
         target_px_override: Some(Arc::new(AtomicU64::new(0))),
+        first_frame_received: Arc::new(AtomicBool::new(false)),
         finished: Arc::new(AtomicBool::new(false)),
         diag: Arc::new(UspDiagnosticsRegistry::new()),
         log_store: None,
@@ -1306,6 +1317,7 @@ fn mid_stream_reconfigure_sender_resolution_updates_viewer_dimensions_live() {
                 display_index: 0,
                 enable_audio: false,
             },
+            speculative_prewarm: false,
             reply: reply_tx,
         })
         .unwrap();
@@ -1338,6 +1350,7 @@ fn mid_stream_reconfigure_sender_resolution_updates_viewer_dimensions_live() {
                 wan_relay_server: None,
                 prebound_ubr3: None,
                 peer_relayed: false,
+                speculative_prewarm: false,
                 pending_resize: pending_resize_for_sender,
                 diag: Arc::new(UspDiagnosticsRegistry::new()),
                 log_store: None,
@@ -2149,6 +2162,7 @@ fn receiver_worker_pre_scales_desktop_frames_and_resizes_live_while_preserving_s
         decoder_cache_slot: None,
         presentation_reader: None,
         target_px_override: Some(Arc::clone(&target_px)),
+        first_frame_received: Arc::new(AtomicBool::new(false)),
         finished: Arc::new(AtomicBool::new(false)),
         diag: Arc::new(UspDiagnosticsRegistry::new()),
         log_store: None,
@@ -3331,4 +3345,410 @@ fn sender_loops_commit_final_traffic_and_preserve_error_reason_on_fatal_failure(
         .find(|p| p.peer_id == "viewer-ext")
         .expect("viewer-ext bucket");
     assert_eq!(ext_peer.totals.tx_bytes, expected_ext_wire);
+}
+
+#[test]
+fn first_frame_wake_recovery_respects_bounded_schedule() {
+    const TEST_SCHEDULE: [Duration; 3] = [
+        Duration::from_millis(250),
+        Duration::from_millis(750),
+        Duration::from_millis(1_500),
+    ];
+    let t0 = Instant::now();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let seen_cb = Arc::clone(&seen);
+    let mut rec = FirstFrameWakeRecovery::new_with_schedule(t0, &TEST_SCHEDULE, move |att, _| {
+        seen_cb.lock().unwrap().push(att);
+    });
+    assert!(!rec.maybe_trigger(t0 + Duration::from_millis(249)));
+    assert!(rec.maybe_trigger(t0 + Duration::from_millis(250)));
+    assert!(!rec.maybe_trigger(t0 + Duration::from_millis(749)));
+    assert!(rec.maybe_trigger(t0 + Duration::from_millis(750)));
+    assert!(rec.maybe_trigger(t0 + Duration::from_millis(1_500)));
+    assert!(!rec.maybe_trigger(t0 + Duration::from_secs(10)));
+    assert_eq!(*seen.lock().unwrap(), vec![1, 2, 3]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn first_frame_wake_recovery_nudges_stalled_capture_and_stops_after_first_frame() {
+    use unbezel_stream::SenderConfig;
+    use unbezel_stream_transport::QuicDatagramBackend;
+
+    const FAST_SCHEDULE: [Duration; 3] = [
+        Duration::from_millis(15),
+        Duration::from_millis(40),
+        Duration::from_millis(80),
+    ];
+
+    #[derive(Debug)]
+    struct SinkQuicBackend {
+        wire_bytes: Arc<AtomicU64>,
+    }
+    impl QuicDatagramBackend for SinkQuicBackend {
+        fn send_datagram(&self, data: Bytes) -> Result<(), TransportError> {
+            self.wire_bytes
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            Ok(())
+        }
+        fn try_recv_datagram(&self) -> Result<Option<Bytes>, TransportError> {
+            Ok(None)
+        }
+        fn recv_datagram_timeout(
+            &self,
+            timeout: Duration,
+        ) -> Result<Option<Bytes>, TransportError> {
+            std::thread::sleep(timeout.min(Duration::from_millis(1)));
+            Ok(None)
+        }
+        fn max_datagram_size(&self) -> usize {
+            1_200
+        }
+        fn peer_addr(&self) -> SocketAddr {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 44_781))
+        }
+        fn close(&self) {}
+    }
+
+    #[derive(Debug)]
+    struct SleepingDxgiMock {
+        woken: Arc<AtomicBool>,
+        emitted_first: bool,
+        pre_wake_timeouts: usize,
+        post_first_timeouts: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+    }
+    impl VideoCaptureSource for SleepingDxgiMock {
+        fn start(&mut self) -> HwResult<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> HwResult<()> {
+            Ok(())
+        }
+        fn next_frame(&mut self, timeout: Duration) -> HwResult<CapturedFrame> {
+            if !self.woken.load(Ordering::Acquire) {
+                std::thread::sleep(timeout.min(Duration::from_millis(4)));
+                self.pre_wake_timeouts = self.pre_wake_timeouts.saturating_add(1);
+                // Hard upper bound so a regression in wake recovery fails cleanly instead of hanging.
+                if self.pre_wake_timeouts >= 250 {
+                    self.stop.store(true, Ordering::Release);
+                }
+                return Err(HwError::Timeout(
+                    "IDXGIOutputDuplication::AcquireNextFrame: WAIT_TIMEOUT".to_owned(),
+                ));
+            }
+            if !self.emitted_first {
+                self.emitted_first = true;
+                let bgra = vec![0x77u8; 64 * 64 * 4];
+                let surface = Arc::new(CpuFrameSurface::from_bgra(64, 64, bgra)?);
+                return Ok(CapturedFrame {
+                    frame_id: 0,
+                    capture_ts_us: 1000,
+                    width: 64,
+                    height: 64,
+                    pixel_format: PixelFormat::Bgra8,
+                    dirty_rects: Vec::new(),
+                    move_rects: Vec::new(),
+                    surface,
+                    is_idle: false,
+                });
+            }
+            std::thread::sleep(timeout.min(Duration::from_millis(4)));
+            if self.post_first_timeouts.fetch_add(1, Ordering::AcqRel) >= 12 {
+                self.stop.store(true, Ordering::Release);
+            }
+            Err(HwError::Timeout("static desktop".to_owned()))
+        }
+        fn is_running(&self) -> bool {
+            true
+        }
+    }
+
+    let wire_bytes = Arc::new(AtomicU64::new(0));
+    let woken = Arc::new(AtomicBool::new(false));
+    let wake_calls = Arc::new(AtomicUsize::new(0));
+    let post_first_timeouts = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let transport: Arc<dyn MediaDatagramTransport> = Arc::new(QuicDatagramFallback::new(
+        SinkQuicBackend {
+            wire_bytes: Arc::clone(&wire_bytes),
+        },
+        QuicDatagramConfig {
+            pool_capacity: 64,
+            pool_buf_size: 1_400,
+        },
+        None,
+    ));
+    let sender = UspSender::with_transport(
+        SenderConfig::new(64, 64, 30, StreamMode::SharpDesktop),
+        transport,
+        None,
+        None,
+    )
+    .expect("create sender");
+
+    let woken_cb = Arc::clone(&woken);
+    let wake_calls_cb = Arc::clone(&wake_calls);
+    let wake = FirstFrameWakeRecovery::new_with_schedule(
+        Instant::now(),
+        &FAST_SCHEDULE,
+        move |_attempt, _elapsed| {
+            wake_calls_cb.fetch_add(1, Ordering::AcqRel);
+            woken_cb.store(true, Ordering::Release);
+        },
+    );
+
+    let capture = Box::new(SleepingDxgiMock {
+        woken: Arc::clone(&woken),
+        emitted_first: false,
+        pre_wake_timeouts: 0,
+        post_first_timeouts: Arc::clone(&post_first_timeouts),
+        stop: Arc::clone(&stop),
+    });
+
+    let reason = SenderPipeline::new(
+        64, 64, 64, 30, capture, None, None, sender, &stop, None, None, None,
+    )
+    .with_first_frame_wake(wake)
+    .run();
+
+    assert!(reason.is_none(), "expected clean stop, got {reason:?}");
+    assert_eq!(
+        wake_calls.load(Ordering::Acquire),
+        1,
+        "must wake stalled DXGI capture once and never re-nudge during subsequent static timeouts"
+    );
+    assert!(
+        wire_bytes.load(Ordering::Acquire) > 0,
+        "first frame must be transmitted immediately after wake nudge"
+    );
+    assert!(
+        post_first_timeouts.load(Ordering::Acquire) >= 12,
+        "test must exercise steady-state static timeouts after frame 0"
+    );
+}
+
+#[test]
+fn wire_stream_offer_prewarm_flag_is_backward_compatible_with_legacy_decoders() {
+    let offer_cfg = SenderConfig::new(1280, 720, 60, StreamMode::HybridAdaptive);
+    let creds = SessionCredentials::new([0x33; 32], [0x44; 16], 0).expect("creds");
+    let offer = unbezel_stream::build_stream_offer(&offer_cfg, &creds, 40_000, None).unwrap();
+    let payload = WireStreamOfferPayload {
+        offer,
+        session_nonce: [0xAA; 32],
+        sender_cert_fp: [0xBB; 32],
+    };
+
+    // Deliberate (non-prewarm) offer is byte-for-byte identical to legacy `encode_frame`.
+    let legacy_bytes = encode_frame(&payload).unwrap();
+    let normal_bytes = encode_wire_stream_offer(&payload, false).unwrap();
+    assert_eq!(normal_bytes, legacy_bytes);
+    let (decoded_legacy, legacy_prewarm) = decode_wire_stream_offer(&legacy_bytes).unwrap();
+    assert!(!legacy_prewarm);
+    assert_eq!(decoded_legacy.session_nonce, payload.session_nonce);
+    assert!(!offer_bytes_is_speculative_prewarm(&legacy_bytes));
+
+    // Speculative prewarm offer carries the trailing extension AND remains decodable by legacy
+    // `decode_frame::<WireStreamOfferPayload>` (`v0.3.17` peers ignore trailing bytes).
+    let prewarm_bytes = encode_wire_stream_offer(&payload, true).unwrap();
+    assert_eq!(prewarm_bytes.len(), legacy_bytes.len() + 5);
+    let legacy_decoded: WireStreamOfferPayload = decode_frame(&prewarm_bytes).unwrap();
+    assert_eq!(legacy_decoded.session_nonce, payload.session_nonce);
+    assert_eq!(legacy_decoded.sender_cert_fp, payload.sender_cert_fp);
+
+    let (decoded_prewarm, is_prewarm) = decode_wire_stream_offer(&prewarm_bytes).unwrap();
+    assert!(is_prewarm);
+    assert_eq!(decoded_prewarm.session_nonce, payload.session_nonce);
+    assert!(offer_bytes_is_speculative_prewarm(&prewarm_bytes));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn first_frame_wake_recovery_survives_initial_normalization_error() {
+    use unbezel_stream_hw::{CpuFrameSurface, FrameSurface, NativeSurfaceHandle};
+    use unbezel_stream_transport::{
+        QuicDatagramBackend, QuicDatagramConfig, QuicDatagramFallback, TransportError,
+    };
+
+    static FAST_SCHEDULE: [Duration; 2] = [Duration::from_millis(15), Duration::from_millis(45)];
+
+    #[derive(Debug)]
+    struct SinkQuicBackend {
+        wire_bytes: Arc<AtomicU64>,
+    }
+    impl QuicDatagramBackend for SinkQuicBackend {
+        fn send_datagram(&self, payload: Bytes) -> Result<(), TransportError> {
+            self.wire_bytes
+                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            Ok(())
+        }
+        fn try_recv_datagram(&self) -> Result<Option<Bytes>, TransportError> {
+            Ok(None)
+        }
+        fn recv_datagram_timeout(
+            &self,
+            timeout: Duration,
+        ) -> Result<Option<Bytes>, TransportError> {
+            std::thread::sleep(timeout.min(Duration::from_millis(1)));
+            Ok(None)
+        }
+        fn max_datagram_size(&self) -> usize {
+            1_200
+        }
+        fn peer_addr(&self) -> SocketAddr {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 44_782))
+        }
+        fn close(&self) {}
+    }
+
+    #[derive(Debug)]
+    struct FailingReadbackSurface;
+    impl FrameSurface for FailingReadbackSurface {
+        fn width(&self) -> u32 {
+            128
+        }
+        fn height(&self) -> u32 {
+            128
+        }
+        fn pixel_format(&self) -> PixelFormat {
+            PixelFormat::Bgra8
+        }
+        fn native_handle(&self) -> NativeSurfaceHandle {
+            NativeSurfaceHandle::CpuBuffer
+        }
+        fn read_bgra(&self) -> HwResult<Vec<u8>> {
+            Err(HwError::Capture(
+                "transient D3D11 staging map failed".to_owned(),
+            ))
+        }
+        fn read_bgra_into(&self, _dst: &mut [u8]) -> HwResult<()> {
+            Err(HwError::Capture(
+                "transient D3D11 staging map failed".to_owned(),
+            ))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Debug)]
+    struct TransientNormFailMock {
+        emitted_bad_frame: bool,
+        woken: Arc<AtomicBool>,
+        emitted_good_frame: bool,
+        pre_wake_timeouts: usize,
+        stop: Arc<AtomicBool>,
+    }
+    impl VideoCaptureSource for TransientNormFailMock {
+        fn start(&mut self) -> HwResult<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> HwResult<()> {
+            Ok(())
+        }
+        fn next_frame(&mut self, timeout: Duration) -> HwResult<CapturedFrame> {
+            if !self.emitted_bad_frame {
+                self.emitted_bad_frame = true;
+                // Larger than target 64x64 so `normalize_captured_frame` invokes `read_bgra()`
+                // and fails transiently BEFORE a usable frame 0 is established.
+                return Ok(CapturedFrame {
+                    frame_id: 0,
+                    capture_ts_us: 100,
+                    width: 128,
+                    height: 128,
+                    pixel_format: PixelFormat::Bgra8,
+                    dirty_rects: Vec::new(),
+                    move_rects: Vec::new(),
+                    surface: Arc::new(FailingReadbackSurface),
+                    is_idle: false,
+                });
+            }
+            if !self.woken.load(Ordering::Acquire) {
+                std::thread::sleep(timeout.min(Duration::from_millis(4)));
+                self.pre_wake_timeouts = self.pre_wake_timeouts.saturating_add(1);
+                if self.pre_wake_timeouts >= 250 {
+                    self.stop.store(true, Ordering::Release);
+                }
+                return Err(HwError::Timeout("stalled after failed frame 0".to_owned()));
+            }
+            if !self.emitted_good_frame {
+                self.emitted_good_frame = true;
+                let surface = Arc::new(CpuFrameSurface::from_bgra(
+                    64,
+                    64,
+                    vec![0x55u8; 64 * 64 * 4],
+                )?);
+                return Ok(CapturedFrame {
+                    frame_id: 1,
+                    capture_ts_us: 2000,
+                    width: 64,
+                    height: 64,
+                    pixel_format: PixelFormat::Bgra8,
+                    dirty_rects: Vec::new(),
+                    move_rects: Vec::new(),
+                    surface,
+                    is_idle: false,
+                });
+            }
+            self.stop.store(true, Ordering::Release);
+            Err(HwError::Timeout("done".to_owned()))
+        }
+        fn is_running(&self) -> bool {
+            true
+        }
+    }
+
+    let wire_bytes = Arc::new(AtomicU64::new(0));
+    let woken = Arc::new(AtomicBool::new(false));
+    let wake_calls = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let transport: Arc<dyn MediaDatagramTransport> = Arc::new(QuicDatagramFallback::new(
+        SinkQuicBackend {
+            wire_bytes: Arc::clone(&wire_bytes),
+        },
+        QuicDatagramConfig {
+            pool_capacity: 64,
+            pool_buf_size: 1_400,
+        },
+        None,
+    ));
+    let sender = UspSender::with_transport(
+        SenderConfig::new(64, 64, 30, StreamMode::SharpDesktop),
+        transport,
+        None,
+        None,
+    )
+    .expect("create sender");
+    let woken_cb = Arc::clone(&woken);
+    let wake_calls_cb = Arc::clone(&wake_calls);
+    let wake = FirstFrameWakeRecovery::new_with_schedule(
+        Instant::now(),
+        &FAST_SCHEDULE,
+        move |_attempt, _elapsed| {
+            wake_calls_cb.fetch_add(1, Ordering::AcqRel);
+            woken_cb.store(true, Ordering::Release);
+        },
+    );
+    let capture = Box::new(TransientNormFailMock {
+        emitted_bad_frame: false,
+        woken: Arc::clone(&woken),
+        emitted_good_frame: false,
+        pre_wake_timeouts: 0,
+        stop: Arc::clone(&stop),
+    });
+
+    let reason = SenderPipeline::new(
+        64, 64, 64, 30, capture, None, None, sender, &stop, None, None, None,
+    )
+    .with_first_frame_wake(wake)
+    .run();
+
+    assert!(reason.is_none(), "expected clean stop, got {reason:?}");
+    assert_eq!(
+        wake_calls.load(Ordering::Acquire),
+        1,
+        "wake recovery must stay armed after a failed frame-0 normalization and fire on subsequent timeouts"
+    );
+    assert!(wire_bytes.load(Ordering::Acquire) > 0);
 }

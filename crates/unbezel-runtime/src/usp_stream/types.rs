@@ -132,6 +132,15 @@ pub(super) const PEER_QUIC_MAX_BUFFERED_BYTES: usize = 64 * 1024;
 /// Ordered control-stream capability hint prefix indicating a relayed peer fell back to
 /// `QuicDatagramFallback` for a given `session_id` (ignored harmlessly by older peers).
 pub(crate) const USP_RELAY_QUIC_FALLBACK_PREFIX: &str = "__unbezel_usp_quic_fallback_v1__:";
+/// Non-fatal rejection/stop reason sent when a speculative edge-approach prewarm arrives while
+/// the sender's display is asleep (so accidental edge brushes never wake a sleeping monitor).
+pub const USP_PREWARM_SKIPPED_DISPLAY_ASLEEP: &str = "prewarm_skipped_display_asleep";
+/// Backward-compatible trailing extension magic appended to `WireStreamOfferPayload` ONLY when
+/// optional flags (e.g. speculative edge prewarm) are set. Older `v0.3.17` receivers decode via
+/// `postcard::from_bytes`, which ignores trailing bytes; newer receivers parse the trailer via
+/// `decode_frame_with_remainder` and default missing trailers to `speculative_prewarm = false`.
+const WIRE_OFFER_EXT_MAGIC: [u8; 4] = *b"UOE1";
+const WIRE_OFFER_FLAG_PREWARM: u8 = 1 << 0;
 
 /// Selects how [`crate::DeskHubRuntime`] acquires screen frames when acting as a USP sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -387,6 +396,34 @@ pub(super) struct WireStreamOfferPayload {
     pub(super) sender_cert_fp: [u8; 32],
 }
 
+pub(super) fn encode_wire_stream_offer(
+    payload: &WireStreamOfferPayload,
+    speculative_prewarm: bool,
+) -> Result<Vec<u8>, unbezel_proto::WireError> {
+    let mut bytes = unbezel_proto::encode_frame(payload)?;
+    if speculative_prewarm {
+        bytes.extend_from_slice(&WIRE_OFFER_EXT_MAGIC);
+        bytes.push(WIRE_OFFER_FLAG_PREWARM);
+    }
+    Ok(bytes)
+}
+
+pub(super) fn decode_wire_stream_offer(
+    bytes: &[u8],
+) -> Result<(WireStreamOfferPayload, bool), unbezel_proto::WireError> {
+    let (payload, remainder) =
+        unbezel_proto::decode_frame_with_remainder::<WireStreamOfferPayload>(bytes)?;
+    let speculative_prewarm = remainder.len() > WIRE_OFFER_EXT_MAGIC.len()
+        && remainder[..WIRE_OFFER_EXT_MAGIC.len()] == WIRE_OFFER_EXT_MAGIC
+        && (remainder[WIRE_OFFER_EXT_MAGIC.len()] & WIRE_OFFER_FLAG_PREWARM) != 0;
+    Ok((payload, speculative_prewarm))
+}
+
+pub(crate) fn offer_bytes_is_speculative_prewarm(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_NEGOTIATION_PAYLOAD_BYTES
+        && decode_wire_stream_offer(bytes).is_ok_and(|(_, is_prewarm)| is_prewarm)
+}
+
 /// Compact postcard-encoded payload carried inside `ControlMessage::StreamAccept::accept_bytes`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct WireStreamAcceptPayload {
@@ -430,6 +467,9 @@ pub(crate) struct RemoteOfferParams {
     pub(crate) remote_cert_fp: PeerFingerprint,
     pub(crate) initial_rtt_us: u64,
     pub(crate) request: UspStreamRequest,
+    /// `true` for speculative edge-approach prewarms (`EdgeApproach` `progress >= 0.25`) so the
+    /// sender suppresses display-wake calls if its monitor is asleep despite a stale viewer cache.
+    pub(crate) speculative_prewarm: bool,
     pub(crate) reply: oneshot::Sender<Result<u64, String>>,
 }
 

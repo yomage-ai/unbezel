@@ -1817,7 +1817,6 @@ async fn run_backend(
     expiry.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut host_wake_lock = unbezel_platform::HostWakeLockController::new();
     let mut last_wake_lock_active: Option<bool> = None;
-    let mut last_screen_active: Option<bool> = None;
     if cfg!(target_os = "macos") {
         let active = host_wake_lock.sync(unbezel_platform::HostSleepPolicy::AcPowerOnly, false);
         last_wake_lock_active = Some(active);
@@ -1879,6 +1878,12 @@ async fn run_backend(
                 st.drive_relay().await;
                 st.sync_reachable_peers_to_hub();
                 st.drive_tables();
+                if let Some(ref hub) = st.hub_client {
+                    // Always forward live platform display state so `DeskHubRuntime::set_screen_active`
+                    // remains the single deduplication point (preventing stale asleep state after an
+                    // off->on transition between backend polls).
+                    let _ = hub.set_screen_active(!unbezel_platform::is_display_asleep());
+                }
                 if reports != st.personal.report_revision() {
                     reports = st.personal.report_revision();
                     st.push_state();
@@ -1929,11 +1934,7 @@ async fn run_backend(
                     }
                 }
                 if let Some(hub) = st.hub_client.clone() {
-                    let screen_active = !unbezel_platform::local_screen_state().display_asleep;
-                    if last_screen_active != Some(screen_active) {
-                        last_screen_active = Some(screen_active);
-                        let _ = hub.set_screen_active(screen_active);
-                    }
+                    let _ = hub.set_screen_active(!unbezel_platform::is_display_asleep());
                     if let Ok(trace_status) = hub.trace_status().await {
                         st.maybe_push_trace_status(trace_status);
                     }
@@ -1941,7 +1942,6 @@ async fn run_backend(
                         st.maybe_push_traffic_summary(traffic);
                     }
                 } else {
-                    last_screen_active = None;
                     st.last_pushed_trace_status = None;
                     st.last_pushed_traffic_summary = None;
                 }
@@ -8279,7 +8279,8 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         "usp",
                         &format!("USP 串流已停止（{label}, session={session_id}）：{reason}"),
                     );
-                    None
+                    (reason == unbezel_runtime::hub::USP_PREWARM_SKIPPED_DISPLAY_ASLEEP)
+                        .then(|| reason.clone())
                 };
                 if let Some(rec) = st.usp_stream_stats.get_mut(&label) {
                     rec.on_stopped(

@@ -1739,8 +1739,17 @@ impl SlideViewportState {
         reason: Option<String>,
         is_error: bool,
     ) {
-        self.viewer
+        let is_prewarm_skipped_asleep = !is_error
+            && reason.as_deref() == Some(unbezel_runtime::hub::USP_PREWARM_SKIPPED_DISPLAY_ASLEEP);
+        let matched = self
+            .viewer
             .on_usp_stopped(request_id, session_id, target, reason, is_error);
+        if matched
+            && is_prewarm_skipped_asleep
+            && matches!(self.phase, SlidePhase::SlidingIn | SlidePhase::Active)
+        {
+            self.attach_hub_prewarm_request(false, false);
+        }
     }
 
     /// Advances slide-in / slide-out and HUD reveal animations. Returns `true` if another frame
@@ -7327,5 +7336,77 @@ mod tests {
         }
         assert!(!st.should_attempt_mac_elevation(t + Duration::from_secs(5)));
         assert_eq!(st.mac_elevation_retry_delay(t), None);
+    }
+
+    #[test]
+    fn skipped_prewarm_stop_only_promotes_matching_active_viewport() {
+        let peer_a = UiTarget::Peer("peer-active-a".to_owned());
+        let peer_b = UiTarget::Peer("peer-asleep-b".to_owned());
+        let bounds = Rect::new(0.0, 0.0, 1512.0, 982.0);
+        let now = Instant::now();
+        let alloc_req = |peer_id: &str| {
+            let id = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
+            unbezel_runtime::hub::record_usp_prewarm_request(peer_id, id, 0);
+            id
+        };
+
+        let mut vp_a = SlideViewportState::default();
+        let req_a = alloc_req("peer-active-a");
+        let _ = vp_a.begin_slide_in_with_hub_stream(peer_a.clone(), Edge::Right, bounds, 0, now);
+        vp_a.phase = SlidePhase::Active;
+        vp_a.on_usp_started(req_a, 101, &peer_a, UspStreamMode::HybridAdaptive);
+        assert_eq!(vp_a.viewer.active_stream_session_id, Some(101));
+        assert!(vp_a.viewer.is_usp_active());
+
+        // 1. Broadcast stop for unrelated peer B MUST NOT reset active viewport A.
+        let req_b = alloc_req("peer-asleep-b");
+        vp_a.on_usp_stopped(
+            req_b,
+            Some(202),
+            &peer_b,
+            Some(unbezel_runtime::hub::USP_PREWARM_SKIPPED_DISPLAY_ASLEEP.to_owned()),
+            false,
+        );
+        assert_eq!(vp_a.viewer.active_stream_session_id, Some(101));
+        assert!(vp_a.viewer.is_usp_active());
+        assert_eq!(vp_a.viewer.active_stream_request_id, req_a);
+
+        // 2. Stale session/request stop for peer A MUST NOT reset viewport A's live session 101.
+        vp_a.on_usp_stopped(
+            req_a,
+            Some(99),
+            &peer_a,
+            Some(unbezel_runtime::hub::USP_PREWARM_SKIPPED_DISPLAY_ASLEEP.to_owned()),
+            false,
+        );
+        assert_eq!(vp_a.viewer.active_stream_session_id, Some(101));
+        assert!(vp_a.viewer.is_usp_active());
+
+        // 3. Matching stop while SlidingOut MUST NOT re-attach to a promoted stream.
+        vp_a.phase = SlidePhase::SlidingOut;
+        vp_a.on_usp_stopped(
+            req_a,
+            Some(101),
+            &peer_a,
+            Some(unbezel_runtime::hub::USP_PREWARM_SKIPPED_DISPLAY_ASLEEP.to_owned()),
+            false,
+        );
+        assert!(!vp_a.viewer.is_usp_active());
+
+        // 4. Matching stop while Active adopts the promoted deliberate hub request cleanly.
+        let req_b2 = alloc_req("peer-asleep-b");
+        let mut vp_b = SlideViewportState::default();
+        let _ = vp_b.begin_slide_in_with_hub_stream(peer_b.clone(), Edge::Right, bounds, 0, now);
+        vp_b.phase = SlidePhase::Active;
+        let req_b3 = alloc_req("peer-asleep-b");
+        vp_b.on_usp_stopped(
+            req_b2,
+            Some(203),
+            &peer_b,
+            Some(unbezel_runtime::hub::USP_PREWARM_SKIPPED_DISPLAY_ASLEEP.to_owned()),
+            false,
+        );
+        assert!(vp_b.viewer.is_usp_active());
+        assert_eq!(vp_b.viewer.active_stream_request_id, req_b3);
     }
 }

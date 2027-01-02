@@ -129,6 +129,22 @@ fn active_elevated_client() -> Option<Arc<ElevatedPipeClient>> {
     guard.as_ref().filter(|c| c.is_connected()).cloned()
 }
 
+/// Routes an atomic zero-net-displacement absolute wake nudge through the already-connected
+/// authorized elevated input helper (e.g. on Secure Desktop `WinSta0\Winlogon` or under UIPI) and
+/// waits briefly for a `Ping` barrier confirming execution.
+///
+/// Returns `Ok(failed_delta)` (`0` = confirmed success; `> 0` = helper injection failed).
+pub(crate) fn try_send_elevated_wake_nudge() -> Result<u64, String> {
+    let Some(client) = active_elevated_client() else {
+        return Err("elevated input helper not connected".to_owned());
+    };
+    let res = client.send_wake_nudge_verified(Duration::from_millis(250));
+    if res.is_err() && !client.is_connected() {
+        detach_elevated_client_async();
+    }
+    res
+}
+
 fn total_helper_failed_count() -> u64 {
     let prev = HELPER_FAILED_PREV_SESSIONS.load(Ordering::Relaxed);
     let live = active_elevated_client().map_or(0, |c| c.helper_failed_count());

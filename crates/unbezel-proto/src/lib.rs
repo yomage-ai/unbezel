@@ -119,6 +119,14 @@ pub fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, WireError> {
     postcard::from_bytes(bytes).map_err(WireError::Decode)
 }
 
+/// Decodes a compact binary payload created by [`encode_frame`] and returns any trailing
+/// forward-compatible extension bytes unconsumed by the base struct.
+pub fn decode_frame_with_remainder<'a, T: serde::Deserialize<'a>>(
+    bytes: &'a [u8],
+) -> Result<(T, &'a [u8]), WireError> {
+    postcard::take_from_bytes(bytes).map_err(WireError::Decode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

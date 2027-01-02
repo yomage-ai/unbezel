@@ -1773,6 +1773,7 @@ pub(super) struct ReceiverWorkerArgs {
     pub(super) presentation_reader: Option<ViewerPresentationReader>,
     /// Optional per-worker packed viewer target pixel override (used in isolated unit tests).
     pub(super) target_px_override: Option<Arc<AtomicU64>>,
+    pub(super) first_frame_received: Arc<AtomicBool>,
     pub(super) finished: Arc<AtomicBool>,
     pub(super) diag: Arc<UspDiagnosticsRegistry>,
     pub(super) log_store: Option<Arc<UnbezelLogStore>>,
@@ -2147,6 +2148,7 @@ pub(super) struct ReceiverPipeline {
     diag: Arc<UspDiagnosticsRegistry>,
     log_store: Option<Arc<UnbezelLogStore>>,
     stop: Arc<WorkerStop>,
+    first_frame_received: Arc<AtomicBool>,
     notify_tx: mpsc::UnboundedSender<HubNotification>,
     telemetry: ReceiverTelemetryTracker,
     rgba_pool: RgbaFramePool,
@@ -2208,6 +2210,7 @@ impl ReceiverPipeline {
             diag: args.diag,
             log_store: args.log_store,
             stop: args.stop,
+            first_frame_received: args.first_frame_received,
             notify_tx: args.notify_tx,
             telemetry,
             rgba_pool: RgbaFramePool::new(),
@@ -3550,6 +3553,7 @@ impl ReceiverPipeline {
                 pixels.gpu_surface.as_deref(),
             );
         }
+        self.first_frame_received.store(true, Ordering::Release);
         self.notify_tx
             .send(HubNotification::UspStreamFrame(UspDecodedFrame {
                 request_id: self.request_id,

@@ -17,48 +17,67 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use windows_sys::Win32::{
-    Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{
-        BeginPaint, CDS_TEST, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ChangeDisplaySettingsExW,
-        CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DEVMODEW,
-        DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE,
-        DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
-        DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, ENUM_CURRENT_SETTINGS,
-        EndPaint, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsExW, FF_SWISS,
-        FW_MEDIUM, FillRect, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect,
-        MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
-        OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-        UpdateWindow,
-    },
-    System::{
-        LibraryLoader::{GetModuleHandleW, GetProcAddress},
-        SystemInformation::OSVERSIONINFOW,
-        Threading::GetCurrentThreadId,
-    },
-    UI::{
-        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-        Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_MOUSE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-            MOUSEEVENTF_MOVE, MOUSEINPUT, RegisterHotKey, SendInput, UnregisterHotKey, VK_ESCAPE,
+use windows_sys::{
+    Win32::{
+        Foundation::{
+            CloseHandle, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT,
+            RECT, WPARAM,
         },
-        WindowsAndMessaging::{
-            CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-            GetClientRect, GetMessageW, GetSystemMetrics, GetWindowRect, HHOOK, HWND_MESSAGE,
-            HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LWA_ALPHA, MSG, PostMessageW,
-            PostQuitMessage, PostThreadMessageW, RegisterClassW, SM_CXVIRTUALSCREEN,
-            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
-            SWP_NOACTIVATE, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
-            SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
-            WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_DESTROY,
-            WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WM_QUIT, WM_SYSKEYDOWN, WNDCLASSW,
-            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-            WS_POPUP,
+        Graphics::Gdi::{
+            BeginPaint, CDS_TEST, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, ChangeDisplaySettingsExW,
+            CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DEVMODEW,
+            DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP,
+            DISPLAY_DEVICE_PRIMARY_DEVICE, DISPLAY_DEVICEW, DM_BITSPERPEL, DM_DISPLAYFREQUENCY,
+            DM_PELSHEIGHT, DM_PELSWIDTH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+            DrawTextW, ENUM_CURRENT_SETTINGS, EndPaint, EnumDisplayDevicesW, EnumDisplayMonitors,
+            EnumDisplaySettingsExW, FF_SWISS, FW_MEDIUM, FillRect, GetMonitorInfoW, HDC, HMONITOR,
+            InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+            MONITORINFOEXW, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SelectObject,
+            SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+        },
+        System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            Power::{
+                ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetSystemPowerStatus, HPOWERNOTIFY,
+                POWERBROADCAST_SETTING, PowerClearRequest, PowerCreateRequest,
+                PowerRequestDisplayRequired, PowerRequestSystemRequired, PowerSetRequest,
+                RegisterPowerSettingNotification, SYSTEM_POWER_STATUS, SetThreadExecutionState,
+                UnregisterPowerSettingNotification,
+            },
+            SystemInformation::OSVERSIONINFOW,
+            Threading::{
+                GetCurrentThreadId, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
+                REASON_CONTEXT_0,
+            },
+        },
+        UI::{
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_MOUSE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+                MOD_WIN, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+                MOUSEINPUT, RegisterHotKey, SendInput, UnregisterHotKey, VK_ESCAPE,
+            },
+            WindowsAndMessaging::{
+                CallNextHookEx, CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW,
+                DestroyWindow, DispatchMessageW, GetClientRect, GetClipCursor, GetCursorPos,
+                GetMessageW, GetSystemMetrics, GetWindowRect, HHOOK, HWND_MESSAGE, HWND_TOPMOST,
+                KBDLLHOOKSTRUCT, LLKHF_INJECTED, LWA_ALPHA, MSG, PBT_APMRESUMESUSPEND,
+                PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
+                PostThreadMessageW, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+                SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
+                SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+                WDA_EXCLUDEFROMCAPTURE, WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_DESTROY,
+                WM_DISPLAYCHANGE, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WM_POWERBROADCAST, WM_QUIT,
+                WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
+            },
         },
     },
+    core::GUID,
 };
 
 use crate::{
@@ -74,14 +93,12 @@ use crate::{
     },
 };
 
-const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
-const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
 const WM_UNBEZEL_HOTKEY_CMD: u32 = WM_APP + 0x41;
+const POWER_REQUEST_CONTEXT_VERSION_0: u32 = 0;
 
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn SetThreadExecutionState(es_flags: u32) -> u32;
-}
+// Win32 power-setting GUIDs for display power transitions (`WM_POWERBROADCAST`).
+static GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
+static GUID_MONITOR_POWER_ON: GUID = GUID::from_u128(0x02731015_4510_4526_99e6_e5a17ebd1aea);
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -95,11 +112,424 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
         .collect()
 }
 
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
 // ============================================================================
-// 1. Remote Display Wake (SetThreadExecutionState + zero-delta wake pulse)
+// 1. Display Power Monitor, Power Request Guards & Remote Display Wake
 // ============================================================================
 
-pub(crate) fn wake_display() -> Result<(), String> {
+static WIN_DISPLAY_ASLEEP: AtomicBool = AtomicBool::new(false);
+static WIN_POWER_NOTIFY_REGISTERED: AtomicBool = AtomicBool::new(false);
+const WIN_POWER_MONITOR_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy)]
+enum PowerMonitorState {
+    Stopped { last_attempt: Option<Instant> },
+    Starting,
+    Running,
+}
+
+static WIN_POWER_MONITOR_STATE: OnceLock<Mutex<PowerMonitorState>> = OnceLock::new();
+
+fn power_monitor_state() -> &'static Mutex<PowerMonitorState> {
+    WIN_POWER_MONITOR_STATE
+        .get_or_init(|| Mutex::new(PowerMonitorState::Stopped { last_attempt: None }))
+}
+
+fn set_power_monitor_state(next: PowerMonitorState) {
+    let mut guard = power_monitor_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = next;
+}
+
+unsafe extern "system" fn win_power_monitor_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_DESTROY {
+        WIN_POWER_NOTIFY_REGISTERED.store(false, Ordering::Release);
+        WIN_DISPLAY_ASLEEP.store(false, Ordering::Release);
+        // SAFETY: Terminate the dedicated power-monitor message loop cleanly so cleanup runs and
+        // `PowerMonitorState` transitions back to `Stopped` for bounded retry.
+        unsafe {
+            PostQuitMessage(0);
+        }
+        return 0;
+    }
+    if msg == WM_POWERBROADCAST {
+        if wparam == PBT_POWERSETTINGCHANGE as usize && lparam != 0 {
+            // SAFETY: Windows delivers a valid `POWERBROADCAST_SETTING` pointer in `lparam` for
+            // `PBT_POWERSETTINGCHANGE`; we validate `DataLength >= 4` before reading the `u32`.
+            let setting = unsafe { &*(lparam as *const POWERBROADCAST_SETTING) };
+            if setting.DataLength >= std::mem::size_of::<u32>() as u32 {
+                let value =
+                    unsafe { ptr::read_unaligned(ptr::addr_of!(setting.Data).cast::<u32>()) };
+                if guid_eq(&setting.PowerSetting, &GUID_CONSOLE_DISPLAY_STATE) {
+                    WIN_DISPLAY_ASLEEP.store(
+                        crate::privacy::windows_console_display_state_is_asleep(value),
+                        Ordering::Release,
+                    );
+                } else if guid_eq(&setting.PowerSetting, &GUID_MONITOR_POWER_ON) {
+                    WIN_DISPLAY_ASLEEP.store(
+                        crate::privacy::windows_monitor_power_on_is_asleep(value),
+                        Ordering::Release,
+                    );
+                }
+            }
+            return 1;
+        }
+        if wparam == PBT_APMSUSPEND as usize {
+            if WIN_POWER_NOTIFY_REGISTERED.load(Ordering::Acquire) {
+                WIN_DISPLAY_ASLEEP.store(true, Ordering::Release);
+            }
+            return 1;
+        }
+        if wparam == PBT_APMRESUMESUSPEND as usize {
+            // Interactive user resume clears any stale suspend latch if the display-state
+            // notification was missed; a subsequent `PBT_POWERSETTINGCHANGE` immediately updates
+            // the exact display state.
+            WIN_DISPLAY_ASLEEP.store(false, Ordering::Release);
+            return 1;
+        }
+    }
+    // SAFETY: Standard Win32 default window procedure forwarding.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn run_win_power_monitor_loop(ready_tx: &mpsc::SyncSender<Result<(), String>>) {
+    let class_name = to_wide_nul("UnbezelPowerMonitorWindow");
+    let window_title = to_wide_nul("Unbezel Power Monitor");
+    // SAFETY: Dedicated GUI thread owns the hidden top-level window and its power notifications.
+    // A hidden top-level `WS_OVERLAPPED` window (never shown, not `HWND_MESSAGE`) guarantees
+    // `WM_POWERBROADCAST` delivery on all Windows 10/11 builds (S3 and Modern Standby).
+    unsafe {
+        let hinstance = GetModuleHandleW(ptr::null());
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(win_power_monitor_wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: ptr::null_mut(),
+            hCursor: ptr::null_mut(),
+            hbrBackground: ptr::null_mut(),
+            lpszMenuName: ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        let _ = RegisterClassW(&raw const wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name.as_ptr(),
+            window_title.as_ptr(),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinstance,
+            ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            let err = format!(
+                "CreateWindowExW failed for power monitor (win32 error {})",
+                GetLastError()
+            );
+            set_power_monitor_state(PowerMonitorState::Stopped {
+                last_attempt: Some(Instant::now()),
+            });
+            let _ = ready_tx.send(Err(err));
+            return;
+        }
+        let mut notify: HPOWERNOTIFY = RegisterPowerSettingNotification(
+            hwnd as HANDLE,
+            &raw const GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+        if notify == 0 {
+            notify = RegisterPowerSettingNotification(
+                hwnd as HANDLE,
+                &raw const GUID_MONITOR_POWER_ON,
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            );
+        }
+        if notify == 0 {
+            let err = format!(
+                "RegisterPowerSettingNotification failed for both display GUIDs (win32 error {})",
+                GetLastError()
+            );
+            let _ = DestroyWindow(hwnd);
+            WIN_POWER_NOTIFY_REGISTERED.store(false, Ordering::Release);
+            WIN_DISPLAY_ASLEEP.store(false, Ordering::Release);
+            set_power_monitor_state(PowerMonitorState::Stopped {
+                last_attempt: Some(Instant::now()),
+            });
+            let _ = ready_tx.send(Err(err));
+            return;
+        }
+        WIN_POWER_NOTIFY_REGISTERED.store(true, Ordering::Release);
+        set_power_monitor_state(PowerMonitorState::Running);
+        let _ = ready_tx.send(Ok(()));
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&raw mut msg, ptr::null_mut(), 0, 0) > 0 {
+            let _ = TranslateMessage(&raw const msg);
+            let _ = DispatchMessageW(&raw const msg);
+        }
+        WIN_POWER_NOTIFY_REGISTERED.store(false, Ordering::Release);
+        WIN_DISPLAY_ASLEEP.store(false, Ordering::Release);
+        let _ = UnregisterPowerSettingNotification(notify);
+        let _ = DestroyWindow(hwnd);
+        set_power_monitor_state(PowerMonitorState::Stopped {
+            last_attempt: Some(Instant::now()),
+        });
+    }
+}
+
+fn ensure_win_power_monitor_started() {
+    {
+        let mut guard = power_monitor_state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (running_or_starting, elapsed) = match *guard {
+            PowerMonitorState::Running | PowerMonitorState::Starting => (true, None),
+            PowerMonitorState::Stopped { last_attempt } => {
+                (false, last_attempt.map(|t| t.elapsed()))
+            }
+        };
+        if !crate::privacy::windows_power_monitor_should_retry(
+            running_or_starting,
+            elapsed,
+            WIN_POWER_MONITOR_RETRY_COOLDOWN,
+        ) {
+            return;
+        }
+        *guard = PowerMonitorState::Starting;
+    }
+
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+    match thread::Builder::new()
+        .name("unbezel-win-power-monitor".to_owned())
+        .spawn(move || run_win_power_monitor_loop(&ready_tx))
+    {
+        Ok(_) => match ready_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(Ok(())) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(Err(err)) => {
+                eprintln!("[unbezel-platform] windows power monitor init failed: {err}");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("[unbezel-platform] windows power monitor exited during startup");
+                set_power_monitor_state(PowerMonitorState::Stopped {
+                    last_attempt: Some(Instant::now()),
+                });
+            }
+        },
+        Err(err) => {
+            eprintln!("[unbezel-platform] failed to spawn windows power monitor thread: {err}");
+            set_power_monitor_state(PowerMonitorState::Stopped {
+                last_attempt: Some(Instant::now()),
+            });
+        }
+    }
+}
+
+/// Process-wide, thread-independent Win32 Power Request RAII guard (`PowerCreateRequest` /
+/// `PowerSetRequest` / `PowerClearRequest`). Safe to move across threads and hold concurrently.
+#[derive(Debug)]
+pub(crate) struct WinPowerAssertion {
+    handle: usize,
+    display_required: bool,
+}
+
+impl WinPowerAssertion {
+    fn create(reason: &str, display_required: bool) -> Result<Self, String> {
+        let mut reason_wide = to_wide_nul(reason);
+        let ctx = REASON_CONTEXT {
+            Version: POWER_REQUEST_CONTEXT_VERSION_0,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 {
+                SimpleReasonString: reason_wide.as_mut_ptr(),
+            },
+        };
+        // SAFETY: `reason_wide` stays alive for the duration of `PowerCreateRequest`; kernel
+        // copies the reason string synchronously. Any failure clears/closes the handle cleanly.
+        unsafe {
+            let handle = PowerCreateRequest(&raw const ctx);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(format!(
+                    "PowerCreateRequest failed (win32 error {})",
+                    GetLastError()
+                ));
+            }
+            if PowerSetRequest(handle, PowerRequestSystemRequired) == 0 {
+                let err = GetLastError();
+                let _ = CloseHandle(handle);
+                return Err(format!(
+                    "PowerSetRequest(SystemRequired) failed (win32 error {err})"
+                ));
+            }
+            if display_required && PowerSetRequest(handle, PowerRequestDisplayRequired) == 0 {
+                let err = GetLastError();
+                let _ = PowerClearRequest(handle, PowerRequestSystemRequired);
+                let _ = CloseHandle(handle);
+                return Err(format!(
+                    "PowerSetRequest(DisplayRequired) failed (win32 error {err})"
+                ));
+            }
+            Ok(Self {
+                handle: handle as usize,
+                display_required,
+            })
+        }
+    }
+
+    pub(crate) fn prevent_system_sleep(reason: &str) -> Result<Self, String> {
+        Self::create(reason, false)
+    }
+
+    pub(crate) fn prevent_display_sleep(reason: &str) -> Result<Self, String> {
+        Self::create(reason, true)
+    }
+}
+
+impl Drop for WinPowerAssertion {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: Valid kernel handle owned exclusively by this guard; never panics or locks.
+            unsafe {
+                let handle = self.handle as HANDLE;
+                if self.display_required {
+                    let _ = PowerClearRequest(handle, PowerRequestDisplayRequired);
+                }
+                let _ = PowerClearRequest(handle, PowerRequestSystemRequired);
+                let _ = CloseHandle(handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+fn make_abs_mouse_input(norm_x: i32, norm_y: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: norm_x,
+                dy: norm_y,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn rect_to_pixel_rect(r: RECT) -> crate::privacy::PixelRect {
+    crate::privacy::PixelRect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+/// Attempts a single atomic zero-net-displacement absolute `SendInput` round-trip strictly within
+/// the cursor's active monitor and `GetClipCursor` bounds. Shared between the local process and
+/// the authorized elevated helper's active-desktop input thread.
+pub(crate) fn try_local_atomic_wake_nudge() -> Result<(), String> {
+    // SAFETY: Standard Win32 read-only cursor/monitor/clip queries and atomic `SendInput`.
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&raw mut pt) == 0 {
+            return Err(format!(
+                "GetCursorPos failed (win32 error {})",
+                GetLastError()
+            ));
+        }
+        let vleft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vtop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vwidth = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vheight = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vwidth <= 0 || vheight <= 0 {
+            return Err(format!(
+                "invalid virtual desktop metrics ({vwidth}x{vheight})"
+            ));
+        }
+        let vdesk = crate::privacy::PixelRect {
+            left: vleft,
+            top: vtop,
+            right: vleft.saturating_add(vwidth),
+            bottom: vtop.saturating_add(vheight),
+        };
+        let mut monitor_rect = vdesk;
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(hmon, &raw mut mi) != 0 {
+                monitor_rect = rect_to_pixel_rect(mi.rcMonitor);
+            }
+        }
+        let mut clip_raw: RECT = std::mem::zeroed();
+        let clip_rect =
+            (GetClipCursor(&raw mut clip_raw) != 0).then(|| rect_to_pixel_rect(clip_raw));
+
+        let orig_norm_x =
+            crate::win_elevated::pixel_to_win_abs_norm(f64::from(pt.x - vleft), vwidth as u32);
+        let orig_norm_y =
+            crate::win_elevated::pixel_to_win_abs_norm(f64::from(pt.y - vtop), vheight as u32);
+
+        if let Some((nx, ny)) =
+            crate::privacy::windows_wake_nudge_target(pt.x, pt.y, monitor_rect, clip_rect, vdesk)
+        {
+            let nudge_norm_x =
+                crate::win_elevated::pixel_to_win_abs_norm(f64::from(nx - vleft), vwidth as u32);
+            let nudge_norm_y =
+                crate::win_elevated::pixel_to_win_abs_norm(f64::from(ny - vtop), vheight as u32);
+            let inputs = [
+                make_abs_mouse_input(nudge_norm_x, nudge_norm_y),
+                make_abs_mouse_input(orig_norm_x, orig_norm_y),
+            ];
+            let sent = SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+            if sent == inputs.len() as u32 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "SendInput wake nudge inserted {sent}/{} events (win32 error {})",
+                    inputs.len(),
+                    GetLastError()
+                ))
+            }
+        } else {
+            // Cursor is locked to a 1x1 clip rect; emit an absolute in-place move to avoid any
+            // clamped displacement.
+            let input = make_abs_mouse_input(orig_norm_x, orig_norm_y);
+            let sent = SendInput(1, &raw const input, std::mem::size_of::<INPUT>() as i32);
+            if sent == 1 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "SendInput in-place wake move inserted {sent}/1 events (win32 error {})",
+                    GetLastError()
+                ))
+            }
+        }
+    }
+}
+
+pub(crate) fn wake_display_detailed() -> Result<crate::privacy::WakeDisplayOutcome, String> {
+    ensure_win_power_monitor_started();
     // SAFETY: One-shot `SetThreadExecutionState` (without `ES_CONTINUOUS`) resets display & system
     // idle timers cleanly without permanently inhibiting power management.
     unsafe {
@@ -110,38 +540,70 @@ pub(crate) fn wake_display() -> Result<(), String> {
                 GetLastError()
             ));
         }
+    }
 
-        // Emit a zero-delta relative pointer move so monitors powered off via idle timeout wake
-        // immediately without displacing the cursor or injecting any keystrokes.
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: 0,
-                    dy: 0,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-        let _ = SendInput(1, &raw const input, std::mem::size_of::<INPUT>() as i32);
-        Ok(())
+    if crate::win_elevated::is_active_input_desktop_inaccessible() {
+        return Ok(crate::privacy::windows_elevated_wake_verify_outcome(
+            "secure desktop inaccessible",
+            super::try_send_elevated_wake_nudge(),
+        ));
+    }
+
+    match try_local_atomic_wake_nudge() {
+        Ok(()) => Ok(crate::privacy::WakeDisplayOutcome::Woken),
+        Err(local_err) => Ok(crate::privacy::windows_elevated_wake_verify_outcome(
+            &local_err,
+            super::try_send_elevated_wake_nudge(),
+        )),
     }
 }
 
-pub(crate) fn wake_display_and_wait(_timeout: std::time::Duration) -> Result<(), String> {
-    wake_display()
+pub(crate) fn wake_display_and_wait(timeout: Duration) -> Result<(), String> {
+    ensure_win_power_monitor_started();
+    let mut last_outcome = wake_display_detailed()?;
+    if timeout.is_zero() {
+        return Ok(());
+    }
+    let start = Instant::now();
+    let mut repulsed = false;
+    while start.elapsed() < timeout {
+        if !WIN_DISPLAY_ASLEEP.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if !repulsed && start.elapsed() >= Duration::from_millis(400) {
+            repulsed = true;
+            if let Ok(outcome) = wake_display_detailed() {
+                last_outcome = outcome;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    crate::privacy::windows_wake_wait_result(
+        WIN_DISPLAY_ASLEEP.load(Ordering::Acquire),
+        &last_outcome,
+    )
 }
 
 pub(crate) fn is_on_ac_power() -> bool {
-    true
+    // SAFETY: Standard Win32 read-only power status query into zero-initialized stack struct.
+    unsafe {
+        let mut status: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        if GetSystemPowerStatus(&raw mut status) == 0 {
+            return true;
+        }
+        crate::privacy::windows_ac_line_status_is_ac(status.ACLineStatus)
+    }
+}
+
+pub(crate) fn is_display_asleep() -> bool {
+    ensure_win_power_monitor_started();
+    WIN_DISPLAY_ASLEEP.load(Ordering::Acquire)
 }
 
 pub(crate) fn local_screen_state() -> crate::privacy::ScreenPowerState {
+    ensure_win_power_monitor_started();
     crate::privacy::ScreenPowerState {
-        display_asleep: false,
+        display_asleep: WIN_DISPLAY_ASLEEP.load(Ordering::Acquire),
         screen_locked: crate::win_elevated::is_active_input_desktop_inaccessible(),
     }
 }
