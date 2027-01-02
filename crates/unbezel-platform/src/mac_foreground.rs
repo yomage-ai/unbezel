@@ -104,7 +104,7 @@ unsafe extern "C" {
 // Implemented in `mac_foreground.m` (archived into `libunbezel_mac_sck.a` by `build.rs`).
 unsafe extern "C" {
     fn unbezel_mac_fg_observer_start(
-        callback: unsafe extern "C" fn(i32, *const c_char, bool),
+        callback: unsafe extern "C" fn(i32, *const c_char, bool, bool),
     ) -> u64;
     fn unbezel_mac_fg_observer_request_refresh(generation: u64);
     fn unbezel_mac_fg_observer_stop(generation: u64);
@@ -298,8 +298,10 @@ unsafe extern "C" fn on_mac_frontmost_app_changed(
     pid: i32,
     name_utf8: *const c_char,
     force_wake: bool,
+    finder: bool,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        super::finder::front_changed(finder, force_wake);
         if pid < 0 {
             return;
         }
@@ -2111,8 +2113,8 @@ mod tests {
         let name_c = CString::new("Unbezel").expect("cstr");
         // SAFETY: Valid NUL-terminated UTF-8 string and invalid/null edge inputs.
         unsafe {
-            on_mac_frontmost_app_changed(-5, ptr::null(), false);
-            on_mac_frontmost_app_changed(self_pid, name_c.as_ptr(), false);
+            on_mac_frontmost_app_changed(-5, ptr::null(), false, false);
+            on_mac_frontmost_app_changed(self_pid, name_c.as_ptr(), false, false);
         }
         assert_eq!(
             state.0.lock().expect("lock state").frontmost,
@@ -2146,7 +2148,7 @@ mod tests {
         let name_c = CString::new("Unbezel").expect("cstr");
         // SAFETY: Valid NUL-terminated UTF-8 string.
         unsafe {
-            on_mac_frontmost_app_changed(self_pid, name_c.as_ptr(), false);
+            on_mac_frontmost_app_changed(self_pid, name_c.as_ptr(), false, false);
         }
 
         // `pid == 0` explicitly clears a previously cached PID and advances `change_seq`/`wake_seq`.
@@ -2156,7 +2158,7 @@ mod tests {
         };
         // SAFETY: Explicit clear signal (`pid == 0`, NULL name).
         unsafe {
-            on_mac_frontmost_app_changed(0, ptr::null(), false);
+            on_mac_frontmost_app_changed(0, ptr::null(), false, false);
         }
         {
             let g = state.0.lock().expect("lock state");
@@ -2173,7 +2175,7 @@ mod tests {
         };
         // SAFETY: Repeated negative refresh response.
         unsafe {
-            on_mac_frontmost_app_changed(0, ptr::null(), false);
+            on_mac_frontmost_app_changed(0, ptr::null(), false, false);
         }
         {
             let g = state.0.lock().expect("lock state");
@@ -2186,7 +2188,7 @@ mod tests {
         let bad_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
         // SAFETY: Null pointer and NUL-terminated invalid UTF-8 byte sequence.
         unsafe {
-            on_mac_frontmost_app_changed(4242, ptr::null(), false);
+            on_mac_frontmost_app_changed(4242, ptr::null(), false, false);
             assert_eq!(
                 state.0.lock().expect("lock state").frontmost,
                 Some(FrontmostAppHint {
@@ -2194,7 +2196,7 @@ mod tests {
                     app_name: None,
                 })
             );
-            on_mac_frontmost_app_changed(4243, bad_utf8.as_ptr().cast::<c_char>(), false);
+            on_mac_frontmost_app_changed(4243, bad_utf8.as_ptr().cast::<c_char>(), false, false);
             assert_eq!(
                 state.0.lock().expect("lock state").frontmost,
                 Some(FrontmostAppHint {
@@ -2207,7 +2209,7 @@ mod tests {
                 let g = state.0.lock().expect("lock state");
                 (g.change_seq, g.wake_seq)
             };
-            on_mac_frontmost_app_changed(4243, ptr::null(), true);
+            on_mac_frontmost_app_changed(4243, ptr::null(), true, false);
             let g = state.0.lock().expect("lock state");
             assert_eq!(g.change_seq, c_before);
             assert_eq!(g.wake_seq, w_before + 1);

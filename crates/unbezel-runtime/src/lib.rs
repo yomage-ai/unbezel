@@ -27,7 +27,7 @@ mod table_drop;
 mod tasks;
 const MOBILE_PROBE: &str = "\0unbezel/mobile-table/1";
 const META_PROBE: &str = "\0unbezel/table-metadata/1";
-pub use table_drop::{DropReply, StagedTableFiles, TableMeter};
+pub use table_drop::{DropReply, FilePasteProgress, StagedTableFiles, TableMeter};
 pub mod telemetry;
 pub mod usp_stream;
 #[cfg(feature = "verify-stream")]

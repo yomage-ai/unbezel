@@ -16,7 +16,7 @@
 // - `pid == 0`: clear cached frontmost application (frontmost app unavailable -> fall back to CG).
 // - `force_wake`: when true (e.g. active Space transition), wake the poller even if `(pid, name)`
 //   matches the previous observation, without marking an in-flight same-app query stale.
-typedef void (*UnbezelMacFgAppFn)(int32_t pid, const char *name_utf8, bool force_wake);
+typedef void (*UnbezelMacFgAppFn)(int32_t pid, const char *name_utf8, bool force_wake, bool finder);
 
 static NSLock *g_fg_lock = nil;
 static uint64_t g_fg_generation = 0;
@@ -35,7 +35,7 @@ static void init_fg_lock_once(void) {
     });
 }
 
-static void emit_frontmost_event(uint64_t gen, int32_t pid, NSString *name, bool force_wake) {
+static void emit_frontmost_event(uint64_t gen, int32_t pid, NSString *name, bool force_wake, bool finder) {
     if (pid < 0) {
         return;
     }
@@ -49,24 +49,24 @@ static void emit_frontmost_event(uint64_t gen, int32_t pid, NSString *name, bool
         return;
     }
     const char *utf8 = (pid > 0 && name != nil && name.length > 0) ? name.UTF8String : NULL;
-    cb(pid, utf8, force_wake);
+    cb(pid, utf8, force_wake, finder);
 }
 
 static void emit_running_app(uint64_t gen, NSRunningApplication *app, bool force_wake) {
     if (app == nil) {
-        emit_frontmost_event(gen, 0, nil, force_wake);
+        emit_frontmost_event(gen, 0, nil, force_wake, false);
         return;
     }
     int32_t pid = (int32_t)app.processIdentifier;
     if (pid <= 0) {
-        emit_frontmost_event(gen, 0, nil, force_wake);
+        emit_frontmost_event(gen, 0, nil, force_wake, false);
         return;
     }
     NSString *name = app.localizedName;
     if ((name == nil || name.length == 0) && pid == (int32_t)getpid()) {
         name = @"Unbezel";
     }
-    emit_frontmost_event(gen, pid, name, force_wake);
+    emit_frontmost_event(gen, pid, name, force_wake, [app.bundleIdentifier isEqualToString:@"com.apple.finder"]);
 }
 
 static void emit_current_frontmost_on_main(uint64_t gen, bool force_wake) {
@@ -77,7 +77,7 @@ static void emit_current_frontmost_on_main(uint64_t gen, bool force_wake) {
         // Explicitly report no frontmost application (`pid == 0`) so a previously cached PID
         // is cleared; consecutive unchanged `nil` refresh responses are deduplicated on the Rust
         // side so CoreGraphics fallback sampling is never starved.
-        emit_frontmost_event(gen, 0, nil, force_wake);
+        emit_frontmost_event(gen, 0, nil, force_wake, false);
     }
 }
 
@@ -203,7 +203,7 @@ static void install_fg_observers_on_main(uint64_t gen) {
                             NSString *name = (self_app != nil && self_app.localizedName.length > 0)
                                                  ? self_app.localizedName
                                                  : @"Unbezel";
-                            emit_frontmost_event(gen, (int32_t)getpid(), name, false);
+                            emit_frontmost_event(gen, (int32_t)getpid(), name, false, false);
                         } @catch (NSException *ex) {
                             (void)ex;
                         }

@@ -434,7 +434,7 @@ pub(crate) fn stack_window_height(card_count: usize) -> f32 {
     n * CARD_H + (n - 1.0) * CARD_GAP + SHADOW_PAD * 2.0
 }
 
-fn logical_fallback_area(display: Option<DisplaySpec>) -> Rect {
+pub(crate) fn logical_fallback_area(display: Option<DisplaySpec>) -> Rect {
     let Some(d) = display else {
         return Rect::new(0.0, 28.0, 1440.0, 820.0);
     };

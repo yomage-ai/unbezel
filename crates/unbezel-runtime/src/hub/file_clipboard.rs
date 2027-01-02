@@ -47,10 +47,17 @@ pub(super) enum Event {
         sequence: Option<u64>,
         batch: Result<Option<super::FileBatch>, String>,
     },
+    Cancel {
+        source: DeviceId,
+        generation: u64,
+        id: PayloadId,
+        meter: Arc<crate::TableMeter>,
+    },
     Paste {
         source: DeviceId,
         generation: u64,
         id: PayloadId,
+        meter: Arc<crate::TableMeter>,
         reply: DropReply,
     },
 }
@@ -256,16 +263,45 @@ impl DeskHubRuntime {
                         self.enqueue_control(&id, ControlMessage::ClipboardOffer(offer.clone()));
                 }
             }
+            Event::Cancel {
+                source,
+                generation,
+                id,
+                meter,
+            } => {
+                self.cancel_paste(&source, generation, id, &meter);
+            }
             Event::Paste {
                 source,
                 generation,
                 id,
+                meter,
                 reply,
             } => {
-                if let Err(error) = self.request_files(&source, generation, id, reply.clone()) {
+                if let Err(error) =
+                    self.request_files(&source, generation, id, &meter, reply.clone())
+                {
                     let _ = reply.send(Err(error));
                 }
             }
+        }
+    }
+
+    fn cancel_paste(
+        &self,
+        source: &DeviceId,
+        generation: u64,
+        id: PayloadId,
+        meter: &Arc<crate::TableMeter>,
+    ) {
+        if let Some(peer) = self.peers.get(source)
+            && peer.conn_gen == generation
+            && peer
+                .table_drops
+                .meter(id)
+                .is_some_and(|current| Arc::ptr_eq(&current, meter))
+        {
+            peer.table_drops.fail(id, "已取消粘贴".into());
         }
     }
 
@@ -274,6 +310,7 @@ impl DeskHubRuntime {
         source: &DeviceId,
         generation: u64,
         id: PayloadId,
+        meter: &Arc<crate::TableMeter>,
         reply: DropReply,
     ) -> Result<(), String> {
         let stale = "文件剪贴板已失效，请重新复制";
@@ -300,6 +337,7 @@ impl DeskHubRuntime {
             },
             reply,
         )?;
+        peer.table_drops.track(id, meter);
         if entries.iter().any(|e| !e.is_dir)
             && let Err(err) = self.enqueue_control(
                 source,
@@ -332,22 +370,49 @@ impl DeskHubRuntime {
         let id = offer.id;
         let tx = self.wire_tx.clone();
         let peer = source.clone();
+        let progress = Arc::new(crate::FilePasteProgress {
+            total: offer.total_bytes,
+            meter: Arc::default(),
+            outcome: Arc::default(),
+        });
+        let outcome = progress.outcome.clone();
         let cache = OnceLock::new();
         let notify = self.notify_tx.clone();
         let prepare: unbezel_platform::PrepareDroppedFile = Arc::new(move |path| {
             let result: &Result<crate::table_drop::StagedTableFiles, String> =
                 cache.get_or_init(|| {
+                    let _ = notify.send(HubNotification::FilePasteStarted(progress.clone()));
                     let (reply, rx) = std::sync::mpsc::channel();
                     tx.send(PeerWireEvent::FileClipboard(Event::Paste {
                         source: peer.clone(),
                         generation,
                         id,
+                        meter: progress.meter.clone(),
                         reply,
                     }))
                     .map_err(|_| "来源已断开".to_owned())?;
-                    let result = rx
-                        .recv_timeout(Duration::from_secs(3600))
-                        .unwrap_or_else(|_| Err("文件接收超时或来源已断开".into()));
+                    let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+                    let result = loop {
+                        if progress.outcome.cancelled() || std::time::Instant::now() >= deadline {
+                            let _ = tx.send(PeerWireEvent::FileClipboard(Event::Cancel {
+                                source: peer.clone(),
+                                generation,
+                                id,
+                                meter: progress.meter.clone(),
+                            }));
+                            if progress.outcome.cancelled() {
+                                return Err("已取消粘贴".into());
+                            }
+                            break Err("文件接收超时".into());
+                        }
+                        match rx.recv_timeout(Duration::from_millis(100)) {
+                            Ok(result) => break result,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                break Err("来源已断开".into());
+                            }
+                        }
+                    };
                     if let Err(error) = &result {
                         let _ =
                             notify.send(HubNotification::Warning(format!("无法粘贴文件：{error}")));
@@ -360,7 +425,11 @@ impl DeskHubRuntime {
                 .map_err(Clone::clone)
         });
         self.begin_local_clipboard_write();
-        if let Err(e) = self.clipboard.install_file_clipboard(&paths, prepare) {
+        if let Err(e) = self
+            .clipboard
+            .clone()
+            .install_tracked_file_clipboard(&paths, prepare, outcome)
+        {
             let _ = self.notify_tx.send(HubNotification::Warning(e.to_string()));
             return;
         }

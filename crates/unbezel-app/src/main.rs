@@ -10,6 +10,7 @@ mod desk;
 mod local_screen;
 mod notify_hud;
 mod otp_hud;
+mod paste_hud;
 mod remote_viewer;
 mod slide_viewport;
 mod stage;
@@ -337,6 +338,8 @@ struct UnbezelApp {
     otp_hud: OtpHudState,
     open_otp_hud_requested: bool,
 
+    paste: Option<paste_hud::PasteHud>,
+
     // Floating primary top-right stacked cross-device notification HUD window state
     notify_hud: NotifyHudState,
     open_notify_hud_requested: bool,
@@ -478,6 +481,7 @@ impl UnbezelApp {
             table_thumbs: HashMap::new(),
             otp_hud: OtpHudState::default(),
             open_otp_hud_requested: false,
+            paste: None,
             notify_hud: NotifyHudState::default(),
             open_notify_hud_requested: false,
             close_notify_hud_requested: false,
@@ -2166,6 +2170,9 @@ impl UnbezelApp {
                 }
                 UiPushEvent::QuitForUpdate => {
                     self.quit_requested = true;
+                }
+                UiPushEvent::FilePaste(progress) => {
+                    self.paste = Some(paste_hud::PasteHud::new(progress));
                 }
                 UiPushEvent::OtpHud(ev) => {
                     let pointer_hint = current_local_pointer_hint();
@@ -4087,6 +4094,9 @@ impl UnbezelApp {
             .rounded(16)
             .shadow(14, 3, a_card_shadow())
             .children(|ui| {
+                if let Some(paste) = &self.paste {
+                    paste.content(ui);
+                }
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     render_section_badge(
                         ui,
@@ -9131,6 +9141,13 @@ impl App for UnbezelApp {
             }
             return;
         }
+        if ui.window() == paste_hud::window() {
+            if self.paste.as_mut().is_none_or(|paste| paste.render(ui)) {
+                self.paste = None;
+                ui.close_window();
+            }
+            return;
+        }
         if ui.window() == notify_hud_window() {
             let mut cmds = Vec::new();
             let mut close_hud = false;
@@ -9312,6 +9329,10 @@ impl App for UnbezelApp {
             self.otp_hud.clear();
             return true;
         }
+        if window == paste_hud::window() {
+            self.paste = None;
+            return true;
+        }
         if window == notify_hud_window() {
             self.notify_hud.clear();
             self.open_notify_hud_requested = false;
@@ -9430,6 +9451,9 @@ impl App for UnbezelApp {
             }
         }
 
+        if self.paste.is_some() && !app.windows().contains(&paste_hud::window()) {
+            app.open_window(paste_hud::window(), paste_hud::options(&self.snap));
+        }
         self.sync_notify_hud_window(app);
         self.sync_control_banner_window(app);
         self.sync_edge_glow_window(app);

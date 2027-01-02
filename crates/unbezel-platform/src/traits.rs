@@ -353,6 +353,56 @@ pub trait ScreenCapture: Send + Sync + std::fmt::Debug {
     }
 }
 
+/// Completion of a native file URL request. Only a deferred paste needs a second gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilePasteOutcome {
+    Delivered,
+    ReadyToPaste,
+    Replaced,
+    Saved,
+    Partial,
+    Cancelled,
+    Failed,
+}
+
+/// Exactly one of cancellation and publishing verified paths may win.
+#[derive(Debug, Default)]
+pub struct FilePasteControl {
+    claimed: std::sync::atomic::AtomicBool,
+    result: std::sync::OnceLock<FilePasteOutcome>,
+}
+
+impl FilePasteControl {
+    pub fn get(&self) -> Option<&FilePasteOutcome> {
+        self.result.get()
+    }
+
+    pub fn can_cancel(&self) -> bool {
+        !self.claimed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn cancel(&self) -> bool {
+        self.set(FilePasteOutcome::Cancelled).is_ok()
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.get() == Some(&FilePasteOutcome::Cancelled)
+    }
+
+    pub fn set(&self, value: FilePasteOutcome) -> Result<(), FilePasteOutcome> {
+        self.finish_with(|| value).ok_or(value)
+    }
+
+    pub(crate) fn finish_with(&self, publish: impl FnOnce() -> FilePasteOutcome) -> Option<()> {
+        if self.claimed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return None;
+        }
+        self.result.set(publish()).ok()
+    }
+}
+
+pub type FilePasteResult = Arc<FilePasteControl>;
+
 /// Lazy universal clipboard backend (metadata inspection + on-demand byte read/write).
 pub trait ClipboardBackend: Send + Sync + std::fmt::Debug {
     /// Native change token, independent of text/image echo suppression.
@@ -372,6 +422,30 @@ pub trait ClipboardBackend: Send + Sync + std::fmt::Debug {
         _prepare: crate::PrepareDroppedFile,
     ) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported("file clipboard".into()))
+    }
+
+    /// Track the first materialization of the batch, including native clipboard handoff.
+    fn install_tracked_file_clipboard(
+        self: Arc<Self>,
+        entries: &[(PathBuf, bool)],
+        prepare: crate::PrepareDroppedFile,
+        outcome: FilePasteResult,
+    ) -> Result<(), PlatformError> {
+        self.install_file_clipboard(
+            entries,
+            Arc::new(move |path| {
+                let result = prepare(path);
+                let _ = outcome.set(if result.is_ok() {
+                    FilePasteOutcome::Delivered
+                } else {
+                    FilePasteOutcome::Failed
+                });
+                if outcome.cancelled() {
+                    return Err("已取消粘贴".into());
+                }
+                result
+            }),
+        )
     }
 
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError>;
