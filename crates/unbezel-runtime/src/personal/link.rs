@@ -19,55 +19,55 @@ use super::{
 const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Serialize, Deserialize)]
-struct Hello {
-    device: Device,
-    space: Option<String>,
+pub(super) struct Hello {
+    pub(super) device: Device,
+    pub(super) space: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct Saved {
+pub(super) struct Saved {
     #[serde(default)]
-    layouts: bool,
+    pub(super) layouts: bool,
     #[serde(default)]
-    reports: bool,
+    pub(super) reports: bool,
     /// Optional client-to-client ingest acknowledgement support (backward compatible with v0.3.0).
     #[serde(default)]
-    acks: bool,
+    pub(super) acks: bool,
     /// Optional workspace-scoped relay configuration & mTLS secret gossip support.
     #[serde(default)]
-    relay_config: bool,
-    accepted: bool,
-    receipts: Receipts,
+    pub(super) relay_config: bool,
+    pub(super) accepted: bool,
+    pub(super) receipts: Receipts,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct RelaySync {
+pub(super) struct RelaySync {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workspace_relay: Option<WorkspaceRelayRecord>,
+    pub(super) workspace_relay: Option<WorkspaceRelayRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workspace_relay_token: Option<String>,
+    pub(super) workspace_relay_token: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Delta {
+pub(super) struct Delta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    reports: Vec<Report>,
+    pub(super) reports: Vec<Report>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    positions: Vec<Position>,
+    pub(super) positions: Vec<Position>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    geometries: Vec<Geometry>,
+    pub(super) geometries: Vec<Geometry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workspace_relay: Option<WorkspaceRelayRecord>,
+    pub(super) workspace_relay: Option<WorkspaceRelayRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    workspace_relay_token: Option<String>,
+    pub(super) workspace_relay_token: Option<String>,
     /// Monotonic sender sequence number requesting a durable ingest ACK when both sides support `acks`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    seq: Option<u64>,
+    pub(super) seq: Option<u64>,
     /// Cumulative ingest ACK echoing the remote peer's `seq` after `ingest()` succeeds durably.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ack: Option<u64>,
-    records: Records,
-    receipts: Receipts,
+    pub(super) ack: Option<u64>,
+    pub(super) records: Records,
+    pub(super) receipts: Receipts,
 }
 
 // Peers can share the same immutable state instead of cloning all receipts,
@@ -80,7 +80,7 @@ struct Published {
     relay: Option<Arc<State>>,
 }
 
-async fn send(tx: &mut SendStream, value: &impl Serialize) -> Result<()> {
+pub(super) async fn send(tx: &mut SendStream, value: &impl Serialize) -> Result<()> {
     let data = encode(value)?;
     if data.len() > MAX_BYTES {
         return Err("名册消息过大".into());
@@ -91,7 +91,7 @@ async fn send(tx: &mut SendStream, value: &impl Serialize) -> Result<()> {
     tx.write_all(&data).await.map_err(|e| e.to_string())
 }
 
-async fn read<T: DeserializeOwned>(rx: &mut RecvStream) -> Result<T> {
+pub(super) async fn read<T: DeserializeOwned>(rx: &mut RecvStream) -> Result<T> {
     let mut header = [0; 4];
     rx.read_exact(&mut header)
         .await
@@ -123,6 +123,7 @@ impl PersonalSpace {
         result
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn handshake(&self, session: &PeerSession, info: &DeviceInfo) -> Result<()> {
         let mode = session.personal_link().ok_or("对方不支持个人空间")?;
         let fp = session.remote_fingerprint().full_hex();
@@ -166,13 +167,52 @@ impl PersonalSpace {
 
         let (sent, layouts, reports, acks, relay_config, roster) =
             self.synchronize(&fp, &mut tx, &mut rx).await?;
+        // Capture confirmed active admissions immediately after `synchronize` so any concurrent
+        // revocation, pause, or leave/re-admission during `layouts` or `RelaySync` aborts before
+        // credentials are sent, ingested, or handed off to `follow()`.
+        let confirmed = self.state.borrow().clone();
+        let owner_admission = confirmed
+            .roster
+            .members
+            .get(&self.owner)
+            .filter(|_| confirmed.active(&self.owner))
+            .map(|m| m.admission.clone())
+            .ok_or_else(|| "成员资格已变化".to_owned())?;
+        let peer_admission = confirmed
+            .roster
+            .members
+            .get(&fp)
+            .filter(|_| confirmed.allows(&fp))
+            .map(|m| m.admission.clone())
+            .ok_or_else(|| "成员资格已变化".to_owned())?;
+        let verify_admissions = |st: &State| -> Result<()> {
+            let owner_ok = st.active(&self.owner)
+                && st
+                    .roster
+                    .members
+                    .get(&self.owner)
+                    .is_some_and(|m| m.admission == owner_admission);
+            let peer_ok = st.allows(&fp)
+                && st
+                    .roster
+                    .members
+                    .get(&fp)
+                    .is_some_and(|m| m.admission == peer_admission);
+            if !owner_ok || !peer_ok {
+                return Err("成员资格已变化".into());
+            }
+            Ok(())
+        };
+
         // The initial membership exchange may carry a revocation. Never send
         // layout or workspace relay credentials until *both* sides have confirmed
         // current membership.
         let positions = if layouts {
             let snapshot = self.state.borrow().clone();
+            verify_admissions(&snapshot)?;
             let ours: Vec<_> = snapshot.layout.positions.values().collect();
             let ((), positions) = tokio::try_join!(send(&mut tx, &ours), read(&mut rx))?;
+            verify_admissions(&self.state.borrow())?;
             self.ingest(Delta {
                 positions,
                 ..Delta::default()
@@ -186,12 +226,14 @@ impl PersonalSpace {
         };
         let relay = if relay_config {
             let snapshot = self.state.borrow().clone();
+            verify_admissions(&snapshot)?;
             let ours = RelaySync {
                 workspace_relay: snapshot.workspace_relay.clone(),
                 workspace_relay_token: snapshot.matched_relay_token(),
             };
             let ((), incoming): ((), RelaySync) =
                 tokio::try_join!(send(&mut tx, &ours), read(&mut rx))?;
+            verify_admissions(&self.state.borrow())?;
             if incoming.workspace_relay.is_some() || incoming.workspace_relay_token.is_some() {
                 self.ingest(Delta {
                     workspace_relay: incoming.workspace_relay,
@@ -212,6 +254,7 @@ impl PersonalSpace {
             relay,
         };
         let admitted = self.state.borrow().clone();
+        verify_admissions(&admitted)?;
         let link_id = self.alloc_link_id(&fp);
         let space = self.clone();
         let session = session.clone();
@@ -281,7 +324,18 @@ impl PersonalSpace {
                 return Err("本机成员状态已变化，请重新确认".into());
             }
             if s.roster.space == base.space {
+                let start_owner_adm = start
+                    .roster
+                    .members
+                    .get(&self.owner)
+                    .filter(|_| start.active(&self.owner))
+                    .map(|m| m.admission.as_str());
+                let base_owner_adm = base.members.get(&self.owner).map(|m| m.admission.as_str());
                 s.roster.merge(base.records)?;
+                if start_owner_adm.is_none() || start_owner_adm != base_owner_adm {
+                    s.workspace_relay = None;
+                    s.workspace_relay_secret = None;
+                }
             } else {
                 *s = State {
                     roster: base,

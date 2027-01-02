@@ -350,25 +350,36 @@ pub(super) fn reconcile_relay(
     roster: &Roster,
     owner: &str,
     identity: &NodeIdentity,
+    prior_owner_admission: Option<&str>,
 ) -> Result<()> {
     let Some(me) = roster.members.get(owner) else {
         *slot = None;
         *secret = None;
         return Ok(());
     };
+    if prior_owner_admission != Some(me.admission.as_str()) {
+        // Local device was NOT continuously admitted under `me.admission` (e.g. removed while
+        // offline and re-admitted under a fresh admission ID). Never carry over or re-sign any
+        // pre-removal cached relay record; wait to ingest the surviving workspace's authoritative
+        // record during `RelaySync`.
+        *slot = None;
+        *secret = None;
+        return Ok(());
+    }
     if let Some(existing) = slot.as_ref()
         && !existing.current(roster)
     {
-        if roster.space.as_ref() == Some(&existing.body.space)
+        if existing.body.writer != owner
+            && roster.space.as_ref() == Some(&existing.body.space)
             && let Some(counter) = existing
                 .body
                 .counter
                 .checked_add(1)
                 .filter(|&c| c < u64::MAX)
         {
-            // Retain an already-verified workspace relay setting when its original editor departs,
-            // re-signing under the remaining local member so retired credentials never remain
-            // authoritative on disk or over gossip.
+            // Retain an already-verified workspace relay setting when a different member who
+            // originally authored it departs, re-signing under the continuously admitted local
+            // member so retired credentials never remain authoritative on disk or over gossip.
             let body = WorkspaceRelayBody {
                 space: existing.body.space.clone(),
                 writer: owner.to_owned(),

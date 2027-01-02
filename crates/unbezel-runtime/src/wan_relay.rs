@@ -571,10 +571,16 @@ pub enum WanRelayEvent {
         fingerprint: String,
         session: Box<PeerSession>,
     },
-    /// An outbound on-demand, auto, or cross-relay pair dial failed.
+    /// An outbound on-demand or auto relay dial failed.
     DialFailed {
         fingerprint: String,
         manual: bool,
+        error: String,
+    },
+    /// An outbound cross-relay initial pairing (`pair_peer`) failed or was aborted before completion.
+    PairFailed {
+        fingerprint: String,
+        aborted: bool,
         error: String,
     },
     /// Outbound P2P NAT hole-punching signal to forward over the active mTLS control stream.
@@ -1114,7 +1120,7 @@ impl WanRelayActor {
             }
         }
 
-        self.abort_in_flight_pairs();
+        self.abort_in_flight_pairs(false);
         for (_, dial) in self.in_flight_dials.drain() {
             if let Some(handle) = dial.abort_handle {
                 handle.abort();
@@ -1147,9 +1153,16 @@ impl WanRelayActor {
         }
     }
 
-    fn abort_in_flight_pairs(&mut self) {
-        if let Some((_, _, abort)) = self.in_flight_outbound_pair.take() {
+    fn abort_in_flight_pairs(&mut self, notify: bool) {
+        if let Some((_, fp, abort)) = self.in_flight_outbound_pair.take() {
             abort.abort();
+            if notify {
+                let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                    fingerprint: fp,
+                    aborted: true,
+                    error: "跨网中继连接已变更，配对已取消".to_owned(),
+                });
+            }
         }
         for (_, (_, _, abort)) in self.in_flight_inbound_pairs.drain() {
             abort.abort();
@@ -1278,7 +1291,7 @@ impl WanRelayActor {
         self.dial_gen = self.dial_gen.saturating_add(1);
         self.presence_connected = false;
         self.online_fps.clear();
-        self.abort_in_flight_pairs();
+        self.abort_in_flight_pairs(true);
         for (_, dial) in self.in_flight_dials.drain() {
             if let Some(handle) = dial.abort_handle {
                 handle.abort();
@@ -1714,9 +1727,7 @@ impl WanRelayActor {
                 let prev_disc = self.effective_discoverable();
                 self.paused = paused;
                 if paused {
-                    for (_, (_, _, abort)) in self.in_flight_inbound_pairs.drain() {
-                        abort.abort();
-                    }
+                    self.abort_in_flight_pairs(true);
                 }
                 if self.effective_discoverable() != prev_disc && self.presence_handle.is_some() {
                     self.respawn_presence_stream_only();
@@ -1903,9 +1914,9 @@ impl WanRelayActor {
                     Err(err) => {
                         let safe = redact_relay_secret(&err, self.secret.token());
                         let friendly = format_relay_error(&safe);
-                        let _ = self.event_tx.send(WanRelayEvent::DialFailed {
+                        let _ = self.event_tx.send(WanRelayEvent::PairFailed {
                             fingerprint: fp,
-                            manual: true,
+                            aborted: false,
                             error: friendly,
                         });
                     }
@@ -2276,52 +2287,57 @@ impl WanRelayActor {
     fn start_outbound_pair(&mut self, fingerprint: &str) {
         let fp = fingerprint.trim().to_ascii_lowercase();
         if fp.is_empty() {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                fingerprint: fp,
+                aborted: false,
+                error: "无法识别目标设备指纹".to_owned(),
+            });
             return;
         }
         if self.space.is_blocked() {
-            let _ = self.event_tx.send(WanRelayEvent::DialFailed {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
                 fingerprint: fp,
-                manual: true,
+                aborted: false,
                 error: "本机个人空间名册状态异常，请先重试保存".to_owned(),
             });
             return;
         }
         let Some(expected_fp) = PeerFingerprint::from_hex(&fp) else {
-            let _ = self.event_tx.send(WanRelayEvent::DialFailed {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
                 fingerprint: fp,
-                manual: true,
+                aborted: false,
                 error: "无法识别目标设备指纹".to_owned(),
             });
             return;
         };
         if expected_fp == self.identity.fingerprint() {
-            let _ = self.event_tx.send(WanRelayEvent::DialFailed {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
                 fingerprint: fp,
-                manual: true,
+                aborted: false,
                 error: "不能与本机自身配对".to_owned(),
             });
             return;
         }
         if self.active_personal_member_fps().contains(&fp) {
-            let _ = self.event_tx.send(WanRelayEvent::DialFailed {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
                 fingerprint: fp,
-                manual: true,
+                aborted: false,
                 error: "该设备已在我的设备名册中".to_owned(),
             });
             return;
         }
         if self.in_flight_outbound_pair.is_some() {
-            let _ = self.event_tx.send(WanRelayEvent::DialFailed {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
                 fingerprint: fp,
-                manual: true,
+                aborted: false,
                 error: "请先完成当前配对".to_owned(),
             });
             return;
         }
         let Some(endpoint) = self.build_active_endpoint() else {
-            let _ = self.event_tx.send(WanRelayEvent::DialFailed {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
                 fingerprint: fp,
-                manual: true,
+                aborted: false,
                 error: "跨网连接未就绪，请先完成中继节点配置并开启服务".to_owned(),
             });
             return;
@@ -2329,9 +2345,9 @@ impl WanRelayActor {
         let node = match self.ensure_relay_node() {
             Ok(n) => n,
             Err(err) => {
-                let _ = self.event_tx.send(WanRelayEvent::DialFailed {
+                let _ = self.event_tx.send(WanRelayEvent::PairFailed {
                     fingerprint: fp,
-                    manual: true,
+                    aborted: false,
                     error: err,
                 });
                 return;
