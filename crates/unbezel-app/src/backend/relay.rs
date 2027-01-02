@@ -18,6 +18,7 @@ use tokio::time;
 use unbezel_proto::{ClipboardIsolation, DeviceId, PeerAccessPolicy, PeerRelation, WanP2pSignal};
 use unbezel_runtime::{
     CrossingMode, HubCommand, HubPeerSnapshot, P2pAttemptOutcome, P2pAttemptRecord,
+    wan_relay::{P2P_BUSY_RETRY, is_busy_reject},
 };
 use unbezel_transport::{
     ConnectionPath, P2pDiscoveryOptions, P2pPathBundle, P2pPunchOptions, P2pV2Secret,
@@ -139,6 +140,12 @@ pub(super) struct PendingP2pOffer {
     pub(super) created_at: time::Instant,
 }
 
+/// A direct connection the hub holds until both sides are ready to switch to it.
+pub(super) struct PendingHandoff {
+    session: PeerSession,
+    strategy: PunchStrategy,
+}
+
 pub(super) struct RelayState {
     pub(super) secret: RelaySecretStore,
     presence_handle: Option<RelayPresenceHandle>,
@@ -172,7 +179,9 @@ pub(super) struct RelayState {
     /// Also synchronized with authoritative `HubPeerSnapshot::connection_path` once available.
     pub(super) relayed_fps: HashSet<String>,
     /// Currently connected personal peers that advertised `WAN_P2P_CAP_PROBE` / v4 `WAN_P2P`.
-    pub(super) p2p_capable_fps: HashSet<String>,
+    /// The value tells whether the connection may be replaced while the peer is in use.
+    pub(super) p2p_capable_fps: HashMap<String, bool>,
+    p2p_handoffs: HashMap<String, PendingHandoff>,
     /// Fingerprints with an active P2P STUN / UDP hole-punch / QUIC upgrade task in flight.
     pub(super) p2p_in_flight: HashSet<String>,
     /// Initiator sockets waiting for `WanP2pSignal::Answer` from the paired peer.
@@ -234,7 +243,8 @@ impl RelayState {
             pending_open_viewer: HashMap::new(),
             last_probe: None,
             relayed_fps: HashSet::new(),
-            p2p_capable_fps: HashSet::new(),
+            p2p_capable_fps: HashMap::new(),
+            p2p_handoffs: HashMap::new(),
             p2p_in_flight: HashSet::new(),
             p2p_pending_offers: HashMap::new(),
             p2p_attempts: HashMap::new(),
@@ -670,6 +680,7 @@ impl BackendState {
         self.relay.pending_open_viewer.clear();
         self.relay.relayed_fps.clear();
         self.relay.p2p_capable_fps.clear();
+        self.relay.p2p_handoffs.clear();
         self.relay.p2p_in_flight.clear();
         self.relay.p2p_pending_offers.clear();
         self.relay.p2p_attempts.clear();
@@ -1879,7 +1890,7 @@ impl BackendState {
                     };
                     let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
                     if fp_lower.is_empty()
-                        || !self.relay.p2p_capable_fps.contains(&fp_lower)
+                        || !self.relay.p2p_capable_fps.contains_key(&fp_lower)
                         || self.relay.p2p_in_flight.contains(&fp_lower)
                         || self.relay.metadata_sync_sessions.contains_key(&fp_lower)
                         || self.relay.inbound_on_demand_fps.contains(&fp_lower)
@@ -1892,15 +1903,7 @@ impl BackendState {
                     if local_fp.0 >= remote_fp.0 {
                         return None;
                     }
-                    let peer_id = peer.device.id.as_str();
-                    // Never disrupt an active input/control session.
-                    if self.active_focus == peer_id {
-                        return None;
-                    }
-                    if self.controlled_by.as_ref().is_some_and(|c| {
-                        (c.peer_id == peer_id && c.input_active)
-                            || c.all_viewer_ids.iter().any(|viewer| viewer == peer_id)
-                    }) {
+                    if !self.can_offer_p2p(&fp_lower, peer.device.id.as_str()) {
                         return None;
                     }
                     if let Some(retry) = self.relay.p2p_attempts.get(&fp_lower)
@@ -1928,13 +1931,7 @@ impl BackendState {
                     }
                     let peer_id = peer.device.id.as_str();
                     // Never disrupt an active input/control session.
-                    if self.active_focus == peer_id {
-                        return None;
-                    }
-                    if self.controlled_by.as_ref().is_some_and(|c| {
-                        (c.peer_id == peer_id && c.input_active)
-                            || c.all_viewer_ids.iter().any(|viewer| viewer == peer_id)
-                    }) {
+                    if self.is_in_live_session(peer_id) {
                         return None;
                     }
                     let fp_lower = peer.fingerprint.trim().to_ascii_lowercase();
@@ -1974,6 +1971,21 @@ impl BackendState {
         // 4. In-place TTL renewal for long-lived relayed circuits (with idle rotation fallback on
         //    legacy relay servers that do not expose `/v1/renew`).
         self.drive_relay_circuit_renewals(now);
+    }
+
+    /// The peer is being viewed or controlled, in either direction.
+    fn is_in_live_session(&self, peer_id: &str) -> bool {
+        self.active_focus == peer_id
+            || self.controlled_by.as_ref().is_some_and(|c| {
+                (c.peer_id == peer_id && c.input_active)
+                    || c.all_viewer_ids.iter().any(|viewer| viewer == peer_id)
+            })
+    }
+
+    /// With a peer that agrees on the moment to switch, a direct path can be opened at any time.
+    /// Otherwise the switch would cut into whatever is going on.
+    fn can_offer_p2p(&self, fp_lower: &str, peer_id: &str) -> bool {
+        self.relay.p2p_capable_fps.get(fp_lower) == Some(&true) || !self.is_in_live_session(peer_id)
     }
 
     fn allocate_relay_dial_id(&mut self) -> u64 {
@@ -2642,10 +2654,16 @@ impl BackendState {
         self.push_state();
     }
 
-    pub(super) fn on_peer_wan_p2p_ready(&mut self, full_fingerprint_hex: &str) {
+    pub(super) fn on_peer_wan_p2p_ready(
+        &mut self,
+        full_fingerprint_hex: &str,
+        supports_handoff: bool,
+    ) {
         let fp_lower = full_fingerprint_hex.trim().to_ascii_lowercase();
         if fp_lower.len() == 64 {
-            self.relay.p2p_capable_fps.insert(fp_lower.clone());
+            self.relay
+                .p2p_capable_fps
+                .insert(fp_lower.clone(), supports_handoff);
             // Allow immediate first P2P attempt after a fresh Relay connection completes.
             self.relay.p2p_attempts.remove(&fp_lower);
         }
@@ -2663,6 +2681,18 @@ impl BackendState {
         let delay = next_p2p_retry_delay_secs(entry.failures);
         entry.failures = entry.failures.saturating_add(1);
         entry.next = Some(now + Duration::from_secs(delay));
+    }
+
+    /// Tries again soon without counting a failure: the path itself was not the problem.
+    fn defer_p2p_attempt(&mut self, fp_lower: &str) {
+        self.relay
+            .p2p_attempts
+            .entry(fp_lower.to_owned())
+            .or_insert(RelayRetry {
+                next: None,
+                failures: 0,
+            })
+            .next = Some(time::Instant::now() + P2P_BUSY_RETRY);
     }
 
     fn start_p2p_upgrade_offer(
@@ -2838,6 +2868,8 @@ impl BackendState {
         }
 
         match signal {
+            // Only sent on a connection that is about to take over, never on the current one.
+            WanP2pSignal::Ready => {}
             WanP2pSignal::Offer {
                 attempt_id,
                 stun_addr,
@@ -2854,13 +2886,7 @@ impl BackendState {
                 let busy = self.relay.p2p_in_flight.contains(&fp_lower)
                     || self.relay.metadata_sync_sessions.contains_key(&fp_lower)
                     || self.relay.inbound_on_demand_fps.contains(&fp_lower)
-                    || self.active_focus == from.as_str()
-                    || self.controlled_by.as_ref().is_some_and(|c| {
-                        (c.peer_id == from.as_str() && c.input_active)
-                            || c.all_viewer_ids
-                                .iter()
-                                .any(|viewer| viewer == from.as_str())
-                    });
+                    || !self.can_offer_p2p(&fp_lower, from.as_str());
                 if busy {
                     if let Some(ref hub) = self.hub_client {
                         let _ = hub.send_wan_p2p_signal(
@@ -3120,13 +3146,96 @@ impl BackendState {
                         }
                         let _ = hub.record_p2p_attempt(rec);
                     }
-                    self.record_p2p_failure(&fp_lower, time::Instant::now());
+                    if is_busy_reject(&reason) {
+                        self.defer_p2p_attempt(&fp_lower);
+                    } else {
+                        self.record_p2p_failure(&fp_lower, time::Instant::now());
+                    }
                     self.push_diag_log(
                         "info",
                         "p2p",
                         &format!("「{from}」暂未接受 P2P 升级（{reason}），继续保持中继转发"),
                     );
                 }
+            }
+        }
+    }
+
+    /// Hands a finished direct connection to the hub, which switches to it once neither side is
+    /// in the middle of something. The relay stays in use until then.
+    pub(super) fn begin_p2p_handoff(
+        &mut self,
+        fp_lower: String,
+        peer_id: &DeviceId,
+        session: PeerSession,
+        strategy: PunchStrategy,
+    ) {
+        let leader = self.identity.fingerprint().0 < session.remote_fingerprint().0;
+        let accepted = self.admit_peer_session(&session)
+            && self
+                .hub_client
+                .as_ref()
+                .is_some_and(|hub| hub.upgrade_path(session.clone(), leader).is_ok());
+        if !accepted {
+            session.close("path upgrade refused");
+            self.handle_p2p_upgrade_finished(
+                &fp_lower,
+                peer_id,
+                false,
+                None,
+                None,
+                Some("身份已变化"),
+            );
+            return;
+        }
+        self.push_diag_log(
+            "info",
+            "p2p",
+            &format!("「{peer_id}」P2P 直连已打通，等待双方空闲的一刻切换"),
+        );
+        self.relay
+            .p2p_handoffs
+            .insert(fp_lower, PendingHandoff { session, strategy });
+    }
+
+    pub(super) fn handle_path_upgrade_finished(
+        &mut self,
+        peer_id: &DeviceId,
+        result: Result<(), String>,
+    ) {
+        let Some(fp_lower) = self
+            .relay
+            .p2p_handoffs
+            .iter()
+            .find_map(|(fp, h)| (h.session.remote_device().id == *peer_id).then(|| fp.clone()))
+        else {
+            return;
+        };
+        let Some(PendingHandoff { session, strategy }) = self.relay.p2p_handoffs.remove(&fp_lower)
+        else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                self.register_peer_session(&session, None);
+                let rtt_ms = session.rtt().as_secs_f64() * 1000.0;
+                self.handle_p2p_upgrade_finished(
+                    &fp_lower,
+                    peer_id,
+                    true,
+                    Some(rtt_ms),
+                    Some(strategy),
+                    None,
+                );
+            }
+            Err(reason) => {
+                self.relay.p2p_in_flight.remove(&fp_lower);
+                self.defer_p2p_attempt(&fp_lower);
+                self.push_diag_log(
+                    "info",
+                    "p2p",
+                    &format!("「{peer_id}」未切换到 P2P 直连（{reason}），继续保持中继转发"),
+                );
             }
         }
     }

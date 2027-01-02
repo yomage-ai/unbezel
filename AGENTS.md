@@ -17,6 +17,7 @@
 | 规则 | 由什么保证 |
 | --- | --- |
 | 连接路径升级只重开仍在查看的设备，保持原参数。命令行等待首帧时须区分超时、权限拒绝和中断 | [画面状态机](crates/unbezel-app/src/remote_viewer.rs)、[命令行断言](crates/unbezel-cli/src/ctl.rs) 与 [跨机验收](docs/cross-machine-test.md) |
+| 观看或控制中更换连接须由两端在新连接上约定（`Ready`）：旧连接保留到切换那一刻，任何一方单独放弃都不得让另一方断线。连接因互拨淘汰或升级而被取代时，画面须在新连接上自动重开，不得报断线。定时重复的消息不算交互，否则控制期间永远等不到切换时机 | [path_upgrade.rs](crates/unbezel-runtime/src/hub/path_upgrade.rs) 穷举所有先后顺序，[两端回环](crates/unbezel-runtime/src/hub/tests/path_upgrade.rs) 用真实连接核对 |
 | 保存状态用 `storage::write_atomic`，移动文件用 `storage::rename`。Windows 上杀毒软件会短暂占用文件，直接改名会失败 | [clippy.toml](clippy.toml) |
 | 本机数据的路径从 `storage::data_dir` 取，隔离实例才不会碰到用户的数据（合理例外需在白名单登记原因） | [static_invariants.rs](crates/unbezel-core/tests/static_invariants.rs) 的路径隔离门禁与白名单检查，`instance.py doctor` 检查控制文件和收件目录 |
 | 任何事件顺序下，失去焦点的设备都不残留按键 | [focus_properties.rs](crates/unbezel-core/tests/focus_properties.rs) |
@@ -31,6 +32,7 @@
 | 按字节截取外部字符串须验证 UTF-8 边界，错误信息不得包含凭据 | [中继 URI 回归](crates/unbezel-transport/tests/fuzz_regression.rs) |
 | 采样进程级 RSS、文件描述符和线程数的长稳测试，每种负载独占一个测试进程，避免把其他测试的套接字算作泄漏 | [内存负载](crates/unbezel-perf/tests/soak_micro.rs) 与 [运行时负载](crates/unbezel-perf/tests/soak_runtime.rs) |
 | 单线程零分配测试只统计被测线程，避免测试框架的并发分配干扰计数。跨线程中继测试仍须覆盖收发线程 | [alloc_counter.rs](crates/unbezel-perf/src/alloc_counter.rs)、[并发分配回归](crates/unbezel-stream/tests/zero_alloc_hot_path.rs) 与 [中继测试](crates/unbezel-stream-transport/tests/zero_alloc.rs) |
+| 带超时的 UDP 接收一律走 `recv_wait`，先等可读再接收。Windows 的 `SO_RCVTIMEO` 会无声丢掉恰好在超时那一刻到达的数据报，丢包再被当成拥塞而降画质。本机回环丢包按产品缺陷排查，不得在测试里豁免 | [recv_wait.rs](crates/unbezel-stream-transport/src/recv_wait.rs) 的 `datagrams_arriving_around_the_timeout_are_kept` 与 [流水线回环](crates/unbezel-stream/tests/e2e_pipeline.rs) |
 | UDP 发送节流测试用逻辑时钟检查预约时隙和抢占顺序，真实回环检查收包顺序，避免把运行机调度延迟算作额外时隙 | [udp.rs](crates/unbezel-stream-transport/src/udp.rs) 的 `microsecond_pacer_preserves_spacing_when_paced_interactive_preempts_bulk` |
 | 后台 UDP 响应/中继线程计数必须在 `send_to` 前以 `Release` 递增（失败回滚）并以 `Acquire` 读取，测试等待就绪用有界轮询而非固定短 sleep | [nat.rs](crates/unbezel-stream-transport/src/nat.rs)、[relay.rs](crates/unbezel-stream-transport/src/relay.rs)、[ubr3_relay.rs](crates/unbezel-stream-transport/src/ubr3_relay.rs) |
 | WAN 退避须先于 `HybridEncoder::encode_frame` 修改 `prev_frame`。从 GPU 切回 CPU 时不得用未发出的画面作差分基准。退避或发送失败后须能在静止时重试，完整发出关键帧后才解除请求。混合帧缺失或乱序越界时须冻结干净画布并请求 `REQUEST_KEYFRAME`，严禁在失步画布上继续叠 `BlitOp` | [HybridCommit.tla](formal/usp/HybridCommit.tla)、[VideoCommit.tla](formal/usp/VideoCommit.tla)、[收发重放](crates/unbezel-stream/src/sender/tests/commit.rs) 与 [运行时回归](crates/unbezel-runtime/src/usp_stream/sender_commit.rs) |

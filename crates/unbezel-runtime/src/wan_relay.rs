@@ -2455,6 +2455,8 @@ impl WanRelayActor {
         };
 
         match signal {
+            // Only sent on a connection that is about to take over, never on the current one.
+            WanP2pSignal::Ready => {}
             WanP2pSignal::Offer {
                 attempt_id,
                 stun_addr,
@@ -2702,14 +2704,14 @@ impl WanRelayActor {
                     let _ = self
                         .event_tx
                         .send(WanRelayEvent::P2pAttemptRecorded(Box::new(rec)));
-                    if reason.eq_ignore_ascii_case("peer busy") {
+                    if is_busy_reject(&reason) {
                         // Remote peer is actively streaming/controlled: defer briefly without
                         // burning the permanent NAT auto-failure retry budget.
                         let entry = self.p2p_attempts.entry(fp.clone()).or_insert(RetryBackoff {
                             next: None,
                             failures: 0,
                         });
-                        entry.next = Some(Instant::now() + Duration::from_secs(5));
+                        entry.next = Some(Instant::now() + P2P_BUSY_RETRY);
                     } else {
                         self.record_p2p_failure(&fp, Instant::now());
                     }
@@ -2722,6 +2724,19 @@ impl WanRelayActor {
             }
         }
     }
+}
+
+/// How soon to ask again after the peer declined only because it was in use.
+pub const P2P_BUSY_RETRY: Duration = Duration::from_secs(5);
+
+/// The peer is in use. That says nothing about whether a direct path exists, so it must not
+/// count as a failed attempt.
+#[must_use]
+pub fn is_busy_reject(reason: &str) -> bool {
+    // Phones send the second wording.
+    ["peer busy", "active mobile stream/control session"]
+        .iter()
+        .any(|busy| reason.eq_ignore_ascii_case(busy))
 }
 
 fn spawn_revoke_circuit(endpoint: RelayControlEndpoint, circuit_id: u64) {
