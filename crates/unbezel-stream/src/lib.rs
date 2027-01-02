@@ -23,6 +23,7 @@ pub mod receiver;
 mod replay;
 pub mod sender;
 pub mod session;
+mod video_regions;
 mod wan_budget;
 
 pub use audio::{

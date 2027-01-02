@@ -49,6 +49,7 @@ use crate::packetizer::{
 use crate::session::{
     SendFrameReport, SenderConfig, SenderStats, SessionCredentials, video_codec_to_wire,
 };
+use crate::video_regions::{COARSE_GRID, VideoRegions};
 use crate::wan_budget::{DeliveryMeter, WanMediaBudget};
 
 /// Dedicated 4-bit wire `slice_id` domain tag for low-latency `PacketType::AudioFrame` packets
@@ -72,6 +73,8 @@ const HYBRID_RETX_MAX_TX_SEQ_AGE: u64 = 32_768;
 /// Total TX queue/pool backpressure budget shared across all NACK retransmissions in one feedback
 /// poll round so saturated transports never stall past the 15 ms LAN / 40 ms WAN deadlines.
 const HYBRID_RETX_SEND_BUDGET: Duration = Duration::from_millis(2);
+/// Largest lossless refinement batch per frame on a fast WAN path.
+const WAN_MAX_SETTLE_BYTES: usize = 96 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct RetxSlotMeta {
@@ -325,6 +328,9 @@ pub struct UspSender {
     hybrid_dirty_rects_buf: Vec<HybridRect>,
     hybrid_retx_cache: HybridRetransmitCache,
     active_hybrid_roi_sent: bool,
+    video_regions: VideoRegions,
+    /// The configured per-frame settle cap, which the link rate may raise.
+    settle_bytes_floor: usize,
     last_video_clean_vbv_drop: bool,
     bgra_scratch: Vec<u8>,
     rx_batch: Vec<ReceivedPacket>,
@@ -442,6 +448,7 @@ impl UspSender {
         .max(1024) as u64;
         let hybrid = build_hybrid_encoder(&config, video_encoder.is_some(), max_single_tile_area)?;
 
+        let settle_bytes_floor = config.hybrid.classifier.max_settle_bytes_per_frame;
         let mut cc_cfg = config.cc;
         cc_cfg.loss_tracker.reorder_window = cc_cfg.loss_tracker.reorder_window.min(12);
         let cc = UspCc::new(cc_cfg);
@@ -535,6 +542,8 @@ impl UspSender {
             hybrid_dirty_rects_buf: Vec::with_capacity(16),
             hybrid_retx_cache: HybridRetransmitCache::new(HYBRID_RETX_CACHE_SLOTS, max_sym_bytes),
             active_hybrid_roi_sent: false,
+            video_regions: VideoRegions::new(),
+            settle_bytes_floor,
             last_video_clean_vbv_drop: false,
             bgra_scratch: Vec::new(),
             rx_batch: Vec::with_capacity(64),
@@ -634,7 +643,8 @@ impl UspSender {
     /// Marks that a non-idle captured frame was skipped before submission (e.g. due to decode
     /// backpressure pacing), invalidating cached BGRA scratch and arming a full-frame recovery
     /// readback/scan on the next capture (even if OS capture reports `is_idle`).
-    pub fn on_capture_skipped(&mut self) {
+    pub fn on_capture_skipped(&mut self, frame: &CapturedFrame) {
+        self.video_regions.note_capture(frame);
         self.settled_bgra_valid = false;
         self.deferred_capture = true;
     }
@@ -1126,6 +1136,7 @@ impl UspSender {
         self.settle_idle_ticks = 0;
         self.small_dirty_while_stale = 0;
         self.hybrid_retx_cache.clear();
+        self.video_regions.reset();
         if self.resolution_changed_ever {
             self.pending_resolution_sync = true;
         }
@@ -1224,6 +1235,8 @@ impl UspSender {
             self.settled_bgra_valid = false;
             self.settle_idle_ticks = 0;
             self.active_hybrid_roi_sent = false;
+            self.video_regions.reset();
+            self.video_regions.note_unknown();
             self.small_dirty_while_stale = 0;
             self.hybrid_retx_cache.clear();
         }
@@ -1641,6 +1654,7 @@ impl UspSender {
         capture_ts_us: u32,
     ) -> StreamResult<SendFrameReport> {
         self.settled_bgra_valid = false;
+        self.video_regions.note_unknown();
         self.send_desktop_frame_inner(frame, move_hints, capture_ts_us, None, None)
     }
 
@@ -1699,9 +1713,7 @@ impl UspSender {
                     ..SendFrameReport::default()
                 });
             }
-            if self.active_hybrid_roi_sent {
-                self.clear_video_region_roi(self.next_frame_id, capture_ts_us);
-            }
+            self.announce_video_regions(COARSE_GRID, capture_ts_us);
             let video_rep = match captured_gpu {
                 Some(c) => self.send_video_captured_frame(c)?,
                 None => self.send_view_as_video(frame, capture_ts_us)?,
@@ -1715,8 +1727,8 @@ impl UspSender {
             self.retry_full_video = false;
             if let Some(hybrid) = self.hybrid.as_mut() {
                 hybrid.sync_prev_frame(frame);
-                hybrid.mark_video_fallback_for_settle();
             }
+            self.commit_video_regions();
             return Ok(video_rep);
         }
 
@@ -1742,10 +1754,12 @@ impl UspSender {
         if self.hybrid_prev_stale {
             self.request_keyframe();
         }
+        let settle_bytes = self.settle_byte_budget();
         let start = Instant::now();
         let Some(hybrid) = self.hybrid.as_mut() else {
             return Err(StreamError::InvalidConfig("hybrid encoder not initialized"));
         };
+        hybrid.set_settle_byte_budget(settle_bytes);
         let encode_res = match dirty_rects {
             Some(rects) if !rects.is_empty() && move_hints.is_empty() => {
                 hybrid.encode_frame_with_dirty_rects(frame, move_hints, rects)
@@ -1777,7 +1791,27 @@ impl UspSender {
                 let is_settle_frame = update.settle_refine_count() > 0;
                 self.hybrid_roi_buf.clear();
                 self.hybrid_roi_buf
-                    .extend(update.video_regions().iter().take(8).copied());
+                    .extend_from_slice(update.video_regions());
+                // `encode_frame` compared against the last transmitted frame.
+                self.video_regions.set_exact(
+                    update
+                        .damage_tiles()
+                        .map(|(h, ..)| {
+                            HybridRect::new(
+                                u32::from(h.x),
+                                u32::from(h.y),
+                                u32::from(h.width),
+                                u32::from(h.height),
+                            )
+                        })
+                        .chain(
+                            update
+                                .blits()
+                                .iter()
+                                .map(unbezel_stream_hybrid::scroll::BlitOp::dst_rect),
+                        )
+                        .chain(update.video_regions().iter().copied()),
+                );
 
                 if let Err(err) = encode_hybrid_blits(update.blits(), &mut self.blit_payload_buf)
                     .and_then(|_| encode_hybrid_tiles(update, &mut self.tile_payload_buf))
@@ -1815,9 +1849,7 @@ impl UspSender {
                     if let Some(hybrid) = self.hybrid.as_mut() {
                         hybrid.rollback_last_frame_history();
                     }
-                    if self.active_hybrid_roi_sent {
-                        self.clear_video_region_roi(self.next_frame_id, capture_ts_us);
-                    }
+                    self.announce_video_regions(COARSE_GRID, capture_ts_us);
                     let video_res = match captured_gpu {
                         Some(c) => self.send_video_captured_frame(c),
                         None => self.send_view_as_video(frame, capture_ts_us),
@@ -1845,11 +1877,7 @@ impl UspSender {
                         self.settle_idle_ticks = 0;
                         self.small_dirty_while_stale = 0;
                     }
-                    // Arm `HybridEncoder` settle refinement so once motion stops for
-                    // `settle_delay_frames`, static pixels converge back to exact 4:4:4 lossless!
-                    if let Some(hybrid) = self.hybrid.as_mut() {
-                        hybrid.mark_video_fallback_for_settle();
-                    }
+                    self.commit_video_regions();
                     video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
                     return Ok(video_rep);
                 }
@@ -1873,7 +1901,10 @@ impl UspSender {
                 }
 
                 if has_video_regions && self.video_encoder.is_some() {
-                    self.emit_staged_video_region_roi(self.next_frame_id, capture_ts_us);
+                    // The tiles are sent. Only the video regions are still missing.
+                    self.video_regions
+                        .set_exact(self.hybrid_roi_buf.iter().copied());
+                    self.announce_video_regions(1, capture_ts_us);
                     let video = match captured_gpu {
                         Some(c) => self.send_video_captured_frame(c),
                         None => self.send_view_as_video(frame, capture_ts_us),
@@ -1884,12 +1915,8 @@ impl UspSender {
                         self.recover_missing_hybrid_video();
                     }
                     let video_rep = video?;
-                    // Keep sender-side settle safety invariants intact while allowing capable
-                    // receivers to preserve bit-exact 4:4:4 pixels outside `video_regions`!
-                    if video_rep.packets_sent > 0
-                        && let Some(hybrid) = self.hybrid.as_mut()
-                    {
-                        hybrid.mark_video_fallback_for_settle();
+                    if video_rep.packets_sent > 0 {
+                        self.commit_video_regions();
                     }
                     report.frame_id = video_rep.frame_id.or(report.frame_id);
                     report.packets_sent += video_rep.packets_sent;
@@ -1918,16 +1945,57 @@ impl UspSender {
         }
     }
 
-    fn emit_staged_video_region_roi(&mut self, effective_frame_id: u32, capture_ts_us: u32) {
-        if self.hybrid_roi_buf.is_empty() {
-            return;
+    /// Tells the viewer which part of its canvas the next video frame replaces. Call this right
+    /// before sending it, and [`Self::commit_video_regions`] once it is on the wire.
+    fn announce_video_regions(&mut self, grid: u32, capture_ts_us: u32) {
+        let (w, h) = (self.config.width, self.config.height);
+        let grid = grid.next_multiple_of(self.config.hybrid.tile_size.clamp(16, 256));
+        self.hybrid_roi_buf.clear();
+        if self.config.mode == StreamMode::HybridAdaptive {
+            self.hybrid_roi_buf
+                .extend_from_slice(self.video_regions.plan(w, h, grid));
         }
+        if !self.hybrid_roi_buf.is_empty() {
+            self.emit_staged_video_region_roi(self.next_frame_id, capture_ts_us);
+        } else if self.active_hybrid_roi_sent {
+            self.clear_video_region_roi(self.next_frame_id, capture_ts_us);
+        }
+    }
+
+    /// Once motion stops, tiles that now show video are sharpened first. The rest of the screen
+    /// is only checked, in case the viewer missed the announcement and used all of the picture.
+    fn commit_video_regions(&mut self) {
+        let shown = self.video_regions.video_sent();
+        if let Some(hybrid) = self.hybrid.as_mut() {
+            if shown.is_empty() {
+                hybrid.mark_video_fallback_for_settle();
+            } else {
+                hybrid.mark_video_regions_for_settle(shown);
+            }
+        }
+    }
+
+    /// Sharpen as fast as the link allows, one frame interval at a time.
+    fn settle_byte_budget(&self) -> usize {
+        if self.config.cc.profile != LinkProfile::WanRelay {
+            return self.settle_bytes_floor;
+        }
+        let rate = self.media_budget.video_target(self.cc.target_bitrate_bps());
+        let per_frame = rate / 8 / u64::from(self.config.fps.max(1));
+        usize::try_from(per_frame)
+            .unwrap_or(usize::MAX)
+            .min(WAN_MAX_SETTLE_BYTES)
+            .max(self.settle_bytes_floor)
+    }
+
+    fn emit_staged_video_region_roi(&mut self, effective_frame_id: u32, capture_ts_us: u32) {
         let tile_size = self.config.hybrid.tile_size.clamp(16, 256) as u16;
         let count = self.hybrid_roi_buf.len();
         let mut payload = [0u8; CONTROL_SYNC_LEN];
         let mut any_sent = false;
-        for idx in 0..count {
-            let rect = self.hybrid_roi_buf[idx];
+        // A viewer that misses one shows the whole frame as video, so send each twice.
+        for idx in 0..count * 2 {
+            let rect = self.hybrid_roi_buf[idx % count];
             let msg = ControlSync::VideoRegionRect {
                 reset_regions: idx == 0,
                 clear_all: false,
@@ -1937,6 +2005,7 @@ impl UspSender {
                 height: rect.height.min(u32::from(u16::MAX)) as u16,
                 tile_size,
                 effective_frame_id,
+                region_count: count as u8,
             };
             if encode_control_sync_into(&msg, &mut payload).is_err() {
                 continue;
@@ -1976,6 +2045,7 @@ impl UspSender {
             height: 0,
             tile_size: self.config.hybrid.tile_size.clamp(16, 256) as u16,
             effective_frame_id,
+            region_count: 0,
         };
         let mut payload = [0u8; CONTROL_SYNC_LEN];
         if encode_control_sync_into(&msg, &mut payload).is_err() {
@@ -2131,6 +2201,7 @@ impl UspSender {
 
         if has_blits || has_tiles {
             self.hybrid_frames_sent += 1;
+            self.video_regions.tiles_sent();
         }
         Ok(())
     }
@@ -2193,9 +2264,7 @@ impl UspSender {
             return Ok(None);
         }
 
-        if self.active_hybrid_roi_sent {
-            self.clear_video_region_roi(self.next_frame_id, frame.capture_ts_us as u32);
-        }
+        self.announce_video_regions(COARSE_GRID, frame.capture_ts_us as u32);
         let video_rep = self.send_video_captured_frame(frame)?;
         if video_rep.packets_sent == 0 {
             // Frame was deferred under WAN backpressure: never clear pending keyframe state or
@@ -2203,6 +2272,7 @@ impl UspSender {
             return Ok(Some(video_rep));
         }
         self.settle_idle_ticks = 0;
+        self.commit_video_regions();
 
         // If only tiny regions have changed for >= `resync_threshold` consecutive frames while
         // staying on GPU video (e.g. continuous typing right after switching windows), sync
@@ -2250,7 +2320,6 @@ impl UspSender {
                 && let Some(hybrid) = self.hybrid.as_mut()
             {
                 hybrid.sync_prev_frame(view);
-                hybrid.mark_video_fallback_for_settle();
                 self.hybrid_prev_stale = false;
                 self.settled_bgra_valid = true;
                 self.small_dirty_while_stale = 0;
@@ -2260,9 +2329,6 @@ impl UspSender {
 
         self.hybrid_prev_stale = true;
         self.settled_bgra_valid = false;
-        if let Some(hybrid) = self.hybrid.as_mut() {
-            hybrid.mark_video_fallback_for_settle();
-        }
         Ok(Some(video_rep))
     }
 
@@ -2278,6 +2344,7 @@ impl UspSender {
         if frame.width != self.config.width || frame.height != self.config.height {
             let _ = self.reconfigure_resolution(frame.width, frame.height, None)?;
         }
+        self.video_regions.note_capture(frame);
 
         // Never skip the initial keyframe even if OS desktop duplication reports `is_idle` on the
         // first static grab; while post-video settle refinement is pending, advance budgeted settle
@@ -3602,6 +3669,7 @@ fn copy_view_to_bgra(frame: HybridFrameView<'_>, dst: &mut [u8]) {
 mod tests {
     mod commit;
     mod display;
+    mod regions;
 
     use super::*;
     use unbezel_stream_proto::MAX_FRAME_ID;

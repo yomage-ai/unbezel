@@ -149,11 +149,7 @@ impl DeliveryMeter {
         let lost = lost.saturating_sub(from.lost);
         let total = lost + received.saturating_sub(from.received);
         let bytes = mark.sent - from.sent;
-        let arrived = if total == 0 {
-            bytes
-        } else {
-            bytes - bytes * lost / total
-        };
+        let arrived = bytes - (bytes * lost).checked_div(total).unwrap_or(0);
         let growth = arrival.saturating_sub(departure.max(WINDOW_US));
         let policed = total >= MIN_LOSS_SAMPLE && lost * 100 >= total * POLICED_LOSS_PCT;
         Some(PathSample {

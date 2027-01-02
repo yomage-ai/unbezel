@@ -1030,7 +1030,7 @@ fn on_capture_skipped_recovers_disjoint_dirty_edits_and_static_idle_followup() {
             buf[off..off + 4].copy_from_slice(&[0x11, 0xCC, 0x22, 0xFF]);
         }
     }
-    sender.on_capture_skipped();
+    sender.on_capture_skipped(&make_frame(1, &buf, vec![r1], false));
     assert!(sender.has_deferred_capture());
 
     let r2 = DirtyRect::new(192, 128, 24, 24);
@@ -1066,7 +1066,7 @@ fn on_capture_skipped_recovers_disjoint_dirty_edits_and_static_idle_followup() {
             buf[off..off + 4].copy_from_slice(&[0x55, 0xEE, 0x77, 0xFF]);
         }
     }
-    sender.on_capture_skipped();
+    sender.on_capture_skipped(&make_frame(3, &buf, vec![r3], false));
     let full_before_idle = full_reads.load(Ordering::Relaxed);
     let rep4 = sender
         .send_captured_frame(&make_frame(4, &buf, vec![], true))

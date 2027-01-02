@@ -15,16 +15,16 @@ use unbezel_stream_transport::{
 };
 
 #[derive(Debug)]
-struct Wire {
+pub(super) struct Wire {
     pool: PacketPool,
-    busy: AtomicBool,
+    pub(super) busy: AtomicBool,
     wait: AtomicU32,
     fail_tail: AtomicBool,
     packets: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Wire {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             pool: PacketPool::new(8, 1500),
             busy: AtomicBool::new(false),
@@ -34,7 +34,7 @@ impl Wire {
         })
     }
 
-    fn drain(&self) -> Vec<Vec<u8>> {
+    pub(super) fn drain(&self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.packets.lock().unwrap())
     }
 }
@@ -675,6 +675,9 @@ fn tlc_encoder_recovery() {
         )
         .unwrap();
         let mut last = (false, false);
+        // The viewer has a complete canvas, and the capture changes one corner.
+        tx.video_regions.tiles_sent();
+        let mut partial = true;
         for op in path.to_string().bytes() {
             last = (false, false);
             let before = tx.video_frames_sent;
@@ -698,6 +701,16 @@ fn tlc_encoder_recovery() {
                 }
             }
             assert_eq!(tx.video_frames_sent, before + u64::from(last.0));
+            // This mode always sends the whole screen, so only a recovery matters here.
+            assert!(!tx.active_hybrid_roi_sent);
+            partial &= !matches!(op, b'3' | b'4');
+            tx.video_regions
+                .set_exact([unbezel_stream_hybrid::tile::Rect::new(0, 0, 8, 8)].into_iter());
+            assert_eq!(
+                !tx.video_regions.plan(128, 64, 16).is_empty(),
+                partial,
+                "only a failed encode or a request ends partial video at {path}"
+            );
             let stats = tx.stats();
             assert_eq!(
                 stats.video_keyframes_sent,

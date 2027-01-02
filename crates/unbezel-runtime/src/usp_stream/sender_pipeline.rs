@@ -1671,7 +1671,7 @@ impl<'a> SenderPipeline<'a> {
         }
         if self.sender.should_skip_frame_for_decode_backpressure() {
             if !frame.is_idle {
-                self.sender.on_capture_skipped();
+                self.sender.on_capture_skipped(&frame);
             }
             self.last_captured_frame = Some((frame, Instant::now()));
             return true;
@@ -2437,7 +2437,7 @@ pub(super) fn spawn_sender_worker(args: SenderWorkerArgs) -> Result<JoinHandle<(
     std::thread::Builder::new()
         .name(format!("unbezel-usp-tx-{}", args.session_id))
         .spawn(move || {
-            let _guard = WorkerCountGuard(active_workers);
+            let _guard = WorkerCountGuard::new(active_workers);
             let _ = run_sender_loop(
                 args.target_width,
                 args.target_height,

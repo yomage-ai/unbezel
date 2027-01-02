@@ -1374,6 +1374,9 @@ mod ffi {
                         ));
                     }
                 }
+            } else {
+                // Moves alone would pass for the complete damage.
+                move_rects.clear();
             }
 
             (dirty_rects, move_rects)
