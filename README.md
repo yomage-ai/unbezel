@@ -142,15 +142,23 @@ unbezel/
 
 在 macOS 或 Linux 上运行 `bash scripts/gate.sh`，在 Windows 上运行 `.\scripts\gate.ps1`。先准备 Rust、Python 3 和 Java（CI 使用 Java 21）。脚本依次检查 Rust 增量格式、运行 USP 形式化验证、Clippy、工作区测试和发布性能检查。首次运行会下载并校验 TLC，离线配置见[验证说明](formal/usp/README.md)。
 
-PR 和 `main` 的 [CI](.github/workflows/ci.yml) 各调用一次 [USP 验证](.github/workflows/usp.yml)。依赖审计与各平台任务并行运行；仅修改文档或社区模板的 PR 会自动跳过重型平台编译。PR 统一使用 GitHub 托管机，已合入 `main` 的受信任 `push` 默认在自托管 `unbezel-macmini` 执行 macOS 检查以避免托管队列排队。Rust 测试默认使用两个测试线程，本地可用 `RUST_TEST_THREADS` 调整。Android 测试在启动前校验 [Robolectric SDK 清单](scripts/robolectric.sha512)，切换 Robolectric 版本或测试 API 时同步更新文件名和 SHA-512。只有下载会重试，测试失败可查看 Android 测试报告。
+PR 必须经过六项检查。依赖审计、[USP 验证](.github/workflows/usp.yml) 与四个平台任务在变更分类后并行执行。纯文档或社区模板 PR 仍可走轻量检查，发布时不能用它代替完整验证。PR 在 GitHub 托管机运行。Rust 测试默认使用两个测试线程，本地可用 `RUST_TEST_THREADS` 调整。Android 测试在启动前校验 [Robolectric SDK 清单](scripts/robolectric.sha512)，切换 Robolectric 版本时同步更新文件名和校验值。
 
-本地的 [格式检查](scripts/fmt_check.py) 以与 `origin/main` 的共同祖先为基准。PR 使用目标分支，主分支 CI 回溯最近一次成功的主分支祖先，覆盖中途取消或失败的推送。若 GitHub 的 macOS ARM64 队列长时间无可用机器，可在 Actions → CI → Run workflow 选 `main` 和 `macos-15-intel` 或 `unbezel-macmini`，重跑完整 CI。
+合入 `main` 时，[CI](.github/workflows/ci.yml) 会核对同仓已合入 PR 的实际测试树、PR 头提交和合入提交。三者相同且最近一轮完整六项检查通过时，主分支保留累计格式检查并复用原始结果。此时六个重复任务显示为跳过，发布门禁会重新读取 PR 检查记录。无法确认时自动跑完整 CI，macOS 默认使用 Mac mini。要强制全测，在 Actions → CI → Run workflow 选择 `main` 和运行器。主分支已有实际失败时不能用 PR 的结果覆盖。
+
+本地的 [格式检查](scripts/fmt_check.py) 以与 `origin/main` 的共同祖先为基准。PR 使用目标分支，主分支 CI 回溯最近一次成功的主分支祖先，覆盖中途取消或失败的推送。
 
 ### 正式发布
 
-1. 通过 Release PR 更新工作区版本和发布说明并合入 `main`。用 `python3 scripts/release_gate.py` 只读检查当前 HEAD 的 GitHub Actions 结果（需 GitHub CLI 已登录）。
-2. 确认发布时运行 `python3 scripts/release_gate.py --push-tag vX.Y.Z`，将示例版本替换为工作区版本。脚本要求同一提交（或在 `main` CI 未失败的前提下，与 `HEAD` 拥有完全一致 Git Tree SHA 的同仓已合入 PR）通过全部 6 项完整 CI，并核对最近的 Nightly 关键任务及上一个已发布正式版以来的 Rust 格式，然后在 origin 创建新标签。已有标签不会被移动。
-3. [Release](.github/workflows/release.yml) 在构建前和发布前核对远端标签、工作区版本、检出提交与 CI。直接推标签仍会触发工作流，但未通过检查的提交不会进入打包。因 `release-ready` 已强制验证全平台 CI，工作流不再重复执行各端单元测试，而是直接并行执行 Mac mini 性能门禁、macOS/Windows/Android 打包签名与公证，随后在 GitHub Release 成功后独立运行 TestFlight 上传。显式选择只上传 TestFlight 仍可独立构建，缺少完整 CI 时单独执行 USP 验证。
+- **普通开发**。功能 PR 合并后只验证主分支。可用 Squash 或 Rebase，也可以为该 PR 开启 Auto-merge。
+- **修复后立即发布**。在同一个 PR 里更新 `Cargo.toml` 的工作区版本和 `Cargo.lock`，并新增非空的 `release-notes/vX.Y.Z.md`，将文件名改成对应的新版本。文件内容同时用于 GitHub Release 和更新清单。新增这份文件即请求自动发布，版本须高于合入前的版本。PR 检查摘要会显示发布请求。
+- **批量发布**。多个功能 PR 合入后，单独开一个 PR 做上述版本和说明变更。无需修改工作流。
+
+主分支 CI 成功且提交仍是 `main` 最新提交后，[自动发布](.github/workflows/auto-release.yml) 调用 `python3 scripts/release_gate.py --push-tag vX.Y.Z`。脚本检查完整 CI、最近的 Nightly 关键任务及上一个已发布正式版以来的累计格式。仓库内置令牌推送标签后，工作流显式调度标签对应的 [Release](.github/workflows/release.yml)。普通开发和手动重跑全量 CI 都不会创建标签。
+
+**手动及恢复路径**。用 `python3 scripts/release_gate.py` 只读检查当前 HEAD 的 GitHub Actions 结果。需要手动发版时，在确认的主分支提交上运行上述 `--push-tag` 命令，需登录 GitHub CLI。已有标签不会被移动或重复调度。若标签已创建但调度失败，在 Actions → Release → Run workflow 选择该标签并填入相同版本。发布前会再次核对标签、版本、CI、Nightly 和格式。
+
+[Windows 依赖缓存预热](.github/workflows/windows-cache.yml) 在主分支独立运行，缓存首次生成或依赖变动时可能需要冷构建。发布时三端并行打包，Mac mini 先完成性能检查，再分目录处理两种架构，任一失败即停止发布。正式发布检查七个安装包或更新归档，生成校验和与更新清单。GitHub Release 成功后单独上传 TestFlight。只上传 TestFlight 仍可独立运行，缺少完整 CI 时单独执行 USP 验证。
 
 若 [Nightly](.github/workflows/nightly.yml) 在主分支的 Fuzz、Linux 或 macOS Sanitizer、Miri、Loom 和组网测试有失败或缺项，发布检查会列出任务及链接。修复后在 `main` 手动运行 Nightly，等关键任务通过再发布。Linux TSan 单独运行移动引擎释放和回调重入测试，再运行完整并行测试，三份日志保存在 `tsan-mobile-*`。取消任务不能清除已有失败。
 

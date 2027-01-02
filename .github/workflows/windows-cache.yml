@@ -1,0 +1,40 @@
+name: Warm Windows release cache
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '**/Cargo.toml'
+      - Cargo.lock
+      - .cargo/config.toml
+      - .github/workflows/windows-cache.yml
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUST_TEST_THREADS: "2"
+
+concurrency:
+  group: windows-release-warm
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          shared-key: windows-release
+      - name: Populate dependency cache on the default branch
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: cargo build --locked --release -p unbezel-app -p unbezel-cli

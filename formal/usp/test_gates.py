@@ -1,4 +1,5 @@
 """Exercise the release dependencies and propagate a failing formal check."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -6,13 +7,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 sys.path.insert(0, str(ROOT / "scripts"))
+import auto_release
+import ci_plan
 import ci_base
 import measure_perf
 import release_gate
@@ -33,7 +36,12 @@ class Gates(unittest.TestCase):
             self.assertNotIn(trigger, checks["on"])
         self.assertIn("main", ci["on"]["push"]["branches"])
         self.assertIn("workflow_call", checks["on"])
-        self.assertEqual(ci["jobs"]["verify-usp"], {"uses": "./.github/workflows/usp.yml"})
+        self.assertEqual(ci["jobs"]["verify-usp"]["uses"], "./.github/workflows/usp.yml")
+        for name in release_gate.REQUIRED:
+            job = ci["jobs"][name.split(" / ")[0]]
+            self.assertEqual(job["needs"], "changes")
+            self.assertIn("needs.changes.outputs.reuse != 'true'", job["if"])
+        self.assertIn("needs.changes.result != 'success'", ci["jobs"]["audit"]["if"])
         self.assertEqual({"changes"} | {name.split(" / ")[0] for name in release_gate.REQUIRED}, set(ci["jobs"]))
         mac_runner = ci["jobs"]["checks-macos"]["runs-on"]
         self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", mac_runner)
@@ -111,6 +119,8 @@ class Gates(unittest.TestCase):
                       head_repository={"full_name": repo}, html_url="pr-ci", conclusion="success")
         pr_jobs = [dict(name=name, head_sha=pr_head, conclusion="success", steps=[])
                    for name in release_gate.REQUIRED]
+        pr_jobs.append(dict(name="changes", head_sha=pr_head, conclusion="success",
+                            steps=[dict(name="Verified PR #15 checkout tree", conclusion="success")]))
         queued_main = dict(head_sha=sha, head_branch="main", event="push", run_number=2, id=789,
                            head_repository={"full_name": repo}, html_url="main-ci",
                            status="queued", conclusion=None)
@@ -163,6 +173,172 @@ class Gates(unittest.TestCase):
             {"tree": {"sha": tree}}, {"workflow_runs": [pr_run]}, {"jobs": docs_jobs},
         ]):
             self.assertFalse(release_gate.green_ci(repo, sha))
+
+    def test_main_reuse_revalidates_the_original_run(self):
+        run = dict(id=1, conclusion="success", event="push", html_url="main-ci")
+        jobs = [dict(name="changes", head_sha="main", conclusion="success",
+                     steps=[dict(name="Reuse identical-tree PR CI", conclusion="success")])]
+        for verified in (True, False):
+            with patch.object(release_gate, "api", return_value={"jobs": jobs}), \
+                    patch.object(release_gate, "green_pr_ci_for_identical_tree", return_value=verified) as reuse:
+                self.assertEqual(release_gate.run_passed_all_jobs("org/project", run, "main"), verified)
+                reuse.assert_called_once_with("org/project", "main")
+        with patch.object(ci_plan, "green_pr_ci_for_identical_tree",
+                          side_effect=subprocess.CalledProcessError(1, "gh")):
+            self.assertFalse(ci_plan.reuse_main("org/project", "main"))
+
+    def test_pr_checkout_must_match_the_same_pr_and_be_full(self):
+        run = dict(id=1, conclusion="success", event="pull_request", html_url="pr-ci")
+        jobs = [dict(name=name, head_sha="pr", conclusion="success") for name in release_gate.REQUIRED]
+        with patch.object(release_gate, "api", return_value={"jobs": jobs}):
+            self.assertFalse(release_gate.run_passed_all_jobs("org/project", run, "pr", 23))
+            jobs.append(dict(name="changes", head_sha="pr", conclusion="success",
+                             steps=[dict(name="Verified PR #22 checkout tree", conclusion="success")]))
+            self.assertFalse(release_gate.run_passed_all_jobs("org/project", run, "pr", 23))
+            self.assertTrue(release_gate.run_passed_all_jobs("org/project", run, "pr", 22))
+            jobs[0]["conclusion"] = "skipped"
+            self.assertFalse(release_gate.run_passed_all_jobs("org/project", run, "pr", 22))
+
+    def test_release_request_is_opt_in_and_requires_a_bump(self):
+        with patch.object(ci_plan, "output", return_value=""):
+            self.assertIsNone(ci_plan.release_request("prev", "new"))
+        for previous, current, text, valid in [
+            ("0.3.9", "0.3.10", "fix", True), ("0.3.10", "0.3.10", "fix", False),
+            ("0.3.11", "0.3.10", "fix", False), ("0.3.9", "0.3.10", "", False),
+            ("0.3.9", "0.3.11", "fix", False),
+        ]:
+            with patch.object(ci_plan, "output", side_effect=["release-notes/v0.3.10.md", text]), \
+                    patch.object(ci_plan, "workspace_version", side_effect=[current, previous]):
+                if valid:
+                    self.assertEqual(ci_plan.release_request("prev", "new"), "v0.3.10")
+                else:
+                    with self.assertRaises(SystemExit):
+                        ci_plan.release_request("prev", "new")
+
+    def test_auto_release_only_dispatches_a_new_gated_tag(self):
+        tag = "v0.3.10"
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "org/project", "GITHUB_SHA": "main",
+                                     "GITHUB_REF": "refs/heads/main"}), \
+                patch.object(auto_release, "api", return_value={"object": {"sha": "main"}}) as ref, \
+                patch.object(auto_release, "workspace_version", return_value="0.3.10"), \
+                patch.object(auto_release, "output", side_effect=["main", "", "main", "existing", "main", "", "main"]), \
+                patch.object(auto_release, "check_tag") as verify, \
+                patch.object(Path, "read_text", return_value="notes"), \
+                patch.object(subprocess, "run") as run:
+            auto_release.main()
+            self.assertEqual(run.call_args_list, [
+                call([sys.executable, "scripts/release_gate.py", "--push-tag", tag], check=True),
+                call(["gh", "workflow", "run", "release.yml", "--ref", tag, "-f", f"tag={tag}"], check=True),
+            ])
+            verify.assert_called_once_with(tag, "main")
+            run.reset_mock()
+            auto_release.main()
+            run.assert_not_called()
+            run.side_effect = subprocess.CalledProcessError(1, "gate")
+            with self.assertRaises(subprocess.CalledProcessError):
+                auto_release.main()
+            self.assertEqual(run.call_count, 1)
+            ref.return_value = {"object": {"sha": "newer"}}
+            with self.assertRaises(SystemExit):
+                auto_release.main()
+            self.assertEqual(run.call_count, 1)
+
+    def test_auto_release_and_windows_cache_boundaries(self):
+        auto = workflow("auto-release.yml")
+        self.assertEqual(auto["on"]["workflow_run"]["branches"], ["main"])
+        self.assertEqual(auto["on"]["workflow_run"]["workflows"], ["CI"])
+        job = auto["jobs"]["intent"]
+        for guard in ("event == 'push'", "conclusion == 'success'", "head_sha == github.sha",
+                      "head_repository.full_name == github.repository"):
+            self.assertIn(guard, job["if"])
+        self.assertIn("Request automatic release", job["steps"][0]["run"])
+        self.assertEqual(job["permissions"], {"actions": "read"})
+        tag = auto["jobs"]["tag"]
+        self.assertEqual(tag["needs"], "intent")
+        self.assertEqual(tag["if"], "needs.intent.outputs.count == '1'")
+        self.assertEqual(tag["steps"][-1]["run"], "python3 scripts/auto_release.py")
+        markers = {s.get("name") for s in workflow("ci.yml")["jobs"]["changes"]["steps"]}
+        self.assertIn("Request automatic release", markers)
+        self.assertIn("Reuse identical-tree PR CI", markers)
+        self.assertIn("Verified PR #${{ github.event.pull_request.number }} checkout tree", markers)
+        warm = workflow("windows-cache.yml")
+        self.assertEqual(warm["on"]["push"]["branches"], ["main"])
+        for build in (warm["jobs"]["warm"], workflow("release.yml")["jobs"]["build-windows"]):
+            cache = next(s for s in build["steps"] if "rust-cache" in s.get("uses", ""))
+            self.assertEqual(cache["with"]["shared-key"], "windows-release")
+            self.assertTrue(any("cargo build --locked --release" in s.get("run", "") for s in build["steps"]))
+
+    def test_release_manifest_requires_all_packages(self):
+        steps = workflow("release.yml")["jobs"]["publish"]["steps"]
+        program = next(s["run"] for s in steps if s.get("name", "").startswith("Generate SHA256SUMS"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+            (root / "release-notes").mkdir()
+            notes = "- Fix clipboard\n- Update installer"
+            (root / "release-notes/v1.2.3.md").write_text(notes)
+            artifacts = root / "release-artifacts"
+            artifacts.mkdir()
+            packages = [artifacts / ("Unbezel-1.2.3-" + suffix) for suffix in (
+                "darwin-aarch64.dmg", "darwin-x86_64.dmg", "darwin-aarch64.tar.gz",
+                "darwin-x86_64.tar.gz", "windows-x86_64.zip", "windows-x86_64-setup.exe", "android.apk")]
+            for package in packages:
+                package.write_bytes(b"package")
+
+            def generate():
+                return subprocess.run(["bash", "-eo", "pipefail", "-c", program], cwd=root,
+                                      env=dict(PATH=os.environ["PATH"], RELEASE_TAG="v1.2.3",
+                                               GITHUB_REPOSITORY="org/project"), capture_output=True, text=True)
+
+            for package in packages:
+                package.unlink()
+                result = generate()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(package.name, result.stdout)
+                package.write_bytes(b"package")
+            result = generate()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads((artifacts / "latest.json").read_text())
+            self.assertEqual(manifest["notes"], notes)
+            self.assertEqual(set(manifest["platforms"]),
+                             {"darwin-aarch64", "darwin-x86_64", "windows-x86_64", "android-universal"})
+            self.assertEqual(len((artifacts / "SHA256SUMS.txt").read_text().splitlines()), 7)
+
+    def test_checkout_tree_and_version_intent_with_real_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+                                                "-c", "commit.gpgsign=false", *args], cwd=root, text=True).strip()
+
+            def commit():
+                git("add", "Cargo.toml", "release-notes")
+                git("commit", "-qm", "fixture")
+                return git("rev-parse", "HEAD")
+
+            def plan(event_name, event):
+                (root / "event.json").write_text(json.dumps(event))
+                env = dict(os.environ, GITHUB_EVENT_PATH="event.json", GITHUB_SHA=git("rev-parse", "HEAD"),
+                           GITHUB_OUTPUT="outputs", GITHUB_EVENT_NAME=event_name, GITHUB_STEP_SUMMARY="summary")
+                (root / "outputs").write_text("")
+                subprocess.run([sys.executable, str(ROOT / "scripts/ci_plan.py")], cwd=root, env=env, check=True)
+                return dict(line.split("=", 1) for line in (root / "outputs").read_text().splitlines())
+
+            git("init", "-q")
+            (root / "release-notes").mkdir()
+            manifest = root / "Cargo.toml"
+            manifest.write_text('[workspace.package]\nversion = "1.0.0"\n')
+            base = commit()
+            manifest.write_text('[workspace.package]\nversion = "1.0.1"\n')
+            (root / "release-notes/v1.0.1.md").write_text("Release notes")
+            head = commit()
+            event = {"pull_request": {"base": {"ref": "main", "sha": base}, "head": {"sha": head}}}
+            self.assertEqual(plan("pull_request", event), {"same": "true", "reuse": "false", "tag": "v1.0.1"})
+            manifest.write_text(manifest.read_text() + "# another merge\n")
+            commit()
+            self.assertEqual(plan("pull_request", event)["same"], "false")
+            self.assertEqual(plan("workflow_dispatch", {}), {"same": "false", "reuse": "false", "tag": ""})
 
     def test_tag_must_match_workspace_and_remote_commit(self):
         manifest = '[workspace.package]\nversion = "0.3.4"'
