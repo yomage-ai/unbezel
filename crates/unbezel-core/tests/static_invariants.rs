@@ -387,8 +387,86 @@ fn find_matching_brace(code: &str, open_brace: usize) -> Option<usize> {
     None
 }
 
-/// Masks out `#[cfg(test)]` items (modules, functions, impl blocks) from sanitized Rust source so
-/// production-only invariants ignore test-only fixtures.
+/// Returns `true` when the text between `#[cfg(test)]` and a top-level `,` looks like a struct
+/// field declaration/initializer (rather than an item signature such as `struct Foo<A, B>`).
+fn is_cfg_test_field_prefix(raw: &str) -> bool {
+    let mut slice = raw.trim_start();
+    // Skip any chained attributes like `#[allow(...)]` before the field/item.
+    while let Some(rest) = slice.strip_prefix("#[") {
+        let Some(close) = rest.find(']') else {
+            break;
+        };
+        slice = rest[close + 1..].trim_start();
+    }
+    // Strip optional `pub` / `pub(...)` visibility prefix.
+    if let Some(rest) = slice.strip_prefix("pub")
+        && rest.bytes().next().is_none_or(|b| !is_ident_continue(b))
+    {
+        let rest = rest.trim_start();
+        slice = if let Some(after_paren) = rest.strip_prefix('(')
+            && let Some(close) = after_paren.find(')')
+        {
+            after_paren[close + 1..].trim_start()
+        } else {
+            rest
+        };
+    }
+    let starts_like_item = [
+        "fn", "async", "unsafe", "const", "static", "struct", "enum", "trait", "impl", "mod",
+        "type", "use", "extern", "let", "if", "for", "while", "match", "loop",
+    ]
+    .iter()
+    .any(|kw| {
+        slice
+            .strip_prefix(kw)
+            .is_some_and(|rest| rest.bytes().next().is_none_or(|b| !is_ident_continue(b)))
+    });
+    !starts_like_item
+}
+
+/// Returns `true` when `<` at `pos` opens a generic argument list (immediately preceded by an
+/// identifier or `:` and closed by a matching `>` before `;`/`{`/`}`/`\n`) rather than a binary
+/// comparison operator such as `1 < 2`.
+fn is_generic_angle_open(bytes: &[u8], pos: usize) -> bool {
+    let preceded_by_ident_or_colon = pos
+        .checked_sub(1)
+        .is_some_and(|i| is_ident_continue(bytes[i]) || bytes[i] == b':');
+    if !preceded_by_ident_or_colon {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut i = pos;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => paren += 1,
+            b')' if paren == 0 => return false,
+            b')' => paren -= 1,
+            b'[' => bracket += 1,
+            b']' if bracket == 0 => return false,
+            b']' => bracket -= 1,
+            b'<' if paren == 0 && bracket == 0 => depth += 1,
+            b'>' if paren == 0 && bracket == 0 => {
+                let prev = i.checked_sub(1).map(|k| bytes[k]);
+                if !matches!(prev, Some(b'-' | b'=')) {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+            }
+            b';' | b'{' | b'}' | b'\n' if paren == 0 && bracket == 0 => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Masks out `#[cfg(test)]` items (modules, functions, impl blocks, and test-only struct fields)
+/// from sanitized Rust source so production-only invariants ignore test-only fixtures without
+/// swallowing subsequent production fields or enclosing braces.
 fn mask_cfg_test_items(code: &str) -> String {
     let bytes = code.as_bytes();
     let mut out = bytes.to_vec();
@@ -400,20 +478,52 @@ fn mask_cfg_test_items(code: &str) -> String {
         // Skip additional attributes or doc lines until the annotated item's opening `{` or `;`.
         let mut scan = after_attr;
         let mut item_end = None;
+        let mut paren_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut angle_depth = 0usize;
         while scan < bytes.len() {
             match bytes[scan] {
-                b'{' => {
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'<' if paren_depth == 0
+                    && bracket_depth == 0
+                    && is_generic_angle_open(bytes, scan) =>
+                {
+                    angle_depth += 1;
+                }
+                b'>' if paren_depth == 0 && bracket_depth == 0 && angle_depth > 0 => {
+                    let prev = scan.checked_sub(1).map(|i| bytes[i]);
+                    if !matches!(prev, Some(b'-' | b'=')) {
+                        angle_depth -= 1;
+                    }
+                }
+                b'{' if paren_depth == 0 && bracket_depth == 0 => {
                     if let Some(close) = find_matching_brace(code, scan) {
                         item_end = Some(close + 1);
                     }
                     break;
                 }
-                b';' => {
+                b';' if paren_depth == 0 && bracket_depth == 0 => {
                     item_end = Some(scan + 1);
                     break;
                 }
-                _ => scan += 1,
+                b'}' if paren_depth == 0 && bracket_depth == 0 => {
+                    item_end = Some(scan);
+                    break;
+                }
+                b',' if paren_depth == 0
+                    && bracket_depth == 0
+                    && angle_depth == 0
+                    && is_cfg_test_field_prefix(&code[after_attr..scan]) =>
+                {
+                    item_end = Some(scan + 1);
+                    break;
+                }
+                _ => {}
             }
+            scan += 1;
         }
         if let Some(end) = item_end {
             for b in &mut out[attr_start..end] {
@@ -1357,44 +1467,39 @@ fn check_rust_mac_objc_bridge(root: &Path, violations: &mut Vec<String>) {
         }
     }
 
-    // 3. `NSPasteboard` entrypoints in `mac.rs` must push an `AutoreleasePool`.
-    for fn_sig in [
-        "pub fn drag_pasteboard_token(",
-        "pub fn drag_pasteboard_has_files(",
-        "fn read_local_meta(",
-        "fn read_local_bytes(",
-        "fn write_local_bytes(",
-        "fn write_local_text(",
-    ] {
-        let Some(pos) = mac_prod.find(fn_sig) else {
-            violations.push(format!("{mac_rel}: expected pasteboard bridge `{fn_sig}` not found"));
-            continue;
-        };
-        let Some(brace_rel) = mac_clean_no_str[pos..].find('{') else {
-            continue;
-        };
-        let brace_abs = pos + brace_rel;
-        if let Some(close) = find_matching_brace(&mac_clean_no_str, brace_abs) {
-            let body = &mac_prod[brace_abs..=close];
-            if !body.contains("AutoreleasePool::push()") {
-                violations.push(format!(
-                    "{mac_rel}: `{fn_sig}` missing `AutoreleasePool::push()`"
-                ));
-            }
-        }
-    }
+    // 3. `NSPasteboard` entrypoints in `mac.rs` must route through `locked_pasteboard::PasteboardAccess`
+    // (which enforces both process-global `PASTEBOARD_LOCK` and `AutoreleasePool::push()`).
+    check_mac_pasteboard_encapsulation(mac_rel, &mac_prod, &mac_clean_no_str, violations);
 
-    // 4. Rust `extern "C"` callback invoked by Objective-C (`prepare_promise`) must catch panics.
-    if let Some(pos) = mac_prod.find("extern \"C\" fn prepare_promise(")
-        && let Some(brace_rel) = mac_clean_no_str[pos..].find('{')
-    {
-        let brace_abs = pos + brace_rel;
-        if let Some(close) = find_matching_brace(&mac_clean_no_str, brace_abs) {
-            let body = &mac_prod[brace_abs..=close];
-            if !body.contains("catch_unwind") {
-                violations.push(format!(
-                    "{mac_rel}: `prepare_promise` C callback missing `std::panic::catch_unwind`"
-                ));
+    // 4. Rust `extern "C"` callbacks invoked by Objective-C must catch panics.
+    for cb_sig in [
+        "extern \"C\" fn prepare_promise(",
+        "extern \"C\" fn release_promise(",
+        "extern \"C\" fn append_clip_path(",
+        "extern \"C\" fn on_drag_refresh_done(",
+        "extern \"C\" fn on_write_reconcile(",
+        "extern \"C\" fn release_write_reconcile_ctx(",
+        "extern \"C\" fn on_install_reconcile(",
+        "extern \"C\" fn release_install_reconcile_ctx(",
+        "extern \"C\" fn peer_drag_step(",
+        "extern \"C\" fn peer_drag_finish(",
+        "extern \"C\" fn unbezel_drag_source_ended(",
+    ] {
+        let Some(pos) = mac_prod.find(cb_sig) else {
+            violations.push(format!(
+                "{mac_rel}: expected C callback `{cb_sig}` not found"
+            ));
+            continue;
+        };
+        if let Some(brace_rel) = mac_clean_no_str[pos..].find('{') {
+            let brace_abs = pos + brace_rel;
+            if let Some(close) = find_matching_brace(&mac_clean_no_str, brace_abs) {
+                let body = &mac_prod[brace_abs..=close];
+                if !body.contains("catch_unwind") {
+                    violations.push(format!(
+                        "{mac_rel}: `{cb_sig}` C callback missing `std::panic::catch_unwind`"
+                    ));
+                }
             }
         }
     }
@@ -1826,6 +1931,968 @@ fn macos_ax_poller_detector_catches_synthetic_violations() {
         "must only be called inside `mod external_ax`",
         "AXUIElementCopyAttributeValue bypass",
     );
+}
+
+fn collect_impl_pasteboard_access_ranges(
+    mac_no_str: &str,
+    mod_range: (usize, usize),
+) -> Vec<(usize, usize)> {
+    let (m_open, m_close) = mod_range;
+    let mut ranges = Vec::new();
+    let mut pos = m_open;
+    while pos < m_close
+        && let Some(rel) = mac_no_str[pos..m_close].find("impl ")
+    {
+        let abs = pos + rel;
+        pos = abs + 5;
+        let Some(open_rel) = mac_no_str[abs..m_close].find('{') else {
+            continue;
+        };
+        let header = &mac_no_str[abs..abs + open_rel];
+        if !header.contains("PasteboardAccess") {
+            continue;
+        }
+        let open = abs + open_rel;
+        if let Some(close) = find_matching_brace(mac_no_str, open) {
+            ranges.push((open, close));
+            pos = close + 1;
+        }
+    }
+    ranges
+}
+
+fn has_self_receiver(params: &str) -> bool {
+    let first = params.split(',').next().unwrap_or("").trim();
+    if first.is_empty() {
+        return false;
+    }
+    let head = first.split(':').next().unwrap_or("").trim();
+    head == "self" || head.ends_with(" self") || head.ends_with("&self")
+}
+
+fn collect_pasteboard_access_method_ranges(
+    mac_no_str: &str,
+    mod_range: (usize, usize),
+) -> Vec<(usize, usize)> {
+    let mut method_ranges = Vec::new();
+    for (i_open, i_close) in collect_impl_pasteboard_access_ranges(mac_no_str, mod_range) {
+        let mut pos = i_open + 1;
+        let mut depth = 0usize;
+        let bytes = mac_no_str.as_bytes();
+        while pos < i_close {
+            match bytes[pos] {
+                b'{' => {
+                    depth += 1;
+                    pos += 1;
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    pos += 1;
+                }
+                _ if depth == 0 && mac_no_str[pos..i_close].starts_with("fn ") => {
+                    let prev_ok = pos == 0
+                        || !bytes[pos - 1].is_ascii_alphanumeric() && bytes[pos - 1] != b'_';
+                    if !prev_ok {
+                        pos += 1;
+                        continue;
+                    }
+                    let Some(paren_rel) = mac_no_str[pos..i_close].find('(') else {
+                        pos += 3;
+                        continue;
+                    };
+                    let paren_open = pos + paren_rel;
+                    let mut p_depth = 0usize;
+                    let mut paren_close = None;
+                    for (idx, b) in bytes[paren_open..i_close].iter().enumerate() {
+                        match *b {
+                            b'(' => p_depth += 1,
+                            b')' => {
+                                p_depth = p_depth.saturating_sub(1);
+                                if p_depth == 0 {
+                                    paren_close = Some(paren_open + idx);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let Some(p_close) = paren_close else {
+                        pos += 3;
+                        continue;
+                    };
+                    let params = &mac_no_str[paren_open + 1..p_close];
+                    let Some(body_rel) = mac_no_str[p_close..i_close].find('{') else {
+                        pos = p_close + 1;
+                        continue;
+                    };
+                    let body_open = p_close + body_rel;
+                    let Some(body_close) = find_matching_brace(mac_no_str, body_open) else {
+                        pos = body_open + 1;
+                        continue;
+                    };
+                    if has_self_receiver(params) {
+                        method_ranges.push((body_open, body_close));
+                    }
+                    pos = body_close + 1;
+                }
+                _ => pos += 1,
+            }
+        }
+    }
+    method_ranges
+}
+
+fn check_locked_pasteboard_op_calls(
+    mac_rel: &str,
+    mac_prod: &str,
+    mac_no_str: &str,
+    mod_range: (usize, usize),
+    method_ranges: &[(usize, usize)],
+    violations: &mut Vec<String>,
+) {
+    let (m_open, m_close) = mod_range;
+    // Every native pasteboard operation FFI call inside `mod locked_pasteboard` must happen inside
+    // a guard-bearing `&self` / `&mut self` method on `impl PasteboardAccess` (never in an
+    // associated function without `self` or an arbitrary unlocked helper).
+    for op_call in [
+        "unbezel_mac_pb_change_count(",
+        "unbezel_mac_pb_read_meta(",
+        "unbezel_mac_pb_read_bytes(",
+        "unbezel_mac_pb_write_bytes(",
+        "unbezel_mac_pb_write_sensitive_text(",
+        "unbezel_mac_pb_read_files(",
+        "unbezel_mac_pb_install_file_promises(",
+        "unbezel_mac_pb_drag_snapshot(",
+        "unbezel_mac_pb_read_drag_files(",
+        "unbezel_mac_pb_read_drag_if_changed(",
+    ] {
+        let mut pos = m_open;
+        while pos < m_close
+            && let Some(rel) = mac_no_str[pos..m_close].find(op_call)
+        {
+            let abs = pos + rel;
+            pos = abs + op_call.len();
+            if is_fn_declaration_at(mac_no_str, abs) {
+                continue;
+            }
+            let inside_guard_method = method_ranges.iter().any(|&(s, e)| abs > s && abs < e);
+            if !inside_guard_method {
+                violations.push(format!(
+                    "{mac_rel}:{}: `{op_call}` inside `mod locked_pasteboard` must only be invoked in a `&self` method on `impl PasteboardAccess`",
+                    line_number_at(mac_no_str, abs)
+                ));
+            }
+        }
+    }
+
+    // `unbezel_mac_pb_drag_refresh_async(` is the sole lock-free async dispatch exception: it must
+    // only be invoked inside private `fn trigger_drag_refresh_async(` guarded by `DRAG_REFRESH_INFLIGHT`.
+    let async_helper_range = mac_no_str[m_open..m_close]
+        .find("fn trigger_drag_refresh_async(")
+        .and_then(|rel| {
+            let abs = m_open + rel;
+            let line_start = mac_no_str[..abs].rfind('\n').map_or(0, |n| n + 1);
+            if mac_no_str[line_start..abs].trim().contains("pub") {
+                violations.push(format!(
+                    "{mac_rel}:{}: `fn trigger_drag_refresh_async(` must stay private inside `mod locked_pasteboard`",
+                    line_number_at(mac_no_str, abs)
+                ));
+            }
+            let open = abs + mac_no_str[abs..m_close].find('{')?;
+            let close = find_matching_brace(mac_no_str, open)?;
+            let body = &mac_prod[open..=close];
+            if !body.contains("DRAG_REFRESH_INFLIGHT") || !body.contains("on_drag_refresh_done") {
+                violations.push(format!(
+                    "{mac_rel}:{}: `trigger_drag_refresh_async` must coalesce via `DRAG_REFRESH_INFLIGHT` and `on_drag_refresh_done`",
+                    line_number_at(mac_no_str, abs)
+                ));
+            }
+            Some((open, close))
+        });
+    let mut pos = m_open;
+    while pos < m_close
+        && let Some(rel) = mac_no_str[pos..m_close].find("unbezel_mac_pb_drag_refresh_async(")
+    {
+        let abs = pos + rel;
+        pos = abs + "unbezel_mac_pb_drag_refresh_async(".len();
+        if is_fn_declaration_at(mac_no_str, abs) {
+            continue;
+        }
+        let inside_helper = async_helper_range.is_some_and(|(s, e)| abs > s && abs < e);
+        if !inside_helper {
+            violations.push(format!(
+                "{mac_rel}:{}: `unbezel_mac_pb_drag_refresh_async(` may only be invoked inside private `fn trigger_drag_refresh_async(`",
+                line_number_at(mac_no_str, abs)
+            ));
+        }
+    }
+}
+
+fn check_locked_pasteboard_constructors_and_exports(
+    mac_rel: &str,
+    mac_prod: &str,
+    mac_no_str: &str,
+    mod_range: (usize, usize),
+    acquire_range: Option<(usize, usize)>,
+    violations: &mut Vec<String>,
+) {
+    let (m_open, m_close) = mod_range;
+    let method_ranges = collect_pasteboard_access_method_ranges(mac_no_str, mod_range);
+    check_locked_pasteboard_op_calls(
+        mac_rel,
+        mac_prod,
+        mac_no_str,
+        mod_range,
+        &method_ranges,
+        violations,
+    );
+    let mut ctor_literals = 0usize;
+    for needle in ["Self {", "PasteboardAccess {"] {
+        let mut pos = m_open;
+        while pos < m_close
+            && let Some(rel) = mac_no_str[pos..m_close].find(needle)
+        {
+            let abs = pos + rel;
+            pos = abs + needle.len();
+            if mac_no_str[..abs].trim_end().ends_with("->") {
+                continue;
+            }
+            let Some(close) = find_matching_brace(mac_no_str, abs + needle.len() - 1) else {
+                continue;
+            };
+            let lit = &mac_no_str[abs..=close];
+            if !lit.contains("_pool:") || !lit.contains("_lock:") {
+                continue;
+            }
+            ctor_literals += 1;
+            let inside_acquire =
+                acquire_range.is_some_and(|(a_open, a_close)| abs > a_open && abs < a_close);
+            if !inside_acquire {
+                violations.push(format!(
+                    "{mac_rel}:{}: `PasteboardAccess` may only be constructed inside `fn acquire_locked(`",
+                    line_number_at(mac_no_str, abs)
+                ));
+            }
+        }
+    }
+    if ctor_literals != 1 {
+        violations.push(format!(
+            "{mac_rel}: expected exactly 1 `PasteboardAccess` constructor literal inside `fn acquire_locked(`, found {ctor_literals}"
+        ));
+    }
+
+    let mut fn_pos = m_open;
+    while fn_pos < m_close
+        && let Some(rel) = mac_no_str[fn_pos..m_close].find("fn ")
+    {
+        let abs = fn_pos + rel;
+        fn_pos = abs + 3;
+        let line_start = mac_no_str[..abs].rfind('\n').map_or(0, |n| n + 1);
+        let prefix = mac_no_str[line_start..abs].trim();
+        if !prefix.starts_with("pub") {
+            continue;
+        }
+        let Some(brace_rel) = mac_no_str[abs..m_close].find('{') else {
+            continue;
+        };
+        let sig = &mac_no_str[abs..abs + brace_rel];
+        let Some(paren_open) = sig.find('(') else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let mut paren_close = None;
+        for (idx, b) in sig.as_bytes()[paren_open..].iter().enumerate() {
+            match *b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        paren_close = Some(paren_open + idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(after_params) = paren_close.map(|c| &sig[c + 1..])
+            && let Some(ret_idx) = after_params.find("->")
+        {
+            let ret_ty = &after_params[ret_idx + 2..];
+            if ret_ty.contains("ObjcId")
+                || ret_ty.contains("*mut c_void")
+                || ret_ty.contains("*const c_void")
+            {
+                violations.push(format!(
+                    "{mac_rel}:{}: `pub` function inside `mod locked_pasteboard` must not expose raw `ObjcId` / pointer (`{}`)",
+                    line_number_at(mac_no_str, abs),
+                    sig.trim()
+                ));
+            }
+        }
+    }
+}
+
+fn check_locked_pasteboard_module(
+    mac_rel: &str,
+    mac_prod: &str,
+    mac_no_str: &str,
+    mod_range: (usize, usize),
+    violations: &mut Vec<String>,
+) {
+    let (m_open, m_close) = mod_range;
+    let mod_body = &mac_prod[m_open..=m_close];
+    let compact_mod: String = mod_body.chars().filter(|c| !c.is_whitespace()).collect();
+    for lock_name in ["GENERAL_PASTEBOARD_LOCK", "DRAG_PASTEBOARD_LOCK"] {
+        let plain = format!("static{lock_name}:Mutex<()>=Mutex::new(())");
+        let full = format!("static{lock_name}:std::sync::Mutex<()>=std::sync::Mutex::new(())");
+        if !compact_mod.contains(&plain) && !compact_mod.contains(&full) {
+            violations.push(format!(
+                "{mac_rel}: `mod locked_pasteboard` missing process-global `static {lock_name}: Mutex<()>`"
+            ));
+        }
+    }
+
+    // `struct PasteboardAccess` must declare `_pool: AutoreleasePool` BEFORE `_lock: ...MutexGuard`
+    // so Rust's declaration-order field drop drains autoreleased AppKit objects BEFORE unlocking.
+    let struct_range = mod_body.find("struct PasteboardAccess").and_then(|pos| {
+        let abs = m_open + pos;
+        let open = abs + mac_no_str[abs..].find('{')?;
+        let close = find_matching_brace(mac_no_str, open)?;
+        Some((open, close))
+    });
+    match struct_range {
+        Some((s_open, s_close)) => {
+            let s_body = &mac_prod[s_open..=s_close];
+            let pool_pos = s_body.find("AutoreleasePool");
+            let lock_pos = s_body.find("MutexGuard");
+            match (pool_pos, lock_pos) {
+                (Some(p), Some(l)) if p < l => {}
+                _ => violations.push(format!(
+                    "{mac_rel}: `struct PasteboardAccess` must declare its `AutoreleasePool` field before `MutexGuard` so the pool drains while the pasteboard lock is held"
+                )),
+            }
+            for line in s_body.lines() {
+                let trimmed = line.trim();
+                if trimmed.contains("pb:") && trimmed.starts_with("pub") {
+                    violations.push(format!(
+                        "{mac_rel}: `PasteboardAccess::pb` must remain private inside `mod locked_pasteboard`"
+                    ));
+                }
+            }
+        }
+        None => violations.push(format!(
+            "{mac_rel}: missing `struct PasteboardAccess` RAII guard inside `mod locked_pasteboard`"
+        )),
+    }
+
+    // `acquire_locked` must acquire the domain lock BEFORE pushing `AutoreleasePool::push()`,
+    // and both MUST precede constructing `Self { ... }`.
+    let acquire_range = mod_body.find("fn acquire_locked").and_then(|pos| {
+        let abs = m_open + pos;
+        let open = abs + mac_no_str[abs..].find('{')?;
+        let close = find_matching_brace(mac_no_str, open)?;
+        Some((open, close))
+    });
+    match acquire_range {
+        Some((a_open, a_close)) => {
+            let a_body = &mac_prod[a_open..=a_close];
+            let lock_call_pos = a_body.find(".lock()");
+            let pool_pos = a_body.find("AutoreleasePool::push()");
+            let ctor_pos = a_body
+                .find("Self {")
+                .or_else(|| a_body.find("PasteboardAccess {"));
+            match (lock_call_pos, pool_pos, ctor_pos) {
+                (Some(l), Some(p), Some(c)) if l < p && p < c => {}
+                _ => violations.push(format!(
+                    "{mac_rel}: `acquire_locked` must execute `.lock()` before `AutoreleasePool::push()` before constructing `PasteboardAccess`"
+                )),
+            }
+        }
+        None => violations.push(format!(
+            "{mac_rel}: missing `fn acquire_locked(` inside `mod locked_pasteboard`"
+        )),
+    }
+
+    check_locked_pasteboard_constructors_and_exports(
+        mac_rel,
+        mac_prod,
+        mac_no_str,
+        mod_range,
+        acquire_range,
+        violations,
+    );
+}
+
+fn check_mac_pasteboard_encapsulation(
+    mac_rel: &str,
+    mac_prod: &str,
+    mac_no_str: &str,
+    violations: &mut Vec<String>,
+) {
+    let mod_range = mac_no_str.find("mod locked_pasteboard").and_then(|pos| {
+        let line_start = mac_no_str[..pos].rfind('\n').map_or(0, |n| n + 1);
+        let prefix = mac_no_str[line_start..pos].trim();
+        if prefix.contains("pub") {
+            violations.push(format!(
+                "{mac_rel}:{}: `mod locked_pasteboard` must stay private (found `{prefix}`)",
+                line_number_at(mac_no_str, pos)
+            ));
+        }
+        let open = pos + mac_no_str[pos..].find('{')?;
+        let close = find_matching_brace(mac_no_str, open)?;
+        Some((open, close))
+    });
+    if let Some(range) = mod_range {
+        check_locked_pasteboard_module(mac_rel, mac_prod, mac_no_str, range, violations);
+    } else {
+        violations.push(format!(
+            "{mac_rel}: missing private `mod locked_pasteboard` encapsulating macOS NSPasteboard access"
+        ));
+    }
+
+    // `MacClipboardBackend` must not keep an instance-local `pasteboard_lock` field.
+    if let Some(pos) = mac_no_str.find("struct MacClipboardBackend")
+        && let Some(open_rel) = mac_no_str[pos..].find('{')
+        && let Some(close) = find_matching_brace(mac_no_str, pos + open_rel)
+    {
+        let body = &mac_no_str[pos + open_rel..=close];
+        if body.contains("pasteboard_lock") {
+            violations.push(format!(
+                "{mac_rel}: `MacClipboardBackend` must serialize via process-global locks in `mod locked_pasteboard`, not an instance-local `pasteboard_lock` field"
+            ));
+        }
+    }
+
+    // No raw `NSPasteboard` ObjC runtime calls may exist in Rust production code (all pasteboard
+    // Objective-C access must go through `mac_pasteboard.m` with `@try/@catch` and main-thread executor).
+    for forbidden in [
+        "c\"NSPasteboard\"",
+        "NSPasteboard\\0",
+        "generalPasteboard",
+        "sel_general_pasteboard",
+        "NSPasteboardTypePNG",
+        "NSPasteboardTypeString",
+        "NSPasteboardTypeFileURL",
+        "NSPasteboardNameDrag",
+        "pasteboardWithName:",
+        "unbezel_clip_read(",
+        "unbezel_clip_write(",
+    ] {
+        if let Some(idx) = mac_prod.find(forbidden) {
+            violations.push(format!(
+                "{mac_rel}:{}: raw pasteboard symbol `{forbidden}` is forbidden in Rust (route via `mac_pasteboard.m` + `mod locked_pasteboard`)",
+                line_number_at(mac_prod, idx)
+            ));
+        }
+    }
+
+    // All `unbezel_mac_pb_*` FFI symbols in `mac.rs` must stay strictly inside `mod locked_pasteboard`.
+    let mut search = 0usize;
+    while let Some(rel_idx) = mac_prod[search..].find("unbezel_mac_pb_") {
+        let abs_idx = search + rel_idx;
+        search = abs_idx + "unbezel_mac_pb_".len();
+        let inside_mod =
+            mod_range.is_some_and(|(m_open, m_close)| abs_idx > m_open && abs_idx < m_close);
+        if !inside_mod {
+            violations.push(format!(
+                "{mac_rel}:{}: `unbezel_mac_pb_*` FFI symbol must be encapsulated inside private `mod locked_pasteboard`",
+                line_number_at(mac_prod, abs_idx)
+            ));
+        }
+    }
+
+    // Every macOS pasteboard entrypoint must route through `locked_pasteboard` / `PasteboardAccess`.
+    for fn_sig in [
+        "pub fn drag_pasteboard_token(",
+        "pub fn invalidate_drag_pasteboard_baseline(",
+        "pub fn refresh_drag_pasteboard_token(",
+        "pub fn read_drag_if_changed(",
+        "pub fn drag_pasteboard_has_files(",
+        "pub(crate) fn read_drag(",
+        "fn file_clipboard_sequence(",
+        "fn read_local_files(",
+        "fn install_file_clipboard(",
+        "fn read_local_meta(",
+        "fn read_local_bytes(",
+        "fn write_local_bytes(",
+        "fn write_local_text(",
+    ] {
+        let Some(pos) = mac_prod.find(fn_sig) else {
+            violations.push(format!(
+                "{mac_rel}: expected pasteboard entrypoint `{fn_sig}` not found"
+            ));
+            continue;
+        };
+        let Some(brace_rel) = mac_no_str[pos..].find('{') else {
+            continue;
+        };
+        let brace_abs = pos + brace_rel;
+        if let Some(close) = find_matching_brace(mac_no_str, brace_abs) {
+            let body = &mac_prod[brace_abs..=close];
+            if !body.contains("locked_pasteboard::") && !body.contains("self.acquire_pasteboard(") {
+                violations.push(format!(
+                    "{mac_rel}:{}: `{fn_sig}` must route through `locked_pasteboard` / `PasteboardAccess`",
+                    line_number_at(mac_prod, pos)
+                ));
+            }
+        }
+    }
+}
+
+fn check_mac_pasteboard_objc_bridge(
+    rel: &str,
+    raw: &str,
+    clean: &str,
+    violations: &mut Vec<String>,
+) {
+    // Inside `mac_pasteboard.m`, `generalPasteboard` and `pasteboardWithName:` must only
+    // appear inside `resolve_target_pasteboard(...)`.
+    let resolve_range = clean.find("resolve_target_pasteboard(").and_then(|pos| {
+        let open = pos + clean[pos..].find('{')?;
+        let close = find_matching_brace(clean, open)?;
+        Some((open, close))
+    });
+    if resolve_range.is_none() {
+        violations.push(format!(
+            "{rel}: missing `resolve_target_pasteboard` helper encapsulating NSPasteboard lookups"
+        ));
+    }
+    for needle in [
+        "generalPasteboard",
+        "pasteboardWithName:",
+        "NSPasteboardNameDrag",
+    ] {
+        let mut search = 0usize;
+        while let Some(rel_idx) = clean[search..].find(needle) {
+            let abs_idx = search + rel_idx;
+            search = abs_idx + needle.len();
+            let inside = resolve_range.is_some_and(|(s, e)| abs_idx > s && abs_idx < e);
+            if !inside {
+                violations.push(format!(
+                    "{rel}:{}: `{needle}` must only appear inside `resolve_target_pasteboard`",
+                    line_number_at(clean, abs_idx)
+                ));
+            }
+        }
+    }
+    if !clean.contains("run_on_pb_executor(") || !clean.contains("unbezel_mac_pb_in_provider(") {
+        violations.push(format!(
+            "{rel}: missing `run_on_pb_executor` / `unbezel_mac_pb_in_provider` executor & re-entrancy guard"
+        ));
+    }
+    // `unbezel_mac_pb_drag_refresh_async` is invoked without a Rust mutex guard, so its
+    // pasteboard lookup MUST execute asynchronously on `dispatch_get_main_queue()`.
+    if let Some(pos) = clean.find("unbezel_mac_pb_drag_refresh_async(")
+        && let Some(open_rel) = clean[pos..].find('{')
+        && let Some(close) = find_matching_brace(clean, pos + open_rel)
+    {
+        let body = &clean[pos + open_rel..=close];
+        let compact_body: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        let dispatch_pos = compact_body.find("dispatch_async(dispatch_get_main_queue()");
+        let lookup_pos = compact_body.find("resolve_target_pasteboard(");
+        match (dispatch_pos, lookup_pos) {
+            (Some(d), Some(l)) if d < l => {}
+            _ => violations.push(format!(
+                "{rel}:{}: `unbezel_mac_pb_drag_refresh_async` must perform `resolve_target_pasteboard(` inside `dispatch_async(dispatch_get_main_queue(), ...)`",
+                line_number_at(clean, pos)
+            )),
+        }
+    } else {
+        violations.push(format!(
+            "{rel}: missing `unbezel_mac_pb_drag_refresh_async` implementation"
+        ));
+    }
+    // No exported `unbezel_mac_pb_*` function may call `init_pb_state_once()` before `@try`.
+    let clean_no_str = sanitize_c(raw, true);
+    for f in extract_objc_exported_unbezel_fns(clean, &clean_no_str) {
+        if let Some(init_pos) = f.body.find("init_pb_state_once(") {
+            let try_pos = f.body.find("@try");
+            if try_pos.is_none_or(|t| init_pos < t) {
+                violations.push(format!(
+                    "{rel}:{}: `{}` calls `init_pb_state_once()` outside `@try/@catch` boundary",
+                    f.start_line, f.name
+                ));
+            }
+        }
+    }
+}
+
+fn check_objc_pasteboard_allowlist(prod_files: &[(&str, &str)], violations: &mut Vec<String>) {
+    const PB_BRIDGE: &str = "crates/unbezel-platform/src/mac_pasteboard.m";
+    const PROMISE_BRIDGE: &str = "crates/unbezel-platform/src/mac_file_promise.m";
+
+    for &(rel, raw) in prod_files {
+        let ext = Path::new(rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        if !ext.eq_ignore_ascii_case("m") && !ext.eq_ignore_ascii_case("mm") {
+            continue;
+        }
+        let clean = sanitize_c(raw, false);
+        if rel == PB_BRIDGE {
+            check_mac_pasteboard_objc_bridge(rel, raw, &clean, violations);
+            continue;
+        }
+
+        if rel == PROMISE_BRIDGE {
+            for forbidden in [
+                "generalPasteboard",
+                "NSPasteboardNameDrag",
+                "pasteboardWithName:",
+            ] {
+                if let Some(idx) = clean.find(forbidden) {
+                    violations.push(format!(
+                        "{rel}:{}: `{forbidden}` must not be queried directly in `{PROMISE_BRIDGE}` (receive `NSPasteboard *` from `{PB_BRIDGE}`)",
+                        line_number_at(&clean, idx)
+                    ));
+                }
+            }
+            continue;
+        }
+
+        for forbidden in [
+            "NSPasteboard",
+            "generalPasteboard",
+            "NSPasteboardNameDrag",
+            "pasteboardWithName:",
+        ] {
+            if let Some(idx) = clean.find(forbidden) {
+                violations.push(format!(
+                    "{rel}:{}: Objective-C file outside pasteboard allowlist (`{PB_BRIDGE}`) must not access `{forbidden}`",
+                    line_number_at(&clean, idx)
+                ));
+            }
+        }
+    }
+}
+
+fn scan_macos_pasteboard_invariants(
+    prod_files: &[(&str, &str)],
+    mac_rel: &str,
+    mac_raw: &str,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+
+    for &(rel, raw) in prod_files {
+        if rel == mac_rel
+            || !Path::new(rel)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        {
+            continue;
+        }
+        let prod = mask_cfg_test_items(&sanitize_rust(raw, false));
+        for needle in [
+            "NSPasteboard",
+            "pasteboardWithName:",
+            "generalPasteboard",
+            "NSPasteboardNameDrag",
+            "unbezel_clip_read",
+            "unbezel_clip_write",
+            "unbezel_mac_pb_",
+        ] {
+            for (idx, line) in prod.lines().enumerate() {
+                if line.contains(needle) {
+                    violations.push(format!(
+                        "{rel}:{}: direct macOS NSPasteboard symbol `{needle}` outside `{mac_rel}` `mod locked_pasteboard`",
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+
+    check_objc_pasteboard_allowlist(prod_files, &mut violations);
+
+    let mac_prod = mask_cfg_test_items(&sanitize_rust(mac_raw, false));
+    let mac_no_str = mask_cfg_test_items(&sanitize_rust(mac_raw, true));
+    check_mac_pasteboard_encapsulation(mac_rel, &mac_prod, &mac_no_str, &mut violations);
+    violations
+}
+
+#[test]
+fn macos_pasteboard_access_is_globally_serialized_and_pool_guarded() {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    collect_files_with_ext(&root.join("crates"), &["rs", "m", "mm"], &mut files);
+
+    let mut owned_files = Vec::new();
+    for path in files {
+        let rel = rel_path_unix(&root, &path);
+        if rel.contains("/tests/") || rel.contains("/benches/") {
+            continue;
+        }
+        owned_files.push((rel, read_utf8(&path)));
+    }
+    let refs: Vec<(&str, &str)> = owned_files
+        .iter()
+        .map(|(rel, content)| (rel.as_str(), content.as_str()))
+        .collect();
+
+    let mac_rel = "crates/unbezel-platform/src/mac.rs";
+    let mac_raw = read_utf8(&root.join(mac_rel));
+    let violations = scan_macos_pasteboard_invariants(&refs, mac_rel, &mac_raw);
+
+    assert!(
+        violations.is_empty(),
+        "macOS NSPasteboard serialization invariant violations:\n  - {}",
+        violations.join("\n  - ")
+    );
+}
+
+const VALID_SYNTHETIC_MAC_PASTEBOARD: &str = r#"
+    mod locked_pasteboard {
+        static GENERAL_PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+        static DRAG_PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+        unsafe extern "C" {
+            fn unbezel_mac_pb_read_files(pb: *mut c_void) -> i32;
+        }
+        pub(super) struct PasteboardAccess<'a> {
+            pb: *mut c_void,
+            _pool: AutoreleasePool,
+            _lock: std::sync::MutexGuard<'a, ()>,
+        }
+        impl PasteboardAccess<'static> {
+            fn acquire_locked() -> Result<Self, ()> {
+                let lock = GENERAL_PASTEBOARD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let pool = AutoreleasePool::push();
+                Ok(Self { pb: core::ptr::null_mut(), _pool: pool, _lock: lock })
+            }
+        }
+        impl PasteboardAccess<'_> {
+            pub(super) fn read_files(&self) -> i32 {
+                unsafe { unbezel_mac_pb_read_files(self.pb) }
+            }
+        }
+    }
+    struct MacClipboardBackend {
+        seq: AtomicU64,
+    }
+    pub fn drag_pasteboard_token() -> Option<u64> { locked_pasteboard::drag_token_nonblocking() }
+    pub fn invalidate_drag_pasteboard_baseline() { locked_pasteboard::invalidate_drag_baseline(); }
+    pub fn refresh_drag_pasteboard_token() -> Option<u64> { let _ = locked_pasteboard::PasteboardAccess::drag()?; None }
+    pub fn read_drag_if_changed(baseline: u64) -> Option<(u64, Vec<()>)> { let _ = locked_pasteboard::PasteboardAccess::drag()?; let _ = baseline; None }
+    pub fn drag_pasteboard_has_files() -> bool { locked_pasteboard::drag_has_files_nonblocking() }
+    pub(crate) fn read_drag() -> Vec<()> { let _ = locked_pasteboard::PasteboardAccess::drag(); Vec::new() }
+    impl MacClipboardBackend {
+        fn file_clipboard_sequence(&self) -> Option<u64> { let _ = self.acquire_pasteboard(); None }
+        fn read_local_files(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
+        fn install_file_clipboard(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
+        fn read_local_meta(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
+        fn read_local_bytes(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
+        fn write_local_bytes(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
+        fn write_local_text(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }
+    }
+"#;
+
+#[test]
+fn macos_pasteboard_detector_catches_synthetic_violations() {
+    let valid_mac = VALID_SYNTHETIC_MAC_PASTEBOARD;
+    let valid_errs =
+        scan_macos_pasteboard_invariants(&[("mac.rs", valid_mac)], "mac.rs", valid_mac);
+    assert!(
+        valid_errs.is_empty(),
+        "valid synthetic pasteboard module must pass cleanly, got: {valid_errs:?}"
+    );
+
+    let assert_violation = |src: &str, needle: &str, label: &str| {
+        let errs = scan_macos_pasteboard_invariants(&[("mac.rs", src)], "mac.rs", src);
+        assert!(
+            errs.iter().any(|e| e.contains(needle)),
+            "expected {label} violation, got: {errs:?}"
+        );
+    };
+
+    // 1. Raw `unbezel_clip_read(` or `generalPasteboard` anywhere in Rust must fail.
+    assert_violation(
+        &format!("{valid_mac}\nfn bad() {{ unsafe {{ unbezel_clip_read(pb); }} }}"),
+        "raw pasteboard symbol `unbezel_clip_read(` is forbidden in Rust",
+        "raw unbezel_clip_read in Rust",
+    );
+
+    // 2. Unlocked `unbezel_mac_pb_read_files(` inside `mod locked_pasteboard` outside `&self`
+    //    methods on `impl PasteboardAccess` must fail (including associated functions without `self`).
+    assert_violation(
+        &valid_mac.replace(
+            "        impl PasteboardAccess<'_> {",
+            "        fn sneaky() { unsafe { unbezel_mac_pb_read_files(core::ptr::null_mut()); } }\n        impl PasteboardAccess<'_> {",
+        ),
+        "must only be invoked in a `&self` method on `impl PasteboardAccess`",
+        "unlocked FFI call inside locked_pasteboard",
+    );
+    assert_violation(
+        &valid_mac.replace(
+            "            pub(super) fn read_files(&self) -> i32 {",
+            "            pub(super) fn assoc_bypass() -> i32 { unsafe { unbezel_mac_pb_read_files(core::ptr::null_mut()) } }\n            pub(super) fn read_files(&self) -> i32 {",
+        ),
+        "must only be invoked in a `&self` method on `impl PasteboardAccess`",
+        "associated function without self receiver inside impl PasteboardAccess",
+    );
+    assert_violation(
+        &valid_mac.replace(
+            "        impl PasteboardAccess<'_> {",
+            "        fn rogue_refresh() { unsafe { unbezel_mac_pb_drag_refresh_async(0, on_drag_refresh_done); } }\n        impl PasteboardAccess<'_> {",
+        ),
+        "`unbezel_mac_pb_drag_refresh_async(` may only be invoked inside private `fn trigger_drag_refresh_async(`",
+        "unbezel_mac_pb_drag_refresh_async outside trigger_drag_refresh_async",
+    );
+
+    // 3. Dropping `PasteboardAccess` acquisition from `read_local_files` must fail.
+    assert_violation(
+        &valid_mac.replace(
+            "fn read_local_files(&self) -> Result<(), ()> { let _ = self.acquire_pasteboard(); Ok(()) }",
+            "fn read_local_files(&self) -> Result<(), ()> { Ok(()) }",
+        ),
+        "fn read_local_files(` must route through `locked_pasteboard`",
+        "unlocked read_local_files",
+    );
+
+    // 4. Reversing `_lock` before `_pool` in `struct PasteboardAccess` (wrong drop order) must fail.
+    assert_violation(
+        &valid_mac.replace(
+            "_pool: AutoreleasePool,\n            _lock: std::sync::MutexGuard<'a, ()>,",
+            "_lock: std::sync::MutexGuard<'a, ()>,\n            _pool: AutoreleasePool,",
+        ),
+        "declare its `AutoreleasePool` field before `MutexGuard`",
+        "reversed drop order",
+    );
+
+    // 5. Pushing `AutoreleasePool` before calling `.lock()` must fail.
+    assert_violation(
+        &valid_mac.replace(
+            "let lock = GENERAL_PASTEBOARD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);\n                let pool = AutoreleasePool::push();",
+            "let pool = AutoreleasePool::push();\n                let lock = GENERAL_PASTEBOARD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);",
+        ),
+        "must execute `.lock()` before `AutoreleasePool::push()`",
+        "pool pushed before lock",
+    );
+
+    // 6. Re-introducing an instance-local `pasteboard_lock` on `MacClipboardBackend` must fail.
+    assert_violation(
+        &valid_mac.replace(
+            "struct MacClipboardBackend {\n        seq: AtomicU64,\n    }",
+            "struct MacClipboardBackend {\n        seq: AtomicU64,\n        pasteboard_lock: Mutex<()>,\n    }",
+        ),
+        "not an instance-local `pasteboard_lock` field",
+        "instance-local pasteboard_lock",
+    );
+
+    // 7. Making `mod locked_pasteboard` public or leaking raw pointers must fail.
+    assert_violation(
+        &valid_mac.replace("mod locked_pasteboard", "pub mod locked_pasteboard"),
+        "must stay private",
+        "public locked_pasteboard",
+    );
+    assert_violation(
+        &valid_mac.replace(
+            "pub(super) fn read_files(&self) -> i32 {",
+            "pub(super) fn raw_handle(&self) -> *mut c_void { self.pb }\n            pub(super) fn read_files(&self) -> i32 {",
+        ),
+        "must not expose raw `ObjcId`",
+        "public raw pointer accessor",
+    );
+
+    // 8. Constructing `PasteboardAccess` outside `acquire_locked` must fail.
+    assert_violation(
+        &valid_mac.replace(
+            "        impl PasteboardAccess<'_> {",
+            "        fn unlocked() -> PasteboardAccess<'static> { PasteboardAccess { pb: core::ptr::null_mut(), _pool: AutoreleasePool::push(), _lock: GENERAL_PASTEBOARD_LOCK.lock().unwrap() } }\n        impl PasteboardAccess<'_> {",
+        ),
+        "may only be constructed inside `fn acquire_locked(`",
+        "second PasteboardAccess constructor",
+    );
+}
+
+#[test]
+fn macos_pasteboard_detector_catches_cross_file_and_objc_violations() {
+    let valid_mac = VALID_SYNTHETIC_MAC_PASTEBOARD;
+    // Cross-file `.rs` (including `NSPasteboard` and `pasteboardWithName:`) and rogue `.m`
+    // pasteboard accesses (including non-main-queue async drag refresh) must fail.
+    let cross_errs = scan_macos_pasteboard_invariants(
+        &[
+            ("mac.rs", valid_mac),
+            ("other.rs", "fn foo() { let _ = \"generalPasteboard\"; }"),
+            (
+                "other_class.rs",
+                "fn cls() { let _ = objc_getClass(c\"NSPasteboard\".as_ptr()); }",
+            ),
+            (
+                "other_sel.rs",
+                "fn sel() { let _ = \"pasteboardWithName:\"; }",
+            ),
+            (
+                "crates/unbezel-platform/src/rogue.m",
+                "void f() { [NSPasteboard generalPasteboard]; }",
+            ),
+            (
+                "crates/unbezel-platform/src/mac_pasteboard.m",
+                "static id resolve_target_pasteboard(void *t, bool d) { return [NSPasteboard generalPasteboard]; }\nstatic void run_on_pb_executor(void) { unbezel_mac_pb_in_provider(); }\nvoid unbezel_mac_pb_drag_refresh_async(uint64_t g, void *cb) { @autoreleasepool { @try { resolve_target_pasteboard(NULL, true); } @catch (id e) {} } }",
+            ),
+        ],
+        "mac.rs",
+        valid_mac,
+    );
+    assert!(
+        cross_errs
+            .iter()
+            .any(|e| e.contains("other.rs") && e.contains("generalPasteboard")),
+        "expected cross-file Rust generalPasteboard violation, got: {cross_errs:?}"
+    );
+    assert!(
+        cross_errs
+            .iter()
+            .any(|e| e.contains("other_class.rs") && e.contains("NSPasteboard")),
+        "expected cross-file Rust NSPasteboard violation, got: {cross_errs:?}"
+    );
+    assert!(
+        cross_errs
+            .iter()
+            .any(|e| e.contains("other_sel.rs") && e.contains("pasteboardWithName:")),
+        "expected cross-file Rust pasteboardWithName: violation, got: {cross_errs:?}"
+    );
+    assert!(
+        cross_errs
+            .iter()
+            .any(|e| e.contains("rogue.m") && e.contains("NSPasteboard")),
+        "expected rogue Objective-C NSPasteboard violation, got: {cross_errs:?}"
+    );
+    assert!(
+        cross_errs.iter().any(|e| {
+            e.contains("mac_pasteboard.m") && e.contains("unbezel_mac_pb_drag_refresh_async")
+        }),
+        "expected mac_pasteboard.m synchronous drag_refresh_async violation, got: {cross_errs:?}"
+    );
+}
+
+#[test]
+fn mask_cfg_test_items_preserves_production_fields_after_comparisons_and_generics() {
+    let sample = r"
+        struct Demo {
+            #[cfg(test)]
+            flag_cmp: bool,
+            prod_after_simple: usize,
+            #[cfg(test)]
+            map: HashMap<String, usize>,
+            prod_after_generic: usize,
+        }
+        fn make() -> Demo {
+            Demo {
+                #[cfg(test)]
+                flag_cmp: 1 < 2,
+                prod_after_simple: 10,
+                #[cfg(test)]
+                flag_cmp2: 1 < 2 && 3 > 1,
+                prod_after_generic: 20,
+            }
+        }
+    ";
+    let masked = mask_cfg_test_items(&sanitize_rust(sample, false));
+    assert!(masked.contains("prod_after_simple: usize"));
+    assert!(masked.contains("prod_after_generic: usize"));
+    assert!(masked.contains("prod_after_simple: 10"));
+    assert!(masked.contains("prod_after_generic: 20"));
+    assert!(!masked.contains("flag_cmp"));
 }
 
 // ============================================================================

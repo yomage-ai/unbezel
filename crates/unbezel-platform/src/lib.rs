@@ -161,6 +161,21 @@ pub fn open_permission_settings(kind: PermissionKind) -> Result<(), PlatformErro
     }
 }
 
+/// Confines all macOS `NSPasteboard` access (`generalPasteboard` and `NSPasteboardNameDrag`)
+/// to the `AppKit` main thread while a GUI `NSApplication` `RunLoop` is active, serializing Unbezel's
+/// background clipboard/drag workers with CPUI and `AppKit` UI callbacks. No-op on non-macOS.
+pub fn enable_gui_pasteboard_main_thread_mode() {
+    #[cfg(target_os = "macos")]
+    mac::enable_gui_pasteboard_main_thread_mode();
+}
+
+/// Signals macOS GUI shutdown so any background worker waiting on a main-thread `NSPasteboard`
+/// dispatch wakes immediately instead of hanging during process exit. No-op on non-macOS.
+pub fn shutdown_gui_pasteboard_main_thread_mode() {
+    #[cfg(target_os = "macos")]
+    mac::shutdown_gui_pasteboard_main_thread_mode();
+}
+
 /// Returns an opaque monotonic token for the OS drag-and-drop pasteboard when supported
 /// (macOS `NSPasteboardNameDrag.changeCount`), enabling zero-false-positive detection of
 /// active OS file/content drag sessions without polling during normal pointer movement.
@@ -171,6 +186,41 @@ pub fn os_drag_pasteboard_token() -> Option<u64> {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        None
+    }
+}
+
+/// Synchronously refreshes and returns the live drag-pasteboard token for one-shot cross-screen
+/// drag handoffs (`return_drag`). Falls back to [`os_drag_pasteboard_token`] on non-macOS.
+pub fn os_refresh_drag_pasteboard_token() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::refresh_drag_pasteboard_token()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        os_drag_pasteboard_token()
+    }
+}
+
+/// Invalidates the cached macOS drag-pasteboard baseline at a gesture boundary (such as mouse-up
+/// or outbound drag completion) and schedules a fresh main-thread snapshot so stale tokens from
+/// before the boundary can never be reused as a fresh gesture baseline. No-op on non-macOS.
+pub fn os_invalidate_drag_pasteboard_baseline() {
+    #[cfg(target_os = "macos")]
+    mac::invalidate_drag_pasteboard_baseline();
+}
+
+/// Atomically verifies that the OS drag pasteboard changed from `baseline`, carries file types,
+/// and reads the dragged file paths in one synchronized snapshot.
+pub fn os_read_drag_if_changed(baseline: u64) -> Option<(u64, Vec<std::path::PathBuf>)> {
+    #[cfg(target_os = "macos")]
+    {
+        mac::read_drag_if_changed(baseline)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = baseline;
         None
     }
 }
@@ -200,12 +250,18 @@ pub fn prepare_os_drag_probe() {
 
 /// On Windows, returns `true` only while an external OLE/Shell drag-and-drop session is active
 /// (excluding plain text selection, scrollbars, menus, window moves, and our own presses).
+/// On macOS, fails closed (`false`) because macOS uses `NSPasteboardNameDrag` tokens instead of
+/// OLE window heuristics.
 pub fn os_external_drag_candidate() -> bool {
     #[cfg(target_os = "windows")]
     {
         win::external_drag_candidate()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        false
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         true
     }

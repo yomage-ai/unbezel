@@ -274,78 +274,46 @@ unsafe extern "C" {
     fn objc_registerClassPair(cls: ObjcClass);
 }
 
-#[link(name = "AppKit", kind = "framework")]
-unsafe extern "C" {
-    static NSPasteboardTypePNG: ObjcId;
-    static NSPasteboardTypeString: ObjcId;
-    static NSPasteboardTypeFileURL: ObjcId;
-    static NSPasteboardNameDrag: ObjcId;
+/// Confines all macOS `NSPasteboard` calls to the `AppKit` main thread while a GUI `NSApplication`
+/// `RunLoop` is active, serializing background clipboard/drag workers with CPUI and `AppKit` callbacks.
+pub fn enable_gui_pasteboard_main_thread_mode() {
+    locked_pasteboard::enable_main_thread_mode();
+}
+
+/// Signals macOS GUI shutdown so any background worker awaiting a main-thread `NSPasteboard`
+/// operation wakes immediately instead of hanging during process exit.
+pub fn shutdown_gui_pasteboard_main_thread_mode() {
+    locked_pasteboard::shutdown_main_thread_mode();
 }
 
 /// Returns the current macOS `NSPasteboardNameDrag` changeCount as an opaque token.
 ///
 /// Only increments when an actual OS drag-and-drop session starts (files, folders, images,
 /// or dragged text), avoiding false triggers during window moves or text selection.
+/// In GUI mode this is non-blocking on background threads: it returns the latest atomic snapshot
+/// and coalesces an asynchronous main-thread refresh.
 pub fn drag_pasteboard_token() -> Option<u64> {
-    let objc = PasteboardObjc::get().ok()?;
-    let _pool = AutoreleasePool::push();
-    // SAFETY: Standard read-only NSPasteboard lookup and NSInteger changeCount query.
-    unsafe {
-        let sel_with_name = sel_registerName(c"pasteboardWithName:".as_ptr());
-        if sel_with_name.is_null() || NSPasteboardNameDrag.is_null() {
-            return None;
-        }
-        let pb = objc_send_id_id(objc.cls_pasteboard.0, sel_with_name, NSPasteboardNameDrag);
-        if pb.is_null() {
-            return None;
-        }
-        let count = objc_send_isize(pb, objc.sel_change_count.0);
-        Some(count.cast_unsigned() as u64)
-    }
+    locked_pasteboard::drag_token_nonblocking()
 }
 
-const NS_PASTEBOARD_CONTENTS_CURRENT_HOST_ONLY: usize = 1 << 0;
+/// Invalidates the cached macOS drag-pasteboard baseline at a gesture boundary and triggers an
+/// asynchronous main-thread refresh so stale pre-gesture tokens are never reused.
+pub fn invalidate_drag_pasteboard_baseline() {
+    locked_pasteboard::invalidate_drag_baseline();
+}
 
-/// Returns `true` if an `NSPasteboard`'s `types` array carries file URLs, legacy filenames,
-/// or promised files.
-///
-/// Shared by drag-pasteboard detection (so only real file drags open the Coffee Table) and
-/// general clipboard inspection (so Finder `Cmd+C` file copies—which also populate
-/// `NSPasteboardTypeString` with the filename—are never published as plain-text clipboard offers).
-unsafe fn pasteboard_types_has_files(objc: &PasteboardObjc, types: ObjcId) -> bool {
-    // SAFETY: Caller holds an active autorelease pool and a non-null `NSArray` of type strings.
-    unsafe {
-        if !NSPasteboardTypeFileURL.is_null()
-            && objc_send_bool_id(types, objc.sel_contains_object.0, NSPasteboardTypeFileURL)
-        {
-            return true;
-        }
-        for uti in [
-            "NSFilenamesPboardType",
-            "com.apple.pasteboard.promised-file-url",
-        ] {
-            let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
-            if alloc_str.is_null() {
-                continue;
-            }
-            let ns_str = objc_send_id_ptr_usize_usize(
-                alloc_str,
-                objc.sel_init_with_bytes_length_encoding.0,
-                uti.as_ptr().cast::<c_void>(),
-                uti.len(),
-                NS_UTF8_STRING_ENCODING,
-            );
-            if ns_str.is_null() {
-                continue;
-            }
-            let matched = objc_send_bool_id(types, objc.sel_contains_object.0, ns_str);
-            objc_send_void(ns_str, objc.sel_release.0);
-            if matched {
-                return true;
-            }
-        }
-        false
-    }
+/// Synchronously refreshes and returns the live macOS `NSPasteboardNameDrag` changeCount for
+/// one-shot cross-screen handoffs (`return_drag`).
+pub fn refresh_drag_pasteboard_token() -> Option<u64> {
+    let pb = locked_pasteboard::PasteboardAccess::drag()?;
+    pb.drag_snapshot_and_cache(150).map(|(token, _)| token)
+}
+
+/// Atomically verifies that `NSPasteboardNameDrag` advanced past `baseline`, carries files,
+/// and reads the file paths in a single synchronized snapshot.
+pub fn read_drag_if_changed(baseline: u64) -> Option<(u64, Vec<std::path::PathBuf>)> {
+    let pb = locked_pasteboard::PasteboardAccess::drag()?;
+    pb.read_drag_if_changed(baseline)
 }
 
 /// Returns `true` if macOS `NSPasteboardNameDrag` currently carries file URLs or promised files.
@@ -353,26 +321,7 @@ unsafe fn pasteboard_types_has_files(objc: &PasteboardObjc, types: ObjcId) -> bo
 /// Used right after `drag_pasteboard_token()` changes so dragging files/folders/images anywhere
 /// on screen opens the Coffee Table drawer while dragging plain text or browser tabs does not.
 pub fn drag_pasteboard_has_files() -> bool {
-    let Ok(objc) = PasteboardObjc::get() else {
-        return false;
-    };
-    let _pool = AutoreleasePool::push();
-    // SAFETY: Standard read-only NSPasteboard lookup and NSArray containsObject: checks.
-    unsafe {
-        let sel_with_name = sel_registerName(c"pasteboardWithName:".as_ptr());
-        if sel_with_name.is_null() || NSPasteboardNameDrag.is_null() {
-            return false;
-        }
-        let pb = objc_send_id_id(objc.cls_pasteboard.0, sel_with_name, NSPasteboardNameDrag);
-        if pb.is_null() {
-            return false;
-        }
-        let types = objc_send_id(pb, objc.sel_types.0);
-        if types.is_null() {
-            return false;
-        }
-        pasteboard_types_has_files(objc, types)
-    }
+    locked_pasteboard::drag_has_files_nonblocking()
 }
 
 static SELF_OUTBOUND_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -405,7 +354,10 @@ unsafe extern "C" fn unbezel_drag_source_ended(
     _screen_pt: CGPoint,
     _operation: usize,
 ) {
-    SELF_OUTBOUND_DRAG_ACTIVE.store(false, Ordering::Release);
+    let _ = std::panic::catch_unwind(|| {
+        SELF_OUTBOUND_DRAG_ACTIVE.store(false, Ordering::Release);
+        locked_pasteboard::refresh_drag_cache_if_on_main();
+    });
 }
 
 unsafe fn get_or_create_drag_source() -> ObjcId {
@@ -497,20 +449,10 @@ extern "C" fn release_promise(context: *mut c_void) {
 }
 
 pub(crate) fn read_drag() -> Vec<std::path::PathBuf> {
-    let Ok(objc) = PasteboardObjc::get() else {
+    let Some(pb) = locked_pasteboard::PasteboardAccess::drag() else {
         return Vec::new();
     };
-    let _pool = AutoreleasePool::push();
-    let mut paths = Vec::new();
-    // SAFETY: same synchronous file URL reader as the clipboard, on the drag pasteboard.
-    unsafe {
-        let sel = sel_registerName(c"pasteboardWithName:".as_ptr());
-        let pb = objc_send_id_id(objc.cls_pasteboard.0, sel, NSPasteboardNameDrag);
-        if !pb.is_null() && unbezel_clip_read(pb, (&raw mut paths).cast(), append_clip_path) {
-            return paths;
-        }
-    }
-    Vec::new()
+    pb.read_drag_files().unwrap_or_default()
 }
 
 struct PeerDrag {
@@ -604,7 +546,6 @@ fn start_drag(
     if roots.is_empty() {
         return Err(PlatformError::Os("没有可拖出的文件".into()));
     }
-    let objc = PasteboardObjc::get()?;
     let _pool = AutoreleasePool::push();
 
     // SAFETY: Standard main-thread AppKit NSDraggingSession construction using validated selectors.
@@ -625,6 +566,11 @@ fn start_drag(
         let cls_workspace = objc_getClass(c"NSWorkspace".as_ptr());
         let cls_marray = objc_getClass(c"NSMutableArray".as_ptr());
         let cls_proc_info = objc_getClass(c"NSProcessInfo".as_ptr());
+        let cls_string = objc_getClass(c"NSString".as_ptr());
+        let sel_alloc = sel_registerName(c"alloc".as_ptr());
+        let sel_init_with_bytes_length_encoding =
+            sel_registerName(c"initWithBytes:length:encoding:".as_ptr());
+        let sel_release = sel_registerName(c"release".as_ptr());
         if cls_app.is_null()
             || cls_event.is_null()
             || cls_window.is_null()
@@ -633,6 +579,10 @@ fn start_drag(
             || cls_workspace.is_null()
             || cls_marray.is_null()
             || cls_proc_info.is_null()
+            || cls_string.is_null()
+            || sel_alloc.is_null()
+            || sel_init_with_bytes_length_encoding.is_null()
+            || sel_release.is_null()
         {
             return Err(PlatformError::Os("AppKit dragging classes unavailable".to_owned()));
         }
@@ -760,13 +710,13 @@ fn start_drag(
 
         for (idx, (path, folder)) in roots.iter().enumerate() {
             let path_str = path.to_string_lossy();
-            let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
+            let alloc_str = objc_send_id(cls_string, sel_alloc);
             if alloc_str.is_null() {
                 continue;
             }
             let ns_path = objc_send_id_ptr_usize_usize(
                 alloc_str,
-                objc.sel_init_with_bytes_length_encoding.0,
+                sel_init_with_bytes_length_encoding,
                 path_str.as_ptr().cast::<c_void>(),
                 path_str.len(),
                 NS_UTF8_STRING_ENCODING,
@@ -796,11 +746,11 @@ fn start_drag(
                 }
                 objc_send_id_id(cls_url, sel_file_url, ns_path)
             };
-            objc_send_void(ns_path, objc.sel_release.0);
+            objc_send_void(ns_path, sel_release);
             if writer.is_null() {
                 continue;
             }
-            let alloc_item = objc_send_id(cls_drag_item, objc.sel_alloc.0);
+            let alloc_item = objc_send_id(cls_drag_item, sel_alloc);
             if alloc_item.is_null() {
                 continue;
             }
@@ -867,6 +817,7 @@ fn start_drag(
             sel_registerName(c"setDraggingFormation:".as_ptr()),
             2,
         );
+        locked_pasteboard::refresh_drag_cache_if_on_main();
         Ok(())
     }
 }
@@ -2027,6 +1978,14 @@ impl InputCapture for MacInputCapture {
         self.globals.dispatcher.tracker().snapshot()
     }
 
+    fn refresh_drag_pasteboard_token(&self) -> Option<u64> {
+        refresh_drag_pasteboard_token()
+    }
+
+    fn read_drag_if_changed(&self, baseline: u64) -> Option<(u64, Vec<std::path::PathBuf>)> {
+        read_drag_if_changed(baseline)
+    }
+
     fn capture_diagnostics(&self) -> CaptureDiagnostics {
         let fallback = self
             .globals
@@ -2694,159 +2653,925 @@ impl Drop for AutoreleasePool {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 struct SendObjcPtr(*mut c_void);
 
-// SAFETY: Objective-C Class/SEL pointers are immutable process-lifetime pointers, and
-// test pasteboard handles are accessed exclusively under `pasteboard_lock`.
+#[cfg(test)]
+// SAFETY: Private test pasteboard handles are accessed exclusively inside `locked_pasteboard`
+// under `GENERAL_PASTEBOARD_LOCK`.
 unsafe impl Send for SendObjcPtr {}
+#[cfg(test)]
 // SAFETY: See above.
 unsafe impl Sync for SendObjcPtr {}
 
-#[derive(Clone, Copy)]
-struct PasteboardObjc {
-    cls_pasteboard: SendObjcPtr,
-    cls_data: SendObjcPtr,
-    cls_string: SendObjcPtr,
-    sel_general_pasteboard: SendObjcPtr,
-    sel_change_count: SendObjcPtr,
-    sel_types: SendObjcPtr,
-    sel_contains_object: SendObjcPtr,
-    sel_clear_contents: SendObjcPtr,
-    sel_prepare_for_new_contents_with_options: SendObjcPtr,
-    sel_data_for_type: SendObjcPtr,
-    sel_string_for_type: SendObjcPtr,
-    sel_set_data_for_type: SendObjcPtr,
-    sel_set_string_for_type: SendObjcPtr,
-    sel_data_with_bytes_length: SendObjcPtr,
-    sel_length: SendObjcPtr,
-    sel_bytes: SendObjcPtr,
-    sel_alloc: SendObjcPtr,
-    sel_init_with_bytes_length_encoding: SendObjcPtr,
-    sel_release: SendObjcPtr,
-    sel_length_of_bytes_using_encoding: SendObjcPtr,
-    sel_data_using_encoding: SendObjcPtr,
+/// Encapsulates every macOS `NSPasteboard` FFI symbol and operation behind dedicated process-global
+/// locks (`GENERAL_PASTEBOARD_LOCK` and `DRAG_PASTEBOARD_LOCK`), `AutoreleasePool` scoping, and the
+/// Objective-C ARC `@try/@catch` + main-thread executor in `mac_pasteboard.m`.
+///
+/// - In GUI mode (`unbezel-app`), all `generalPasteboard` and `NSPasteboardNameDrag` operations run
+///   exclusively on the macOS main thread via a cancellable `dispatch_async(dispatch_get_main_queue())`
+///   executor so background workers can never race with CPUI or `AppKit`'s main-thread pasteboard access.
+/// - In headless/CLI/test mode (no running `AppKit` `RunLoop`), general and drag pasteboards serialize
+///   independently on `GENERAL_PASTEBOARD_LOCK` and `DRAG_PASTEBOARD_LOCK` so a slow clipboard
+///   provider never stalls drag probes.
+mod locked_pasteboard {
     #[cfg(test)]
-    sel_pasteboard_with_unique_name: SendObjcPtr,
+    use super::SendObjcPtr;
+    use super::{
+        AtomicBool, AutoreleasePool, Mutex, Ordering, PlatformError, c_char, c_void,
+        is_outbound_drag_active, ptr,
+    };
     #[cfg(test)]
-    sel_retain: SendObjcPtr,
-    #[cfg(test)]
-    sel_release_globally: SendObjcPtr,
-}
+    use std::sync::atomic::AtomicUsize;
 
-static PASTEBOARD_OBJC: OnceLock<Option<PasteboardObjc>> = OnceLock::new();
+    const UNBEZEL_PB_OK: i32 = 0;
+    const UNBEZEL_PB_UNAVAILABLE: i32 = 1;
+    const UNBEZEL_PB_BUSY: i32 = 2;
+    const UNBEZEL_PB_TIMEOUT: i32 = 3;
+    const UNBEZEL_PB_CANCELLED: i32 = 4;
+    const UNBEZEL_PB_NOT_FOUND: i32 = 5;
+    const UNBEZEL_PB_UNCHANGED: i32 = 7;
 
-impl PasteboardObjc {
-    fn get() -> Result<&'static Self, PlatformError> {
-        PASTEBOARD_OBJC
-            .get_or_init(Self::resolve)
-            .as_ref()
-            .ok_or_else(|| PlatformError::Clipboard("AppKit NSPasteboard unavailable".to_owned()))
+    #[derive(Default)]
+    struct DragCacheState {
+        snapshot: Option<(u64, bool)>,
+        confirmed_gen: u64,
+        required_gen: u64,
     }
 
-    fn resolve() -> Option<Self> {
-        // SAFETY: Queries immutable Objective-C runtime class/selector pointers and validates
-        // that AppKit's exported pasteboard type constants are linked and non-null.
-        unsafe {
-            if NSPasteboardTypePNG.is_null() || NSPasteboardTypeString.is_null() {
-                return None;
-            }
-            let cls_pasteboard = objc_getClass(c"NSPasteboard".as_ptr());
-            let cls_data = objc_getClass(c"NSData".as_ptr());
-            let cls_string = objc_getClass(c"NSString".as_ptr());
-            let sel_general_pasteboard = sel_registerName(c"generalPasteboard".as_ptr());
-            let sel_change_count = sel_registerName(c"changeCount".as_ptr());
-            let sel_types = sel_registerName(c"types".as_ptr());
-            let sel_contains_object = sel_registerName(c"containsObject:".as_ptr());
-            let sel_clear_contents = sel_registerName(c"clearContents".as_ptr());
-            let sel_prepare_local = sel_registerName(c"prepareForNewContentsWithOptions:".as_ptr());
-            let sel_data_for_type = sel_registerName(c"dataForType:".as_ptr());
-            let sel_string_for_type = sel_registerName(c"stringForType:".as_ptr());
-            let sel_set_data_for_type = sel_registerName(c"setData:forType:".as_ptr());
-            let sel_set_string_for_type = sel_registerName(c"setString:forType:".as_ptr());
-            let sel_data_with_bytes_length = sel_registerName(c"dataWithBytes:length:".as_ptr());
-            let sel_length = sel_registerName(c"length".as_ptr());
-            let sel_bytes = sel_registerName(c"bytes".as_ptr());
-            let sel_alloc = sel_registerName(c"alloc".as_ptr());
-            let sel_init_with_bytes_length_encoding =
-                sel_registerName(c"initWithBytes:length:encoding:".as_ptr());
-            let sel_release = sel_registerName(c"release".as_ptr());
-            let sel_length_of_bytes_using_encoding =
-                sel_registerName(c"lengthOfBytesUsingEncoding:".as_ptr());
-            let sel_data_using_encoding = sel_registerName(c"dataUsingEncoding:".as_ptr());
-            #[cfg(test)]
-            let sel_pasteboard_with_unique_name =
-                sel_registerName(c"pasteboardWithUniqueName".as_ptr());
-            #[cfg(test)]
-            let sel_retain = sel_registerName(c"retain".as_ptr());
-            #[cfg(test)]
-            let sel_release_globally = sel_registerName(c"releaseGlobally".as_ptr());
+    static GENERAL_PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+    static DRAG_PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
+    static DRAG_CACHE: Mutex<DragCacheState> = Mutex::new(DragCacheState {
+        snapshot: None,
+        confirmed_gen: 0,
+        required_gen: 0,
+    });
+    static DRAG_REFRESH_INFLIGHT: AtomicBool = AtomicBool::new(false);
 
-            let required = [
-                cls_pasteboard,
-                cls_data,
-                cls_string,
-                sel_general_pasteboard,
-                sel_change_count,
-                sel_types,
-                sel_contains_object,
-                sel_clear_contents,
-                sel_data_for_type,
-                sel_string_for_type,
-                sel_set_data_for_type,
-                sel_set_string_for_type,
-                sel_data_with_bytes_length,
-                sel_length,
-                sel_bytes,
-                sel_alloc,
-                sel_init_with_bytes_length_encoding,
-                sel_release,
-                sel_length_of_bytes_using_encoding,
-                sel_data_using_encoding,
-            ];
-            if required.iter().any(|p| p.is_null()) {
-                return None;
+    #[cfg(test)]
+    static TEST_GENERAL_ENTER_LOCK: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(test)]
+    static TEST_GENERAL_ENTER_NATIVE: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(test)]
+    static TEST_DRAG_ENTER_LOCK: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(test)]
+    static TEST_DRAG_ENTER_NATIVE: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" {
+        fn unbezel_mac_pb_enable_main_thread_mode();
+        fn unbezel_mac_pb_shutdown();
+        fn unbezel_mac_pb_is_main_thread_mode() -> bool;
+        fn unbezel_mac_pb_is_main_thread() -> bool;
+        fn unbezel_mac_pb_free_bytes(ptr: *mut u8);
+
+        fn unbezel_mac_pb_change_count(test_pb: *mut c_void, out_count: *mut i64) -> i32;
+        fn unbezel_mac_pb_read_meta(
+            test_pb: *mut c_void,
+            last_seen_count: i64,
+            has_last_seen: bool,
+            out_count: *mut i64,
+            out_changed: *mut bool,
+            out_has_png: *mut bool,
+            out_png_len: *mut u64,
+            out_has_text: *mut bool,
+            out_text_len: *mut u64,
+        ) -> i32;
+        fn unbezel_mac_pb_read_bytes(
+            test_pb: *mut c_void,
+            is_png: bool,
+            out_buf: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> i32;
+        fn unbezel_mac_pb_write_bytes(
+            test_pb: *mut c_void,
+            is_png: bool,
+            bytes: *const u8,
+            len: usize,
+            reconcile_ctx: *mut c_void,
+            on_reconcile: extern "C" fn(*mut c_void, bool, i64),
+            release_ctx: extern "C" fn(*mut c_void),
+        ) -> i32;
+        fn unbezel_mac_pb_write_sensitive_text(
+            test_pb: *mut c_void,
+            utf8: *const u8,
+            len: usize,
+            reconcile_ctx: *mut c_void,
+            on_reconcile: extern "C" fn(*mut c_void, bool, i64),
+            release_ctx: extern "C" fn(*mut c_void),
+        ) -> i32;
+        fn unbezel_mac_pb_read_files(
+            test_pb: *mut c_void,
+            ctx: *mut c_void,
+            append: extern "C" fn(*mut c_void, *const c_char),
+        ) -> i32;
+        fn unbezel_mac_pb_install_file_promises(
+            test_pb: *mut c_void,
+            contexts: *const *mut c_void,
+            count: usize,
+            prepare: extern "C" fn(*mut c_void, *mut bool) -> *const c_char,
+            release: extern "C" fn(*mut c_void),
+            reconcile_ctx: *mut c_void,
+            on_reconcile: extern "C" fn(*mut c_void, bool, i64),
+            release_reconcile_ctx: extern "C" fn(*mut c_void),
+        ) -> i32;
+        fn unbezel_mac_pb_drag_snapshot(
+            out_count: *mut i64,
+            out_has_files: *mut bool,
+            timeout_ms: u32,
+        ) -> i32;
+        fn unbezel_mac_pb_drag_refresh_async(
+            generation: u64,
+            on_done: extern "C" fn(u64, bool, i64, bool),
+        );
+        fn unbezel_mac_pb_read_drag_files(
+            ctx: *mut c_void,
+            append: extern "C" fn(*mut c_void, *const c_char),
+        ) -> i32;
+        fn unbezel_mac_pb_read_drag_if_changed(
+            baseline: i64,
+            out_count: *mut i64,
+            out_has_files: *mut bool,
+            ctx: *mut c_void,
+            append: extern "C" fn(*mut c_void, *const c_char),
+        ) -> i32;
+
+        #[cfg(test)]
+        fn unbezel_mac_pb_provider_enter();
+        #[cfg(test)]
+        fn unbezel_mac_pb_provider_leave();
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_reset_mode();
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_active_waiter_count() -> usize;
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_configure_async_pause(
+            async_on_bg_queue: bool,
+            timeout_override_ms: u32,
+            pause_fn: Option<extern "C" fn(*mut c_void)>,
+            pause_ctx: *mut c_void,
+        );
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_create_unique() -> *mut c_void;
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_retain(raw_pb: *mut c_void) -> *mut c_void;
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_release(raw_pb: *mut c_void, release_globally: bool);
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_has_file_url_data(raw_pb: *mut c_void) -> bool;
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_contains_type(raw_pb: *mut c_void, uti_utf8: *const c_char) -> bool;
+        #[cfg(test)]
+        fn unbezel_mac_pb_test_write_file_and_filename(
+            raw_pb: *mut c_void,
+            uti_utf8: *const c_char,
+            payload: *const u8,
+            payload_len: usize,
+            filename_utf8: *const c_char,
+        ) -> bool;
+    }
+
+    extern "C" fn append_clip_path(context: *mut c_void, name: *const c_char) {
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: synchronous callback with a valid fileSystemRepresentation and exclusive vector.
+            unsafe {
+                use std::os::unix::ffi::OsStrExt;
+                let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
+                (*context.cast::<Vec<std::path::PathBuf>>())
+                    .push(std::ffi::OsStr::from_bytes(bytes).into());
             }
-            #[cfg(test)]
-            if sel_pasteboard_with_unique_name.is_null()
-                || sel_retain.is_null()
-                || sel_release_globally.is_null()
+        });
+    }
+
+    extern "C" fn on_drag_refresh_done(generation: u64, ok: bool, count: i64, has_files: bool) {
+        let _ = std::panic::catch_unwind(|| {
+            let needs_followup = {
+                let mut cache = DRAG_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if ok && generation >= cache.confirmed_gen {
+                    cache.snapshot = Some((count.cast_unsigned(), has_files));
+                    cache.confirmed_gen = generation;
+                }
+                cache.confirmed_gen < cache.required_gen
+            };
+            DRAG_REFRESH_INFLIGHT.store(false, Ordering::Release);
+            if needs_followup && ok {
+                trigger_drag_refresh_async();
+            }
+        });
+    }
+
+    pub(super) fn enable_main_thread_mode() {
+        // SAFETY: Installs the process-wide main-thread pasteboard executor mode and termination observer.
+        unsafe { unbezel_mac_pb_enable_main_thread_mode() };
+        {
+            let mut cache = DRAG_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.snapshot = None;
+            cache.required_gen = cache.required_gen.saturating_add(1);
+        }
+        trigger_drag_refresh_async();
+    }
+
+    pub(super) fn shutdown_main_thread_mode() {
+        // SAFETY: Cancels and wakes all pending main-thread pasteboard waiters cleanly on GUI exit.
+        unsafe { unbezel_mac_pb_shutdown() };
+    }
+
+    fn trigger_drag_refresh_async() {
+        if DRAG_REFRESH_INFLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let generation = {
+                let cache = DRAG_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.required_gen.max(cache.confirmed_gen)
+            };
+            // SAFETY: `on_drag_refresh_done` catches panics and always resets `DRAG_REFRESH_INFLIGHT`.
+            unsafe { unbezel_mac_pb_drag_refresh_async(generation, on_drag_refresh_done) };
+        }
+    }
+
+    pub(super) fn invalidate_drag_baseline() {
+        // SAFETY: Read-only executor mode and thread queries.
+        let (main_mode, on_main) = unsafe {
+            (
+                unbezel_mac_pb_is_main_thread_mode(),
+                unbezel_mac_pb_is_main_thread(),
+            )
+        };
+        if main_mode && !on_main {
             {
-                return None;
+                let mut cache = DRAG_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.required_gen = cache.required_gen.saturating_add(1);
+            }
+            trigger_drag_refresh_async();
+        } else if let Some(pb) = PasteboardAccess::drag() {
+            let _ = pb.drag_snapshot_and_cache(150);
+        }
+    }
+
+    pub(super) fn refresh_drag_cache_if_on_main() {
+        // SAFETY: Read-only thread check before inline main-thread drag snapshot refresh.
+        if unsafe { unbezel_mac_pb_is_main_thread() }
+            && let Some(pb) = PasteboardAccess::drag()
+        {
+            let _ = pb.drag_snapshot_and_cache(100);
+        }
+    }
+
+    pub(super) fn drag_token_nonblocking() -> Option<u64> {
+        // SAFETY: Read-only atomic/lock queries for executor mode and current thread.
+        let (main_mode, on_main) = unsafe {
+            (
+                unbezel_mac_pb_is_main_thread_mode(),
+                unbezel_mac_pb_is_main_thread(),
+            )
+        };
+        if main_mode && !on_main {
+            let confirmed = {
+                let cache = DRAG_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (cache.confirmed_gen >= cache.required_gen)
+                    .then_some(cache.snapshot)
+                    .flatten()
+            };
+            if !is_outbound_drag_active() {
+                trigger_drag_refresh_async();
+            }
+            return confirmed.map(|(token, _)| token);
+        }
+        PasteboardAccess::drag()?
+            .drag_snapshot_and_cache(200)
+            .map(|(t, _)| t)
+    }
+
+    pub(super) fn drag_has_files_nonblocking() -> bool {
+        // SAFETY: Read-only atomic/lock queries for executor mode and current thread.
+        let (main_mode, on_main) = unsafe {
+            (
+                unbezel_mac_pb_is_main_thread_mode(),
+                unbezel_mac_pb_is_main_thread(),
+            )
+        };
+        if main_mode && !on_main {
+            let cache = DRAG_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return cache.confirmed_gen >= cache.required_gen
+                && cache.snapshot.is_some_and(|(_, has_files)| has_files);
+        }
+        PasteboardAccess::drag()
+            .and_then(|pb| pb.drag_snapshot_and_cache(200))
+            .is_some_and(|(_, has_files)| has_files)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PasteboardDomain {
+        General,
+        Drag,
+    }
+
+    pub(super) struct MetaSample {
+        pub(super) change_count: isize,
+        pub(super) changed: bool,
+        pub(super) mime_types: Vec<String>,
+        pub(super) total_bytes: u64,
+    }
+
+    fn status_to_error(status: i32, context: &str) -> PlatformError {
+        let detail = match status {
+            UNBEZEL_PB_UNAVAILABLE => "AppKit NSPasteboard unavailable",
+            UNBEZEL_PB_BUSY => "macOS pasteboard busy in active promise provider",
+            UNBEZEL_PB_TIMEOUT => "macOS main-thread pasteboard operation timed out",
+            UNBEZEL_PB_CANCELLED => "macOS pasteboard executor shutting down",
+            _ => context,
+        };
+        PlatformError::Clipboard(detail.to_owned())
+    }
+
+    /// RAII guard combining exclusive domain serialization (`GENERAL_PASTEBOARD_LOCK` or
+    /// `DRAG_PASTEBOARD_LOCK`) with a thread-local `AutoreleasePool`.
+    ///
+    /// Field drop order is structural and guaranteed by Rust (declaration order):
+    /// `_pool` drops BEFORE `_lock`, so autoreleased `AppKit` objects always drain while the
+    /// domain lock is still held.
+    pub(super) struct PasteboardAccess<'a> {
+        pb: *mut c_void,
+        domain: PasteboardDomain,
+        _pool: AutoreleasePool,
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl PasteboardAccess<'static> {
+        fn acquire_locked(
+            domain: PasteboardDomain,
+            test_pb: *mut c_void,
+        ) -> Result<Self, PlatformError> {
+            let lock_ref = match domain {
+                PasteboardDomain::General => &GENERAL_PASTEBOARD_LOCK,
+                PasteboardDomain::Drag => &DRAG_PASTEBOARD_LOCK,
+            };
+            #[cfg(test)]
+            match domain {
+                PasteboardDomain::General => {
+                    TEST_GENERAL_ENTER_LOCK.fetch_add(1, Ordering::AcqRel);
+                }
+                PasteboardDomain::Drag => {
+                    TEST_DRAG_ENTER_LOCK.fetch_add(1, Ordering::AcqRel);
+                }
             }
 
-            Some(Self {
-                cls_pasteboard: SendObjcPtr(cls_pasteboard),
-                cls_data: SendObjcPtr(cls_data),
-                cls_string: SendObjcPtr(cls_string),
-                sel_general_pasteboard: SendObjcPtr(sel_general_pasteboard),
-                sel_change_count: SendObjcPtr(sel_change_count),
-                sel_types: SendObjcPtr(sel_types),
-                sel_contains_object: SendObjcPtr(sel_contains_object),
-                sel_clear_contents: SendObjcPtr(sel_clear_contents),
-                sel_prepare_for_new_contents_with_options: SendObjcPtr(sel_prepare_local),
-                sel_data_for_type: SendObjcPtr(sel_data_for_type),
-                sel_string_for_type: SendObjcPtr(sel_string_for_type),
-                sel_set_data_for_type: SendObjcPtr(sel_set_data_for_type),
-                sel_set_string_for_type: SendObjcPtr(sel_set_string_for_type),
-                sel_data_with_bytes_length: SendObjcPtr(sel_data_with_bytes_length),
-                sel_length: SendObjcPtr(sel_length),
-                sel_bytes: SendObjcPtr(sel_bytes),
-                sel_alloc: SendObjcPtr(sel_alloc),
-                sel_init_with_bytes_length_encoding: SendObjcPtr(
-                    sel_init_with_bytes_length_encoding,
-                ),
-                sel_release: SendObjcPtr(sel_release),
-                sel_length_of_bytes_using_encoding: SendObjcPtr(sel_length_of_bytes_using_encoding),
-                sel_data_using_encoding: SendObjcPtr(sel_data_using_encoding),
-                #[cfg(test)]
-                sel_pasteboard_with_unique_name: SendObjcPtr(sel_pasteboard_with_unique_name),
-                #[cfg(test)]
-                sel_retain: SendObjcPtr(sel_retain),
-                #[cfg(test)]
-                sel_release_globally: SendObjcPtr(sel_release_globally),
+            // In GUI mode, if a caller is already on the main thread, never block on a lock that
+            // could be held by a background worker waiting on `dispatch_get_main_queue()`.
+            // SAFETY: Read-only executor mode and thread queries.
+            let nonblocking_on_main = test_pb.is_null()
+                && unsafe {
+                    unbezel_mac_pb_is_main_thread_mode() && unbezel_mac_pb_is_main_thread()
+                };
+            let lock = if nonblocking_on_main {
+                match lock_ref.try_lock() {
+                    Ok(guard) => guard,
+                    Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Err(PlatformError::Clipboard(
+                            "macOS pasteboard busy on main thread".to_owned(),
+                        ));
+                    }
+                }
+            } else {
+                lock_ref
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
+
+            #[cfg(test)]
+            match domain {
+                PasteboardDomain::General => {
+                    TEST_GENERAL_ENTER_NATIVE.fetch_add(1, Ordering::AcqRel);
+                }
+                PasteboardDomain::Drag => {
+                    TEST_DRAG_ENTER_NATIVE.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+
+            let pool = AutoreleasePool::push();
+            Ok(Self {
+                pb: test_pb,
+                domain,
+                _pool: pool,
+                _lock: lock,
             })
         }
+
+        pub(super) fn general() -> Result<Self, PlatformError> {
+            Self::acquire_locked(PasteboardDomain::General, ptr::null_mut())
+        }
+
+        pub(super) fn drag() -> Option<Self> {
+            Self::acquire_locked(PasteboardDomain::Drag, ptr::null_mut()).ok()
+        }
+
+        #[cfg(test)]
+        pub(super) fn from_test_handle(pb: SendObjcPtr) -> Result<Self, PlatformError> {
+            if pb.0.is_null() {
+                return Err(PlatformError::Clipboard(
+                    "test pasteboard handle is null".to_owned(),
+                ));
+            }
+            Self::acquire_locked(PasteboardDomain::General, pb.0)
+        }
+    }
+
+    impl PasteboardAccess<'_> {
+        pub(super) fn change_count(&self) -> Result<isize, PlatformError> {
+            debug_assert!(self.domain == PasteboardDomain::General);
+            let mut count = 0i64;
+            // SAFETY: Calls ARC `@try/@catch` C bridge under `PasteboardAccess`.
+            let st = unsafe { unbezel_mac_pb_change_count(self.pb, &raw mut count) };
+            if st == UNBEZEL_PB_OK {
+                Ok(count as isize)
+            } else {
+                Err(status_to_error(st, "macOS pasteboard changeCount failed"))
+            }
+        }
+
+        pub(super) fn drag_snapshot_and_cache(&self, timeout_ms: u32) -> Option<(u64, bool)> {
+            debug_assert!(self.domain == PasteboardDomain::Drag);
+            let gen_before = {
+                let cache = DRAG_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.required_gen.max(cache.confirmed_gen)
+            };
+            let mut count = 0i64;
+            let mut has_files = false;
+            // SAFETY: Calls ARC `@try/@catch` drag snapshot bridge under `PasteboardAccess`.
+            let st = unsafe {
+                unbezel_mac_pb_drag_snapshot(&raw mut count, &raw mut has_files, timeout_ms)
+            };
+            if st != UNBEZEL_PB_OK {
+                return None;
+            }
+            let token = count.cast_unsigned();
+            let mut cache = DRAG_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if gen_before >= cache.confirmed_gen {
+                cache.snapshot = Some((token, has_files));
+                cache.confirmed_gen = gen_before;
+            }
+            Some((token, has_files))
+        }
+
+        pub(super) fn read_drag_if_changed(
+            &self,
+            baseline: u64,
+        ) -> Option<(u64, Vec<std::path::PathBuf>)> {
+            debug_assert!(self.domain == PasteboardDomain::Drag);
+            let gen_before = {
+                let cache = DRAG_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.required_gen.max(cache.confirmed_gen)
+            };
+            let mut count = 0i64;
+            let mut has_files = false;
+            let mut paths = Vec::new();
+            // SAFETY: Atomically checks `changeCount != baseline`, `has_files`, and reads paths.
+            let st = unsafe {
+                unbezel_mac_pb_read_drag_if_changed(
+                    baseline.cast_signed(),
+                    &raw mut count,
+                    &raw mut has_files,
+                    (&raw mut paths).cast(),
+                    append_clip_path,
+                )
+            };
+            if st == UNBEZEL_PB_OK || st == UNBEZEL_PB_UNCHANGED {
+                let token = count.cast_unsigned();
+                let mut cache = DRAG_CACHE
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if gen_before >= cache.confirmed_gen {
+                    cache.snapshot = Some((token, has_files));
+                    cache.confirmed_gen = gen_before;
+                }
+                if st == UNBEZEL_PB_OK && !paths.is_empty() {
+                    return Some((token, paths));
+                }
+            }
+            None
+        }
+
+        pub(super) fn read_files(&self) -> Result<Vec<std::path::PathBuf>, PlatformError> {
+            debug_assert!(self.domain == PasteboardDomain::General);
+            let mut paths = Vec::new();
+            // SAFETY: `unbezel_mac_pb_read_files` replays paths synchronously before returning.
+            let st = unsafe {
+                unbezel_mac_pb_read_files(self.pb, (&raw mut paths).cast(), append_clip_path)
+            };
+            if st == UNBEZEL_PB_OK {
+                Ok(paths)
+            } else {
+                Err(status_to_error(st, "无法读取文件剪贴板"))
+            }
+        }
+
+        pub(super) fn read_drag_files(&self) -> Result<Vec<std::path::PathBuf>, PlatformError> {
+            debug_assert!(self.domain == PasteboardDomain::Drag);
+            let mut paths = Vec::new();
+            // SAFETY: `unbezel_mac_pb_read_drag_files` replays paths synchronously before returning.
+            let st = unsafe {
+                unbezel_mac_pb_read_drag_files((&raw mut paths).cast(), append_clip_path)
+            };
+            if st == UNBEZEL_PB_OK {
+                Ok(paths)
+            } else {
+                Err(status_to_error(st, "无法读取拖放文件"))
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(super) unsafe fn write_file_promises(
+            &self,
+            roots: &[*mut c_void],
+            prepare: extern "C" fn(*mut c_void, *mut bool) -> *const c_char,
+            release: extern "C" fn(*mut c_void),
+            reconcile_ctx: *mut c_void,
+            on_reconcile: extern "C" fn(*mut c_void, bool, i64),
+            release_reconcile_ctx: extern "C" fn(*mut c_void),
+        ) -> Result<(), PlatformError> {
+            debug_assert!(self.domain == PasteboardDomain::General);
+            // SAFETY: Ownership of `roots` and `reconcile_ctx` transfers to the ObjC bridge,
+            // which releases all un-adopted contexts and invokes `on_reconcile` whenever a
+            // started installation finishes (including late completion after timeout).
+            let st = unsafe {
+                unbezel_mac_pb_install_file_promises(
+                    self.pb,
+                    roots.as_ptr(),
+                    roots.len(),
+                    prepare,
+                    release,
+                    reconcile_ctx,
+                    on_reconcile,
+                    release_reconcile_ctx,
+                )
+            };
+            if st == UNBEZEL_PB_OK {
+                Ok(())
+            } else {
+                Err(status_to_error(st, "无法写入文件剪贴板"))
+            }
+        }
+
+        pub(super) fn read_meta(
+            &self,
+            last_seen: isize,
+        ) -> Result<Option<MetaSample>, PlatformError> {
+            debug_assert!(self.domain == PasteboardDomain::General);
+            let mut count = 0i64;
+            let mut changed = false;
+            let mut has_png = false;
+            let mut png_len = 0u64;
+            let mut has_text = false;
+            let mut text_len = 0u64;
+            let has_last_seen = last_seen != isize::MIN;
+            // SAFETY: Calls ARC `@try/@catch` metadata bridge under `PasteboardAccess`.
+            let st = unsafe {
+                unbezel_mac_pb_read_meta(
+                    self.pb,
+                    last_seen as i64,
+                    has_last_seen,
+                    &raw mut count,
+                    &raw mut changed,
+                    &raw mut has_png,
+                    &raw mut png_len,
+                    &raw mut has_text,
+                    &raw mut text_len,
+                )
+            };
+            if st == UNBEZEL_PB_BUSY {
+                return Ok(None);
+            }
+            if st != UNBEZEL_PB_OK {
+                return Err(status_to_error(st, "macOS pasteboard metadata read failed"));
+            }
+            let mut mime_types = Vec::with_capacity(2);
+            let mut total_bytes = 0u64;
+            if has_png && png_len > 0 {
+                total_bytes = total_bytes.max(png_len);
+                mime_types.push("image/png".to_owned());
+            }
+            if has_text && text_len > 0 {
+                total_bytes = total_bytes.max(text_len);
+                mime_types.push("text/plain".to_owned());
+            }
+            Ok(Some(MetaSample {
+                change_count: count as isize,
+                changed,
+                mime_types,
+                total_bytes,
+            }))
+        }
+
+        pub(super) fn read_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
+            debug_assert!(self.domain == PasteboardDomain::General);
+            let is_png = mime_type == "image/png";
+            let mut buf: *mut u8 = ptr::null_mut();
+            let mut len = 0usize;
+            // SAFETY: Calls ARC `@try/@catch` byte reader; non-null `buf` is freed via `unbezel_mac_pb_free_bytes`.
+            let st =
+                unsafe { unbezel_mac_pb_read_bytes(self.pb, is_png, &raw mut buf, &raw mut len) };
+            if st == UNBEZEL_PB_OK {
+                if buf.is_null() || len == 0 {
+                    if !buf.is_null() {
+                        // SAFETY: Allocated by `malloc` in `unbezel_mac_pb_read_bytes`.
+                        unsafe { unbezel_mac_pb_free_bytes(buf) };
+                    }
+                    return Ok(Vec::new());
+                }
+                // SAFETY: Valid `malloc` buffer of `len` bytes returned by `unbezel_mac_pb_read_bytes`.
+                let out = unsafe { std::slice::from_raw_parts(buf, len).to_vec() };
+                // SAFETY: Paired free for `unbezel_mac_pb_read_bytes`.
+                unsafe { unbezel_mac_pb_free_bytes(buf) };
+                Ok(out)
+            } else if st == UNBEZEL_PB_NOT_FOUND {
+                let msg = if is_png {
+                    "macOS pasteboard does not contain image/png"
+                } else {
+                    "macOS pasteboard does not contain text/plain"
+                };
+                Err(PlatformError::Clipboard(msg.to_owned()))
+            } else {
+                Err(status_to_error(st, "macOS pasteboard byte read failed"))
+            }
+        }
+
+        pub(super) unsafe fn write_bytes(
+            &self,
+            mime_type: &str,
+            bytes: &[u8],
+            reconcile_ctx: *mut c_void,
+            on_reconcile: extern "C" fn(*mut c_void, bool, i64),
+            release_ctx: extern "C" fn(*mut c_void),
+        ) -> Result<(), PlatformError> {
+            debug_assert!(self.domain == PasteboardDomain::General);
+            let is_png = mime_type == "image/png";
+            let lossy_text;
+            let raw = if is_png {
+                bytes
+            } else {
+                lossy_text = String::from_utf8_lossy(bytes);
+                lossy_text.as_bytes()
+            };
+            // SAFETY: Calls ARC `@try/@catch` byte writer; `raw` is copied before dispatch and
+            // `reconcile_ctx` ownership transfers to `UnbezelPbReconcileBox`.
+            let st = unsafe {
+                unbezel_mac_pb_write_bytes(
+                    self.pb,
+                    is_png,
+                    if raw.is_empty() {
+                        ptr::null()
+                    } else {
+                        raw.as_ptr()
+                    },
+                    raw.len(),
+                    reconcile_ctx,
+                    on_reconcile,
+                    release_ctx,
+                )
+            };
+            if st == UNBEZEL_PB_OK {
+                Ok(())
+            } else {
+                let fallback = if is_png {
+                    "NSPasteboard setData:forType: returned NO"
+                } else {
+                    "NSPasteboard setString:forType: returned NO"
+                };
+                Err(status_to_error(st, fallback))
+            }
+        }
+
+        pub(super) unsafe fn write_sensitive_text(
+            &self,
+            text: &str,
+            reconcile_ctx: *mut c_void,
+            on_reconcile: extern "C" fn(*mut c_void, bool, i64),
+            release_ctx: extern "C" fn(*mut c_void),
+        ) -> Result<(), PlatformError> {
+            debug_assert!(self.domain == PasteboardDomain::General);
+            let raw = text.as_bytes();
+            // SAFETY: Calls ARC `@try/@catch` sensitive text writer; `raw` is copied before
+            // dispatch and `reconcile_ctx` ownership transfers to `UnbezelPbReconcileBox`.
+            let st = unsafe {
+                unbezel_mac_pb_write_sensitive_text(
+                    self.pb,
+                    if raw.is_empty() {
+                        ptr::null()
+                    } else {
+                        raw.as_ptr()
+                    },
+                    raw.len(),
+                    reconcile_ctx,
+                    on_reconcile,
+                    release_ctx,
+                )
+            };
+            if st == UNBEZEL_PB_OK {
+                Ok(())
+            } else {
+                Err(status_to_error(
+                    st,
+                    "NSPasteboard setString:forType: returned NO",
+                ))
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn read_raw_file_url_data(&self) -> bool {
+            // SAFETY: Private test pasteboard queried under `PasteboardAccess`.
+            unsafe { unbezel_mac_pb_test_has_file_url_data(self.pb) }
+        }
+
+        #[cfg(test)]
+        pub(super) fn contains_type_names(&self, names: &[&str]) -> bool {
+            for marker in names {
+                let Ok(cstr) = std::ffi::CString::new(*marker) else {
+                    return false;
+                };
+                // SAFETY: Private test pasteboard queried under `PasteboardAccess`.
+                if !unsafe { unbezel_mac_pb_test_contains_type(self.pb, cstr.as_ptr()) } {
+                    return false;
+                }
+            }
+            true
+        }
+
+        #[cfg(test)]
+        pub(super) fn write_raw_file_and_filename(
+            &self,
+            file_uti: &str,
+            payload: &[u8],
+            filename: &str,
+        ) {
+            let c_uti = std::ffi::CString::new(file_uti).expect("valid uti");
+            let c_name = std::ffi::CString::new(filename).expect("valid filename");
+            // SAFETY: Private test pasteboard mutated under `PasteboardAccess`.
+            let ok = unsafe {
+                unbezel_mac_pb_test_write_file_and_filename(
+                    self.pb,
+                    c_uti.as_ptr(),
+                    payload.as_ptr(),
+                    payload.len(),
+                    c_name.as_ptr(),
+                )
+            };
+            assert!(ok, "failed to seed synthetic file pasteboard `{file_uti}`");
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_general_for_test() -> std::sync::MutexGuard<'static, ()> {
+        GENERAL_PASTEBOARD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_drag_for_test() -> std::sync::MutexGuard<'static, ()> {
+        DRAG_PASTEBOARD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_test_counters() {
+        TEST_GENERAL_ENTER_LOCK.store(0, Ordering::Release);
+        TEST_GENERAL_ENTER_NATIVE.store(0, Ordering::Release);
+        TEST_DRAG_ENTER_LOCK.store(0, Ordering::Release);
+        TEST_DRAG_ENTER_NATIVE.store(0, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn general_test_counters() -> (usize, usize) {
+        (
+            TEST_GENERAL_ENTER_LOCK.load(Ordering::Acquire),
+            TEST_GENERAL_ENTER_NATIVE.load(Ordering::Acquire),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn drag_test_counters() -> (usize, usize) {
+        (
+            TEST_DRAG_ENTER_LOCK.load(Ordering::Acquire),
+            TEST_DRAG_ENTER_NATIVE.load(Ordering::Acquire),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_provider_enter() {
+        // SAFETY: Atomic test helper for re-entrancy guard verification.
+        unsafe { unbezel_mac_pb_provider_enter() };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_provider_leave() {
+        // SAFETY: Paired atomic test helper for re-entrancy guard verification.
+        unsafe { unbezel_mac_pb_provider_leave() };
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_reset_main_thread_mode() {
+        // SAFETY: Resets main-thread executor test state cleanly.
+        unsafe { unbezel_mac_pb_test_reset_mode() };
+        DRAG_REFRESH_INFLIGHT.store(false, Ordering::Release);
+        *DRAG_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = DragCacheState::default();
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_active_waiter_count() -> usize {
+        // SAFETY: Read-only test inspection of active executor waiter count.
+        unsafe { unbezel_mac_pb_test_active_waiter_count() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_configure_async_pause(
+        async_on_bg_queue: bool,
+        timeout_override_ms: u32,
+        pause_fn: Option<extern "C" fn(*mut c_void)>,
+        pause_ctx: *mut c_void,
+    ) {
+        // SAFETY: Test-only executor hook for deterministic late-completion reconciliation tests.
+        unsafe {
+            unbezel_mac_pb_test_configure_async_pause(
+                async_on_bg_queue,
+                timeout_override_ms,
+                pause_fn,
+                pause_ctx,
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_seed_drag_cache(token: u64, has_files: bool) {
+        let mut cache = DRAG_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.snapshot = Some((token, has_files));
+        cache.confirmed_gen = cache.required_gen;
+    }
+
+    #[cfg(test)]
+    pub(super) fn create_unique_test_handle() -> Result<SendObjcPtr, PlatformError> {
+        let _lock = GENERAL_PASTEBOARD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Allocates an isolated private test pasteboard via ARC `@try/@catch` bridge.
+        let pb = unsafe { unbezel_mac_pb_test_create_unique() };
+        if pb.is_null() {
+            return Err(PlatformError::Clipboard(
+                "NSPasteboard pasteboardWithUniqueName returned null".to_owned(),
+            ));
+        }
+        Ok(SendObjcPtr(pb))
+    }
+
+    #[cfg(test)]
+    pub(super) fn retain_test_handle(pb: SendObjcPtr) -> Result<(), PlatformError> {
+        let _lock = GENERAL_PASTEBOARD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Retains the private test pasteboard via ARC `@try/@catch` bridge.
+        let retained = unsafe { unbezel_mac_pb_test_retain(pb.0) };
+        if retained.is_null() {
+            return Err(PlatformError::Clipboard(
+                "failed to retain private test pasteboard".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_test_handle(pb: SendObjcPtr, owns_global: bool) {
+        let _lock = GENERAL_PASTEBOARD_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _pool = AutoreleasePool::push();
+        // SAFETY: Releases the private test pasteboard via ARC `@try/@catch` bridge.
+        unsafe { unbezel_mac_pb_test_release(pb.0, owns_global) };
     }
 }
 
@@ -2868,15 +3593,6 @@ unsafe fn objc_send_isize(receiver: ObjcId, sel: ObjcSel) -> isize {
         let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> isize =
             mem::transmute(objc_msgSend as *const ());
         f(receiver, sel)
-    }
-}
-
-unsafe fn objc_send_isize_usize(receiver: ObjcId, sel: ObjcSel, arg1: usize) -> isize {
-    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSUInteger) -> NSInteger`.
-    unsafe {
-        let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> isize =
-            mem::transmute(objc_msgSend as *const ());
-        f(receiver, sel, arg1)
     }
 }
 
@@ -2915,56 +3631,10 @@ unsafe fn objc_send_id_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId) -> ObjcI
     }
 }
 
-unsafe fn objc_send_bool_id(receiver: ObjcId, sel: ObjcSel, arg1: ObjcId) -> bool {
-    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id) -> BOOL` (`signed char` on macOS).
-    unsafe {
-        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId) -> ObjcBool =
-            mem::transmute(objc_msgSend as *const ());
-        f(receiver, sel, arg1) != 0
-    }
-}
-
-unsafe fn objc_send_bool_id_id(
-    receiver: ObjcId,
-    sel: ObjcSel,
-    arg1: ObjcId,
-    arg2: ObjcId,
-) -> bool {
-    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id, id) -> BOOL` (`signed char` on macOS).
-    unsafe {
-        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId) -> ObjcBool =
-            mem::transmute(objc_msgSend as *const ());
-        f(receiver, sel, arg1, arg2) != 0
-    }
-}
-
-unsafe fn objc_send_id_ptr_usize(
-    receiver: ObjcId,
-    sel: ObjcSel,
-    arg1: *const c_void,
-    arg2: usize,
-) -> ObjcId {
-    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, const void *, NSUInteger) -> id`.
-    unsafe {
-        let f: unsafe extern "C" fn(ObjcId, ObjcSel, *const c_void, usize) -> ObjcId =
-            mem::transmute(objc_msgSend as *const ());
-        f(receiver, sel, arg1, arg2)
-    }
-}
-
 unsafe fn objc_send_id_usize(receiver: ObjcId, sel: ObjcSel, arg1: usize) -> ObjcId {
     // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSUInteger) -> id`.
     unsafe {
         let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
-            mem::transmute(objc_msgSend as *const ());
-        f(receiver, sel, arg1)
-    }
-}
-
-unsafe fn objc_send_usize_usize(receiver: ObjcId, sel: ObjcSel, arg1: usize) -> usize {
-    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, NSUInteger) -> NSUInteger`.
-    unsafe {
-        let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> usize =
             mem::transmute(objc_msgSend as *const ());
         f(receiver, sel, arg1)
     }
@@ -3055,20 +3725,6 @@ unsafe fn objc_send_id_isize(receiver: ObjcId, sel: ObjcSel, arg1: isize) -> Obj
         let f: unsafe extern "C" fn(ObjcId, ObjcSel, isize) -> ObjcId =
             mem::transmute(objc_msgSend as *const ());
         f(receiver, sel, arg1)
-    }
-}
-
-unsafe fn objc_send_isize_id_id(
-    receiver: ObjcId,
-    sel: ObjcSel,
-    arg1: ObjcId,
-    arg2: ObjcId,
-) -> isize {
-    // SAFETY: Caller guarantees `receiver`/`sel` match `(id, SEL, id, id) -> NSInteger`.
-    unsafe {
-        let f: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcId) -> isize =
-            mem::transmute(objc_msgSend as *const ());
-        f(receiver, sel, arg1, arg2)
     }
 }
 
@@ -3200,11 +3856,90 @@ impl std::fmt::Debug for FileClipboardLease {
 }
 
 #[derive(Debug)]
-struct MacClipboardBackend {
+struct ClipboardSharedState {
     file_lease: Mutex<Option<FileClipboardLease>>,
-    seq: AtomicU64,
     last_change_count: AtomicIsize,
-    pasteboard_lock: Mutex<()>,
+}
+
+impl ClipboardSharedState {
+    fn new() -> Self {
+        Self {
+            file_lease: Mutex::new(None),
+            last_change_count: AtomicIsize::new(isize::MIN),
+        }
+    }
+}
+
+struct InstallLeaseReconcileCtx {
+    shared: Arc<ClipboardSharedState>,
+    prepare: Mutex<Option<crate::PrepareDroppedFile>>,
+}
+
+extern "C" fn on_write_reconcile(ctx: *mut c_void, count_valid: bool, new_count: i64) {
+    let _ = std::panic::catch_unwind(|| {
+        if !ctx.is_null() && count_valid {
+            // SAFETY: `ctx` is owned by `UnbezelPbReconcileBox` for the duration of this callback.
+            let shared = unsafe { &*ctx.cast::<Arc<ClipboardSharedState>>() };
+            shared
+                .last_change_count
+                .store(new_count as isize, Ordering::Release);
+        }
+    });
+}
+
+extern "C" fn release_write_reconcile_ctx(ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        if !ctx.is_null() {
+            // SAFETY: Called exactly once when `UnbezelPbReconcileBox` deallocates.
+            unsafe { drop(Box::from_raw(ctx.cast::<Arc<ClipboardSharedState>>())) };
+        }
+    });
+}
+
+extern "C" fn on_install_reconcile(ctx: *mut c_void, ok: bool, new_count: i64) {
+    let _ = std::panic::catch_unwind(|| {
+        if !ctx.is_null() && ok {
+            // SAFETY: `ctx` is owned by `UnbezelPbReconcileBox` for the duration of this callback.
+            let install = unsafe { &*ctx.cast::<InstallLeaseReconcileCtx>() };
+            let Some(prepare) = install
+                .prepare
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            else {
+                return;
+            };
+            let replaced = install
+                .shared
+                .file_lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .replace(FileClipboardLease {
+                    change_count: new_count as isize,
+                    _prepare: prepare,
+                });
+            // Drop any displaced staging directory outside `file_lease` (and off-thread if
+            // reconciled late on the AppKit main thread).
+            if let Some(old_lease) = replaced {
+                std::thread::spawn(move || drop(old_lease));
+            }
+        }
+    });
+}
+
+extern "C" fn release_install_reconcile_ctx(ctx: *mut c_void) {
+    let _ = std::panic::catch_unwind(|| {
+        if !ctx.is_null() {
+            // SAFETY: Called exactly once when `UnbezelPbReconcileBox` deallocates.
+            unsafe { drop(Box::from_raw(ctx.cast::<InstallLeaseReconcileCtx>())) };
+        }
+    });
+}
+
+#[derive(Debug)]
+struct MacClipboardBackend {
+    shared: Arc<ClipboardSharedState>,
+    seq: AtomicU64,
     pending_remote_offer: Mutex<Option<PayloadOffer>>,
     #[cfg(test)]
     test_pasteboard: Option<(SendObjcPtr, bool)>,
@@ -3213,10 +3948,8 @@ struct MacClipboardBackend {
 impl MacClipboardBackend {
     fn new() -> Self {
         Self {
+            shared: Arc::new(ClipboardSharedState::new()),
             seq: AtomicU64::new(0),
-            file_lease: Mutex::new(None),
-            last_change_count: AtomicIsize::new(isize::MIN),
-            pasteboard_lock: Mutex::new(()),
             pending_remote_offer: Mutex::new(None),
             #[cfg(test)]
             test_pasteboard: None,
@@ -3225,158 +3958,61 @@ impl MacClipboardBackend {
 
     #[cfg(test)]
     fn new_unique_for_test() -> Result<Self, PlatformError> {
-        let objc = PasteboardObjc::get()?;
-        let _pool = AutoreleasePool::push();
-        // SAFETY: Allocates an isolated private test pasteboard and retains it for the struct lifetime.
-        let pb = unsafe {
-            let pb = objc_send_id(objc.cls_pasteboard.0, objc.sel_pasteboard_with_unique_name.0);
-            if pb.is_null() {
-                return Err(PlatformError::Clipboard(
-                    "NSPasteboard pasteboardWithUniqueName returned null".to_owned(),
-                ));
-            }
-            let _ = objc_send_id(pb, objc.sel_retain.0);
-            pb
-        };
+        let pb = locked_pasteboard::create_unique_test_handle()?;
         Ok(Self {
+            shared: Arc::new(ClipboardSharedState::new()),
             seq: AtomicU64::new(0),
-            file_lease: Mutex::new(None),
-            last_change_count: AtomicIsize::new(isize::MIN),
-            pasteboard_lock: Mutex::new(()),
             pending_remote_offer: Mutex::new(None),
-            test_pasteboard: Some((SendObjcPtr(pb), true)),
+            test_pasteboard: Some((pb, true)),
         })
     }
 
     #[cfg(test)]
     fn attach_test_peer(&self) -> Result<Self, PlatformError> {
-        let objc = PasteboardObjc::get()?;
         let Some((pb, _)) = self.test_pasteboard else {
             return Err(PlatformError::Clipboard(
                 "attach_test_peer requires a unique test pasteboard".to_owned(),
             ));
         };
-        let _pool = AutoreleasePool::push();
-        // SAFETY: Retains the same private test pasteboard handle for an independent observer.
-        unsafe {
-            let _ = objc_send_id(pb.0, objc.sel_retain.0);
-        }
+        locked_pasteboard::retain_test_handle(pb)?;
         Ok(Self {
+            shared: Arc::new(ClipboardSharedState::new()),
             seq: AtomicU64::new(0),
-            file_lease: Mutex::new(None),
-            last_change_count: AtomicIsize::new(isize::MIN),
-            pasteboard_lock: Mutex::new(()),
             pending_remote_offer: Mutex::new(None),
             test_pasteboard: Some((pb, false)),
         })
     }
 
     #[cfg_attr(not(test), allow(clippy::unused_self))]
-    unsafe fn pasteboard_handle(&self, objc: &PasteboardObjc) -> Result<ObjcId, PlatformError> {
+    fn acquire_pasteboard(
+        &self,
+    ) -> Result<locked_pasteboard::PasteboardAccess<'static>, PlatformError> {
         #[cfg(test)]
         if let Some((pb, _)) = self.test_pasteboard {
-            return Ok(pb.0);
+            return locked_pasteboard::PasteboardAccess::from_test_handle(pb);
         }
-        // SAFETY: Caller holds an active autorelease pool and validated `objc`.
-        let pb = unsafe { objc_send_id(objc.cls_pasteboard.0, objc.sel_general_pasteboard.0) };
-        if pb.is_null() {
-            return Err(PlatformError::Clipboard(
-                "NSPasteboard generalPasteboard returned null".to_owned(),
-            ));
-        }
-        Ok(pb)
+        locked_pasteboard::PasteboardAccess::general()
     }
 }
 
 #[cfg(test)]
 impl Drop for MacClipboardBackend {
     fn drop(&mut self) {
-        if let Some((pb, owns_global)) = self.test_pasteboard
-            && let Ok(objc) = PasteboardObjc::get()
-        {
-            let _pool = AutoreleasePool::push();
-            // SAFETY: Releases the retained private test pasteboard created in `new_unique_for_test`.
-            unsafe {
-                if owns_global {
-                    objc_send_void(pb.0, objc.sel_release_globally.0);
-                }
-                objc_send_void(pb.0, objc.sel_release.0);
-            }
+        if let Some((pb, owns_global)) = self.test_pasteboard {
+            locked_pasteboard::release_test_handle(pb, owns_global);
         }
     }
-}
-
-unsafe fn prepare_local_only_pasteboard(pb: ObjcId, objc: &PasteboardObjc) {
-    // SAFETY: Caller holds an active autorelease pool and a validated `NSPasteboard` pointer.
-    unsafe {
-        if objc.sel_prepare_for_new_contents_with_options.0.is_null() {
-            let _ = objc_send_isize(pb, objc.sel_clear_contents.0);
-        } else {
-            let _ = objc_send_isize_usize(
-                pb,
-                objc.sel_prepare_for_new_contents_with_options.0,
-                NS_PASTEBOARD_CONTENTS_CURRENT_HOST_ONLY,
-            );
-        }
-    }
-}
-
-unsafe extern "C" {
-    fn unbezel_clip_read(
-        pb: ObjcId,
-        ctx: *mut c_void,
-        append: extern "C" fn(*mut c_void, *const c_char),
-    ) -> bool;
-    fn unbezel_clip_write(
-        pb: ObjcId,
-        contexts: *const *mut c_void,
-        count: usize,
-        prepare: extern "C" fn(*mut c_void, *mut bool) -> *const c_char,
-        release: extern "C" fn(*mut c_void),
-    ) -> bool;
-}
-
-extern "C" fn append_clip_path(context: *mut c_void, name: *const c_char) {
-    let _ = std::panic::catch_unwind(|| {
-        // SAFETY: synchronous callback with a valid fileSystemRepresentation and exclusive vector.
-        unsafe {
-            use std::os::unix::ffi::OsStrExt;
-            let bytes = std::ffi::CStr::from_ptr(name).to_bytes();
-            (*context.cast::<Vec<std::path::PathBuf>>())
-                .push(std::ffi::OsStr::from_bytes(bytes).into());
-        }
-    });
 }
 
 impl ClipboardBackend for MacClipboardBackend {
     fn file_clipboard_sequence(&self) -> Option<u64> {
-        let objc = PasteboardObjc::get().ok()?;
-        let _pool = AutoreleasePool::push();
-        // SAFETY: validated pasteboard selector, read-only change token.
-        unsafe {
-            Some(
-                objc_send_isize(self.pasteboard_handle(objc).ok()?, objc.sel_change_count.0)
-                    .cast_unsigned() as u64,
-            )
-        }
+        let pb = self.acquire_pasteboard().ok()?;
+        Some(pb.change_count().ok()?.cast_unsigned() as u64)
     }
 
     fn read_local_files(&self) -> Result<Vec<std::path::PathBuf>, PlatformError> {
-        let objc = PasteboardObjc::get()?;
-        let _pool = AutoreleasePool::push();
-        let mut paths = Vec::new();
-        // SAFETY: the bridge does not retain the borrowed vector.
-        if unsafe {
-            unbezel_clip_read(
-                self.pasteboard_handle(objc)?,
-                (&raw mut paths).cast(),
-                append_clip_path,
-            )
-        } {
-            Ok(paths)
-        } else {
-            Err(PlatformError::Clipboard("无法读取文件剪贴板".into()))
-        }
+        let pb = self.acquire_pasteboard()?;
+        pb.read_files()
     }
 
     fn install_file_clipboard(
@@ -3384,14 +4020,7 @@ impl ClipboardBackend for MacClipboardBackend {
         entries: &[(std::path::PathBuf, bool)],
         prepare: crate::PrepareDroppedFile,
     ) -> Result<(), PlatformError> {
-        let objc = PasteboardObjc::get()?;
-        let _pool = AutoreleasePool::push();
-        let _lock = self
-            .pasteboard_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: bridge takes ownership of every boxed context, including on failure.
-        let pb = unsafe { self.pasteboard_handle(objc)? };
+        let pb = self.acquire_pasteboard()?;
         let roots: Vec<*mut c_void> = entries
             .iter()
             .filter(|(p, _)| p.components().count() == 1)
@@ -3404,114 +4033,65 @@ impl ClipboardBackend for MacClipboardBackend {
                 .cast()
             })
             .collect();
-        if unsafe {
-            unbezel_clip_write(
-                pb,
-                roots.as_ptr(),
-                roots.len(),
+        let reconcile_ctx = Box::into_raw(Box::new(InstallLeaseReconcileCtx {
+            shared: Arc::clone(&self.shared),
+            prepare: Mutex::new(Some(prepare)),
+        }))
+        .cast();
+        // SAFETY: `write_file_promises` takes ownership of `roots` and `reconcile_ctx`,
+        // reconciling `file_lease` even on late completion after timeout and releasing everything
+        // cleanly if cancelled before execution.
+        unsafe {
+            pb.write_file_promises(
+                &roots,
                 prepare_promise,
                 release_promise,
+                reconcile_ctx,
+                on_install_reconcile,
+                release_install_reconcile_ctx,
             )
-        } {
-            // SAFETY: same private or general pasteboard, still inside the autorelease pool.
-            let change_count = unsafe { objc_send_isize(pb, objc.sel_change_count.0) };
-            *self
-                .file_lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(FileClipboardLease {
-                change_count,
-                _prepare: prepare,
-            });
-            Ok(())
-        } else {
-            Err(PlatformError::Clipboard("无法写入文件剪贴板".into()))
         }
     }
 
     fn read_local_meta(&self) -> Result<Option<LocalClipboardMeta>, PlatformError> {
-        let objc = PasteboardObjc::get()?;
-        let _lock = self
-            .pasteboard_lock
+        let dropped_lease;
+        let pb = self.acquire_pasteboard()?;
+        let last_seen = self.shared.last_change_count.load(Ordering::Acquire);
+        let Some(sample) = pb.read_meta(last_seen)? else {
+            drop(pb);
+            return Ok(None);
+        };
+        dropped_lease = self
+            .shared
+            .file_lease
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _pool = AutoreleasePool::push();
-
-        // SAFETY: `objc` classes/selectors and AppKit type constants are validated non-null,
-        // all `objc_msgSend` calls use exact C ABI signatures, and `_pool` drains autoreleased objects.
-        unsafe {
-            let pb = self.pasteboard_handle(objc)?;
-            let change_count = objc_send_isize(pb, objc.sel_change_count.0);
-            self.file_lease
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take_if(|lease| lease.change_count != change_count);
-            if change_count == self.last_change_count.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            self.last_change_count
-                .store(change_count, Ordering::Release);
-
-            let types = objc_send_id(pb, objc.sel_types.0);
-            if types.is_null() {
-                return Ok(None);
-            }
-
-            // Finder file copies (`Cmd+C`) populate `NSPasteboardTypeString` with the filename
-            // alongside `public.file-url`. Skip file pasteboards so Unbezel never broadcasts a
-            // filename string as `text/plain` (which can also bounce back via Universal Clipboard
-            // and overwrite the local file pasteboard).
-            if pasteboard_types_has_files(objc, types) {
-                return Ok(None);
-            }
-
-            let type_png = NSPasteboardTypePNG;
-            let type_str = NSPasteboardTypeString;
-            let has_png = objc_send_bool_id(types, objc.sel_contains_object.0, type_png);
-            let has_text = objc_send_bool_id(types, objc.sel_contains_object.0, type_str);
-            if !has_png && !has_text {
-                return Ok(None);
-            }
-
-            let mut mime_types = Vec::with_capacity(2);
-            let mut total_bytes = 0u64;
-
-            if has_png {
-                let data = objc_send_id_id(pb, objc.sel_data_for_type.0, type_png);
-                if !data.is_null() {
-                    let len = objc_send_usize(data, objc.sel_length.0) as u64;
-                    if len > 0 {
-                        total_bytes = total_bytes.max(len);
-                        mime_types.push("image/png".to_owned());
-                    }
-                }
-            }
-
-            if has_text {
-                let ns_str = objc_send_id_id(pb, objc.sel_string_for_type.0, type_str);
-                if !ns_str.is_null() {
-                    let len = objc_send_usize_usize(
-                        ns_str,
-                        objc.sel_length_of_bytes_using_encoding.0,
-                        NS_UTF8_STRING_ENCODING,
-                    ) as u64;
-                    if len > 0 {
-                        total_bytes = total_bytes.max(len);
-                        mime_types.push("text/plain".to_owned());
-                    }
-                }
-            }
-
-            if mime_types.is_empty() {
-                return Ok(None);
-            }
-
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            Ok(Some(LocalClipboardMeta {
-                sequence: seq,
-                mime_types,
-                total_bytes,
-            }))
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|lease| lease.change_count != sample.change_count);
+        if !sample.changed {
+            drop(pb);
+            drop(dropped_lease);
+            return Ok(None);
         }
+        self.shared
+            .last_change_count
+            .store(sample.change_count, Ordering::Release);
+
+        // Allocate sequence strictly inside the serialized `PasteboardAccess` critical section
+        // so concurrent readers can never assign a higher sequence to an older clipboard snapshot,
+        // then destroy any displaced `FileClipboardLease` after unlocking.
+        let meta = if sample.mime_types.is_empty() {
+            None
+        } else {
+            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            Some(LocalClipboardMeta {
+                sequence: seq,
+                mime_types: sample.mime_types,
+                total_bytes: sample.total_bytes,
+            })
+        };
+        drop(pb);
+        drop(dropped_lease);
+        Ok(meta)
     }
 
     fn read_local_bytes(&self, mime_type: &str) -> Result<Vec<u8>, PlatformError> {
@@ -3520,56 +4100,8 @@ impl ClipboardBackend for MacClipboardBackend {
                 "unsupported macOS clipboard mime `{mime_type}`"
             )));
         }
-        let objc = PasteboardObjc::get()?;
-        let _lock = self
-            .pasteboard_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _pool = AutoreleasePool::push();
-
-        // SAFETY: `objc` classes/selectors and AppKit type constants are validated non-null,
-        // all `objc_msgSend` calls use exact C ABI signatures, and `_pool` drains autoreleased objects.
-        unsafe {
-            let pb = self.pasteboard_handle(objc)?;
-            let ns_data = if mime_type == "image/png" {
-                let data = objc_send_id_id(pb, objc.sel_data_for_type.0, NSPasteboardTypePNG);
-                if data.is_null() {
-                    return Err(PlatformError::Clipboard(
-                        "macOS pasteboard does not contain image/png".to_owned(),
-                    ));
-                }
-                data
-            } else {
-                let ns_str =
-                    objc_send_id_id(pb, objc.sel_string_for_type.0, NSPasteboardTypeString);
-                if ns_str.is_null() {
-                    return Err(PlatformError::Clipboard(
-                        "macOS pasteboard does not contain text/plain".to_owned(),
-                    ));
-                }
-                let data = objc_send_id_usize(
-                    ns_str,
-                    objc.sel_data_using_encoding.0,
-                    NS_UTF8_STRING_ENCODING,
-                );
-                if data.is_null() {
-                    return Err(PlatformError::Clipboard(
-                        "failed to encode macOS pasteboard string as UTF-8".to_owned(),
-                    ));
-                }
-                data
-            };
-
-            let len = objc_send_usize(ns_data, objc.sel_length.0);
-            if len == 0 {
-                return Ok(Vec::new());
-            }
-            let ptr = objc_send_bytes_ptr(ns_data, objc.sel_bytes.0);
-            if ptr.is_null() {
-                return Ok(Vec::new());
-            }
-            Ok(std::slice::from_raw_parts(ptr, len).to_vec())
-        }
+        let pb = self.acquire_pasteboard()?;
+        pb.read_bytes(mime_type)
     }
 
     fn advertise_remote_lazy(&self, offer: &PayloadOffer) -> Result<(), PlatformError> {
@@ -3585,88 +4117,18 @@ impl ClipboardBackend for MacClipboardBackend {
                 "unsupported macOS clipboard write mime `{mime_type}`"
             )));
         }
-        let objc = PasteboardObjc::get()?;
-        let _lock = self
-            .pasteboard_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _pool = AutoreleasePool::push();
-
-        // SAFETY: `objc` classes/selectors and AppKit type constants are validated non-null,
-        // all `objc_msgSend` calls use exact C ABI signatures, and `_pool` drains autoreleased objects.
+        let pb = self.acquire_pasteboard()?;
+        let reconcile_ctx = Box::into_raw(Box::new(Arc::clone(&self.shared))).cast();
+        // SAFETY: `write_bytes` takes ownership of `reconcile_ctx` and updates `last_change_count`
+        // whenever the native write executes (including late completion after timeout).
         unsafe {
-            let pb = self.pasteboard_handle(objc)?;
-            // Restrict Unbezel-written pasteboard entries to this host so Apple Universal Clipboard
-            // (Handoff) never rebroadcasts them back to other iCloud-linked Apple devices.
-            prepare_local_only_pasteboard(pb, objc);
-
-            let write_result = if mime_type == "image/png" {
-                let ptr = if bytes.is_empty() {
-                    ptr::null()
-                } else {
-                    bytes.as_ptr().cast::<c_void>()
-                };
-                let ns_data = objc_send_id_ptr_usize(
-                    objc.cls_data.0,
-                    objc.sel_data_with_bytes_length.0,
-                    ptr,
-                    bytes.len(),
-                );
-                if ns_data.is_null() {
-                    Err("NSData dataWithBytes:length: returned null")
-                } else if objc_send_bool_id_id(
-                    pb,
-                    objc.sel_set_data_for_type.0,
-                    ns_data,
-                    NSPasteboardTypePNG,
-                ) {
-                    Ok(())
-                } else {
-                    Err("NSPasteboard setData:forType: returned NO")
-                }
-            } else {
-                let text = String::from_utf8_lossy(bytes);
-                let raw = text.as_bytes();
-                let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
-                if alloc_str.is_null() {
-                    Err("NSString alloc returned null")
-                } else {
-                    let ptr = if raw.is_empty() {
-                        b"".as_ptr().cast::<c_void>()
-                    } else {
-                        raw.as_ptr().cast::<c_void>()
-                    };
-                    let ns_str = objc_send_id_ptr_usize_usize(
-                        alloc_str,
-                        objc.sel_init_with_bytes_length_encoding.0,
-                        ptr,
-                        raw.len(),
-                        NS_UTF8_STRING_ENCODING,
-                    );
-                    if ns_str.is_null() {
-                        Err("NSString initWithBytes:length:encoding: returned null")
-                    } else {
-                        let ok = objc_send_bool_id_id(
-                            pb,
-                            objc.sel_set_string_for_type.0,
-                            ns_str,
-                            NSPasteboardTypeString,
-                        );
-                        objc_send_void(ns_str, objc.sel_release.0);
-                        if ok {
-                            Ok(())
-                        } else {
-                            Err("NSPasteboard setString:forType: returned NO")
-                        }
-                    }
-                }
-            };
-
-            // Always sync `last_change_count` after mutating the pasteboard to suppress echo.
-            let new_count = objc_send_isize(pb, objc.sel_change_count.0);
-            self.last_change_count.store(new_count, Ordering::Release);
-
-            write_result.map_err(|msg| PlatformError::Clipboard(msg.to_owned()))
+            pb.write_bytes(
+                mime_type,
+                bytes,
+                reconcile_ctx,
+                on_write_reconcile,
+                release_write_reconcile_ctx,
+            )
         }
     }
 
@@ -3674,102 +4136,17 @@ impl ClipboardBackend for MacClipboardBackend {
         if !sensitive {
             return self.write_local_bytes("text/plain", text.as_bytes());
         }
-        let objc = PasteboardObjc::get()?;
-        let _lock = self
-            .pasteboard_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _pool = AutoreleasePool::push();
-
-        // SAFETY: Validated AppKit NSPasteboard Objective-C runtime selectors inside an autorelease pool.
+        let pb = self.acquire_pasteboard()?;
+        let reconcile_ctx = Box::into_raw(Box::new(Arc::clone(&self.shared))).cast();
+        // SAFETY: `write_sensitive_text` takes ownership of `reconcile_ctx` and updates
+        // `last_change_count` whenever the native write executes (including late completion).
         unsafe {
-            let pb = self.pasteboard_handle(objc)?;
-            prepare_local_only_pasteboard(pb, objc);
-
-            let raw = text.as_bytes();
-            let alloc_str = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
-            if alloc_str.is_null() {
-                return Err(PlatformError::Clipboard("NSString alloc returned null".to_owned()));
-            }
-            let ptr = if raw.is_empty() {
-                b"".as_ptr().cast::<c_void>()
-            } else {
-                raw.as_ptr().cast::<c_void>()
-            };
-            let ns_str = objc_send_id_ptr_usize_usize(
-                alloc_str,
-                objc.sel_init_with_bytes_length_encoding.0,
-                ptr,
-                raw.len(),
-                NS_UTF8_STRING_ENCODING,
-            );
-            if ns_str.is_null() {
-                return Err(PlatformError::Clipboard(
-                    "NSString initWithBytes:length:encoding: returned null".to_owned(),
-                ));
-            }
-            let ok = objc_send_bool_id_id(
-                pb,
-                objc.sel_set_string_for_type.0,
-                ns_str,
-                NSPasteboardTypeString,
-            );
-            objc_send_void(ns_str, objc.sel_release.0);
-
-            if ok {
-                let cls_array = objc_getClass(c"NSArray".as_ptr());
-                let sel_array_with_obj = sel_registerName(c"arrayWithObject:".as_ptr());
-                let sel_add_types = sel_registerName(c"addTypes:owner:".as_ptr());
-                let empty_data = objc_send_id_ptr_usize(
-                    objc.cls_data.0,
-                    objc.sel_data_with_bytes_length.0,
-                    ptr::null(),
-                    0,
-                );
-                if !cls_array.is_null() && !empty_data.is_null() {
-                    for marker in [
-                        "org.nspasteboard.TransientType",
-                        "org.nspasteboard.ConcealedType",
-                    ] {
-                        let alloc_m = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
-                        if alloc_m.is_null() {
-                            continue;
-                        }
-                        let ns_marker = objc_send_id_ptr_usize_usize(
-                            alloc_m,
-                            objc.sel_init_with_bytes_length_encoding.0,
-                            marker.as_ptr().cast::<c_void>(),
-                            marker.len(),
-                            NS_UTF8_STRING_ENCODING,
-                        );
-                        if ns_marker.is_null() {
-                            continue;
-                        }
-                        let arr = objc_send_id_id(cls_array, sel_array_with_obj, ns_marker);
-                        if !arr.is_null() {
-                            let _ = objc_send_isize_id_id(pb, sel_add_types, arr, ptr::null_mut());
-                            let _ = objc_send_bool_id_id(
-                                pb,
-                                objc.sel_set_data_for_type.0,
-                                empty_data,
-                                ns_marker,
-                            );
-                        }
-                        objc_send_void(ns_marker, objc.sel_release.0);
-                    }
-                }
-            }
-
-            let new_count = objc_send_isize(pb, objc.sel_change_count.0);
-            self.last_change_count.store(new_count, Ordering::Release);
-
-            if ok {
-                Ok(())
-            } else {
-                Err(PlatformError::Clipboard(
-                    "NSPasteboard setString:forType: returned NO".to_owned(),
-                ))
-            }
+            pb.write_sensitive_text(
+                text,
+                reconcile_ctx,
+                on_write_reconcile,
+                release_write_reconcile_ctx,
+            )
         }
     }
 }
@@ -4069,6 +4446,9 @@ mod tests {
 
     #[test]
     fn clipboard_general_pasteboard_repeated_meta_poll_is_safe_and_cached() {
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cb = create_local_clipboard();
         let _ = cb.read_local_meta().expect("initial meta poll");
         for _ in 0..1000 {
@@ -4082,6 +4462,9 @@ mod tests {
 
     #[test]
     fn clipboard_unique_pasteboard_text_and_png_roundtrip_with_echo_suppression() {
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let writer = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
         let reader = writer.attach_test_peer().expect("attach reader");
 
@@ -4156,6 +4539,9 @@ mod tests {
 
     #[test]
     fn clipboard_file_provider_is_lazy_and_never_echoes() {
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let writer = MacClipboardBackend::new_unique_for_test().unwrap();
         let reader = writer.attach_test_peer().unwrap();
         let calls = Arc::new(AtomicU64::new(0));
@@ -4172,14 +4558,12 @@ mod tests {
         assert!(reader.read_local_files().unwrap().is_empty());
         assert!(reader.read_local_meta().unwrap().is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 0);
-        let objc = PasteboardObjc::get().unwrap();
-        let _pool = AutoreleasePool::push();
-        // SAFETY: only the private test pasteboard is queried.
-        unsafe {
-            let pb = reader.pasteboard_handle(objc).unwrap();
-            let data = objc_send_id_id(pb, objc.sel_data_for_type.0, NSPasteboardTypeFileURL);
-            assert!(!data.is_null());
-        }
+        assert!(
+            reader
+                .acquire_pasteboard()
+                .unwrap()
+                .read_raw_file_url_data()
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         writer.read_local_meta().unwrap();
         assert!(
@@ -4190,11 +4574,14 @@ mod tests {
             .write_local_bytes("text/plain", b"next copy")
             .unwrap();
         writer.read_local_meta().unwrap();
-        assert!(writer.file_lease.lock().unwrap().is_none());
+        assert!(writer.shared.file_lease.lock().unwrap().is_none());
     }
 
     #[test]
     fn clipboard_sensitive_text_sets_transient_and_concealed_markers_without_echo() {
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let writer = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
         let reader = writer.attach_test_peer().expect("attach reader");
 
@@ -4213,87 +4600,31 @@ mod tests {
             b"482910"
         );
 
-        let objc = PasteboardObjc::get().expect("objc");
-        let _pool = AutoreleasePool::push();
-        unsafe {
-            let pb = reader.pasteboard_handle(objc).expect("pb");
-            let types = objc_send_id(pb, objc.sel_types.0);
-            assert!(!types.is_null());
-            for marker in [
-                "org.nspasteboard.TransientType",
-                "org.nspasteboard.ConcealedType",
-            ] {
-                let alloc_m = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
-                let ns_marker = objc_send_id_ptr_usize_usize(
-                    alloc_m,
-                    objc.sel_init_with_bytes_length_encoding.0,
-                    marker.as_ptr().cast::<c_void>(),
-                    marker.len(),
-                    NS_UTF8_STRING_ENCODING,
-                );
-                let present = objc_send_bool_id(types, objc.sel_contains_object.0, ns_marker);
-                objc_send_void(ns_marker, objc.sel_release.0);
-                assert!(present, "expected pasteboard marker {marker}");
-            }
-        }
+        assert!(
+            reader
+                .acquire_pasteboard()
+                .expect("pb")
+                .contains_type_names(&[
+                    "org.nspasteboard.TransientType",
+                    "org.nspasteboard.ConcealedType",
+                ]),
+            "expected transient and concealed pasteboard markers"
+        );
     }
 
     #[test]
     fn clipboard_skips_file_url_and_promised_file_pasteboards_with_filename_string() {
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let writer = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
         let reader = writer.attach_test_peer().expect("attach reader");
-        let objc = PasteboardObjc::get().expect("objc");
 
         let write_file_and_filename = |file_uti: &str, payload: &[u8], filename: &str| {
-            let _pool = AutoreleasePool::push();
-            unsafe {
-                let pb = writer.pasteboard_handle(objc).expect("pb");
-                let _ = objc_send_isize(pb, objc.sel_clear_contents.0);
-
-                let alloc_name = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
-                let ns_name = objc_send_id_ptr_usize_usize(
-                    alloc_name,
-                    objc.sel_init_with_bytes_length_encoding.0,
-                    filename.as_ptr().cast::<c_void>(),
-                    filename.len(),
-                    NS_UTF8_STRING_ENCODING,
-                );
-                assert!(objc_send_bool_id_id(
-                    pb,
-                    objc.sel_set_string_for_type.0,
-                    ns_name,
-                    NSPasteboardTypeString,
-                ));
-                objc_send_void(ns_name, objc.sel_release.0);
-
-                let cls_array = objc_getClass(c"NSArray".as_ptr());
-                let sel_array_with_obj = sel_registerName(c"arrayWithObject:".as_ptr());
-                let sel_add_types = sel_registerName(c"addTypes:owner:".as_ptr());
-                let alloc_uti = objc_send_id(objc.cls_string.0, objc.sel_alloc.0);
-                let ns_uti = objc_send_id_ptr_usize_usize(
-                    alloc_uti,
-                    objc.sel_init_with_bytes_length_encoding.0,
-                    file_uti.as_ptr().cast::<c_void>(),
-                    file_uti.len(),
-                    NS_UTF8_STRING_ENCODING,
-                );
-                let arr = objc_send_id_id(cls_array, sel_array_with_obj, ns_uti);
-                let _ = objc_send_isize_id_id(pb, sel_add_types, arr, ptr::null_mut());
-
-                let ns_data = objc_send_id_ptr_usize(
-                    objc.cls_data.0,
-                    objc.sel_data_with_bytes_length.0,
-                    payload.as_ptr().cast::<c_void>(),
-                    payload.len(),
-                );
-                assert!(objc_send_bool_id_id(
-                    pb,
-                    objc.sel_set_data_for_type.0,
-                    ns_data,
-                    ns_uti,
-                ));
-                objc_send_void(ns_uti, objc.sel_release.0);
-            }
+            writer
+                .acquire_pasteboard()
+                .expect("pb")
+                .write_raw_file_and_filename(file_uti, payload, filename);
         };
 
         let filenames_plist = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -4337,6 +4668,501 @@ mod tests {
                 .expect("read plain text"),
             b"plain text after file copy"
         );
+    }
+
+    // Process-wide test guard so tests that inspect global pasteboard counters or toggle
+    // main-thread executor mode never interfere with each other under parallel `cargo test`.
+    static PASTEBOARD_TEST_HARNESS_LOCK: Mutex<()> = Mutex::new(());
+
+    fn wait_until_counter_reaches(counter: impl Fn() -> usize, target: usize) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while counter() < target {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for probe threads to reach lock boundary (got {}, expected {})",
+                counter(),
+                target
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    type PasteboardProbe = (&'static str, Box<dyn FnOnce() + Send>);
+
+    fn build_general_pasteboard_probes(
+        backend: &Arc<MacClipboardBackend>,
+        peer: Arc<MacClipboardBackend>,
+        general: Arc<dyn ClipboardBackend>,
+    ) -> Vec<PasteboardProbe> {
+        let b1 = Arc::clone(backend);
+        let b2 = Arc::clone(backend);
+        let b3 = Arc::clone(backend);
+        let b4 = Arc::clone(backend);
+        let b5 = Arc::clone(backend);
+        let b6 = Arc::clone(backend);
+        let b7 = Arc::clone(backend);
+        vec![
+            (
+                "file_clipboard_sequence",
+                Box::new(move || {
+                    let _ = b1.file_clipboard_sequence();
+                }),
+            ),
+            (
+                "read_local_files",
+                Box::new(move || {
+                    let _ = b2.read_local_files();
+                }),
+            ),
+            (
+                "read_local_meta",
+                Box::new(move || {
+                    let _ = b3.read_local_meta();
+                }),
+            ),
+            (
+                "read_local_bytes",
+                Box::new(move || {
+                    let _ = b4.read_local_bytes("text/plain");
+                }),
+            ),
+            (
+                "write_local_bytes",
+                Box::new(move || {
+                    let _ = b5.write_local_bytes("text/plain", b"after-lock");
+                }),
+            ),
+            (
+                "write_local_text_sensitive",
+                Box::new(move || {
+                    let _ = b6.write_local_text("123456", true);
+                }),
+            ),
+            (
+                "install_file_clipboard",
+                Box::new(move || {
+                    let _ = b7.install_file_clipboard(
+                        &[("locked.pdf".into(), false)],
+                        Arc::new(|p| Ok(std::path::Path::new("/tmp").join(p))),
+                    );
+                }),
+            ),
+            (
+                "peer_read_local_meta",
+                Box::new(move || {
+                    let _ = peer.read_local_meta();
+                }),
+            ),
+            (
+                "general_file_clipboard_sequence",
+                Box::new(move || {
+                    let _ = general.file_clipboard_sequence();
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn clipboard_file_methods_serialize_on_pasteboard_lock() {
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let backend =
+            Arc::new(MacClipboardBackend::new_unique_for_test().expect("unique pasteboard"));
+        let peer = Arc::new(backend.attach_test_peer().expect("attach peer"));
+        let general = create_local_clipboard();
+        backend
+            .write_local_bytes("text/plain", b"lock-check")
+            .expect("seed text");
+
+        // 1. General pasteboard entrypoints must all reach `GENERAL_PASTEBOARD_LOCK` and block
+        // before entering native ObjC access, while drag probes remain completely unblocked.
+        let general_guard = locked_pasteboard::lock_general_for_test();
+        locked_pasteboard::reset_test_counters();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let probes = build_general_pasteboard_probes(&backend, peer, general);
+        let expected_general = probes.len();
+        let threads: Vec<_> = probes
+            .into_iter()
+            .map(|(name, f)| {
+                let tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    f();
+                    let _ = tx.send(name);
+                })
+            })
+            .collect();
+        wait_until_counter_reaches(
+            || locked_pasteboard::general_test_counters().0,
+            expected_general,
+        );
+        assert_eq!(
+            locked_pasteboard::general_test_counters().1,
+            0,
+            "no general pasteboard probe may enter native access while GENERAL_PASTEBOARD_LOCK is held"
+        );
+        assert!(
+            done_rx.try_recv().is_err(),
+            "no general pasteboard probe may finish while GENERAL_PASTEBOARD_LOCK is held"
+        );
+
+        // Latency-sensitive drag probes use a separate `DRAG_PASTEBOARD_LOCK` and must NOT stall
+        // behind a slow `generalPasteboard` provider!
+        assert!(drag_pasteboard_token().is_some());
+        let _ = drag_pasteboard_has_files();
+        let _ = read_drag();
+
+        drop(general_guard);
+        for _ in 0..expected_general {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("general pasteboard probe should complete after unlock");
+        }
+        for t in threads {
+            t.join().expect("general probe thread panicked");
+        }
+        assert_eq!(
+            locked_pasteboard::general_test_counters().1,
+            expected_general
+        );
+    }
+
+    #[test]
+    fn drag_pasteboard_entrypoints_serialize_on_dedicated_drag_lock() {
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let drag_guard = locked_pasteboard::lock_drag_for_test();
+        locked_pasteboard::reset_test_counters();
+        let (drag_tx, drag_rx) = std::sync::mpsc::channel();
+        let drag_threads = vec![
+            std::thread::spawn({
+                let tx = drag_tx.clone();
+                move || {
+                    let _ = drag_pasteboard_token();
+                    let _ = tx.send("drag_token");
+                }
+            }),
+            std::thread::spawn({
+                let tx = drag_tx.clone();
+                move || {
+                    let _ = drag_pasteboard_has_files();
+                    let _ = tx.send("drag_has_files");
+                }
+            }),
+            std::thread::spawn({
+                let tx = drag_tx.clone();
+                move || {
+                    let _ = refresh_drag_pasteboard_token();
+                    let _ = tx.send("refresh_drag");
+                }
+            }),
+            std::thread::spawn(move || {
+                let _ = read_drag();
+                let _ = drag_tx.send("read_drag");
+            }),
+        ];
+        let expected_drag = drag_threads.len();
+        wait_until_counter_reaches(|| locked_pasteboard::drag_test_counters().0, expected_drag);
+        assert_eq!(locked_pasteboard::drag_test_counters().1, 0);
+        assert!(drag_rx.try_recv().is_err());
+
+        drop(drag_guard);
+        for _ in 0..expected_drag {
+            drag_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("drag pasteboard probe should complete after unlock");
+        }
+        for t in drag_threads {
+            t.join().expect("drag probe thread panicked");
+        }
+        assert_eq!(locked_pasteboard::drag_test_counters().1, expected_drag);
+    }
+
+    #[test]
+    fn clipboard_provider_reentrancy_and_gui_shutdown_cancel_waiters_cleanly() {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                locked_pasteboard::test_reset_main_thread_mode();
+            }
+        }
+        struct DropCounter(Arc<AtomicU64>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let backend = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
+
+        // 1. While inside `UnbezelClipRoot::provideDataForType:`, re-entrant pasteboard reads
+        // must cleanly report busy / Ok(None) rather than re-entering AppKit.
+        locked_pasteboard::test_provider_enter();
+        assert_eq!(
+            backend
+                .read_local_meta()
+                .expect("busy meta returns Ok(None)"),
+            None
+        );
+        assert!(backend.read_local_files().is_err());
+        assert!(backend.file_clipboard_sequence().is_none());
+        locked_pasteboard::test_provider_leave();
+        assert!(backend.file_clipboard_sequence().is_some());
+
+        // 2. In GUI main-thread mode with a stalled main queue, `drag_pasteboard_token()` must
+        // stay strictly non-blocking (never block 200ms) and return `None` when invalidated/empty.
+        let _reset = ResetGuard;
+        locked_pasteboard::test_reset_main_thread_mode();
+        enable_gui_pasteboard_main_thread_mode();
+        let t_drag = Instant::now();
+        assert_eq!(drag_pasteboard_token(), None);
+        assert!(!drag_pasteboard_has_files());
+        assert!(
+            t_drag.elapsed() < Duration::from_millis(50),
+            "GUI drag_pasteboard_token must never block when cache is empty"
+        );
+        // Seed a confirmed cache entry, then invalidate at a gesture boundary: stale entry must
+        // fail closed (`None`) until a post-invalidation refresh completes.
+        locked_pasteboard::test_seed_drag_cache(42, true);
+        assert_eq!(drag_pasteboard_token(), Some(42));
+        assert!(drag_pasteboard_has_files());
+        invalidate_drag_pasteboard_baseline();
+        assert_eq!(drag_pasteboard_token(), None);
+        assert!(!drag_pasteboard_has_files());
+
+        // 3. Deterministically verify waiter registration BEFORE shutdown cancellation wakes a
+        // blocked worker AND releases `FilePromise` contexts with zero leaks.
+        let cb = create_local_clipboard();
+        let released = Arc::new(AtomicU64::new(0));
+        let counter = DropCounter(Arc::clone(&released));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let res = cb.install_file_clipboard(
+                &[("cancelled.pdf".into(), false)],
+                Arc::new(move |p| {
+                    let _keep = &counter;
+                    Ok(std::path::Path::new("/tmp").join(p))
+                }),
+            );
+            let _ = done_tx.send(res);
+        });
+        wait_until_counter_reaches(locked_pasteboard::test_active_waiter_count, 1);
+        let t0 = Instant::now();
+        shutdown_gui_pasteboard_main_thread_mode();
+        let err = done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("shutdown must cancel registered main-queue waiter promptly")
+            .expect_err("cancelled install_file_clipboard must return Err");
+        assert!(
+            err.to_string().contains("shutting down"),
+            "expected cancellation status, got: {err}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(400),
+            "shutdown cancel must not wait for 2s timeout"
+        );
+        worker.join().expect("worker joined");
+        // Both the FilePromise box (not handed off because waiter was cancelled while PENDING) and
+        // the reconcile context must release `counter` deterministically.
+        assert_eq!(
+            released.load(Ordering::Acquire),
+            1,
+            "cancelled install_file_clipboard must release FilePromise without leaking"
+        );
+    }
+
+    #[test]
+    fn timed_out_running_writes_reconcile_echo_suppression_and_file_lease() {
+        struct PauseSync {
+            entered: Mutex<bool>,
+            entered_cv: std::sync::Condvar,
+            release: Mutex<bool>,
+            release_cv: std::sync::Condvar,
+        }
+        impl PauseSync {
+            fn new() -> Self {
+                Self {
+                    entered: Mutex::new(false),
+                    entered_cv: std::sync::Condvar::new(),
+                    release: Mutex::new(false),
+                    release_cv: std::sync::Condvar::new(),
+                }
+            }
+            fn wait_entered_and_release(&self) {
+                let mut entered = self.entered.lock().expect("entered");
+                while !*entered {
+                    entered = self.entered_cv.wait(entered).expect("wait entered");
+                }
+                drop(entered);
+                let mut rel = self.release.lock().expect("release");
+                *rel = true;
+                self.release_cv.notify_all();
+            }
+        }
+        extern "C" fn pause_hook(ctx: *mut c_void) {
+            let _ = std::panic::catch_unwind(|| {
+                // SAFETY: `ctx` points to live `PauseSync` until reconciliation completes.
+                let sync = unsafe { &*ctx.cast::<PauseSync>() };
+                {
+                    let mut entered = sync.entered.lock().expect("entered");
+                    *entered = true;
+                    sync.entered_cv.notify_all();
+                }
+                let mut rel = sync.release.lock().expect("release");
+                while !*rel {
+                    rel = sync.release_cv.wait(rel).expect("wait release");
+                }
+            });
+        }
+        struct HookResetGuard;
+        impl Drop for HookResetGuard {
+            fn drop(&mut self) {
+                locked_pasteboard::test_reset_main_thread_mode();
+            }
+        }
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _reset = HookResetGuard;
+        let writer = MacClipboardBackend::new_unique_for_test().expect("unique pasteboard");
+
+        // 1. Sensitive OTP write pauses after entering RUNNING, crosses a 25ms timeout boundary,
+        // and completes late: echo suppression MUST still reconcile `last_change_count`.
+        let sync = Box::new(PauseSync::new());
+        let sync_ptr = (&raw const *sync).cast_mut().cast::<c_void>();
+        locked_pasteboard::test_configure_async_pause(true, 25, Some(pause_hook), sync_ptr);
+        let err = writer
+            .write_local_text("918273", true)
+            .expect_err("paused sensitive write must hit 25ms timeout");
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+        sync.wait_entered_and_release();
+        locked_pasteboard::test_configure_async_pause(false, 0, None, ptr::null_mut());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writer.shared.last_change_count.load(Ordering::Acquire) == isize::MIN {
+            assert!(
+                Instant::now() < deadline,
+                "late write never reconciled last_change_count"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            writer.read_local_meta().expect("post-reconcile meta"),
+            None,
+            "late-completed sensitive OTP write must still suppress echo"
+        );
+
+        // 2. File-promise installation pauses after entering RUNNING, crosses 25ms timeout,
+        // and completes late: `file_lease` MUST still be installed once the write finishes.
+        let sync2 = Box::new(PauseSync::new());
+        let sync2_ptr = (&raw const *sync2).cast_mut().cast::<c_void>();
+        locked_pasteboard::test_configure_async_pause(true, 25, Some(pause_hook), sync2_ptr);
+        let err = writer
+            .install_file_clipboard(
+                &[("late.pdf".into(), false)],
+                Arc::new(|p| Ok(std::path::Path::new("/tmp").join(p))),
+            )
+            .expect_err("paused file install must hit 25ms timeout");
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+        sync2.wait_entered_and_release();
+        locked_pasteboard::test_configure_async_pause(false, 0, None, ptr::null_mut());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while writer.shared.file_lease.lock().expect("lease").is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "late file install never reconciled file_lease"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(writer.shared.file_lease.lock().expect("lease").is_some());
+    }
+
+    #[test]
+    fn clipboard_concurrent_file_and_meta_polls_never_race() {
+        use std::sync::Barrier;
+        let _harness = PASTEBOARD_TEST_HARNESS_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let writer =
+            Arc::new(MacClipboardBackend::new_unique_for_test().expect("unique pasteboard"));
+        let reader = Arc::new(writer.attach_test_peer().expect("attach peer"));
+        let done = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(6));
+        let mut handles = Vec::new();
+        let mut spawn_loop = |f: Box<dyn Fn() + Send>| {
+            let done = Arc::clone(&done);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                while !done.load(Ordering::Acquire) {
+                    f();
+                }
+            }));
+        };
+
+        let r = Arc::clone(&reader);
+        spawn_loop(Box::new(move || {
+            let _ = r.read_local_meta();
+        }));
+        let r = Arc::clone(&reader);
+        spawn_loop(Box::new(move || {
+            let _ = r.file_clipboard_sequence();
+            let _ = r.read_local_files();
+        }));
+        let w = Arc::clone(&writer);
+        spawn_loop(Box::new(move || {
+            let _ = w.file_clipboard_sequence();
+            let _ = w.read_local_files();
+            let _ = w.read_local_meta();
+        }));
+        let r = Arc::clone(&reader);
+        spawn_loop(Box::new(move || {
+            let _ = r.read_local_bytes("text/plain");
+        }));
+        spawn_loop(Box::new(|| {
+            let _ = drag_pasteboard_token();
+            let _ = drag_pasteboard_has_files();
+            let _ = read_drag();
+        }));
+
+        // Continuously bump `changeCount` across plain text, sensitive text, Finder-style
+        // `public.file-url` + filename string, and file-promise writes so AppKit invalidates
+        // and rebuilds its NSPasteboard type cache on every mutation.
+        start.wait();
+        for i in 0..240u32 {
+            match i % 4 {
+                0 => writer
+                    .write_local_bytes(
+                        "text/plain",
+                        format!("concurrent-pasteboard-text-{i}").as_bytes(),
+                    )
+                    .expect("write text/plain"),
+                1 => writer
+                    .write_local_text(&format!("otp-{i:06}"), true)
+                    .expect("write sensitive text"),
+                2 => writer
+                    .acquire_pasteboard()
+                    .expect("pb")
+                    .write_raw_file_and_filename(
+                        "public.file-url",
+                        format!("file:///tmp/concurrent-{i}.pdf").as_bytes(),
+                        &format!("concurrent-{i}.pdf"),
+                    ),
+                _ => writer
+                    .install_file_clipboard(
+                        &[(std::path::PathBuf::from(format!("doc-{i}.pdf")), false)],
+                        Arc::new(|p| Ok(std::path::Path::new("/tmp").join(p))),
+                    )
+                    .expect("install file clipboard"),
+            }
+        }
+        done.store(true, Ordering::Release);
+        for h in handles {
+            h.join().expect("worker thread panicked or crashed");
+        }
     }
 
     #[test]
