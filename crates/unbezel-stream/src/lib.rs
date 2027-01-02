@@ -17,6 +17,7 @@ pub mod cursor;
 mod desktop;
 pub mod error;
 pub mod packetizer;
+mod path_budget;
 pub mod receiver;
 #[cfg(test)]
 #[path = "../../../formal/usp/replay.rs"]
@@ -24,7 +25,6 @@ mod replay;
 pub mod sender;
 pub mod session;
 mod video_regions;
-mod wan_budget;
 
 pub use audio::{
     AUDIO_FLAG_DISCONTINUITY, AUDIO_FLAG_HAS_RED, AUDIO_FLAG_NONE, AUDIO_FLAG_PLC_HINT,

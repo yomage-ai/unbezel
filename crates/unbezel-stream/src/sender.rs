@@ -46,11 +46,11 @@ use crate::packetizer::{
     FramePacketizer, encode_hybrid_blits, encode_hybrid_tiles, send_usp_packet,
     send_usp_packet_until, split_annexb_into_blocks, split_encoded_tiles_into_batches,
 };
+use crate::path_budget::{DeliveryMeter, LanPathJudge, WanMediaBudget};
 use crate::session::{
     SendFrameReport, SenderConfig, SenderStats, SessionCredentials, video_codec_to_wire,
 };
 use crate::video_regions::{COARSE_GRID, VideoRegions};
-use crate::wan_budget::{DeliveryMeter, WanMediaBudget};
 
 /// Dedicated 4-bit wire `slice_id` domain tag for low-latency `PacketType::AudioFrame` packets
 /// (provides deterministic AEAD nonce domain separation from video/hybrid `slice_id`s `0..=13`).
@@ -289,8 +289,8 @@ pub struct UspSender {
     last_sender_jitter_us: u32,
     last_recv_rate_kbps: u32,
     media_budget: WanMediaBudget,
-    /// Only paced WAN paths need it. LAN feedback goes straight to `cc`.
-    delivery: Option<DeliveryMeter>,
+    lan_judge: LanPathJudge,
+    delivery: DeliveryMeter,
     last_congestion_warning: bool,
     last_encoder_bitrate_bps: u64,
     last_fec_parity_m: u8,
@@ -510,7 +510,8 @@ impl UspSender {
             } else {
                 WanMediaBudget::default()
             },
-            delivery: (config.cc.profile == LinkProfile::WanRelay).then(DeliveryMeter::default),
+            lan_judge: LanPathJudge::default(),
+            delivery: DeliveryMeter::default(),
             last_congestion_warning: false,
             last_encoder_bitrate_bps: initial_encoder_bitrate,
             last_fec_parity_m: config.min_fec_parity_m,
@@ -3050,9 +3051,8 @@ impl UspSender {
             let now_us = monotonic_now_us();
             self.twcc
                 .record_range(start_seq, pkts, capture_ts_us, now_us);
-            if let Some(delivery) = self.delivery.as_mut() {
-                delivery.record(start_seq, pkts, summary.wire_bytes, now_us);
-            }
+            self.delivery
+                .record(start_seq, pkts, summary.wire_bytes, now_us);
         }
         report.frame_id = Some(frame_id);
         report.packets_sent += pkts;
@@ -3172,15 +3172,20 @@ impl UspSender {
         }
         let losses = self.cc.loss_tracker();
         let losses = (losses.total_lost(), losses.total_delivered());
-        if let Some(path) = self.delivery.as_mut().and_then(|delivery| {
-            delivery.on_ack(&ack, now_us, losses, |seq| transport.tx_queue_wait_us(seq))
-        }) {
-            self.media_budget.observe(
-                now_us,
-                path,
-                self.cc.target_bitrate_bps(),
-                self.config.cc.min_bitrate_bps,
-            );
+        let wan = self.config.cc.profile == LinkProfile::WanRelay;
+        if let Some(path) = self
+            .delivery
+            .on_ack(&ack, now_us, losses, |seq| transport.tx_queue_wait_us(seq))
+        {
+            let target = self.cc.target_bitrate_bps();
+            if wan {
+                let floor = self.config.cc.min_bitrate_bps;
+                self.media_budget.observe(now_us, path, target, floor);
+            } else {
+                let initial = self.config.cc.initial_bitrate_bps;
+                let state = self.lan_judge.judge(path, target, initial);
+                self.cc.on_path_state(now_us, state, path.delivered_bps);
+            }
         }
         let queue_delay_us = twcc_cal.calibrated_queue_delay_us;
         let congestion_warning = ack.flags.contains(FeedbackFlags::CONGESTION_WARNING);
@@ -3229,8 +3234,10 @@ impl UspSender {
                 media_metrics.2,
                 media_metrics.3,
             ));
-            self.cc
-                .on_rate_feedback(now_us, queue_delay_us, delay_gradient, delivery_rate_bps);
+            if wan {
+                self.cc
+                    .on_rate_feedback(now_us, queue_delay_us, delay_gradient, delivery_rate_bps);
+            }
         }
 
         if let Some(pacer) = self.pacer.as_ref() {

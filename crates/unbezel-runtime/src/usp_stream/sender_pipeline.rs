@@ -663,6 +663,9 @@ pub(super) fn apply_resolved_sender_transport_policy(
         let lan_bps =
             recommended_lan_initial_bitrate_bps(width, height, fps, accept.selected_chroma);
         sender_cfg.cc.initial_bitrate_bps = lan_bps;
+        // Lossless tiles finish the picture. More video than this only loads the viewer's decoder
+        // and the Wi-Fi it shares.
+        sender_cfg.cc.max_bitrate_bps = lan_bps * 2;
         lan_bps
     }
 }

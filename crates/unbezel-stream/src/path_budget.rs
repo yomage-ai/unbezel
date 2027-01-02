@@ -1,9 +1,10 @@
-//! Source-rate budget for paced WAN media.
+//! Judges the path from the sender's own packets and budgets paced WAN media.
 //!
 //! [`DeliveryMeter`] times one set of packets twice, on departure and on
 //! acknowledgement, and [`WanMediaBudget`] limits the encoder only when those
 //! two spans show that the path cannot keep up.
 
+use unbezel_stream_core::BandwidthState;
 use unbezel_stream_proto::FeedbackAck;
 
 const WINDOW_US: u64 = 200_000;
@@ -161,6 +162,45 @@ impl DeliveryMeter {
     }
 }
 
+/// A local link queues far less than a WAN path before it is overloaded.
+const LAN_STANDING_US: u64 = 30_000;
+/// Enough waiting to stop raising the rate of a link that is already busy.
+const LAN_FILLING_US: u64 = 10_000;
+
+/// Judges an unpaced local link. One-way delay cannot: it includes the time a busy viewer takes
+/// to read its socket, which reaches tens of milliseconds on a path that loses nothing.
+#[derive(Default)]
+pub(crate) struct LanPathJudge {
+    slowed: bool,
+}
+
+impl LanPathJudge {
+    /// `initial` is the rate a new session may use without having tested the path.
+    pub(crate) fn judge(&mut self, path: PathSample, target: u64, initial: u64) -> BandwidthState {
+        let PathSample {
+            delivered_bps,
+            overfed,
+            queue_us,
+        } = path;
+        // Light traffic did not fill the queue, and cutting it would not help.
+        let light = delivered_bps < target / 2;
+        // Even the luckiest packet of the window waited, so this is not a viewer that stood
+        // still for a moment. A single slow window can be.
+        let standing = queue_us >= LAN_STANDING_US;
+        let slow = std::mem::replace(&mut self.slowed, overfed) && overfed;
+        let filled = delivered_bps >= target / 10 * 9;
+        if delivered_bps < target && (slow || (standing && !light)) {
+            BandwidthState::Overusing
+        } else if overfed || standing {
+            BandwidthState::Normal
+        } else if (filled && queue_us < LAN_FILLING_US) || (light && target < initial) {
+            BandwidthState::Underusing
+        } else {
+            BandwidthState::Normal
+        }
+    }
+}
+
 /// A local pacer can hide a bottleneck from delay-based CC. Limit source
 /// production only after repeated pressure in fresh delivery samples. Leave
 /// the transport rate unchanged so queued data drains and probes can recover.
@@ -270,6 +310,7 @@ impl WanMediaBudget {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+    use unbezel_stream_core::{UspCc, UspCcConfig};
 
     const TARGET: u64 = 32_000_000;
     const FLOOR: u64 = 2_000_000;
@@ -580,5 +621,168 @@ mod tests {
         assert!(sample(&mut budget, 2_000_000, 0, 8_000_000) > 7_200_000);
         assert_eq!(sample(&mut budget, 3_500_000, 0, 1_000), TARGET);
         assert_eq!(sample(&mut budget, 3_750_000, 20, 1_000), TARGET);
+    }
+
+    /// An unpaced sender on a local link, a viewer that reads its socket only between other
+    /// work, and the real rate controller, all in virtual time.
+    struct Lan {
+        meter: DeliveryMeter,
+        judge: LanPathJudge,
+        cc: UspCc,
+        now: u64,
+        seq: u16,
+        rng: u64,
+        bottleneck_free: u64,
+        viewer_busy_until: u64,
+        flight: VecDeque<(u64, u16)>,
+        received: u64,
+        lost: u64,
+        lowest: u64,
+        longest_queue: u64,
+    }
+
+    const LAN_START: u64 = 24_000_000;
+
+    impl Lan {
+        fn new() -> Self {
+            Self {
+                meter: DeliveryMeter::default(),
+                judge: LanPathJudge::default(),
+                cc: UspCc::new(UspCcConfig {
+                    initial_bitrate_bps: LAN_START,
+                    ..UspCcConfig::default()
+                }),
+                now: 1_000_000,
+                seq: u16::MAX - 500,
+                rng: 0x9E37_79B9_7F4A_7C15,
+                bottleneck_free: 0,
+                viewer_busy_until: 0,
+                flight: VecDeque::new(),
+                received: 0,
+                lost: 0,
+                lowest: u64::MAX,
+                longest_queue: 0,
+            }
+        }
+
+        /// Sends `frame(target)` bytes per 60 Hz capture for `secs`. After each read the viewer
+        /// is busy for up to `busy_us`.
+        fn run(
+            &mut self,
+            secs: u64,
+            capacity: u64,
+            busy_us: u64,
+            frame: impl Fn(u64, u64) -> usize,
+        ) -> u64 {
+            let end = self.now + secs * 1_000_000;
+            let start = self.now;
+            (self.lowest, self.longest_queue) = (u64::MAX, 0);
+            let mut newest = None;
+            let mut next_capture = self.now;
+            while self.now < end {
+                if self.now >= self.viewer_busy_until {
+                    while self.flight.front().is_some_and(|p| p.0 <= self.now) {
+                        newest = self.flight.pop_front().map(|p| p.1);
+                        self.received += 1;
+                    }
+                    self.rng ^= self.rng << 13;
+                    self.rng ^= self.rng >> 7;
+                    self.rng ^= self.rng << 17;
+                    self.viewer_busy_until = self.now + self.rng % busy_us.max(1);
+                }
+                // The sender reads feedback once per capture, then sends.
+                if self.now >= next_capture {
+                    next_capture += 16_667;
+                    if let Some(highest_packet_seq) = newest {
+                        let ack = FeedbackAck {
+                            highest_packet_seq,
+                            ..FeedbackAck::default()
+                        };
+                        let counts = (self.lost, self.received);
+                        if let Some(path) = self.meter.on_ack(&ack, self.now, counts, |_| None) {
+                            let target = self.cc.target_bitrate_bps();
+                            let state = self.judge.judge(path, target, LAN_START);
+                            self.cc.on_path_state(self.now, state, path.delivered_bps);
+                        }
+                    }
+                    let target = self.cc.target_bitrate_bps();
+                    self.lowest = self.lowest.min(target);
+                    let packets = frame(self.now - start, target).div_ceil(PACKET);
+                    self.meter
+                        .record(self.seq, packets, packets * PACKET, self.now);
+                    for _ in 0..packets {
+                        // Drop-tail queue holding 300 ms.
+                        if self.bottleneck_free > self.now + 300_000 {
+                            self.lost += 1;
+                        } else {
+                            self.bottleneck_free = self.bottleneck_free.max(self.now)
+                                + PACKET as u64 * 8_000_000 / capacity;
+                            self.flight
+                                .push_back((self.bottleneck_free + 250, self.seq));
+                        }
+                        self.seq = self.seq.wrapping_add(1);
+                    }
+                    let queue = self.bottleneck_free.saturating_sub(self.now);
+                    self.longest_queue = self.longest_queue.max(queue);
+                }
+                self.now += 250;
+            }
+            self.cc.target_bitrate_bps()
+        }
+    }
+
+    fn lan_video(_: u64, target: u64) -> usize {
+        (target / 8 / 60) as usize
+    }
+
+    fn lan_typing(at: u64, _: u64) -> usize {
+        if at % 200_000 < 17_000 { 3_000 } else { 0 }
+    }
+
+    #[test]
+    fn a_busy_viewer_never_lowers_the_rate_on_a_fast_local_link() {
+        for busy_us in [0, 5_000, 25_000, 45_000] {
+            for traffic in [lan_typing, lan_video] {
+                let mut link = Lan::new();
+                link.run(20, 1_000_000_000, busy_us, traffic);
+                assert!(
+                    link.lowest >= LAN_START,
+                    "busy={busy_us} fell to {}",
+                    link.lowest
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_weak_local_link_settles_near_its_capacity_and_recovers() {
+        for busy_us in [0, 5_000, 25_000] {
+            let mut link = Lan::new();
+            link.run(3, 1_000_000_000, busy_us, lan_video);
+            // The sudden drop itself fills the link's buffer. Judge what follows.
+            link.run(6, 12_000_000, busy_us, lan_video);
+            link.run(10, 12_000_000, busy_us, lan_video);
+            assert!(
+                (6_000_000..=16_000_000).contains(&link.lowest),
+                "busy={busy_us} fell to {}",
+                link.lowest
+            );
+            assert!(
+                link.longest_queue < 200_000,
+                "busy={busy_us} queued {} us",
+                link.longest_queue
+            );
+            // Typing alone brings the rate back before the next scroll.
+            let restored = link.run(5, 1_000_000_000, busy_us, lan_typing);
+            assert!(restored >= LAN_START, "busy={busy_us} stuck at {restored}");
+        }
+    }
+
+    #[test]
+    fn light_traffic_does_not_raise_an_untested_local_rate() {
+        let mut link = Lan::new();
+        assert!(link.run(30, 1_000_000_000, 5_000, lan_typing) < LAN_START * 11 / 10);
+        // Video that fills the link does.
+        assert!(link.run(5, 1_000_000_000, 5_000, lan_video) > LAN_START * 2);
     }
 }
