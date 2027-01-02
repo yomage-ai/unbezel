@@ -246,6 +246,20 @@ impl PersonalSpace {
         } else {
             None
         };
+        if self.state.borrow().relay_initial_sync_pending {
+            self.commit(|st| {
+                if st.active(&self.owner)
+                    && st
+                        .roster
+                        .members
+                        .get(&self.owner)
+                        .is_some_and(|m| m.admission == owner_admission)
+                {
+                    st.relay_initial_sync_pending = false;
+                }
+                Ok(())
+            })?;
+        }
         let published = Published {
             roster,
             positions,
@@ -335,10 +349,12 @@ impl PersonalSpace {
                 if start_owner_adm.is_none() || start_owner_adm != base_owner_adm {
                     s.workspace_relay = None;
                     s.workspace_relay_secret = None;
+                    s.relay_initial_sync_pending = true;
                 }
             } else {
                 *s = State {
                     roster: base,
+                    relay_initial_sync_pending: true,
                     ..State::default()
                 };
             }

@@ -175,6 +175,9 @@ impl RelaySecretStore {
     pub(crate) fn save_to(&self, path: &Path) -> Result<(), String> {
         let trimmed = self.bearer_token.trim();
         if trimmed.is_empty() {
+            if path.try_exists().unwrap_or(false) {
+                let _ = write_atomic(path, b"{\"bearer_token\":\"\"}\n");
+            }
             return match fs::remove_file(path) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -184,8 +187,8 @@ impl RelaySecretStore {
         let payload = Self {
             bearer_token: trimmed.to_owned(),
         };
-        let body =
-            serde_json::to_string_pretty(&payload).map_err(|e| format!("序列化中继凭据失败: {e}"))?;
+        let body = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("序列化中继凭据失败: {e}"))?;
         write_atomic(path, body.as_bytes()).map_err(|e| format!("写入中继凭据失败: {e}"))?;
         #[cfg(unix)]
         {
@@ -402,7 +405,10 @@ impl AppConfig {
             ] {
                 changed |= fields.remove(key).is_some();
             }
-            if let Some(relay_obj) = fields.get_mut("relay").and_then(serde_json::Value::as_object_mut) {
+            if let Some(relay_obj) = fields
+                .get_mut("relay")
+                .and_then(serde_json::Value::as_object_mut)
+            {
                 changed |= relay_obj.remove("bearer_token").is_some();
             }
         }
@@ -450,11 +456,7 @@ impl AppConfig {
 
     /// Returns whether the peer identified by `device_id` / optional `fingerprint` is configured
     /// for virtual edge slide-in (`SlideScreen`).
-    pub(crate) fn is_slide_screen_peer(
-        &self,
-        device_id: &str,
-        fingerprint: Option<&str>,
-    ) -> bool {
+    pub(crate) fn is_slide_screen_peer(&self, device_id: &str, fingerprint: Option<&str>) -> bool {
         let fp = fingerprint.map(str::trim).filter(|s| !s.is_empty());
         let dev = device_id.trim();
         self.slide_screen_peers.iter().any(|entry| {
@@ -890,7 +892,10 @@ mod tests {
         // Save via write_atomic and reload cleanly.
         cfg.save_to(&path).unwrap();
         let mut reloaded = AppConfig::load_from(&path, &space).unwrap();
-        assert_eq!(reloaded.slide_screen_peers, vec!["AA11-BB22-CC33".to_owned()]);
+        assert_eq!(
+            reloaded.slide_screen_peers,
+            vec!["AA11-BB22-CC33".to_owned()]
+        );
         assert!(reloaded.is_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33")));
 
         // Disabling clears it cleanly.
@@ -1015,8 +1020,14 @@ mod tests {
     fn relay_secret_store_roundtrip_permissions_redaction_and_data_dir_isolation() {
         let dir = tempfile::tempdir().unwrap();
         let secret_path = RelaySecretStore::path_in(dir.path());
-        assert_eq!(RelaySecretStore::path(), data_dir().join("relay-secret.json"));
-        assert_eq!(RelaySecretStore::path().parent(), AppConfig::path().parent());
+        assert_eq!(
+            RelaySecretStore::path(),
+            data_dir().join("relay-secret.json")
+        );
+        assert_eq!(
+            RelaySecretStore::path().parent(),
+            AppConfig::path().parent()
+        );
 
         // Missing file loads cleanly as empty store.
         let empty = RelaySecretStore::load_from(&secret_path).unwrap();
@@ -1029,7 +1040,10 @@ mod tests {
             bearer_token: format!("  {token}  "),
         };
         let dbg = format!("{store:?}");
-        assert!(!dbg.contains(token), "Debug output leaked bearer token: {dbg}");
+        assert!(
+            !dbg.contains(token),
+            "Debug output leaked bearer token: {dbg}"
+        );
         assert!(dbg.contains("has_token: true"));
 
         store.save_to(&secret_path).unwrap();
@@ -1038,7 +1052,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "relay-secret.json must have 0600 permissions on Unix");
+            assert_eq!(
+                mode, 0o600,
+                "relay-secret.json must have 0600 permissions on Unix"
+            );
         }
 
         let loaded = RelaySecretStore::load_from(&secret_path).unwrap();
@@ -1054,7 +1071,11 @@ mod tests {
         // Saving empty token removes the secret file cleanly.
         RelaySecretStore::default().save_to(&secret_path).unwrap();
         assert!(!secret_path.exists());
-        assert!(!RelaySecretStore::load_from(&secret_path).unwrap().has_token());
+        assert!(
+            !RelaySecretStore::load_from(&secret_path)
+                .unwrap()
+                .has_token()
+        );
 
         // Verify isolation under custom data directory via child process UNBEZEL_HOME.
         let isolated = tempfile::tempdir().unwrap();
@@ -1079,8 +1100,11 @@ mod tests {
         let old_space = dir.path().join("space.json");
 
         // Legacy JSON missing all P1–P3 fields deserializes safely with documented defaults.
-        fs::write(&cfg_path, r#"{"device_id": "Mac-Legacy", "workspace_mode": "unknown_future"}"#)
-            .unwrap();
+        fs::write(
+            &cfg_path,
+            r#"{"device_id": "Mac-Legacy", "workspace_mode": "unknown_future"}"#,
+        )
+        .unwrap();
         let loaded = AppConfig::load_from(&cfg_path, &old_space).unwrap();
         assert_eq!(loaded.workspace_mode, WorkspaceModePref::Desk);
         assert!(loaded.slide_audio_follow);

@@ -27,7 +27,7 @@ const MAX_SECRET_FILE_BYTES: usize = 16 * 1024;
 const MAX_ID_BYTES: usize = 128;
 const MAX_ADDR_BYTES: usize = 256;
 const MAX_NODE_NAME_BYTES: usize = 128;
-const MAX_TOKEN_BYTES: usize = 512;
+const MAX_TOKEN_BYTES: usize = 4096;
 const MAX_SIGNATURE_BYTES: usize = 512;
 
 /// Signed body of a workspace-wide relay configuration record.
@@ -500,7 +500,7 @@ fn write_local_relay(
     if !state.active(owner) {
         return Err("尚未加入个人空间".into());
     }
-    if only_if_absent && state.workspace_relay.is_some() {
+    if only_if_absent && (state.workspace_relay.is_some() || state.relay_initial_sync_pending) {
         return Ok(false);
     }
     let space = state.roster.space.clone().ok_or("尚未加入个人空间")?;
@@ -521,7 +521,7 @@ fn write_local_relay(
 
     let (next_secret, token_blake3) = if let Some(tok) = supplied_token {
         if !is_valid_bearer_token(&tok) {
-            return Err("账号访问凭据不能包含空白或控制字符，且长度不超过 512 字节".into());
+            return Err("账号访问凭据不能包含空白或控制字符，且长度不超过 4096 字节".into());
         }
         let digest = relay_token_blake3(&tok);
         (
@@ -589,6 +589,7 @@ fn write_local_relay(
     let signature = sign(identity, &signing_bytes(&body)?)?;
     state.workspace_relay = Some(WorkspaceRelayRecord { body, signature });
     state.workspace_relay_secret = next_secret;
+    state.relay_initial_sync_pending = false;
     Ok(true)
 }
 
@@ -640,10 +641,12 @@ impl State {
                 if won || matches_current {
                     self.workspace_relay_secret = Some(sec);
                 }
+                self.relay_initial_sync_pending = false;
                 Ok(())
             }
             (Some(rec), None) => {
                 validate_and_merge(&mut self.workspace_relay, &self.roster, rec)?;
+                self.relay_initial_sync_pending = false;
                 Ok(())
             }
             (None, Some(sec)) => {

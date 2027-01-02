@@ -740,20 +740,29 @@ async fn run_wan_relay_unify_features_e2e() {
         CrossingMode::SlideScreen
     );
 
-    // 1. Default SlideScreen prevents casual 1-step physical edge crossing.
+    // 1. Default SlideScreen prevents casual 1-step physical edge crossing (uses 200ms slide dwell).
     viewer_mock.emit_event(PlatformEvent::PointerMove {
         x_px: 639.0,
         y_px: 180.0,
         dx_px: 20.0,
         dy_px: 0.0,
-        now_ms: 100,
+        now_ms: 100_000,
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         viewer_hub.client().snapshot().await.unwrap().active_focus,
         viewer_id,
         "unconfigured relayed peer must not warp physical focus on 1-step edge touch"
     );
+    // Retract pointer from the edge so background periodic ticks cannot complete the 200ms slide dwell
+    // under heavy CI runner CPU scheduling jitter.
+    viewer_mock.emit_event(PlatformEvent::PointerMove {
+        x_px: 320.0,
+        y_px: 180.0,
+        dx_px: -40.0,
+        dy_px: 0.0,
+        now_ms: 100_020,
+    });
+    let _ = viewer_hub.client().snapshot().await.unwrap();
 
     // 2. Explicitly configuring `CrossingMode::Physical` on the relayed desktop peer enables
     //    seamless physical edge crossing, `PromotePhysicalToSlide` ("拉入画面"),
@@ -778,7 +787,7 @@ async fn run_wan_relay_unify_features_e2e() {
         y_px: 180.0,
         dx_px: 25.0,
         dy_px: 0.0,
-        now_ms: 400,
+        now_ms: 100_500,
     });
     timeout(Duration::from_secs(4), async {
         loop {

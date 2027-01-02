@@ -57,6 +57,7 @@ struct State {
     geometry_revision: u64,
     workspace_relay: Option<relay::WorkspaceRelayRecord>,
     workspace_relay_secret: Option<relay::VerifiedRelaySecret>,
+    relay_initial_sync_pending: bool,
     relay_revision: u64,
     paused: BTreeMap<String, String>,
     receipts: Receipts,
@@ -78,6 +79,8 @@ struct Stored {
     geometries: Vec<layout::Geometry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_relay: Option<relay::WorkspaceRelayRecord>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    relay_initial_sync_pending: bool,
     records: Records,
     paused: BTreeMap<String, String>,
     receipts: Receipts,
@@ -173,6 +176,9 @@ impl State {
             identity,
             prior_owner_admission,
         )?;
+        if !self.roster.members.contains_key(owner) || self.workspace_relay.is_some() {
+            self.relay_initial_sync_pending = false;
+        }
         let members = &self.roster.members;
         self.paused
             .retain(|fp, id| members.get(fp).is_some_and(|m| m.admission == *id));
@@ -211,6 +217,7 @@ impl State {
             layout_clock: self.layout.clock,
             geometries: self.geometries.values().cloned().collect(),
             workspace_relay: self.workspace_relay.clone(),
+            relay_initial_sync_pending: self.relay_initial_sync_pending,
             records: self.roster.records.clone(),
             paused: self.paused.clone(),
             receipts: self.receipts.clone(),
@@ -277,6 +284,7 @@ impl PersonalSpace {
             state.apply_geometries(stored.geometries)?;
             state.paused = stored.paused;
             state.apply_receipts(stored.receipts)?;
+            state.relay_initial_sync_pending = stored.relay_initial_sync_pending;
             if let Some(record) = stored.workspace_relay {
                 state.apply_workspace_relay(Some(record), None)?;
             }
@@ -330,6 +338,14 @@ impl PersonalSpace {
 
     pub fn joined(&self) -> bool {
         self.state.borrow().active(&self.owner)
+    }
+
+    /// Returns `true` when this device newly joined or re-admitted via `pair()` and has not yet
+    /// completed its initial `RelaySync` exchange (persisted across crash/restart so pre-join
+    /// bootstrap relay credentials cannot overwrite an existing workspace's relay record).
+    pub fn is_initial_relay_sync_pending(&self) -> bool {
+        let s = self.state.borrow();
+        s.active(&self.owner) && s.relay_initial_sync_pending
     }
 
     pub fn has_history(&self) -> bool {
@@ -527,7 +543,8 @@ impl PersonalSpace {
         let geometry_changed = next.geometries != current.geometries;
         let reported = next.reports != current.reports;
         let relay_changed = next.workspace_relay != current.workspace_relay
-            || next.workspace_relay_secret != current.workspace_relay_secret;
+            || next.workspace_relay_secret != current.workspace_relay_secret
+            || next.relay_initial_sync_pending != current.relay_initial_sync_pending;
         if !roster_changed && !moved && !geometry_changed && !reported && !relay_changed {
             return Ok(());
         }

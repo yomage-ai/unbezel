@@ -2342,3 +2342,141 @@ async fn offline_removed_member_with_higher_counter_stale_relay_does_not_overwri
     ab_re.close("done");
     ba_re.close("done");
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn crash_restart_between_pair_and_relay_sync_preserves_pending_barrier_and_adopts_existing_relay()
+ {
+    use super::{
+        link::{Hello, read, send},
+        roster::{Device, Record, Records},
+    };
+    use PersonalLink::{Pair, Resume};
+
+    // Pick two peers so `newcomer` has a lexicographically GREATER fingerprint than `founder`
+    // (would win any counter=1 writer tie if allowed to seed prematurely on restart!).
+    let mut p1 = Peer::new("crash-p1", Platform::MacOs);
+    let mut p2 = Peer::new("crash-p2", Platform::Windows);
+    if p1.space.owner > p2.space.owner {
+        std::mem::swap(&mut p1, &mut p2);
+    }
+    let founder = p1;
+    let newcomer = p2;
+    assert!(newcomer.space.owner > founder.space.owner);
+
+    let helper = Peer::new("crash-helper", Platform::Linux);
+    let (fh, hf) = founder.connect(&helper, Pair).await.unwrap();
+    let long_jwt_token = format!("eyJhbGciOiJFZERTQSJ9.{}.sig", "a".repeat(700));
+    assert!(
+        long_jwt_token.len() > 512,
+        "must accept >512B JWT bearer tokens"
+    );
+    founder
+        .space
+        .set_workspace_relay(sample_relay_input(
+            "founder-r1.example.com:44781",
+            TEST_PIN_A,
+            "Founder R1",
+            &long_jwt_token,
+        ))
+        .unwrap();
+    fh.close("setup");
+    hf.close("setup");
+    assert_eq!(founder.space.workspace_relay().unwrap().counter, 1);
+
+    // Simulate a QUIC `Pair` session that drops/crashes right after `pair()` commits membership on
+    // `newcomer`, BEFORE `synchronize()` / `RelaySync` runs!
+    let (s_new, s_raw_founder) = tokio::join!(
+        newcomer
+            .node
+            .connect_personal(founder.node.local_addr().unwrap(), Pair),
+        founder.node.accept(),
+    );
+    let s_new = s_new.expect("newcomer connect");
+    let s_raw_founder = s_raw_founder.expect("founder accept").expect("session");
+    let founder_id = (*founder.space.identity).clone();
+    let founder_info = founder.info.clone();
+    let founder_roster = founder.space.state.borrow().roster.clone();
+    let raw_peer_task = tokio::spawn(async move {
+        let (mut tx, mut rx) = s_raw_founder.roster_stream().await.unwrap();
+        let their_hello: Hello = read(&mut rx).await.unwrap();
+        let my_dev = Device::local(&founder_id, &founder_info);
+        send(
+            &mut tx,
+            &Hello {
+                space: founder_roster.space.clone(),
+                device: my_dev.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let _peer_records: Records = read(&mut rx).await.unwrap();
+        send(&mut tx, &founder_roster.records).await.unwrap();
+        let mut base = founder_roster;
+        let proposal = base
+            .proposal(&founder_id, my_dev, their_hello.device)
+            .unwrap();
+        send(&mut tx, &proposal).await.unwrap();
+        let signed: Record = read(&mut rx).await.unwrap();
+        base.merge([(signed.id().unwrap(), signed)].into()).unwrap();
+        // Crash/drop connection immediately after `pair()` finishes, before `synchronize`/`RelaySync`!
+        drop(tx);
+        drop(rx);
+        s_raw_founder.close("simulated crash mid-handshake");
+        base.records
+    });
+
+    let admit_err = newcomer.space.admit(&s_new, &newcomer.info).await;
+    assert!(
+        admit_err.is_err(),
+        "mid-handshake drop must fail admit before RelaySync"
+    );
+    let merged_records = raw_peer_task.await.unwrap();
+    founder
+        .space
+        .commit(|st| st.roster.merge(merged_records))
+        .unwrap();
+
+    // `newcomer` already committed membership in `pair()`, AND `is_initial_relay_sync_pending()` MUST
+    // remain `true` both in memory and after reloading from disk!
+    assert!(newcomer.space.joined());
+    assert!(newcomer.space.is_initial_relay_sync_pending());
+    let reloaded_newcomer = newcomer.reload();
+    assert!(reloaded_newcomer.joined());
+    assert!(
+        reloaded_newcomer.is_initial_relay_sync_pending(),
+        "relay_initial_sync_pending must survive process restart"
+    );
+    assert!(
+        !reloaded_newcomer
+            .seed_workspace_relay_if_absent(sample_relay_input(
+                "newcomer-r2.example.com:44781",
+                TEST_PIN_B,
+                "Newcomer R2",
+                "stale-bootstrap-r2",
+            ))
+            .unwrap(),
+        "startup migration after mid-pair crash must NOT seed newcomer's R2 while RelaySync is pending"
+    );
+    assert!(reloaded_newcomer.workspace_relay().is_none());
+
+    // Now `newcomer` reconnects via `Resume` -> `RelaySync` delivers `founder`'s R1 and clears the pending flag!
+    let (sn2, sf2) = newcomer.connect(&founder, Resume).await.unwrap();
+    let (r1, r2) = tokio::join!(
+        reloaded_newcomer.admit(&sn2, &newcomer.info),
+        founder.space.admit(&sf2, &founder.info),
+    );
+    r1.unwrap();
+    r2.unwrap();
+
+    assert!(!reloaded_newcomer.is_initial_relay_sync_pending());
+    let ws = reloaded_newcomer.workspace_relay().unwrap();
+    assert_eq!(ws.control_addr, "founder-r1.example.com:44781");
+    assert_eq!(ws.counter, 1);
+    assert_eq!(
+        reloaded_newcomer.workspace_relay_secret().as_deref(),
+        Some(long_jwt_token.as_str())
+    );
+    sn2.close("done");
+    sf2.close("done");
+}

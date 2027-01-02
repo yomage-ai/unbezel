@@ -286,17 +286,12 @@ pub fn local_relay_to_workspace_input(
 ) -> Option<WorkspaceRelayInput> {
     let mut norm = cfg.clone();
     norm.normalize();
-    let has_custom_profile = !norm.control_addr.is_empty()
-        || !norm.tls_sha256_pin.is_empty()
-        || !norm.node_name.is_empty()
-        || secret.has_token();
-    if !norm.enabled && !has_custom_profile {
-        return None;
-    }
-    if norm.enabled
-        && norm.mode == "custom"
-        && (!norm.is_control_addr_valid() || !norm.is_pin_valid())
-    {
+    let valid_custom = norm.mode == "custom"
+        && norm.is_control_addr_valid()
+        && norm.is_pin_valid()
+        && secret.has_token();
+    let valid_official = norm.enabled && norm.mode == "official";
+    if !valid_custom && !valid_official {
         return None;
     }
     let tok = secret.token();

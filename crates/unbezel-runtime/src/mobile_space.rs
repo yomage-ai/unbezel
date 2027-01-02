@@ -31,11 +31,11 @@ use tokio::{
 };
 use unbezel_core::{LockRank, OrderedMutex};
 use unbezel_proto::{
-    ClipboardIsolation, ControlMessage, DeviceId, DeviceInfo, DeviceNotification,
-    DeviceNotificationDismiss, DisplaySpec, Edge, ImageFormat, InlineClipboard, KeyCode,
-    MouseButton, PROTOCOL_VERSION, PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy,
-    PeerRelation, PermissionPolicy, Platform, PrivacyCurtainConfig, PrivacyCurtainState,
-    RemoteDisplayInfo, ScreenCaptureRequest, format_mac_address, parse_mac_address,
+    ControlMessage, DeviceId, DeviceInfo, DeviceNotification, DeviceNotificationDismiss,
+    DisplaySpec, Edge, ImageFormat, InlineClipboard, KeyCode, MouseButton, PROTOCOL_VERSION,
+    PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy, PeerRelation, PermissionPolicy,
+    Platform, PrivacyCurtainConfig, PrivacyCurtainState, RemoteDisplayInfo, ScreenCaptureRequest,
+    format_mac_address, parse_mac_address,
 };
 use unbezel_stream_hw::{
     DirtyRect, FrameSurface, GpuComposeTiming, HardwareCursorOverlay, HeadlessMobilePresenter,
@@ -920,14 +920,28 @@ impl MobileSpace {
             WanRelaySecret::load_from_path(&relay_secret_path).unwrap_or_default();
         let was_joined = space.joined();
         if was_joined {
-            let mut consume_bootstrap = space.workspace_relay().is_some();
-            if !consume_bootstrap
-                && let Some(seed) =
-                    local_relay_to_workspace_input(&local_relay_config, &local_relay_secret)
-                && space.seed_workspace_relay_if_absent(seed).is_ok()
+            let consume_bootstrap = if space.workspace_relay().is_some() {
+                true
+            } else if space.is_initial_relay_sync_pending() {
+                false
+            } else if let Some(seed) =
+                local_relay_to_workspace_input(&local_relay_config, &local_relay_secret)
             {
-                consume_bootstrap = space.workspace_relay().is_some();
-            }
+                match space.seed_workspace_relay_if_absent(seed) {
+                    Ok(true) => true,
+                    Ok(false) => space.workspace_relay().is_some(),
+                    Err(err) => {
+                        logs.record(
+                            "warn",
+                            "wan_relay",
+                            format!("升级迁移本机跨网中继配置失败，已保留原凭据：{err}"),
+                        );
+                        false
+                    }
+                }
+            } else {
+                true
+            };
             if consume_bootstrap {
                 purge_local_bootstrap_relay_files(
                     &mut local_relay_config,
@@ -3173,9 +3187,6 @@ impl Actor {
             }
             let mut policy = PeerAccessPolicy::for_relation(PeerRelation::Personal);
             policy.shared_table = false;
-            if !self.relay_config.sync_clipboard_over_wan {
-                policy.clipboard = ClipboardIsolation::ManualOnly;
-            }
             let _ = self
                 .hub
                 .client()
@@ -3238,12 +3249,28 @@ impl Actor {
                 // Joined workspace already had an authoritative `WorkspaceRelayRecord` (ingested
                 // during `admit()`'s `RelaySync`); discard unused local bootstrap credentials.
                 self.purge_local_bootstrap_relay();
-            } else if let Some(seed) =
-                local_relay_to_workspace_input(&self.local_relay_config, &self.local_relay_secret)
-                && self.space.seed_workspace_relay_if_absent(seed).is_ok()
-                && self.space.workspace_relay().is_some()
-            {
-                self.purge_local_bootstrap_relay();
+            } else if !self.space.is_initial_relay_sync_pending() {
+                if let Some(seed) = local_relay_to_workspace_input(
+                    &self.local_relay_config,
+                    &self.local_relay_secret,
+                ) {
+                    match self.space.seed_workspace_relay_if_absent(seed) {
+                        Ok(true) => self.purge_local_bootstrap_relay(),
+                        Ok(false) if self.space.workspace_relay().is_some() => {
+                            self.purge_local_bootstrap_relay();
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            self.logs.record(
+                                "warn",
+                                "wan_relay",
+                                format!("升级保存工作空间跨网中继配置失败，已保留原凭据：{err}"),
+                            );
+                        }
+                    }
+                } else {
+                    self.purge_local_bootstrap_relay();
+                }
             }
         }
         self.sync_effective_relay_from_space();
@@ -3465,7 +3492,6 @@ impl Actor {
         let route_key = format!("{fp}/{}", self.next);
         let route_token = self.next_route_token;
         self.next_route_token = self.next_route_token.wrapping_add(1).max(1);
-        let is_wan = peer.connection_path.is_wan();
         let peer_id = peer.device.id.clone();
         let connected_at = Instant::now();
         if !peer.wol_mac_addrs.is_empty() {
@@ -3502,16 +3528,6 @@ impl Actor {
                 connected_at,
             },
         );
-        if is_wan && !self.relay_config.sync_clipboard_over_wan {
-            let mut policy = PeerAccessPolicy::for_relation(PeerRelation::Personal);
-            policy.shared_table = false;
-            policy.clipboard = ClipboardIsolation::ManualOnly;
-            let _ = self
-                .hub
-                .client()
-                .for_connection(peer_id.clone(), generation)
-                .set_peer_policy(peer_id.clone(), policy);
-        }
         self.prune();
 
         if self.resume_pending_wake_on_connect(
@@ -4571,28 +4587,47 @@ impl Actor {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            (!clear_token
-                                && self.space.workspace_relay_secret().is_none()
-                                && self.relay_secret.has_token())
-                            .then(|| self.relay_secret.token().to_owned())
-                        });
-                    self.space.set_workspace_relay(WorkspaceRelayInput {
-                        enabled: next_cfg.enabled,
-                        mode: next_cfg.mode,
-                        control_addr: next_cfg.control_addr,
-                        tls_sha256_pin: next_cfg.tls_sha256_pin,
-                        node_name: next_cfg.node_name,
-                        enable_p2p: next_cfg.enable_p2p,
-                        bearer_token: token_arg,
-                        clear_token,
-                    })?;
+                        .map(str::to_owned);
+                    let ws_unchanged = token_arg.is_none()
+                        && !clear_token
+                        && match self.space.workspace_relay() {
+                            Some(ws) => {
+                                ws.enabled == next_cfg.enabled
+                                    && ws.mode == next_cfg.mode
+                                    && ws.control_addr == next_cfg.control_addr
+                                    && ws
+                                        .tls_sha256_pin
+                                        .eq_ignore_ascii_case(&next_cfg.tls_sha256_pin)
+                                    && ws.node_name == next_cfg.node_name
+                                    && ws.enable_p2p == next_cfg.enable_p2p
+                            }
+                            None => {
+                                !next_cfg.enabled
+                                    && next_cfg.mode == "custom"
+                                    && next_cfg.control_addr.is_empty()
+                                    && next_cfg.tls_sha256_pin.is_empty()
+                                    && next_cfg.node_name.is_empty()
+                            }
+                        };
+                    if !ws_unchanged {
+                        self.space.set_workspace_relay(WorkspaceRelayInput {
+                            enabled: next_cfg.enabled,
+                            mode: next_cfg.mode,
+                            control_addr: next_cfg.control_addr,
+                            tls_sha256_pin: next_cfg.tls_sha256_pin,
+                            node_name: next_cfg.node_name,
+                            enable_p2p: next_cfg.enable_p2p,
+                            bearer_token: token_arg,
+                            clear_token,
+                        })?;
+                    }
                     self.local_relay_config.on_demand_only = next_cfg.on_demand_only;
                     self.local_relay_config.sync_clipboard_over_wan =
                         next_cfg.sync_clipboard_over_wan;
                     self.local_relay_config.auto_upgrade_lan = next_cfg.auto_upgrade_lan;
-                    self.purge_local_bootstrap_relay();
+                    if !ws_unchanged || !self.space.is_initial_relay_sync_pending() {
+                        self.purge_local_bootstrap_relay();
+                    }
                     self.local_relay_config
                         .save_to_path(&self.relay_config_path)?;
                     self.sync_effective_relay_from_space();
@@ -5409,7 +5444,11 @@ fn purge_local_bootstrap_relay_files(
             let _ = cfg.save_to_path(cfg_path);
         }
     }
+    let _ = secret.set_token("");
     if secret_path.try_exists().unwrap_or(false) {
+        // Overwrite with empty secret first so a transient unlink failure (e.g. Windows file lock)
+        // never leaves an old workspace's bearer token recoverable on disk.
+        let _ = secret.save_to_path(secret_path);
         let _ = std::fs::remove_file(secret_path);
     }
 }

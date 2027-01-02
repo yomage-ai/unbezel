@@ -1049,8 +1049,9 @@ enum InternalEvent {
         session_gen: u64,
         listener_gen: Option<u64>,
         manual: bool,
+        counted_admission: bool,
         dial: Option<String>,
-        relay_pending: Option<(String, u64)>,
+        relay_lease: Option<(u64, u32, unbezel_transport::RelayControlEndpoint)>,
         result: Result<PeerSession, String>,
     },
     ListenerReady {
@@ -1422,7 +1423,10 @@ fn should_reset_stats_for_hub_prewarm(
         return existing.session_id != Some(session_id);
     }
     existing.request_id == 0
-        || matches!(existing.state.as_str(), "stopped" | "error" | "reconnecting")
+        || matches!(
+            existing.state.as_str(),
+            "stopped" | "error" | "reconnecting"
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1436,10 +1440,9 @@ fn record_usp_stream_started(
     mode: &str,
     now_ms: u64,
 ) {
-    if stats
-        .get(&label)
-        .is_some_and(|existing| should_reset_stats_for_hub_prewarm(existing, request_id, session_id))
-    {
+    if stats.get(&label).is_some_and(|existing| {
+        should_reset_stats_for_hub_prewarm(existing, request_id, session_id)
+    }) {
         stats.insert(
             label.clone(),
             UspStreamStatsRecord::new_starting(label.clone(), request_id, mode, now_ms),
@@ -1496,6 +1499,7 @@ struct BackendState {
     tea: tea::Tea,
     personal_revision: (u64, u64),
     personal_was_joined: bool,
+    in_flight_personal_admissions: usize,
     personal_attempts: HashMap<String, personal::Retry>,
     proxy: UiEventSink,
     config: AppConfig,
@@ -1574,7 +1578,8 @@ struct BackendState {
     synced_reachable_peers: HashMap<String, String>,
     local_privacy_curtain: PrivacyCurtainState,
     local_display_adapted: bool,
-    pending_wan_files: HashMap<String, Vec<(crate::state::FileRecipient, Vec<PathBuf>, time::Instant)>>,
+    pending_wan_files:
+        HashMap<String, Vec<(crate::state::FileRecipient, Vec<PathBuf>, time::Instant)>>,
     pending_wan_slide: HashMap<String, (String, bool, time::Instant)>,
     usp_stream_stats: BTreeMap<String, UspStreamStatsRecord>,
     internal_tx: mpsc::UnboundedSender<InternalEvent>,
@@ -1716,6 +1721,7 @@ async fn run_backend(
         personal,
         personal_revision: (u64::MAX, u64::MAX),
         personal_was_joined: false,
+        in_flight_personal_admissions: 0,
         personal_attempts: HashMap::new(),
         proxy,
         config,
@@ -2044,10 +2050,12 @@ impl BackendState {
                             let client = handle.client();
                             let _ = client.set_slide_override_modifier(Some(KeyCode::AltLeft));
                             if !self.local_monitors.is_empty() {
-                                let _ = client.send(HubCommand::UpdateDesktop(unbezel_platform::DesktopGeometry {
-                                    display: self.local_device.display,
-                                    monitors: self.local_monitors.clone(),
-                                }));
+                                let _ = client.send(HubCommand::UpdateDesktop(
+                                    unbezel_platform::DesktopGeometry {
+                                        display: self.local_device.display,
+                                        monitors: self.local_monitors.clone(),
+                                    },
+                                ));
                             }
                             if self.inbox_dir != default_inbox {
                                 let _ = client.send(HubCommand::SetInboxDir {
@@ -2562,11 +2570,9 @@ impl BackendState {
             .or_else(|| self.peer_fingerprint_for_device(device_id));
         let via_wan = self.connected_peers.iter().any(|p| {
             p.connected && p.device.id.as_str() == device_id && p.connection_path.is_wan()
-        }) || resolved_fp.as_deref().is_some_and(|f| {
-            self.relay
-                .relayed_fps
-                .contains(&f.to_ascii_lowercase())
-        });
+        }) || resolved_fp
+            .as_deref()
+            .is_some_and(|f| self.relay.relayed_fps.contains(&f.to_ascii_lowercase()));
         let mode = self.effective_crossing_mode(device_id, resolved_fp.as_deref(), via_wan);
         let _ = hub.set_peer_crossing_mode(DeviceId::new(device_id), mode);
     }
@@ -2627,9 +2633,11 @@ impl BackendState {
                     .connected_peers
                     .iter()
                     .any(|p| p.connected && p.fingerprint.eq_ignore_ascii_case(&fp_lower));
-                let wan_active = self.relay.wan_peers.get(&fp_lower).is_some_and(|w| {
-                    matches!(w.status.as_str(), "reachable" | "connecting")
-                });
+                let wan_active = self
+                    .relay
+                    .wan_peers
+                    .get(&fp_lower)
+                    .is_some_and(|w| matches!(w.status.as_str(), "reachable" | "connecting"));
                 if wan_active && !is_connected {
                     let dev_id_str = if name_counts.get(member.name.as_str()).copied().unwrap_or(0)
                         <= 1
@@ -2721,11 +2729,10 @@ impl BackendState {
     fn flush_pending_wan_actions(&mut self) {
         let now = time::Instant::now();
         let ttl = Duration::from_secs(35);
-        self.pending_wan_files
-            .retain(|_, list| {
-                list.retain(|(_, _, at)| now.saturating_duration_since(*at) <= ttl);
-                !list.is_empty()
-            });
+        self.pending_wan_files.retain(|_, list| {
+            list.retain(|(_, _, at)| now.saturating_duration_since(*at) <= ttl);
+            !list.is_empty()
+        });
         self.pending_wan_slide
             .retain(|_, (_, _, at)| now.saturating_duration_since(*at) <= ttl);
 
@@ -2775,10 +2782,7 @@ impl BackendState {
                             hub.wake_remote_display(DeviceId::new(actual_id.as_str()), !as_window);
                     }
                 } else if as_window {
-                    self.push_event(
-                        "open_remote_viewer",
-                        &json!({ "device_id": actual_id }),
-                    );
+                    self.push_event("open_remote_viewer", &json!({ "device_id": actual_id }));
                 } else if let Some(ref hub) = self.hub_client {
                     let is_slide = self.config.workspace_mode.is_portable()
                         || connected_peer
@@ -3202,6 +3206,7 @@ impl BackendState {
 
     fn disconnect_all_peers(&mut self) {
         self.personal_attempts.clear();
+        self.in_flight_personal_admissions = 0;
         self.session_gen = self.session_gen.saturating_add(1);
         for pending in self.pending_inbound.drain(..) {
             pending.close_and_revoke("session stopped");
@@ -4582,13 +4587,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 .position(|p| p.pending_id == pending_id)
             {
                 let pending = st.pending_inbound.remove(pos);
-                let relay_pending = pending.relay_lease.map(|lease_meta| {
-                    let fp_lower = pending.session.peer_key().to_ascii_lowercase();
-                    let cid = lease_meta.0;
-                    st.finish_relay_dial_success(&fp_lower, Some(lease_meta));
-                    (fp_lower, cid)
-                });
-                st.accept_personal(pending.session, pending.listener_gen, relay_pending);
+                st.accept_personal(pending.session, pending.listener_gen, pending.relay_lease);
                 st.push_state();
             }
         }
@@ -4998,7 +4997,11 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 &format!(
                     "已将 {} 切换为{}",
                     device_id,
-                    if enabled { "滑入本屏" } else { "实体邻屏" }
+                    if enabled {
+                        "滑入本屏"
+                    } else {
+                        "实体邻屏"
+                    }
                 ),
             );
             if !enabled
@@ -5084,10 +5087,8 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                     }
                 };
                 if let Some(peer_target) = hub_target {
-                    let _ = hub.stop_usp_stream_for_peer(
-                        peer_target,
-                        Some("viewer stopped".to_owned()),
-                    );
+                    let _ = hub
+                        .stop_usp_stream_for_peer(peer_target, Some("viewer stopped".to_owned()));
                 }
             }
         }
@@ -5132,19 +5133,21 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             keyboard_capture,
         } => {
             if let Some(ref hub) = st.hub_client {
-                let resolved = target.and_then(|t| match resolve_ui_target(&st.connected_peers, &t) {
-                    Ok(Some(id)) => Some(id),
-                    _ => None,
-                });
+                let resolved =
+                    target.and_then(|t| match resolve_ui_target(&st.connected_peers, &t) {
+                        Ok(Some(id)) => Some(id),
+                        _ => None,
+                    });
                 let _ = hub.set_remote_window_control(resolved, keyboard_capture);
             }
         }
         UiCommand::SetRemoteWindowRelativeLock { target, locked } => {
             if let Some(ref hub) = st.hub_client {
-                let resolved = target.and_then(|t| match resolve_ui_target(&st.connected_peers, &t) {
-                    Ok(Some(id)) => Some(id),
-                    _ => None,
-                });
+                let resolved =
+                    target.and_then(|t| match resolve_ui_target(&st.connected_peers, &t) {
+                        Ok(Some(id)) => Some(id),
+                        _ => None,
+                    });
                 let _ = hub.set_remote_window_relative_lock(resolved, locked);
             }
         }
@@ -5199,12 +5202,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             cursor_frac,
         } => {
             if let Some(ref hub) = st.hub_client {
-                let _ = hub.slide_cross_outer_edge(
-                    monitor_index,
-                    edge,
-                    display_index,
-                    cursor_frac,
-                );
+                let _ = hub.slide_cross_outer_edge(monitor_index, edge, display_index, cursor_frac);
             }
         }
         UiCommand::ExitSlideMonitor { monitor_index } => {
@@ -5218,11 +5216,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
             cursor_frac,
         } => {
             if let Some(ref hub) = st.hub_client {
-                let _ = hub.warp_local_slide_monitor_cursor(
-                    monitor_index,
-                    entry_edge,
-                    cursor_frac,
-                );
+                let _ = hub.warp_local_slide_monitor_cursor(monitor_index, entry_edge, cursor_frac);
             }
         }
         UiCommand::ProbePeerElevatedInput { device_id } => {
@@ -5376,9 +5370,7 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
         UiCommand::PasteRemoteClipboard => {
             if let Some(offer) = st.last_offer.as_ref()
                 && offer.retained_inline
-                && offer
-                    .expires_at_ms
-                    .is_some_and(|exp| now_epoch_ms() >= exp)
+                && offer.expires_at_ms.is_some_and(|exp| now_epoch_ms() >= exp)
             {
                 st.last_offer = None;
                 st.push_toast(
@@ -5755,8 +5747,16 @@ async fn handle_ui_command(st: &mut BackendState, cmd: UiCommand) {
                 "info",
                 &format!(
                     "已更新被控端安全策略：隐私黑屏={}，断开自动锁屏={}",
-                    if allow_privacy_curtain { "允许" } else { "关闭" },
-                    if lock_on_remote_disconnect { "开启" } else { "关闭" }
+                    if allow_privacy_curtain {
+                        "允许"
+                    } else {
+                        "关闭"
+                    },
+                    if lock_on_remote_disconnect {
+                        "开启"
+                    } else {
+                        "关闭"
+                    }
                 ),
             );
             st.push_state();
@@ -6069,7 +6069,9 @@ fn send_files_to_pinned_peer(
 // A drop or a picker result belongs to exactly the table the user saw.
 /// The announced path under the file name it was saved as, which is numbered if the name was taken.
 fn landed_name(announced: &str, saved: &Path) -> String {
-    let folder = announced.rfind(['/', '\\']).map_or("", |i| &announced[..=i]);
+    let folder = announced
+        .rfind(['/', '\\'])
+        .map_or("", |i| &announced[..=i]);
     let name = saved.file_name().unwrap_or_default().to_string_lossy();
     format!("{folder}{name}")
 }
@@ -6714,15 +6716,20 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             session_gen,
             listener_gen,
             manual,
+            counted_admission,
             dial,
-            relay_pending,
+            relay_lease,
             result,
         } => {
+            if counted_admission && session_gen == st.session_gen {
+                st.in_flight_personal_admissions =
+                    st.in_flight_personal_admissions.saturating_sub(1);
+            }
             if session_gen != st.session_gen
                 || listener_gen.is_some_and(|g| g != st.listener_gen || !st.listening)
             {
-                if let Some((fp_lower, cid)) = relay_pending {
-                    st.revoke_pending_relay_circuit_if_matches(&fp_lower, cid);
+                if let Some((cid, _, ep)) = relay_lease {
+                    relay::spawn_revoke_relay_circuit(ep, cid);
                 }
                 if let Ok(session) = result {
                     session.close("stale personal session");
@@ -6732,15 +6739,24 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             if let Some(fp) = dial {
                 st.finish_personal_dial(&fp, result.is_ok());
             }
-            if result.is_err()
-                && let Some((fp_lower, cid)) = relay_pending
-            {
-                st.revoke_pending_relay_circuit_if_matches(&fp_lower, cid);
-            }
-            if result.is_ok() {
-                st.finalize_post_admit_bootstrap_relay();
+            match &result {
+                Ok(session) => {
+                    if relay_lease.is_some() {
+                        let fp_lower = session.peer_key().to_ascii_lowercase();
+                        st.finish_relay_dial_success(&fp_lower, relay_lease);
+                    }
+                    st.finalize_post_admit_bootstrap_relay();
+                }
+                Err(_) => {
+                    if let Some((cid, _, ep)) = relay_lease {
+                        relay::spawn_revoke_relay_circuit(ep, cid);
+                    }
+                }
             }
             st.refresh_personal();
+            if st.in_flight_personal_admissions == 0 {
+                st.reconcile_relay_if_effective_changed();
+            }
             match result {
                 Ok(session) => st.activate_peer_session(session, listener_gen),
                 Err(error) if manual => st.push_toast("error", "未能加入我的设备", &error, None),
@@ -7229,8 +7245,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                             session_gen,
                             listener_gen: None,
                             manual: false,
+                            counted_admission: false,
                             dial: None,
-                            relay_pending: None,
+                            relay_lease: None,
                             result: Ok(session),
                         },
                     ))
@@ -7303,6 +7320,10 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
         } => {
             let fp_lower = fp.trim().to_ascii_lowercase();
             st.relay.in_flight_pair_handshakes.remove(&fp_lower);
+            if session_gen == st.session_gen {
+                st.in_flight_personal_admissions =
+                    st.in_flight_personal_admissions.saturating_sub(1);
+            }
             if session_gen != st.session_gen {
                 if let Some((cid, _, ep)) = lease_meta {
                     relay::spawn_revoke_relay_circuit(ep, cid);
@@ -7317,10 +7338,16 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     st.finish_relay_dial_success(&fp_lower, lease_meta);
                     st.finalize_post_admit_bootstrap_relay();
                     st.refresh_personal();
+                    if st.in_flight_personal_admissions == 0 {
+                        st.reconcile_relay_if_effective_changed();
+                    }
                     st.activate_peer_session(session, None);
                     st.push_state();
                 }
                 Err(error) => {
+                    if st.in_flight_personal_admissions == 0 {
+                        st.reconcile_relay_if_effective_changed();
+                    }
                     let safe =
                         crate::config::redact_secret(&error, &st.effective_relay_bearer_token());
                     let friendly = relay::format_relay_error(&safe);
@@ -7435,8 +7462,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                             session_gen,
                             listener_gen: None,
                             manual: false,
+                            counted_admission: false,
                             dial: None,
-                            relay_pending: None,
+                            relay_lease: None,
                             result: Ok(session),
                         },
                     ))
@@ -7753,9 +7781,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
             } => {
                 let dev_id_str = device_id.as_str().to_owned();
                 st.promote_metadata_sync_for_device(&dev_id_str);
-                if needs_connect
-                    && let Some(fp) = st.peer_fingerprint_for_device(&dev_id_str)
-                {
+                if needs_connect && let Some(fp) = st.peer_fingerprint_for_device(&dev_id_str) {
                     let fp_lower = fp.to_ascii_lowercase();
                     st.pending_wan_slide.insert(
                         fp_lower.clone(),
@@ -7808,16 +7834,14 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 exit_edge,
                 anchor_frac,
             } => {
-                let _ = st
-                    .proxy
-                    .send_event(UiPushEvent::SlideReturnStripOffered {
-                        device_id: device_id.as_str().to_owned(),
-                        device_name,
-                        source_monitor_index,
-                        exit_monitor_index,
-                        exit_edge,
-                        anchor_frac,
-                    });
+                let _ = st.proxy.send_event(UiPushEvent::SlideReturnStripOffered {
+                    device_id: device_id.as_str().to_owned(),
+                    device_name,
+                    source_monitor_index,
+                    exit_monitor_index,
+                    exit_edge,
+                    anchor_frac,
+                });
             }
             HubNotification::ViewModeHandoff { target, from, to } => {
                 st.push_log(
@@ -7837,9 +7861,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 needs_connect,
             } => {
                 let dev_id_str = device_id.as_str().to_owned();
-                if needs_connect
-                    && let Some(fp) = st.peer_fingerprint_for_device(&dev_id_str)
-                {
+                if needs_connect && let Some(fp) = st.peer_fingerprint_for_device(&dev_id_str) {
                     let fp_lower = fp.to_ascii_lowercase();
                     st.connect_peer_via_relay(fp_lower, None, true).await;
                 }
@@ -7863,10 +7885,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     st.local_display_adapted = ack.applied && !ack.restored;
                     st.push_state();
                 }
-                let _ = st.proxy.send_event(UiPushEvent::DisplayProfileChanged {
-                    is_local,
-                    ack,
-                });
+                let _ = st
+                    .proxy
+                    .send_event(UiPushEvent::DisplayProfileChanged { is_local, ack });
             }
             HubNotification::PrivacyCurtainChanged {
                 device_id,
@@ -7921,7 +7942,11 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         "收到来自 {} 的共享剪贴板（{} B，{}）",
                         dto.source,
                         dto.total_bytes,
-                        if will_auto { "自动同步" } else { "按需拉取" }
+                        if will_auto {
+                            "自动同步"
+                        } else {
+                            "按需拉取"
+                        }
                     ),
                 );
                 st.last_offer = Some(dto);
@@ -8221,8 +8246,16 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     .proxy
                     .send_event(UiPushEvent::TableDrawerApproach { edge, inside });
             }
-            HubNotification::TableDrawerRequested { active, edge, placement } => {
-                let _ = st.proxy.send_event(UiPushEvent::TableDrawer { active, edge, placement });
+            HubNotification::TableDrawerRequested {
+                active,
+                edge,
+                placement,
+            } => {
+                let _ = st.proxy.send_event(UiPushEvent::TableDrawer {
+                    active,
+                    edge,
+                    placement,
+                });
             }
             HubNotification::TableDrawerToggleRequested { edge } => {
                 let _ = st.proxy.send_event(UiPushEvent::TableDrawerToggle { edge });
@@ -8351,8 +8384,11 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                 height,
                 mode,
             } => {
-                let ui_target = target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
-                let label = ui_target.display_label(st.local_device.id.as_str()).to_owned();
+                let ui_target =
+                    target.map_or(UiTarget::Local, |id| UiTarget::Peer(id.as_str().to_owned()));
+                let label = ui_target
+                    .display_label(st.local_device.id.as_str())
+                    .to_owned();
                 let now = now_epoch_ms();
                 record_usp_stream_started(
                     &mut st.usp_stream_stats,
@@ -8441,8 +8477,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     hotspot_y: s.hotspot_y,
                     rgba: s.rgba,
                 });
-                let _ = st.proxy.send_event(UiPushEvent::UspStreamCursor(Box::new(
-                    UspUiCursor {
+                let _ = st
+                    .proxy
+                    .send_event(UiPushEvent::UspStreamCursor(Box::new(UspUiCursor {
                         request_id: cur.request_id,
                         session_id: cur.session_id,
                         target: ui_target,
@@ -8451,8 +8488,7 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                         visible: cur.visible,
                         shape_id: cur.shape_id,
                         shape,
-                    },
-                )));
+                    })));
             }
             HubNotification::HostControlStateChanged(status) => {
                 if let Some(ref s) = status {
@@ -8531,7 +8567,9 @@ async fn handle_internal_event(st: &mut BackendState, ev: InternalEvent) {
                     let diag_msg = if formatted == reason {
                         format!("USP 串流中断（{label}, session={session_id}）：{formatted}")
                     } else {
-                        format!("USP 串流中断（{label}, session={session_id}）：{formatted} [{reason}]")
+                        format!(
+                            "USP 串流中断（{label}, session={session_id}）：{formatted} [{reason}]"
+                        )
                     };
                     st.push_diag_log("error", "usp", &diag_msg);
                     Some(formatted)
@@ -8940,11 +8978,7 @@ fn resolve_ui_target(
     }
 }
 
-async fn spawn_local_monitor_snapshot(
-    st: &BackendState,
-    monitor_index: usize,
-    request_id: u64,
-) {
+async fn spawn_local_monitor_snapshot(st: &BackendState, monitor_index: usize, request_id: u64) {
     let Some(services) = st.daemon_state.services.read().await.clone() else {
         return;
     };
@@ -9076,7 +9110,10 @@ fn format_usp_stream_error(reason: &str) -> String {
         "对端已关闭远端查看权限，极速串流已自动停止".to_owned()
     } else if reason.contains("stopped_by_host") {
         "对方已主动断开远程控制".to_owned()
-    } else if let Some(rest) = reason.split_once("secure_desktop_blocked:").map(|(_, r)| r.trim()) {
+    } else if let Some(rest) = reason
+        .split_once("secure_desktop_blocked:")
+        .map(|(_, r)| r.trim())
+    {
         if rest.is_empty() {
             "远端 Windows 正处于锁屏/登录安全桌面（Winlogon），请在远端「系统权限」安装或更新系统服务后重试"
                 .to_owned()
@@ -9116,7 +9153,11 @@ fn handle_start_usp_stream(
     let resolved = match resolve_ui_target(&st.connected_peers, &target) {
         Ok(r) => r,
         Err(e) => {
-            st.push_diag_log("error", "usp", &format!("启动 {target_label} USP 串流失败: {e}"));
+            st.push_diag_log(
+                "error",
+                "usp",
+                &format!("启动 {target_label} USP 串流失败: {e}"),
+            );
             let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
                 request_id,
                 session_id: None,
@@ -9132,7 +9173,11 @@ fn handle_start_usp_stream(
     }
     let Some(hub) = st.hub_client.clone() else {
         let err = "桌面引擎尚未就绪，请先在「设置 → 系统权限」授予权限".to_owned();
-        st.push_diag_log("error", "usp", &format!("启动 {target_label} USP 串流失败: {err}"));
+        st.push_diag_log(
+            "error",
+            "usp",
+            &format!("启动 {target_label} USP 串流失败: {err}"),
+        );
         let _ = st.proxy.send_event(UiPushEvent::UspStreamStopped {
             request_id,
             session_id: None,
@@ -9796,10 +9841,7 @@ mod tests {
         // 2. Peer connects (so `desired` no longer contains `fp`) -> MUST emit removal so
         //    `hub.remove_reachable_peer` clears `hub.dormant_peers` even while connected.
         let step2 = plan_reachable_peer_sync(&synced, HashMap::new());
-        assert_eq!(
-            step2.removals,
-            vec![(fp.clone(), "Office-Mac".to_owned())]
-        );
+        assert_eq!(step2.removals, vec![(fp.clone(), "Office-Mac".to_owned())]);
         assert!(step2.upserts.is_empty());
         synced.remove(&fp);
 
@@ -9929,13 +9971,23 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn usp_stream_stats_isolates_consecutive_hub_prewarms_and_rejects_mismatched_telemetry() {
         let mut stats: BTreeMap<String, UspStreamStatsRecord> = BTreeMap::new();
         let peer = "win-prewarm".to_owned();
 
         // 1. First hub-initiated prewarm (no prior UI record insertion).
         let req1 = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
-        record_usp_stream_started(&mut stats, peer.clone(), req1, 101, 1920, 1080, "hybrid", 1000);
+        record_usp_stream_started(
+            &mut stats,
+            peer.clone(),
+            req1,
+            101,
+            1920,
+            1080,
+            "hybrid",
+            1000,
+        );
         let rec1 = stats.get_mut(&peer).expect("prewarm 1 record");
         assert_eq!(rec1.request_id, req1);
         assert_eq!(rec1.session_id, Some(101));
@@ -9974,7 +10026,16 @@ mod tests {
         //    fresh record rather than sticking to prewarm 1 or mixing counters.
         let req2 = unbezel_runtime::hub::allocate_usp_prewarm_request_id();
         assert!(req2 > req1);
-        record_usp_stream_started(&mut stats, peer.clone(), req2, 102, 2560, 1440, "hybrid", 2000);
+        record_usp_stream_started(
+            &mut stats,
+            peer.clone(),
+            req2,
+            102,
+            2560,
+            1440,
+            "hybrid",
+            2000,
+        );
         let rec2 = stats.get_mut(&peer).expect("prewarm 2 record");
         assert_eq!(rec2.request_id, req2);
         assert_eq!(rec2.session_id, Some(102));
@@ -10020,7 +10081,16 @@ mod tests {
         assert_eq!(rec2.tx_bytes, 7_500);
 
         // Late start from older prewarm 1 MUST NOT clobber prewarm 2.
-        record_usp_stream_started(&mut stats, peer.clone(), req1, 101, 1920, 1080, "hybrid", 2500);
+        record_usp_stream_started(
+            &mut stats,
+            peer.clone(),
+            req1,
+            101,
+            1920,
+            1080,
+            "hybrid",
+            2500,
+        );
         let rec_after = stats.get(&peer).unwrap();
         assert_eq!(rec_after.request_id, req2);
         assert_eq!(rec_after.session_id, Some(102));

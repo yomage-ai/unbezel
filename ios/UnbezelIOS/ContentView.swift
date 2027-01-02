@@ -694,15 +694,7 @@ private struct RelaySettingsCard: View {
                     subtitle: "空闲时仅维持轻量在线心跳，进入画面或发文件时再自动建链",
                     isOn: Binding(
                         get: { relay.onDemandOnly },
-                        set: { saveConfig(enabled: relay.enabled, onDemandOnlyOverride: $0) }
-                    )
-                )
-                relayPolicyToggle(
-                    title: "跨网剪贴板",
-                    subtitle: "允许跨网同步个人设备剪贴板（默认关闭）",
-                    isOn: Binding(
-                        get: { relay.syncClipboardOverWan },
-                        set: { saveConfig(enabled: relay.enabled, syncClipboardOverride: $0) }
+                        set: { savePreferences(enabled: relay.enabled, onDemandOnlyOverride: $0) }
                     )
                 )
                 relayPolicyToggle(
@@ -710,7 +702,7 @@ private struct RelaySettingsCard: View {
                     subtitle: "回到同一局域网且无活跃输入时自动无感升级回局域网直连",
                     isOn: Binding(
                         get: { relay.autoUpgradeLan },
-                        set: { saveConfig(enabled: relay.enabled, autoUpgradeLanOverride: $0) }
+                        set: { savePreferences(enabled: relay.enabled, autoUpgradeLanOverride: $0) }
                     )
                 )
                 relayPolicyToggle(
@@ -718,7 +710,7 @@ private struct RelaySettingsCard: View {
                     subtitle: "优先通过 UDP 打洞建立端到端直连，不可达时无感回退中继转发",
                     isOn: Binding(
                         get: { relay.enableP2p },
-                        set: { saveConfig(enabled: relay.enabled, enableP2pOverride: $0) }
+                        set: { savePreferences(enabled: relay.enabled, enableP2pOverride: $0) }
                     )
                 )
             }
@@ -737,10 +729,16 @@ private struct RelaySettingsCard: View {
         .onAppear { syncDraftsFromSnapshot(force: true) }
         .onChange(of: store.snapshot.relay) { _ in syncDraftsFromSnapshot(force: false) }
         .alert("启用跨网连接？", isPresented: $showEnablePrivacyConfirm) {
-            Button("确认启用") { saveConfig(enabled: true) }
+            Button("确认启用") {
+                if !relay.controlAddr.isEmpty {
+                    savePreferences(enabled: true)
+                } else {
+                    saveConfig(enabled: true)
+                }
+            }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("开启后，仅已配对且未暂停的个人设备可通过加密跨网通道恢复连接，不会出现在附近设备中。跨网剪贴板与远程操控各自遵循独立开关与授权；访问令牌仅保存在本机安全目录，绝不写入日志。")
+            Text("开启后，已配对且未暂停的个人设备可通过加密跨网通道恢复连接；远程操控遵循独立授权，访问令牌仅保存在安全目录中，绝不写入日志。")
         }
         .sheet(isPresented: $showImportSheet) {
             ImportRelayUriSheet { uri in
@@ -862,6 +860,27 @@ private struct RelaySettingsCard: View {
             tlsPinDraft = relay.tlsSha256Pin
             lastSyncedTlsPin = relay.tlsSha256Pin
         }
+    }
+
+    private func savePreferences(
+        enabled: Bool,
+        onDemandOnlyOverride: Bool? = nil,
+        autoUpgradeLanOverride: Bool? = nil,
+        enableP2pOverride: Bool? = nil
+    ) {
+        _ = store.saveRelayConfig(
+            enabled: enabled,
+            mode: relay.mode.isEmpty ? "custom" : relay.mode,
+            controlAddr: relay.controlAddr.trimmingCharacters(in: .whitespacesAndNewlines),
+            tlsSha256Pin: relay.tlsSha256Pin.trimmingCharacters(in: .whitespacesAndNewlines),
+            nodeName: relay.nodeName.trimmingCharacters(in: .whitespacesAndNewlines),
+            bearerToken: nil,
+            clearToken: false,
+            onDemandOnly: onDemandOnlyOverride ?? relay.onDemandOnly,
+            syncClipboardOverWan: true,
+            autoUpgradeLan: autoUpgradeLanOverride ?? relay.autoUpgradeLan,
+            enableP2p: enableP2pOverride ?? relay.enableP2p
+        )
     }
 
     private func saveConfig(

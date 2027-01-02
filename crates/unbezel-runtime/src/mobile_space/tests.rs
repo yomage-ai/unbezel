@@ -2145,3 +2145,75 @@ async fn mobile_bootstrap_consumed_on_promotion_purged_on_leave_preserves_existi
 
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_bare_leftover_token_is_never_promoted_and_local_pref_toggles_do_not_bump_workspace_relay()
+ {
+    use crate::wan_relay::{WanRelayConfig, WanRelaySecret, local_relay_to_workspace_input};
+
+    // 1. Even if a disabled/empty config still has a surviving token in `WanRelaySecret`,
+    //    `local_relay_to_workspace_input` MUST return `None` so it can never pollute a workspace!
+    let empty_disabled_cfg = WanRelayConfig {
+        enabled: false,
+        ..WanRelayConfig::default()
+    };
+    let surviving_secret = WanRelaySecret::new("surviving-old-workspace-token").unwrap();
+    assert!(
+        local_relay_to_workspace_input(&empty_disabled_cfg, &surviving_secret).is_none(),
+        "bare surviving token without valid control_addr and tls_sha256_pin must never be promoted"
+    );
+
+    // 2. Toggling mobile machine-local preferences (`on_demand_only` / `auto_upgrade_lan`) while
+    //    joined must NOT bump `WorkspaceRelayRecord.counter` or re-sign workspace relay!
+    let pin = "33".repeat(32);
+    let mut phone_a = Phone::new("pref-a", Platform::Ios);
+    let mut phone_b = Phone::new("pref-b", Platform::Android);
+    phone_a.pair(&mut phone_b).await;
+
+    phone_a.send(&json!({
+        "action": "save_relay_config",
+        "enabled": false,
+        "mode": "custom",
+        "control_addr": "198.51.100.77:44781",
+        "tls_sha256_pin": pin,
+        "node_name": "StableRelay",
+        "bearer_token": "stable-workspace-token",
+        "on_demand_only": true,
+        "auto_upgrade_lan": true,
+        "enable_p2p": true,
+    }));
+    let _ = phone_a
+        .wait("roster", |v| {
+            v["relay"]["workspace_synced"] == true
+                && v["relay"]["control_addr"] == "198.51.100.77:44781"
+        })
+        .await;
+    assert_eq!(phone_a.client.space.workspace_relay().unwrap().counter, 1);
+
+    // Toggle `on_demand_only` -> `false` and `auto_upgrade_lan` -> `false` with `bearer_token: null`.
+    phone_a.send(&json!({
+        "action": "save_relay_config",
+        "enabled": false,
+        "mode": "custom",
+        "control_addr": "198.51.100.77:44781",
+        "tls_sha256_pin": pin,
+        "node_name": "StableRelay",
+        "on_demand_only": false,
+        "auto_upgrade_lan": false,
+        "enable_p2p": true,
+    }));
+    let _ = phone_a
+        .wait("roster", |v| {
+            v["relay"]["on_demand_only"] == false && v["relay"]["auto_upgrade_lan"] == false
+        })
+        .await;
+    assert_eq!(
+        phone_a.client.space.workspace_relay().unwrap().counter,
+        1,
+        "changing machine-local preferences must not bump WorkspaceRelayRecord counter"
+    );
+    assert_eq!(
+        phone_a.client.space.workspace_relay_secret().as_deref(),
+        Some("stable-workspace-token")
+    );
+}
