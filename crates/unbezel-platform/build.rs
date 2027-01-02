@@ -18,6 +18,7 @@ fn main() {
         "mac_curtain",
         "mac_virtual",
         "mac_foreground",
+        "mac_pasteboard",
     ] {
         println!("cargo:rerun-if-changed=src/{name}.m");
         let src_path = manifest_dir.join("src").join(format!("{name}.m"));

@@ -4,6 +4,9 @@
 typedef const char *(*PrepareFile)(void *, bool *);
 typedef void (*ReleaseFile)(void *);
 
+extern void unbezel_mac_pb_provider_enter(void);
+extern void unbezel_mac_pb_provider_leave(void);
+
 // AppKit holds a weak delegate. The provider's userInfo keeps the request alive until
 // Finder has finished with it, including when a drag is cancelled without writing.
 @interface UnbezelFilePromise : NSObject <NSFilePromiseProviderDelegate>
@@ -148,6 +151,7 @@ static NSString *const ClipMarker = @"com.unbezel.remote-file";
 }
 - (void)pasteboard:(NSPasteboard *)pb item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
     (void)pb;
+    unbezel_mac_pb_provider_enter();
     @autoreleasepool {
         @try {
             // AppKit can ask on the main thread. Let the application continue to
@@ -176,6 +180,9 @@ static NSString *const ClipMarker = @"com.unbezel.remote-file";
             }
             if (path) [item setString:[NSURL fileURLWithPath:path].absoluteString forType:type];
         } @catch (NSException *exception) { (void)exception; }
+        @finally {
+            unbezel_mac_pb_provider_leave();
+        }
     }
 }
 @end
@@ -185,6 +192,7 @@ bool unbezel_clip_write(NSPasteboard *pb, void *const *contexts, size_t count,
     @autoreleasepool {
         size_t adopted = 0;
         @try {
+            if (!pb || !prepare || !releaseContext || count == 0 || !contexts) return false;
             NSMutableArray *items = [NSMutableArray array];
             while (adopted < count) {
                 UnbezelClipRoot *root = [UnbezelClipRoot new];
@@ -197,13 +205,14 @@ bool unbezel_clip_write(NSPasteboard *pb, void *const *contexts, size_t count,
                     ![item setDataProvider:root forTypes:@[NSPasteboardTypeFileURL]]) return false;
                 [items addObject:item];
             }
-            if (count == 0) return false;
             [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
             return [pb writeObjects:items];
         } @catch (NSException *exception) {
             return false;
         } @finally {
-            while (adopted < count) releaseContext(contexts[adopted++]);
+            if (releaseContext && contexts) {
+                while (adopted < count) releaseContext(contexts[adopted++]);
+            }
         }
     }
 }
@@ -211,7 +220,9 @@ bool unbezel_clip_write(NSPasteboard *pb, void *const *contexts, size_t count,
 bool unbezel_clip_read(NSPasteboard *pb, void *context, void (*append)(void *, const char *)) {
     @autoreleasepool {
         @try {
-            if ([pb.types containsObject:ClipMarker] || ![pb.types containsObject:NSPasteboardTypeFileURL]) return true;
+            if (!pb || !append) return false;
+            NSArray<NSPasteboardType> *types = pb.types;
+            if ([types containsObject:ClipMarker] || ![types containsObject:NSPasteboardTypeFileURL]) return true;
             NSArray *items = pb.pasteboardItems;
             if (items.count > 2000) return true;
             for (NSPasteboardItem *item in items) {

@@ -11143,6 +11143,11 @@ impl DeskHubRuntime {
                 self.drag_confirmed_os_drag = false;
                 self.pending_drag_probe = None;
                 self.drag_retry_budget = MAX_DRAG_PROBE_RETRIES;
+                if self.capture.supports_drag_pasteboard() && self.drag_baseline_token.is_none() {
+                    // Pick up an already-confirmed cached baseline from an earlier async refresh
+                    // without blocking on main-thread IPC.
+                    self.drag_baseline_token = self.capture.drag_pasteboard_token();
+                }
                 self.drag_last_probe_at = self.drag_baseline_token.map(|_| Instant::now());
                 self.capture.prepare_drag_probe();
             }
@@ -11160,7 +11165,9 @@ impl DeskHubRuntime {
                 self.drag_retry_budget = 0;
                 self.finish_drawer_drag();
                 if was_open || had_drag_move || was_outbound {
-                    // Refresh baseline AFTER drag completes (never on MouseButton::Down).
+                    // Invalidate any stale cached baseline AFTER drag completes so a delayed async
+                    // refresh from a short drag can never be reused as the next gesture's baseline.
+                    self.capture.invalidate_drag_pasteboard_baseline();
                     self.drag_baseline_token = self.capture.drag_pasteboard_token();
                 }
             }
@@ -11288,31 +11295,8 @@ impl DeskHubRuntime {
             None
         };
         if !self.drag_confirmed_os_drag {
-            if let Some(base) = self.drag_baseline_token {
-                // On macOS, `NSPasteboardNameDrag` lets us detect real file drags anywhere on
-                // screen (zero false positives for window moves, text selection, or browser tabs).
-                let now = Instant::now();
-                if !shook
-                    && !shift_pressed
-                    && self.drag_last_probe_at.is_some_and(|at| {
-                        now.saturating_duration_since(at) < Duration::from_millis(50)
-                    })
-                {
-                    return;
-                }
-                self.drag_last_probe_at = Some(now);
-                let Some(cur) = self.capture.drag_pasteboard_token() else {
-                    return;
-                };
-                if cur == base {
-                    return;
-                }
-                if self.capture.drag_has_files() {
-                    self.drag_confirmed_os_drag = true;
-                } else {
-                    // Non-file OS drag (e.g. selected text or browser tab): advance baseline so we
-                    // do not re-check or open the Coffee Table for this drag session.
-                    self.drag_baseline_token = Some(cur);
+            if self.capture.supports_drag_pasteboard() {
+                if !self.probe_mac_drag_pasteboard_move((x_px, y_px), shook, shift_pressed) {
                     return;
                 }
             } else {
@@ -11348,6 +11332,60 @@ impl DeskHubRuntime {
         }
         if let Some(drawer_edge) = edge {
             self.open_drawer_for_drag(drawer_edge, near_target, placement);
+        }
+    }
+
+    fn probe_mac_drag_pasteboard_move(
+        &mut self,
+        point: (f32, f32),
+        shook: bool,
+        shift_pressed: bool,
+    ) -> bool {
+        // On macOS, `NSPasteboardNameDrag` lets us detect real file drags anywhere on screen.
+        // Never fall back to Windows OLE heuristics when the baseline snapshot is pending;
+        // fail closed and schedule bounded retries so a single qualifying move followed by a
+        // stationary pointer still consumes the async main-thread refresh.
+        if shook || shift_pressed {
+            self.drag_retry_budget = MAX_DRAG_PROBE_RETRIES;
+        }
+        let now = Instant::now();
+        let Some(base) = self.drag_baseline_token else {
+            if let Some(tok) = self.capture.drag_pasteboard_token() {
+                self.drag_baseline_token = Some(tok);
+                self.pending_drag_probe = None;
+            } else {
+                self.schedule_drag_probe_retry(point, shook, now);
+            }
+            return false;
+        };
+        if !shook
+            && !shift_pressed
+            && self
+                .drag_last_probe_at
+                .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(50))
+        {
+            self.schedule_drag_probe_retry(point, shook, now);
+            return false;
+        }
+        self.drag_last_probe_at = Some(now);
+        let Some(cur) = self.capture.drag_pasteboard_token() else {
+            self.schedule_drag_probe_retry(point, shook, now);
+            return false;
+        };
+        if cur == base {
+            self.schedule_drag_probe_retry(point, shook, now);
+            return false;
+        }
+        if self.capture.drag_has_files() {
+            self.pending_drag_probe = None;
+            self.drag_confirmed_os_drag = true;
+            true
+        } else {
+            // Non-file OS drag (e.g. selected text or browser tab): advance baseline so we do not
+            // re-check or open the Coffee Table for this drag session.
+            self.drag_baseline_token = Some(cur);
+            self.pending_drag_probe = None;
+            false
         }
     }
 
@@ -11393,19 +11431,16 @@ impl DeskHubRuntime {
         let Some(pending) = self.pending_drag_probe.take() else {
             return;
         };
-        let Some(edge) = self.config.table_drawer_edge else {
-            return;
-        };
         if !self.local_left_down
             || self.engine.focus().is_remote()
             || self.drawer_gesture.cancelled
             || self.drawer_gesture.invoked
             || self.drag_confirmed_os_drag
-            || self.drag_baseline_token.is_some()
             || unbezel_platform::os_outbound_drag_active()
         {
             return;
         }
+        let edge = self.config.table_drawer_edge;
         let (x_px, y_px) = pending.point;
         let scale = if cfg!(target_os = "macos") {
             1.0
@@ -11414,21 +11449,36 @@ impl DeskHubRuntime {
         };
         let summon = pending.shook || DrawerGesture::shift_only(self.local_modifier_mask);
         let (x, y) = self.drawer_screen.local(x_px, y_px);
-        let near_target = near_drawer(edge, self.drawer_screen.display, x, y, true);
+        let near_target =
+            edge.is_some_and(|e| near_drawer(e, self.drawer_screen.display, x, y, true));
         let placement = if summon {
             Some(DrawerPlacement::Pointer((x_px / scale, y_px / scale)))
         } else {
             #[cfg(windows)]
             {
-                self.top_drag_placement(edge, x_px, y_px)
+                edge.and_then(|e| self.top_drag_placement(e, x_px, y_px))
             }
             #[cfg(not(windows))]
             None
         };
+        let now = Instant::now();
+        if self.capture.supports_drag_pasteboard() {
+            self.handle_mac_pending_drag_probe(
+                pending,
+                from_timer,
+                edge,
+                near_target,
+                placement,
+                now,
+            );
+            return;
+        }
+        let Some(edge) = edge else {
+            return;
+        };
         if !near_target && placement.is_none() {
             return;
         }
-        let now = Instant::now();
         self.drag_last_probe_at = Some(now);
         if !self.capture.external_drag_candidate() {
             let deadline = if from_timer {
@@ -11448,6 +11498,62 @@ impl DeskHubRuntime {
         }
         self.drag_confirmed_os_drag = true;
         self.open_drawer_for_drag(edge, near_target, placement);
+    }
+
+    fn handle_mac_pending_drag_probe(
+        &mut self,
+        pending: PendingDragProbe,
+        from_timer: bool,
+        edge: Option<Edge>,
+        near_target: bool,
+        placement: Option<DrawerPlacement>,
+        now: Instant,
+    ) {
+        if edge.is_none() && !self.has_any_active_or_reachable_peer() {
+            return;
+        }
+        self.drag_last_probe_at = Some(now);
+        let reschedule = |this: &mut Self| {
+            let deadline = if from_timer {
+                this.drag_retry_budget = this.drag_retry_budget.saturating_sub(1);
+                (this.drag_retry_budget > 0).then_some(now + DRAG_PROBE_THROTTLE)
+            } else {
+                pending.deadline
+            };
+            if deadline.is_some() {
+                this.pending_drag_probe = Some(PendingDragProbe {
+                    point: pending.point,
+                    shook: pending.shook,
+                    deadline,
+                });
+            }
+        };
+        let Some(base) = self.drag_baseline_token else {
+            if let Some(tok) = self.capture.drag_pasteboard_token() {
+                // Delayed baseline refresh arrived mid-gesture: record it and fail closed so a
+                // prior drag can never authorize the current gesture.
+                self.drag_baseline_token = Some(tok);
+            } else {
+                reschedule(self);
+            }
+            return;
+        };
+        let Some(cur) = self.capture.drag_pasteboard_token() else {
+            reschedule(self);
+            return;
+        };
+        if cur == base {
+            reschedule(self);
+            return;
+        }
+        if !self.capture.drag_has_files() {
+            self.drag_baseline_token = Some(cur);
+            return;
+        }
+        self.drag_confirmed_os_drag = true;
+        if let Some(drawer_edge) = edge {
+            self.open_drawer_for_drag(drawer_edge, near_target, placement);
+        }
     }
 
     #[cfg(windows)]
@@ -14378,6 +14484,160 @@ mod tests {
             "late ExternalDragStarted must wake stationary drag after retry budget expires"
         );
         mock.emit_event(left_btn(ButtonState::Up));
+        let _ = client.send(HubCommand::Shutdown);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn macos_short_drag_with_delayed_refresh_never_authorizes_text_selection_or_return_drag()
+    {
+        let mac_dev = make_device("mac-drag", Platform::MacOs, 1920, 1080, 14.2);
+        let display = mac_dev.display;
+        let (mock, bundle) = MockPlatform::create();
+        mock.set_drag_pasteboard_supported(true);
+        // Even if the Windows fallback flag were erroneously `true`, macOS must fail closed when
+        // drag pasteboard baseline is unavailable.
+        mock.set_external_drag_candidate(true);
+        let (services, _plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.table_drawer_edge = Some(Edge::Top);
+        let (mut runtime, _client, _cmd_rx, _wire_rx, mut notify_rx) =
+            DeskHubRuntime::build(mac_dev, services, cfg).unwrap();
+        runtime.drawer_screen = unbezel_platform::DrawerScreen {
+            display,
+            logical_origin: (0.0, 0.0),
+            hook_origin: (0.0, 0.0),
+        };
+        let move_ev = |x_px, y_px, now_ms| PlatformEvent::PointerMove {
+            x_px,
+            y_px,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            now_ms,
+        };
+        let left_btn = |state| PlatformEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+        };
+        let stale_file = std::env::temp_dir().join("unbezel-stale-drag-test.txt");
+
+        // 1. Short Finder file drag bumps token A -> B and finishes while async refresh is still
+        //    pending (`drag_token_unavailable == true`). Mouse-up invalidates baseline -> `None`.
+        runtime
+            .handle_platform_event(left_btn(ButtonState::Down))
+            .await;
+        runtime.handle_platform_event(move_ev(400., 400., 10)).await;
+        mock.begin_file_drag(vec![stale_file.clone()]);
+        mock.set_drag_token_unavailable(true);
+        runtime
+            .handle_platform_event(left_btn(ButtonState::Up))
+            .await;
+        assert_eq!(runtime.drag_baseline_token, None);
+
+        // 2. Subsequent text selection while refresh is STILL pending (unavailable baseline) must
+        //    fail closed even near the top edge and even with `external_drag_candidate == true`.
+        runtime
+            .handle_platform_event(left_btn(ButtonState::Down))
+            .await;
+        runtime
+            .handle_platform_event(move_ev(960., 300., 100))
+            .await;
+        runtime.handle_platform_event(move_ev(960., 40., 170)).await;
+        assert!(
+            drain_drawer_notifications(&mut notify_rx).is_empty(),
+            "unavailable macOS baseline must fail closed and never open drawer"
+        );
+
+        // 3. Delayed async refresh lands mid-gesture with stale B (which still carries `stale_file`):
+        //    Hub must record B as baseline and stay closed (must NOT classify prior drag as fresh).
+        mock.set_drag_token_unavailable(false);
+        runtime.handle_platform_event(move_ev(960., 35., 260)).await;
+        runtime.handle_platform_event(move_ev(960., 30., 350)).await;
+        runtime
+            .handle_platform_event(left_btn(ButtonState::Up))
+            .await;
+        assert!(
+            drain_drawer_notifications(&mut notify_rx).is_empty(),
+            "text selection after short file drag must never summon drawer"
+        );
+
+        // 4. `return_drag` with unavailable baseline at injected MouseButton::Down must fail closed
+        //    even after the delayed refresh completes before `FileDrag::Pull` arrives.
+        let peer_id = DeviceId::new("peer-return-drag");
+        runtime.controlling_peer = Some(peer_id.clone());
+        let _ = runtime
+            .injector
+            .mouse_button(MouseButton::Left, ButtonState::Down);
+        runtime
+            .drag
+            .set_injected_press_for_test(peer_id.clone(), None);
+        runtime.return_drag(&peer_id, 1);
+        assert!(
+            !runtime.drag.has_sending_for_test(),
+            "return_drag with unavailable macOS baseline must fail closed"
+        );
+
+        // 5. `return_drag` with confirmed baseline B during a non-file selection (token stays B,
+        //    stale files still on pasteboard) must also refuse handoff.
+        let baseline_b = mock.drag_pasteboard_token().expect("confirmed baseline B");
+        runtime
+            .drag
+            .set_injected_press_for_test(peer_id.clone(), Some(baseline_b));
+        runtime.return_drag(&peer_id, 2);
+        assert!(
+            !runtime.drag.has_sending_for_test(),
+            "return_drag must not offer stale files when token did not advance past baseline"
+        );
+    }
+
+    #[tokio::test]
+    async fn macos_single_move_then_stationary_pointer_consumes_async_drag_refresh() {
+        let mac_dev = make_device("mac-single-move", Platform::MacOs, 1920, 1080, 14.2);
+        let display = mac_dev.display;
+        let (mock, bundle) = MockPlatform::create();
+        mock.set_drag_pasteboard_supported(true);
+        let (services, plat_rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.table_drawer_edge = Some(Edge::Top);
+        let (mut runtime, client, cmd_rx, wire_rx, mut notify_rx) =
+            DeskHubRuntime::build(mac_dev, services, cfg).unwrap();
+        runtime.drawer_screen = unbezel_platform::DrawerScreen {
+            display,
+            logical_origin: (0.0, 0.0),
+            hook_origin: (0.0, 0.0),
+        };
+        let task = tokio::spawn(runtime.run_loop(plat_rx, cmd_rx, wire_rx));
+        let move_ev = |x_px, y_px, now_ms| PlatformEvent::PointerMove {
+            x_px,
+            y_px,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            now_ms,
+        };
+        let left_btn = |state| PlatformEvent::MouseButton {
+            button: MouseButton::Left,
+            state,
+        };
+
+        // Press and make a SINGLE qualifying move while async refresh has not yet observed the
+        // bumped drag token; then keep the pointer completely stationary.
+        mock.emit_event(left_btn(ButtonState::Down));
+        mock.emit_event(move_ev(960., 300., 10));
+        mock.emit_event(move_ev(960., 40., 20));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Async refresh now completes with bumped token + files; zero additional pointer moves!
+        mock.begin_drag(true);
+        assert!(
+            wait_drawer_requested(&mut notify_rx, true).await,
+            "bounded retry must consume async macOS drag refresh for a stationary pointer"
+        );
+        mock.emit_event(left_btn(ButtonState::Up));
+        assert!(
+            wait_drawer_requested(&mut notify_rx, false).await,
+            "mouse-up must close the drag drawer"
+        );
         let _ = client.send(HubCommand::Shutdown);
         let _ = task.await;
     }

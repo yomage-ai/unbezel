@@ -55,6 +55,7 @@ struct MockState {
     peer_drag: Option<(MockProvider, crate::DragControl, bool)>,
     drag_token: u64,
     drag_pasteboard_disabled: bool,
+    drag_token_unavailable: bool,
     drag_has_files: bool,
     external_drag_candidate: bool,
     clipboard_seq: u64,
@@ -122,6 +123,12 @@ impl MockPlatform {
     /// Simulate a platform without a readable drag pasteboard (Windows).
     pub fn set_drag_pasteboard_supported(&self, supported: bool) {
         self.state.lock().expect("lock").drag_pasteboard_disabled = !supported;
+    }
+
+    /// Simulate a temporarily unavailable macOS drag-pasteboard snapshot (e.g. delayed async
+    /// main-thread refresh) while `supports_drag_pasteboard()` remains `true`.
+    pub fn set_drag_token_unavailable(&self, unavailable: bool) {
+        self.state.lock().expect("lock").drag_token_unavailable = unavailable;
     }
 
     /// Simulate whether an external OS OLE/Shell drag-and-drop session is active (Windows).
@@ -206,9 +213,22 @@ impl MockPlatform {
 }
 
 impl InputCapture for MockPlatform {
+    fn supports_drag_pasteboard(&self) -> bool {
+        !self.state.lock().expect("lock").drag_pasteboard_disabled
+    }
+
     fn drag_pasteboard_token(&self) -> Option<u64> {
         let state = self.state.lock().expect("lock");
-        (!state.drag_pasteboard_disabled).then_some(state.drag_token)
+        (!state.drag_pasteboard_disabled && !state.drag_token_unavailable)
+            .then_some(state.drag_token)
+    }
+
+    fn invalidate_drag_pasteboard_baseline(&self) {}
+
+    fn refresh_drag_pasteboard_token(&self) -> Option<u64> {
+        let state = self.state.lock().expect("lock");
+        (!state.drag_pasteboard_disabled && !state.drag_token_unavailable)
+            .then_some(state.drag_token)
     }
 
     fn drag_has_files(&self) -> bool {

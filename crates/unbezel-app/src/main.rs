@@ -9644,11 +9644,13 @@ fn render_tracked_edit_menu(ui: &mut Ui<'_>, resp: &cpui::Response, value: &str)
         && range.end <= value.len()
         && value.is_char_boundary(range.start)
         && value.is_char_boundary(range.end);
-    let clip = ui.clipboard_text().filter(|s| !s.is_empty());
     let mut chosen = false;
     let open = ui
         .context_menu(resp)
         .children(|ui| {
+            // Read the OS clipboard lazily only while the context menu is actually open so
+            // Table panel repaints never hit `[NSPasteboard generalPasteboard]` every frame.
+            let clip = ui.clipboard_text().filter(|s| !s.is_empty());
             if ui
                 .menu_item("剪切")
                 .shortcut(cpui::Shortcut::command('x'))
@@ -10099,6 +10101,14 @@ fn acquire_single_instance_lock_at(
     }
 }
 
+struct GuiPasteboardModeGuard;
+
+impl Drop for GuiPasteboardModeGuard {
+    fn drop(&mut self) {
+        unbezel_platform::shutdown_gui_pasteboard_main_thread_mode();
+    }
+}
+
 fn main() {
     unbezel_runtime::install_panic_hook("unbezel-app");
     #[cfg(windows)]
@@ -10132,6 +10142,8 @@ fn main() {
     let launch_opts = parse_launch_options();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     unbezel_runtime::set_usp_prefer_gpu_surface(true);
+    unbezel_platform::enable_gui_pasteboard_main_thread_mode();
+    let _gui_pasteboard_guard = GuiPasteboardModeGuard;
     let (event_sink, event_rx) = UiEventSink::new();
     let backend_tx = spawn_backend(event_sink.clone(), launch_opts);
     let mut app = UnbezelApp::new(backend_tx, event_rx, event_sink);

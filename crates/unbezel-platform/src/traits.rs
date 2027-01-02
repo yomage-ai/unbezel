@@ -83,9 +83,39 @@ pub trait InputCapture: Send + Sync + std::fmt::Debug {
     fn release_and_warp(&self, x_px: f32, y_px: f32) -> Result<(), PlatformError>;
     fn hook_latency_snapshot(&self) -> HookLatencySnapshot;
 
+    /// Returns `true` when this platform exposes a readable OS drag-and-drop pasteboard
+    /// (`NSPasteboardNameDrag` on macOS) rather than relying on Windows OLE drag heuristics.
+    fn supports_drag_pasteboard(&self) -> bool {
+        cfg!(target_os = "macos")
+    }
+
     /// Read the native drag pasteboard only from the runtime, never the input hook.
     fn drag_pasteboard_token(&self) -> Option<u64> {
         crate::os_drag_pasteboard_token()
+    }
+
+    /// Invalidates any cached drag-pasteboard snapshot at a gesture boundary so a delayed async
+    /// refresh cannot reuse a pre-gesture token as the baseline for the next gesture.
+    fn invalidate_drag_pasteboard_baseline(&self) {
+        crate::os_invalidate_drag_pasteboard_baseline();
+    }
+
+    /// Synchronously refreshes the drag-pasteboard token on one-shot handoff boundaries
+    /// (`return_drag`), avoiding stalls on high-frequency pointer events while still observing
+    /// immediate drags at screen edges.
+    fn refresh_drag_pasteboard_token(&self) -> Option<u64> {
+        self.drag_pasteboard_token()
+    }
+
+    /// Atomically checks that the drag pasteboard advanced past `baseline`, carries files, and
+    /// reads the dragged file paths in one synchronized snapshot.
+    fn read_drag_if_changed(&self, baseline: u64) -> Option<(u64, Vec<std::path::PathBuf>)> {
+        let token = self.refresh_drag_pasteboard_token()?;
+        if token == baseline || !self.drag_has_files() {
+            return None;
+        }
+        let paths = self.drag_paths();
+        (!paths.is_empty()).then_some((token, paths))
     }
 
     /// Called only after a verified, fresh system drag on a handoff boundary.

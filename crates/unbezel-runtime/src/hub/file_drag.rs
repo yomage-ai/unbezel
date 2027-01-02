@@ -35,6 +35,17 @@ pub(super) struct State {
     receiving: HashMap<(DeviceId, PayloadId), Incoming>,
 }
 
+#[cfg(test)]
+impl State {
+    pub(super) fn set_injected_press_for_test(&mut self, peer: DeviceId, baseline: Option<u64>) {
+        self.injected_press = Some((peer, baseline));
+    }
+
+    pub(super) fn has_sending_for_test(&self) -> bool {
+        !self.sending.is_empty()
+    }
+}
+
 struct Outgoing {
     peer: DeviceId,
     generation: u64,
@@ -125,7 +136,7 @@ impl DeskHubRuntime {
         if self.drawer_gesture.cancelled || unbezel_platform::os_outbound_drag_active() {
             return;
         }
-        if self.drag_baseline_token.is_some() || !self.drag.edge_paths.is_empty() {
+        if self.capture.supports_drag_pasteboard() || !self.drag.edge_paths.is_empty() {
             if self.drag_confirmed_os_drag {
                 self.update_drag_edge_approach(x, y, dx, dy);
             }
@@ -148,6 +159,7 @@ impl DeskHubRuntime {
             || self.drag.probing
             || !self.local_left_down
             || self.drawer_gesture.cancelled
+            || self.capture.supports_drag_pasteboard()
             || !self.capture.external_drag_candidate()
         {
             return;
@@ -201,10 +213,16 @@ impl DeskHubRuntime {
             && !self.engine.is_slide_override_active()
             && self.effective_peer_crossing_mode(&target) == CrossingMode::Physical
         {
-            let paths = if self.drag_baseline_token.is_some() {
-                self.capture.drag_paths()
+            let (new_token, paths) = if self.capture.supports_drag_pasteboard() {
+                let Some(base) = self.drag_baseline_token else {
+                    return;
+                };
+                let Some((token, paths)) = self.capture.read_drag_if_changed(base) else {
+                    return;
+                };
+                (Some(token), paths)
             } else if self.capture.external_drag_candidate() {
-                std::mem::take(&mut self.drag.edge_paths)
+                (None, std::mem::take(&mut self.drag.edge_paths))
             } else {
                 return;
             };
@@ -213,7 +231,9 @@ impl DeskHubRuntime {
                 if self.engine.focus().active_device != target {
                     return;
                 }
-                self.drag_baseline_token = self.capture.drag_pasteboard_token();
+                if let Some(token) = new_token {
+                    self.drag_baseline_token = Some(token);
+                }
                 self.escape_source_drag();
                 for effect in effects {
                     self.execute_effect(effect);
@@ -451,6 +471,10 @@ impl DeskHubRuntime {
         state: ButtonState,
     ) {
         if button == MouseButton::Left {
+            if state == ButtonState::Up && self.capture.supports_drag_pasteboard() {
+                self.capture.invalidate_drag_pasteboard_baseline();
+                self.drag_baseline_token = self.capture.drag_pasteboard_token();
+            }
             self.drag.injected_press = (state == ButtonState::Down && self.drag_allowed(peer))
                 .then(|| {
                     self.capture.prepare_drag_probe();
@@ -459,7 +483,7 @@ impl DeskHubRuntime {
         }
     }
 
-    fn return_drag(&mut self, peer: &DeviceId, request: u64) {
+    pub(super) fn return_drag(&mut self, peer: &DeviceId, request: u64) {
         if self.controlling_peer.as_ref() != Some(peer)
             || !self.injector.held_buttons().contains(&MouseButton::Left)
         {
@@ -468,21 +492,28 @@ impl DeskHubRuntime {
         let Some((owner, baseline)) = self.drag.injected_press.take() else {
             return;
         };
-        let fresh = match baseline {
-            Some(b) => {
-                self.capture.drag_pasteboard_token().is_some_and(|t| t != b)
-                    && self.capture.drag_has_files()
-            }
-            None => self.capture.external_drag_candidate(),
-        };
-        if owner != *peer || !fresh || self.local_left_down {
+        if owner != *peer || self.local_left_down {
             return;
         }
-        let paths = self.capture.drag_paths();
+        let (new_token, paths) = if self.capture.supports_drag_pasteboard() {
+            let Some(b) = baseline else {
+                return;
+            };
+            let Some((token, paths)) = self.capture.read_drag_if_changed(b) else {
+                return;
+            };
+            (Some(token), paths)
+        } else if self.capture.external_drag_candidate() {
+            (None, self.capture.drag_paths())
+        } else {
+            return;
+        };
         if paths.is_empty() {
             return;
         }
-        self.drag_baseline_token = self.capture.drag_pasteboard_token();
+        if let Some(token) = new_token {
+            self.drag_baseline_token = Some(token);
+        }
         self.escape_source_drag();
         // A local native drag may consume the controller window's mouse-up.
         let _ = self
