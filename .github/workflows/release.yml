@@ -259,10 +259,10 @@ jobs:
     needs: [release-ready, build-macos, build-windows, build-android]
     env:
       RELEASE_NOTES: |-
-        Unbezel v0.3.18
+        Unbezel v0.3.19
 
-        - 修复 Windows 显示器空闲自动息屏（`VIDEOIDLE`）后从 macOS / 远端滑入时 USP 已接受但 0 帧输出、卡在「正在连接…」的问题：新增隐藏顶层 `WM_POWERBROADCAST` 显示器电源监听（`GUID_CONSOLE_DISPLAY_STATE` / `GUID_MONITOR_POWER_ON`，带冷却重试与 `WM_DESTROY` 复位）、跨线程 `PowerCreateRequest` 防系统/显示器休眠守卫、`GetSystemPowerStatus` 供电检测，以及基于 `MonitorFromPoint ∩ GetClipCursor ∩ 虚拟桌面` 的单次原子绝对坐标零位移唤醒（锁屏安全桌面自动经提权助手 `ElevatedCommand::WakeNudge` + `Ping` 同步校验执行）。
-        - 新增发送端原生捕获首帧卡死有界自恢复（`[250ms, 750ms, 1500ms]`，首帧归一化成功后永久撤防）与向后兼容的边缘预热标记（`UOE1`）：防误触边缘预热即使在查看端缓存滞后时也不误唤醒息屏主机，主动滑入若遇到已接受但 0 帧的预热会话则自动替换为正式请求并精准限定活跃视口升级；统一由 Hub 去重本机亮息屏状态广播，消除轮询间隙 `息屏 → 亮屏` 脱同步。
+        - 修复 macOS 剪贴板并发轮询与 UI 主线程竞态导致的 `SIGSEGV`（`-[NSPasteboard _updateTypeCacheIfNeeded]`）闪退：新增 Objective-C ARC 桥接 `mac_pasteboard.m`（统一 `@autoreleasepool` + `@try/@catch` 异常隔离与可取消的主队列异步执行器），桌面 GUI 模式下将全部 `generalPasteboard` / `NSPasteboardNameDrag` 访问严格串行到 AppKit 主线程并避免菜单每帧读取剪贴板，非 GUI 模式拆分独立全局通用锁与拖放锁并补齐 `provideDataForType:` 重入守卫及超时晚完成对账（回声抑制与文件租约不丢失）。
+        - 加固 macOS 跨屏拖放与茶几基线状态机：明确区分 macOS 拖放剪贴板与 Windows OLE 路径，手势边界主动失效旧基线并在基线未确认时严格 fail-closed，防止短拖放延迟刷新误放行后续选文字或 `return_drag` 陈旧文件；单次移动后静止指针通过有界重试消费异步主线程刷新，并在跨屏交接中原子校验 token 与文件列表；同步新增并发压测、超时对账与全仓 `.rs`/`.m`/`.mm` 静态不变量门禁。
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
