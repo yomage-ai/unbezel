@@ -64,6 +64,7 @@ import com.yomage.unbezel.TableUploads
 import com.yomage.unbezel.UnbezelNative
 import com.yomage.unbezel.UnbezelService
 import com.yomage.unbezel.UnbezelState
+import com.yomage.unbezel.WorkspaceShortcuts
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -79,6 +80,9 @@ fun UnbezelApp(
     navRequestSeq: Int,
     requestedCircle: String?,
     onCircleOpened: () -> Unit,
+    requestedRemoteTarget: String? = null,
+    remoteRequestSeq: Int = 0,
+    onRemoteTargetHandled: () -> Unit = {},
     onSendServiceAction: (action: String?, extras: (android.content.Intent.() -> Unit)?) -> Unit,
 ) {
     val context = LocalContext.current
@@ -104,12 +108,14 @@ fun UnbezelApp(
     var allowFileAccess by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_ALLOW_FILE_ACCESS, false)) }
     var enhancedMode by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_ENHANCED_MODE, false)) }
     var allowCommandExec by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_ALLOW_COMMAND_EXEC, false)) }
+    var autoUnmuteHeadphones by remember { mutableStateOf(prefs.getBoolean(MainActivity.KEY_AUTO_UNMUTE_HEADPHONES, false)) }
     var updateState by remember { mutableStateOf(AppUpdater.state) }
     var copiedLogs by remember { mutableStateOf(false) }
     var lastPendingToken by rememberSaveable { mutableStateOf<Long?>(null) }
 
     // Configuration-change & tab-switch resilient picker targets held at the stable root.
     var lockedSendRecipient by rememberSaveable { mutableStateOf<String?>(null) }
+    var lockedRemoteInboxRoute by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingTableUploadCircle by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingExportFilePath by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -149,6 +155,43 @@ fun UnbezelApp(
             }
         }
     }
+
+    val onRemoteInboxPicked: (List<Uri>) -> Unit = { uris ->
+        val expected = lockedRemoteInboxRoute
+        lockedRemoteInboxRoute = null
+        if (uris.isNotEmpty() && !expected.isNullOrBlank()) {
+            thread {
+                var sentCount = 0
+                for (uri in uris) {
+                    val staged = copyUriToOutgoingCache(context, uri)
+                    if (staged != null) {
+                        if (expected != UnbezelState.snapshot.value.remote.viewTarget) {
+                            staged.delete()
+                            break
+                        }
+                        onSendServiceAction(UnbezelService.ACTION_SEND_FILE) {
+                            putExtra(UnbezelService.EXTRA_ROUTE, expected)
+                            putExtra(UnbezelService.EXTRA_FILE_PATH, staged.absolutePath)
+                        }
+                        sentCount += 1
+                    }
+                }
+                if (sentCount > 0) {
+                    UnbezelState.emitNotice("ok", "正在投递 $sentCount 项内容至当前桌面收件箱")
+                } else {
+                    UnbezelState.emitNotice("warn", "未能读取所选内容，文件未发送")
+                }
+            }
+        }
+    }
+    val remoteInboxPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(),
+        onResult = onRemoteInboxPicked,
+    )
+    val remoteInboxFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+        onResult = onRemoteInboxPicked,
+    )
 
     val onTablePicked: (List<Uri>) -> Unit = { uris ->
         val circle = pendingTableUploadCircle
@@ -197,6 +240,39 @@ fun UnbezelApp(
         if (requestedCircle != null && snapshot.table.loaded) {
             MobileActions.tableSelectCircle(requestedCircle)
             onCircleOpened()
+        }
+    }
+
+    // Deep-link from away desktop notification, Dynamic App Shortcut, or Quick Settings Tile.
+    LaunchedEffect(requestedRemoteTarget, remoteRequestSeq, snapshot.personal.joined, snapshot.personal.members) {
+        val rawTarget = requestedRemoteTarget ?: return@LaunchedEffect
+        if (!snapshot.personal.joined) return@LaunchedEffect
+        val members = snapshot.personal.members
+        if (members.isEmpty()) return@LaunchedEffect
+        val resolved = if (rawTarget == MainActivity.REMOTE_TARGET_RECENT) {
+            val savedFp = WorkspaceShortcuts.getLastRemoteTarget(context)?.first
+            members.firstOrNull { !it.paused && savedFp != null && it.fingerprint.equals(savedFp, ignoreCase = true) }
+                ?: members.firstOrNull { !it.paused && it.platformKind != "mobile" && it.reachable }
+                ?: members.firstOrNull { !it.paused && it.reachable }
+        } else {
+            members.firstOrNull {
+                it.route == rawTarget ||
+                    it.fingerprint.equals(rawTarget, ignoreCase = true) ||
+                    it.peerId == rawTarget
+            }
+        }
+        onRemoteTargetHandled()
+        if (resolved != null) {
+            val targetKey = resolved.route ?: resolved.fingerprint
+            if (MobileActions.switchWorkspaceTarget(target = targetKey)) {
+                screen = AppScreen.REMOTE
+            }
+        } else if (rawTarget != MainActivity.REMOTE_TARGET_RECENT) {
+            if (MobileActions.switchWorkspaceTarget(target = rawTarget)) {
+                screen = AppScreen.REMOTE
+            }
+        } else {
+            showMessage("暂无可达的个人桌面设备")
         }
     }
 
@@ -261,7 +337,9 @@ fun UnbezelApp(
     }
 
     val exitRemote: () -> Unit = {
-        UnbezelNative.nativeReleaseAllInput()
+        UnbezelState.releaseAllRemoteInput()
+        runCatching { UnbezelNative.nativeDetachVideoSurface() }
+        UnbezelState.setVideoSurfaceAttached(false)
         MobileActions.stopRemoteStream()
         screen = AppScreen.MAIN
     }
@@ -294,13 +372,15 @@ fun UnbezelApp(
         rel != null && !AppUpdater.isVersionSkipped(context, rel.version)
     }
 
-    // The remote screen is dark, so its status and navigation bar icons turn light.
+    // Keep light bar appearance for main app screens; RemoteScreen manages full immersion itself.
     val view = LocalView.current
     SideEffect {
-        (view.context as? Activity)?.window?.let { window ->
-            WindowCompat.getInsetsController(window, view).apply {
-                isAppearanceLightStatusBars = !onRemote
-                isAppearanceLightNavigationBars = !onRemote
+        if (!onRemote) {
+            (view.context as? Activity)?.window?.let { window ->
+                WindowCompat.getInsetsController(window, view).apply {
+                    isAppearanceLightStatusBars = true
+                    isAppearanceLightNavigationBars = true
+                }
             }
         }
     }
@@ -426,7 +506,33 @@ fun UnbezelApp(
                 AppScreen.REMOTE -> RemoteScreen(
                     snapshot = snapshot,
                     screenshot = remoteScreenshot,
+                    tablePreviews = tablePreviews,
                     isTablet = isTablet,
+                    onSendPhotosToCurrentDesktop = { route ->
+                        if (MobileActions.selectFileTarget(route)) {
+                            lockedRemoteInboxRoute = route
+                            remoteInboxPhotoPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                            )
+                        }
+                    },
+                    onSendFilesToCurrentDesktop = { route ->
+                        if (MobileActions.selectFileTarget(route)) {
+                            lockedRemoteInboxRoute = route
+                            remoteInboxFilePicker.launch(arrayOf("*/*"))
+                        }
+                    },
+                    onPickPhotosForTable = { circleId ->
+                        pendingTableUploadCircle = circleId
+                        tablePhotoPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                        )
+                    },
+                    onPickFilesForTable = { circleId ->
+                        pendingTableUploadCircle = circleId
+                        tableFilePicker.launch(arrayOf("*/*"))
+                    },
+                    onShowMessage = showMessage,
                     onBack = exitRemote,
                 )
                 AppScreen.SETTINGS -> SettingsScreen(
@@ -441,6 +547,7 @@ fun UnbezelApp(
                     allowFileAccess = allowFileAccess,
                     enhancedMode = enhancedMode,
                     allowCommandExec = allowCommandExec,
+                    autoUnmuteHeadphones = autoUnmuteHeadphones,
                     onControlRoleChange = { checked ->
                         controlRole = checked
                         prefs.edit().putBoolean(MainActivity.KEY_CONTROL_ROLE, checked).apply()
@@ -489,6 +596,16 @@ fun UnbezelApp(
                         showMessage(
                             if (checked) "已允许远端执行 Shell 命令" else "已关闭远程命令执行",
                         )
+                    },
+                    onAutoUnmuteHeadphonesChange = { checked ->
+                        autoUnmuteHeadphones = checked
+                        prefs.edit().putBoolean(MainActivity.KEY_AUTO_UNMUTE_HEADPHONES, checked).apply()
+                        showMessage(if (checked) "已开启：连接耳机自动开启远端声音" else "已关闭耳机自动开声")
+                    },
+                    onAwayDesktopNotificationsChange = { checked ->
+                        prefs.edit().putBoolean(MainActivity.KEY_AWAY_DESKTOP_NOTIFICATIONS, checked).apply()
+                        MobileActions.setAwayDesktopNotifications(checked)
+                        showMessage(if (checked) "已开启离席电脑重要提醒（仅元数据）" else "已关闭离席电脑提醒")
                     },
                     onEnhancedPrimaryAction = {
                         when (enhancedStatus.stage) {
@@ -573,7 +690,16 @@ fun UnbezelApp(
     }
     val pageColor = if (onRemote) StageColors.background else UnbezelColors.canvasBg
 
-    if (isTablet) {
+    if (onRemote) {
+        // 100% Full-screen edge-to-edge immersive stage (NO tab rail, NO scaffold insets, NEVER split!).
+        Box(modifier = Modifier.fillMaxSize().background(StageColors.background)) {
+            contentBody(Modifier.fillMaxSize())
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 16.dp),
+            )
+        }
+    } else if (isTablet) {
         Row(modifier = Modifier.fillMaxSize().background(pageColor)) {
             MainTabRail(
                 active = activeTab.takeIf { screen == AppScreen.MAIN },

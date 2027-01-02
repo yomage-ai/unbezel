@@ -178,6 +178,60 @@ void unbezel_ios_hotkey(
 /// Releases every held key and mouse button and clears remote control focus.
 void unbezel_ios_release_all_input(void);
 
+/// Attaches a `CAMetalLayer *` pointer for zero-copy Metal GPU hybrid presentation.
+/// Passing NULL detaches synchronously and returns false.
+bool unbezel_ios_attach_video_surface(
+    void * _Nullable metal_layer_ptr,
+    uint32_t width,
+    uint32_t height,
+    float scale
+);
+
+/// Updates drawable dimensions and content scale of the attached `CAMetalLayer`.
+void unbezel_ios_resize_video_surface(uint32_t width, uint32_t height, float scale);
+
+/// Synchronously drains in-flight GPU work and detaches the `CAMetalLayer` before returning
+/// (`MobileLifecycle.tla::NoGpuSubmitAfterDetach`).
+void unbezel_ios_detach_video_surface(void);
+
+/// Updates GPU pinch-to-zoom, pan, and inline 2.2x magnifier uniforms for the attached surface.
+void unbezel_ios_set_viewport_transform(
+    float zoom,
+    float pan_x,
+    float pan_y,
+    bool magnifier_active,
+    float magnifier_x,
+    float magnifier_y,
+    float magnifier_zoom
+);
+
+/// Feeds a `CADisplayLink` `VBlank` relative lead time (`delta_us` until next VBlank) and refresh period (microseconds) to `VsyncPll`.
+void unbezel_ios_report_vblank(uint64_t delta_us, uint64_t period_us);
+
+/// Engages or releases relative pointer lock addressed by numeric `route_token`.
+void unbezel_ios_set_relative_lock(uint64_t route_token, bool locked);
+
+/// Zero-allocation token-addressed UU-style relative pointer delta (`DatagramFrame::PointerDelta`).
+void unbezel_ios_pointer_delta(uint64_t route_token, float dx, float dy);
+
+/// Zero-allocation token-addressed UU-style relative mouse button press/release.
+void unbezel_ios_relative_mouse_button(uint64_t route_token, uint8_t button, bool down);
+
+/// Zero-allocation token-addressed UU-style relative scroll delta.
+void unbezel_ios_relative_scroll(uint64_t route_token, float dx, float dy);
+
+/// Sends lease-governed UTF-8/IME text (`ControlMessage::InputText`) to the active remote target.
+void unbezel_ios_input_text(const char * _Nonnull text_utf8);
+
+/// Reads lightweight remote hardware cursor metadata (`x`, `y`, `visible`, `shape_id`) without
+/// copying any cursor bitmap. Returns true when an active stream has reported a cursor update.
+bool unbezel_ios_latest_cursor(
+    float * _Nullable out_x,
+    float * _Nullable out_y,
+    bool * _Nullable out_visible,
+    uint64_t * _Nullable out_shape_id
+);
+
 #ifdef __cplusplus
 }
 #endif

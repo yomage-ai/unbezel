@@ -14,12 +14,13 @@ use std::{
 
 use jni::{
     JNIEnv,
-    objects::{JByteArray, JByteBuffer, JClass, JIntArray, JObject, JString},
+    objects::{JByteArray, JByteBuffer, JClass, JFloatArray, JIntArray, JObject, JString},
     sys::{jboolean, jfloat, jint, jlong, jstring},
 };
 use serde_json::json;
 use unbezel_mobile::{
-    MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileRemotePermissions, MobileUiConfig,
+    MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileNativeSurface,
+    MobileRemotePermissions, MobileUiConfig, ViewportTransform,
 };
 use unbezel_proto::{
     DeviceCapabilities, DeviceId, DeviceInfo, DeviceNotification, DeviceNotificationDismiss,
@@ -201,9 +202,7 @@ fn init_inner(
         .lock()
         .map_err(|_| "lifecycle lock".to_owned())?;
     let previous = {
-        let mut guard = engine_cell()
-            .lock()
-            .map_err(|_| "engine lock".to_owned())?;
+        let mut guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
         guard.take()
     };
     if let Some(prev) = previous {
@@ -219,8 +218,7 @@ fn init_inner(
             bridge: MobileBridgeConfig {
                 platform_label: "Android",
                 log_lazy_clipboard_offer: true,
-                screenshot_timeout_message:
-                    "Android screenshot timed out (enable Unbezel Accessibility Service on Android 11+)",
+                screenshot_timeout_message: "Android screenshot timed out (enable Unbezel Accessibility Service on Android 11+)",
             },
             ui: MobileUiConfig::android(),
             startup_log,
@@ -230,9 +228,7 @@ fn init_inner(
 
     let engine = Arc::new(engine);
     {
-        let mut guard = engine_cell()
-            .lock()
-            .map_err(|_| "engine lock".to_owned())?;
+        let mut guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
         *guard = Some(engine);
     }
     Ok(json!({
@@ -423,7 +419,11 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetAllowAgent
     catch_jni_void(|| {
         let allow = allow_agent != 0;
         if let Ok(eng) = current_engine() {
-            eng.set_allow_agent(allow, "已开启远端 AI 截屏与操控", "已关闭远端 AI 截屏与操控");
+            eng.set_allow_agent(
+                allow,
+                "已开启远端 AI 截屏与操控",
+                "已关闭远端 AI 截屏与操控",
+            );
         }
     });
 }
@@ -444,7 +444,8 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetRemotePerm
         let roots_raw: String = if allowed_roots_json.is_null() {
             String::new()
         } else {
-            env.get_string(&allowed_roots_json).map_or_default(Into::into)
+            env.get_string(&allowed_roots_json)
+                .map_or_default(Into::into)
         };
         let roots: Vec<String> = serde_json::from_str(&roots_raw).unwrap_or_default();
         if let Ok(eng) = current_engine() {
@@ -765,7 +766,8 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeRecordLog(
         let level_s: String = if level.is_null() {
             "info".to_owned()
         } else {
-            env.get_string(&level).map_or_else(|_| "info".to_owned(), Into::into)
+            env.get_string(&level)
+                .map_or_else(|_| "info".to_owned(), Into::into)
         };
         let subsystem_s: String = if subsystem.is_null() {
             "android".to_owned()
@@ -1010,6 +1012,294 @@ pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeReleaseAllInp
             let _ = eng.release_all_remote_input();
         }
     });
+}
+
+#[cfg(target_os = "android")]
+#[link(name = "android")]
+unsafe extern "C" {
+    fn ANativeWindow_fromSurface(
+        env: *mut jni::sys::JNIEnv,
+        surface: jni::sys::jobject,
+    ) -> *mut std::ffi::c_void;
+    fn ANativeWindow_release(window: *mut std::ffi::c_void);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeAttachVideoSurface(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    surface: JObject<'_>,
+    width: jint,
+    height: jint,
+    scale: jfloat,
+    external_tex_id: jint,
+) -> jboolean {
+    catch_jni(0, || {
+        let Ok(eng) = current_engine() else {
+            return 0;
+        };
+        if surface.is_null() {
+            eng.detach_video_surface_sync();
+            return 0;
+        }
+        let w = width.max(1) as u32;
+        let h = height.max(1) as u32;
+        let ext_tex = external_tex_id.max(0) as u32;
+        #[cfg(target_os = "android")]
+        {
+            // SAFETY: Valid JNIEnv pointer and non-null `android.view.Surface` jobject.
+            // `AndroidGlesPresenter::attach_window` acquires its own ref, so we always release
+            // the local `ANativeWindow_fromSurface` ref before returning.
+            let raw_win =
+                unsafe { ANativeWindow_fromSurface(env.get_native_interface(), surface.as_raw()) };
+            if raw_win.is_null() {
+                return 0;
+            }
+            let native = if ext_tex != 0 {
+                MobileNativeSurface::AndroidExternalOesWindow {
+                    window_ptr: raw_win as usize,
+                    external_tex_id: ext_tex,
+                }
+            } else {
+                MobileNativeSurface::AndroidNativeWindow {
+                    window_ptr: raw_win as usize,
+                }
+            };
+            let ok = eng.attach_video_surface(native, w, h, scale).is_ok();
+            // SAFETY: Releases the reference acquired by `ANativeWindow_fromSurface`.
+            unsafe {
+                ANativeWindow_release(raw_win);
+            }
+            u8::from(ok)
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = env;
+            let native = if ext_tex != 0 {
+                MobileNativeSurface::AndroidExternalOesWindow {
+                    window_ptr: 0x1000,
+                    external_tex_id: ext_tex,
+                }
+            } else {
+                MobileNativeSurface::AndroidNativeWindow { window_ptr: 0x1000 }
+            };
+            u8::from(eng.attach_video_surface(native, w, h, scale).is_ok())
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeResizeVideoSurface(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    width: jint,
+    height: jint,
+    scale: jfloat,
+) {
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.resize_video_surface(width.max(1) as u32, height.max(1) as u32, scale);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeDetachVideoSurface(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) {
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            eng.detach_video_surface_sync();
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetAndroidOesTransform(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    matrix: JFloatArray<'_>,
+) {
+    catch_jni_void(|| {
+        if matrix.is_null() {
+            return;
+        }
+        let Ok(len) = env.get_array_length(&matrix) else {
+            return;
+        };
+        if len < 16 {
+            return;
+        }
+        let mut buf = [0.0f32; 16];
+        if env.get_float_array_region(&matrix, 0, &mut buf).is_ok()
+            && let Ok(eng) = current_engine()
+        {
+            eng.set_android_oes_transform_matrix(buf);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetViewportTransform(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    zoom: jfloat,
+    pan_x: jfloat,
+    pan_y: jfloat,
+    magnifier_active: jboolean,
+    magnifier_x: jfloat,
+    magnifier_y: jfloat,
+    magnifier_zoom: jfloat,
+) {
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            eng.set_viewport_transform(
+                ViewportTransform {
+                    zoom,
+                    pan_x,
+                    pan_y,
+                    magnifier_active: magnifier_active != 0,
+                    magnifier_x,
+                    magnifier_y,
+                    magnifier_zoom,
+                }
+                .sanitized(),
+            );
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeReportVblank(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    delta_us: jlong,
+    period_us: jlong,
+) {
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            eng.report_vblank(delta_us.max(0) as u64, period_us.max(0) as u64);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSetRelativeLock(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route_token: jlong,
+    locked: jboolean,
+) {
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.set_remote_relative_pointer_lock_by_token(
+                route_token.cast_unsigned(),
+                locked != 0,
+            );
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendPointerDelta(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route_token: jlong,
+    dx: jfloat,
+    dy: jfloat,
+) {
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_pointer_delta_by_token(route_token.cast_unsigned(), dx, dy);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendRelativeMouseButton(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route_token: jlong,
+    button: jint,
+    down: jboolean,
+) {
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_relative_mouse_button_by_token(
+                route_token.cast_unsigned(),
+                button.clamp(0, 4) as u8,
+                down != 0,
+            );
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendRelativeScroll(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    route_token: jlong,
+    dx: jfloat,
+    dy: jfloat,
+) {
+    catch_jni_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_relative_scroll_by_token(route_token.cast_unsigned(), dx, dy);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeSendInputText(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    text: JString<'_>,
+) {
+    catch_jni_void(|| {
+        if text.is_null() {
+            return;
+        }
+        let Ok(text_s) = env.get_string(&text) else {
+            return;
+        };
+        let text_str: String = text_s.into();
+        if text_str.is_empty() {
+            return;
+        }
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_input_text_active(text_str);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_yomage_unbezel_UnbezelNative_nativeGetLatestCursor(
+    env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    out_buf: JFloatArray<'_>,
+) -> jboolean {
+    catch_jni(0, || {
+        let Ok(eng) = current_engine() else {
+            return 0;
+        };
+        let cursor = eng.latest_usp_cursor();
+        if !out_buf.is_null()
+            && let Ok(len) = env.get_array_length(&out_buf)
+            && len >= 4
+        {
+            let shape_lo = (cursor.shape_id & 0xFFFF_FFFF) as u32;
+            let vals = [
+                cursor.x as f32,
+                cursor.y as f32,
+                if cursor.visible { 1.0 } else { 0.0 },
+                shape_lo as f32,
+            ];
+            let _ = env.set_float_array_region(&out_buf, 0, &vals);
+        }
+        u8::from(cursor.session_id != 0)
+    })
 }
 
 #[unsafe(no_mangle)]

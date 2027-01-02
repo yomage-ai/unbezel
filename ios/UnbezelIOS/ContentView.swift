@@ -58,6 +58,9 @@ struct ContentView: View {
         .onChange(of: store.snapshot.personal.pending?.token) { token in
             if token != nil { selectedSection = .devices }
         }
+        .onChange(of: store.pendingRemoteDeepLinkQuery) { query in
+            if query != nil { selectedSection = .devices }
+        }
         .alert(
             item: Binding(
                 get: { store.snapshot.table.invitation },
@@ -229,6 +232,7 @@ struct SettingsView: View {
         ScrollView {
             VStack(spacing: 12) {
                 RelaySettingsCard()
+                remoteExperienceCard
                 capabilitiesCard
                 smsOtpGuideCard
                 appVersionCard
@@ -306,6 +310,58 @@ struct SettingsView: View {
             return "\(reachableCount) 台可达 · \(store.logs.count) 条日志"
         }
         return "\(store.logs.count) 条日志"
+    }
+
+    private var remoteExperienceCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("远控体验与离席提醒", systemImage: "display")
+                .font(.headline)
+
+            Toggle(
+                isOn: Binding(
+                    get: { store.snapshot.awayDesktopNotificationsEnabled },
+                    set: { store.setAwayDesktopNotifications($0) }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("离席接收电脑重要提醒（仅应用名，不含正文）")
+                        .font(.subheadline)
+                    Text("默认关闭。开启后，仅在电脑端收到提醒时同步应用名元数据，绝不传输或落盘消息正文。")
+                        .font(.caption)
+                        .foregroundStyle(UnbezelPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(minHeight: 44)
+
+            Divider()
+
+            Toggle(isOn: $store.autoUnmuteOnHeadphones) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("连接耳机时自动开启远端声音")
+                        .font(.subheadline)
+                    Text("远控默认静音；接入有线或蓝牙耳机时自动开启远端桌面声音，拔出耳机自动恢复静音。")
+                        .font(.caption)
+                        .foregroundStyle(UnbezelPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(minHeight: 44)
+
+            Divider()
+
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "bolt.circle.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(unbezelCobalt)
+                    .padding(.top, 2)
+                Text("已注册系统快捷入口「打开远控桌面」：可通过 Siri、快捷指令、控制中心或锁屏小组件一键直达个人空间电脑。")
+                    .font(.caption)
+                    .foregroundStyle(UnbezelPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .unbezelCard()
     }
 
     private var capabilitiesCard: some View {

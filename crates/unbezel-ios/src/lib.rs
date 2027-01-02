@@ -16,7 +16,10 @@ use std::{
 };
 
 use serde_json::json;
-use unbezel_mobile::{MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileUiConfig};
+use unbezel_mobile::{
+    MobileBridgeConfig, MobileEngine, MobileEngineConfig, MobileNativeSurface, MobileUiConfig,
+    ViewportTransform,
+};
 use unbezel_proto::{
     DeviceCapabilities, DeviceId, DeviceInfo, DeviceNotification, DeviceNotificationDismiss,
     DeviceRole, DisplaySpec, NotificationKind, Platform,
@@ -83,8 +86,9 @@ fn catch_ffi_void(f: impl FnOnce()) {
 }
 
 fn catch_ffi_json(f: impl FnOnce() -> *mut c_char) -> *mut c_char {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-        .unwrap_or_else(|_| into_c_string(r#"{"ok":false,"error":"internal panic across iOS FFI"}"#))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        into_c_string(r#"{"ok":false,"error":"internal panic across iOS FFI"}"#)
+    })
 }
 
 /// Frees a C string previously returned by an `unbezel_ios_*` FFI function.
@@ -207,9 +211,7 @@ fn init_inner(
 
     let _roster_guard = roster_lock().lock().map_err(|_| "roster lock")?;
     let previous = {
-        let mut guard = engine_cell()
-            .lock()
-            .map_err(|_| "engine lock".to_owned())?;
+        let mut guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
         guard.take()
     };
     if let Some(prev) = previous {
@@ -225,8 +227,7 @@ fn init_inner(
             bridge: MobileBridgeConfig {
                 platform_label: "iOS",
                 log_lazy_clipboard_offer: false,
-                screenshot_timeout_message:
-                    "iOS in-app screenshot timed out (keep Unbezel in foreground to capture)",
+                screenshot_timeout_message: "iOS in-app screenshot timed out (keep Unbezel in foreground to capture)",
             },
             ui: MobileUiConfig::ios(),
             startup_log,
@@ -236,9 +237,7 @@ fn init_inner(
 
     let engine = Arc::new(engine);
     {
-        let mut guard = engine_cell()
-            .lock()
-            .map_err(|_| "engine lock".to_owned())?;
+        let mut guard = engine_cell().lock().map_err(|_| "engine lock".to_owned())?;
         *guard = Some(engine);
     }
     Ok(json!({
@@ -296,10 +295,11 @@ pub extern "C" fn unbezel_ios_extract_otp(text: *const c_char) -> *mut c_char {
 }
 
 fn snapshot_live_engine() -> Option<(MobileSpace, tokio::runtime::Handle)> {
-    engine_cell()
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|eng| (eng.personal_handle(), eng.runtime_handle())))
+    engine_cell().lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .map(|eng| (eng.personal_handle(), eng.runtime_handle()))
+    })
 }
 
 fn push_otp_live(code: &str, sender: Option<&str>) -> Result<usize, String> {
@@ -309,10 +309,7 @@ fn push_otp_live(code: &str, sender: Option<&str>) -> Result<usize, String> {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn unbezel_ios_push_otp(
-    code: *const c_char,
-    sender: *const c_char,
-) -> *mut c_char {
+pub extern "C" fn unbezel_ios_push_otp(code: *const c_char, sender: *const c_char) -> *mut c_char {
     catch_ffi_json(|| {
         let code_str = read_c_str(code);
         let sender_raw = read_c_str(sender);
@@ -769,7 +766,8 @@ pub extern "C" fn unbezel_ios_mouse_button(
             return;
         }
         if let Ok(eng) = current_engine() {
-            let _ = eng.send_remote_mouse_button(&route_s, normalized_x, normalized_y, button, down);
+            let _ =
+                eng.send_remote_mouse_button(&route_s, normalized_x, normalized_y, button, down);
         }
     });
 }
@@ -840,6 +838,173 @@ pub extern "C" fn unbezel_ios_release_all_input() {
     });
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_attach_video_surface(
+    metal_layer_ptr: *mut c_void,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> bool {
+    catch_ffi(false, || {
+        let Ok(eng) = current_engine() else {
+            return false;
+        };
+        if metal_layer_ptr.is_null() {
+            eng.detach_video_surface_sync();
+            return false;
+        }
+        eng.attach_video_surface(
+            MobileNativeSurface::IosMetalLayer {
+                layer_ptr: metal_layer_ptr as usize,
+            },
+            width.max(1),
+            height.max(1),
+            scale,
+        )
+        .is_ok()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_resize_video_surface(width: u32, height: u32, scale: f32) {
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.resize_video_surface(width.max(1), height.max(1), scale);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_detach_video_surface() {
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            eng.detach_video_surface_sync();
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_set_viewport_transform(
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    magnifier_active: bool,
+    magnifier_x: f32,
+    magnifier_y: f32,
+    magnifier_zoom: f32,
+) {
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            eng.set_viewport_transform(
+                ViewportTransform {
+                    zoom,
+                    pan_x,
+                    pan_y,
+                    magnifier_active,
+                    magnifier_x,
+                    magnifier_y,
+                    magnifier_zoom,
+                }
+                .sanitized(),
+            );
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_report_vblank(delta_us: u64, period_us: u64) {
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            eng.report_vblank(delta_us, period_us);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_set_relative_lock(route_token: u64, locked: bool) {
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.set_remote_relative_pointer_lock_by_token(route_token, locked);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_pointer_delta(route_token: u64, dx: f32, dy: f32) {
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_pointer_delta_by_token(route_token, dx, dy);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_relative_mouse_button(route_token: u64, button: u8, down: bool) {
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_relative_mouse_button_by_token(route_token, button, down);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_relative_scroll(route_token: u64, dx: f32, dy: f32) {
+    catch_ffi_void(|| {
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_relative_scroll_by_token(route_token, dx, dy);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unbezel_ios_input_text(text_utf8: *const c_char) {
+    catch_ffi_void(|| {
+        let text = read_c_str(text_utf8);
+        if text.is_empty() {
+            return;
+        }
+        if let Ok(eng) = current_engine() {
+            let _ = eng.send_remote_input_text_active(text);
+        }
+    });
+}
+
+/// Writes lightweight hardware cursor metadata (`x`, `y`, `visible`, `shape_id`) without copying
+/// any cursor bitmap.
+///
+/// # Safety
+/// Every non-null output pointer must be valid, properly aligned, and writable for a single value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unbezel_ios_latest_cursor(
+    out_x: *mut f32,
+    out_y: *mut f32,
+    out_visible: *mut bool,
+    out_shape_id: *mut u64,
+) -> bool {
+    catch_ffi(false, || {
+        let Ok(eng) = current_engine() else {
+            return false;
+        };
+        let cursor = eng.latest_usp_cursor();
+        // SAFETY: Caller guarantees every non-null out pointer is valid and writable.
+        unsafe {
+            if !out_x.is_null() {
+                *out_x = cursor.x as f32;
+            }
+            if !out_y.is_null() {
+                *out_y = cursor.y as f32;
+            }
+            if !out_visible.is_null() {
+                *out_visible = cursor.visible;
+            }
+            if !out_shape_id.is_null() {
+                *out_shape_id = cursor.shape_id;
+            }
+        }
+        cursor.session_id != 0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,6 +1019,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn c_abi_init_dispatch_reentrant_callback_and_shutdown() {
         let collected = Box::new(Mutex::new(Vec::<String>::new()));
         let user_ptr = std::ptr::from_ref(&*collected).cast_mut().cast::<c_void>();
@@ -861,10 +1027,8 @@ mod tests {
         let id = CString::new("ipad-test").unwrap();
         let name = CString::new("iPad Air M4").unwrap();
         let role = CString::new("pocket").unwrap();
-        let test_root = std::env::temp_dir().join(format!(
-            "unbezel-ios-cabi-test-{}",
-            std::process::id()
-        ));
+        let test_root =
+            std::env::temp_dir().join(format!("unbezel-ios-cabi-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&test_root);
         let inbox_path = test_root.join("inbox");
         let inbox = CString::new(inbox_path.to_string_lossy().as_ref()).unwrap();
@@ -891,8 +1055,8 @@ mod tests {
         assert!(init_json["personal"]["port"].as_u64().unwrap_or(0) > 0);
         assert!(init_json["snapshot"]["personal"]["device_count_text"].is_string());
 
-        let act = CString::new(r#"{"action":"table_set_message","circle":null,"message":"ok"}"#)
-            .unwrap();
+        let act =
+            CString::new(r#"{"action":"table_set_message","circle":null,"message":"ok"}"#).unwrap();
         let act_ptr = unbezel_ios_dispatch_action(act.as_ptr());
         let act_json: serde_json::Value =
             serde_json::from_str(&read_c_str(act_ptr)).expect("valid action json");
@@ -932,6 +1096,40 @@ mod tests {
         };
         assert_eq!(copied, 0);
         unbezel_ios_release_all_input();
+
+        // Exercise zero-copy GPU surface lifecycle, VSync, viewport transform, token input, and cursor metadata.
+        let dummy_layer = 0x1000usize as *mut c_void;
+        assert!(unbezel_ios_attach_video_surface(
+            dummy_layer,
+            1179,
+            2556,
+            3.0
+        ));
+        unbezel_ios_resize_video_surface(2556, 1179, 3.0);
+        unbezel_ios_set_viewport_transform(2.0, 0.5, 0.5, true, 0.4, 0.6, 2.2);
+        unbezel_ios_report_vblank(4_000, 8_333);
+        unbezel_ios_set_relative_lock(0, false);
+        unbezel_ios_pointer_delta(0, 4.0, -2.0);
+        unbezel_ios_relative_mouse_button(0, 0, true);
+        unbezel_ios_relative_scroll(0, 0.0, -1.0);
+        let sample_text = CString::new("hello").unwrap();
+        unbezel_ios_input_text(sample_text.as_ptr());
+        let mut cx = -1.0f32;
+        let mut cy = -1.0f32;
+        let mut cvis = true;
+        let mut cshape = 99u64;
+        let has_cursor = unsafe {
+            unbezel_ios_latest_cursor(&raw mut cx, &raw mut cy, &raw mut cvis, &raw mut cshape)
+        };
+        assert!(!has_cursor);
+        assert_eq!(cshape, 0);
+        unbezel_ios_detach_video_surface();
+        assert!(!unbezel_ios_attach_video_surface(
+            std::ptr::null_mut(),
+            0,
+            0,
+            1.0
+        ));
 
         let ip_ptr = unbezel_ios_detect_lan_ip();
         let ip_json: serde_json::Value =

@@ -8,7 +8,7 @@ python3 scripts/verify-usp.py
 
 需要 Python 3、Java 和仓库使用的 Rust 工具链。首次运行会从 TLA+ 官方 GitHub Release 下载 v1.7.4 的 `tla2tools.jar`，校验 SHA-256 后缓存到 `target/usp-verification/`。离线时可将同版本 JAR 放在该目录，并提前准备好 Cargo 依赖。脚本在临时目录运行 TLC，不启动应用，也不需要连接其他设备。
 
-同一命令运行十一个阶段，包括[画面提交与恢复](#第一阶段画面提交与恢复)、[分包、重组、丢包反馈与 FEC 矩阵](#第二阶段传输与纠删码)、[长时参考帧恢复](#第三阶段长时参考帧恢复)、[会话生命周期与传输切换](#第四阶段会话生命周期与传输切换)、[控制权与键鼠焦点](#第五阶段控制权与键鼠焦点)、[动态分辨率、DPI 与异步解码](#第六阶段动态分辨率dpi-与异步解码)、[混合编码与发送端提交](#第七阶段混合编码与发送端提交)、[图块历史缓存与渐进细化](#第八阶段图块历史缓存与渐进细化)、[串流权限与撤权](#第九阶段串流权限与撤权)、[QUIC 数据报限速、缓冲背压与细化字节预算](#第十阶段quic-数据报限速缓冲背压与细化字节预算)和[串流与交互边界](#第十一阶段串流与交互边界)。回归测试随工作区测试运行。依赖 TLC 导出表的测试由脚本单独执行。[本地和发布门禁](#本地和发布门禁)都会调用此脚本。
+同一命令运行十二个阶段，包括[画面提交与恢复](#第一阶段画面提交与恢复)、[分包、重组、丢包反馈与 FEC 矩阵](#第二阶段传输与纠删码)、[长时参考帧恢复](#第三阶段长时参考帧恢复)、[会话生命周期与传输切换](#第四阶段会话生命周期与传输切换)、[控制权与键鼠焦点](#第五阶段控制权与键鼠焦点)、[动态分辨率、DPI 与异步解码](#第六阶段动态分辨率dpi-与异步解码)、[混合编码与发送端提交](#第七阶段混合编码与发送端提交)、[图块历史缓存与渐进细化](#第八阶段图块历史缓存与渐进细化)、[串流权限与撤权](#第九阶段串流权限与撤权)、[QUIC 数据报限速、缓冲背压与细化字节预算](#第十阶段quic-数据报限速缓冲背压与细化字节预算)、[串流与交互边界](#第十一阶段串流与交互边界)和[移动端远控生命周期、手势状态机与隐私黑屏](#第十二阶段移动端远控生命周期手势状态机与隐私黑屏)。回归测试随工作区测试运行。依赖 TLC 导出表的测试由脚本单独执行；传入 `--models-only` 可仅执行全部 TLA+ 模型与负对照检查。[本地和发布门禁](#本地和发布门禁)都会调用此脚本。
 
 ## 第一阶段画面提交与恢复
 
@@ -133,14 +133,21 @@ TLC 用 `VIEW` 合并具有相同状态和深度的历史。每条转移导出�
 | ControlLease · `busy` | 共享设备已有 A，B 的入口被拒绝，但 B 的输入代仍为活动状态 | `Exclusive` 要求被拒绝的入口失效，A 退出后 B 需要重新进入 |
 | ControlLease · `handoff` | A 控制期间清空按键，租约被一同释放 | `Handoff` 要求保留持有者，清键期间也不能被其他设备插入 |
 | ControlLease · `timeout` | 按键期间控制端失联，持有者被清除，名称却仍保留 | `Metadata` 要求持有者与租约信息一致 |
+| ControlLease · `bad_text` | 离焦、被抢占或撤权后，迟到的旧代次 `InputText` 跳过代次校验重新获权 | `FreshGrant` 要求 `InputText` 与键鼠共享同一代次与活跃租约门禁 |
+| ControlLease · `no_evict` | `Personal` 模式新控制者抢占时未向被抢占者送达 `ControlBusy`，旧端仍保持本地捕获 | `EvictionDelivered` 要求抢占时同步通知旧端释放本地捕获态 |
+| ControlLease · `ping_pong` | 被抢占端未释放捕获，凭旧代次/回声入口反向抢回控制形成乒乓 | `NoPingPong` 禁止被抢占端未经新代次意图抢回控制权 |
+| ControlLease · `revoke_leak` | 撤销远程访问权限后仅停流未清控制租约，留出盲操窗口 | `RevokeClearsLease` 要求撤权同一拍同步释放租约、按键与本地捕获 |
 | InputFocus · `local` | 独立窗口捕获键盘时显式切回本机，窗口继续持有键鼠 | `LocalWins` 要求清除窗口目标、键鼠捕获和按下状态 |
 | InputFocus · `unlock` | 相对鼠标锁定时按下左键，再关闭键盘捕获，鼠标仍按住 | `UnlockClean` 要求同时释放相对拖动，普通窗口仍允许仅用鼠标拖动 |
 | InputFocus · `failed` | 滑入画面或独立窗口失去实体跨屏能力，尝试放回原屏后仍持有焦点 | `LocalWins` 要求交接失败时退回本机 |
+| InputFocus · `bg_stuck` | 移动端在相对锁拖动/按键期间退到后台，焦点回本机但按键/鼠标键未释放 | `UnlockClean` 要求 `AppDidEnterBackground` 必清全部按键、鼠标键与相对锁定 |
+| InputFocus · `evict_stuck` | 收到 `ControlBusy` 抢占回收后仅清引擎焦点，未清移动端 `FastInputController` 路由状态 | `LocalWins` 要求抢占回收同步清空控制端本地状态并回退本机 |
+| InputFocus · `stale_delta` | 退出相对锁定或退后台后仍发出 UU 风格相对位移 `PointerDelta` | `NoStaleDelta` 要求仅实体跨屏或相对锁定激活期间才允许发出 `PointerDelta` |
 
 ### 覆盖范围与实现核对
 
-- [ControlLease](ControlLease.tla) 穷举个人与共享两种模式、两个控制端、每端两代入口、可靠消息与快速定位先后到达、重复、离开、显式撤权、心跳静默和共享空闲超时。共 114 个状态，导出 2,706 条转换。[Hub 重放](../../crates/unbezel-runtime/src/hub/tests/focus_contract.rs) 用两个回环 QUIC 连接和模拟输入设备，直接驱动接收处理函数。序号取 `0xFFFFFFFE` 与 `0`，跨越 32 位回绕。逐条核对持有者、租约信息、每端是否允许输入、实际按键和光标位置。另有交接测试把引擎消息交给 Hub，在清键与下一次进入之间插入竞争者。
-- [InputFocus](InputFocus.tla) 覆盖本机、实体跨屏、独立窗口和滑入画面，分别跟踪键盘捕获、相对鼠标锁定、一个按键和一个按钮。共 25 个状态，导出 310 条转换。[引擎重放](../../crates/unbezel-core/tests/input_focus.rs) 同时检查引擎内部状态、发给对端的消息和发给系统的捕获指令。离开前须先发送显式抬键，正常切换不得发送 `FocusLeave`。紧急退出、断线、心跳超时和交接失败均须回到本机。
+- [ControlLease](ControlLease.tla) 穷举个人与共享两种模式、两个控制端、每端两代入口、可靠消息与快速定位先后到达、重复、离开、显式撤权、心跳静默和共享空闲超时。基础 `fixed` 模式共 114 个状态，导出 2,706 条转换供[Hub 重放](../../crates/unbezel-runtime/src/hub/tests/focus_contract.rs)逐条验证。扩展 `extended` 模式进一步纳入 `Personal` 抢占回收（`ControlBusy`）、租约受控 `InputText`（双代次）与权限撤销/重授权，共 164 个状态、导出 4,616 条转换（`phase5/ControlLease-extended.txt`），验证 `EvictionDelivered`、`NoPingPong` 与 `RevokeClearsLease`。
+- [InputFocus](InputFocus.tla) 覆盖本机、实体跨屏、独立窗口（含移动端 `RemoteWindow`）和滑入画面，分别跟踪键盘捕获、相对鼠标锁定（UU 风格 `PointerDelta` 模拟）、一个按键和一个按钮。基础 `fixed` 模式共 25 个状态，导出 310 条转换供[引擎重放](../../crates/unbezel-core/tests/input_focus.rs)逐条检查。扩展 `extended` 模式纳入 `AppDidEnterBackground`、`ControlBusy` 抢占回收与相对位移发射校验，共 25 个状态、导出 366 条转换（`phase5/InputFocus-extended.txt`），验证 `LocalWins`、`UnlockClean`、`Ownership` 与 `NoStaleDelta`。
 - TLC 用 `VIEW` 合并等价状态，保留到每个状态的一条最短前缀，导出其所有后继，包含状态未变的操作。日志和重放表在 `target/usp-verification/phase5/`。路径字段按操作顺序编码，ControlLease 用 32 进制，InputFocus 用 18 进制，操作编号见各模型。例如 `InputFocus-unlock.log` 中的路径 `1497` 解码为 `4, 11, 3`，依次为锁定、鼠标按下和关闭键盘捕获。
 
 模型只对已观察到入口或离开序号的连接检查普通输入。没有发送过序号的旧版未签名连接仍可按原有方式开始控制，另有 Rust 回归测试。普通键鼠事件不携带代号，同一对端重新进入后，接收端无法仅凭事件内容识别上一代延迟到达的普通输入。模型假定序号距离小于半个序号空间，超时抽象为已触发的检查。模型没有穷举任意数量的设备和组合键，也不验证操作系统输入钩子、驱动释放是否成功或真实网络时延。
@@ -247,13 +254,17 @@ TLC 保留每个等价状态的一条最短前缀，导出其所有后继转换�
 | [StreamPermission](StreamPermission.tla) · `snapshot` | 接收请求 → 撤权 → 重新授权 → 中继准备完成 | 旧请求仍然创建了发送器。现在 Hub 在处理撤权命令时取走待处理令牌，迟到的回调无法再用它启动串流 |
 | [SenderRevocation](SenderRevocation.tla) · `probe` | 发送线程已启动 → 平台能力探测时撤权 → 尝试启动采集 | 模拟平台记录到一次外部编码采集启动。现在每次启动前检查停止标志，采集返回后再检查，必要时立即释放 |
 | SenderRevocation · `frame` | 通过帧级检查 → 首个分包入队时收到停止信号 → 继续分包 | 关闭音频和光标的 640×360 合成画面共提交了 22 包。修复后只有已经获准的首包进入传输层 |
+| StreamPermission · `coupled_agent` | 关闭自动化 `allow_agent` 误将个人空间远程桌面权限一并撤销 | `DecoupledAccess` 要求个人空间远程访问权限与自动化 `allow_agent` 独立生效 |
+| StreamPermission · `blind_lease` | 撤销远程访问权限作废了待处理 `RelayOffer`，却残留活跃控制租约 | `LeaseRevokedWithPermission` 要求撤权同拍同步清空控制租约 |
+| SenderRevocation · `keep_lease` | 撤权关闭发送线程 `WorkerStop`，但未同步清空该对端控制租约 | `LeaseClearedOnRevoke` 要求撤权后控制租约必须归零 |
+| SenderRevocation · `agent_kills_remote` | 关闭自动化 `allow_agent` 误停正在运行的个人空间远控发送器 | `OtherPeerIsolated` 要求自动化开关与同空间其他对端撤权均不误杀当前合法远控发送器 |
 
 其余四个负对照防止扩大撤权范围（`allPeers`）、检查后迟交 `StreamAccept`（`checkedEarlier`）、重新打开旧线程（`reopen`）和撤权后永不释放（`leak`）。每个负对照均须触发指定性质。负对照数量与已在旧版 Rust 复现的缺陷数量分别统计。
 
 ### 覆盖范围与实现核对
 
-- [StreamPermission.cfg](StreamPermission.cfg) 检查一次中继准备期间总开关、全局截屏、设备覆盖和另一设备撤权的组合。`ContinuousGrant` 禁止恢复已失效的请求，`PreserveValid` 保留持续获权的请求。21 个状态导出 168 条转换。[Hub 重放](../../crates/unbezel-runtime/src/hub/tests/revocation.rs) 使用两条本机 QUIC 连接，驱动实际策略命令和中继完成处理，核对授权、令牌和已安装的发送器。另测重新使用相同会话号的新请求能成功。并发准备与替换由第四阶段覆盖。
-- [SenderRevocation.cfg](SenderRevocation.cfg) 检查单个发送线程从能力探测、采集、应答、逐包提交到退出。`NoCapture`、`NoAccept`、`NoMedia` 禁止撤权后再准入采集、应答或数据包。`Recovery` 要求被撤销的线程最终退出。16 个状态导出 38 条转换。[发送端重放](../../crates/unbezel-runtime/src/usp_stream/revocation.rs) 检查采集准入、控制消息队列、内存 QUIC 收包、完成标记和线程计数。另用两个线程验证撤权等待已获准的提交完成。[端到端测试](../../crates/unbezel-runtime/tests/usp_stream_e2e.rs) 验证拒绝、串流中撤权通知以及两端线程数归零。
+- [StreamPermission.cfg](StreamPermission.cfg) 检查一次中继准备期间总开关、全局截屏、设备覆盖和另一设备撤权的组合。基础 `fixed` 模式 21 个状态导出 168 条转换供[Hub 重放](../../crates/unbezel-runtime/src/hub/tests/revocation.rs)验证。扩展 `extended` 模式纳入独立 `agent_auto` 开关与活跃控制租约，共 60 个状态、导出 576 条转换（`phase9/StreamPermission-extended.txt`），验证 `ContinuousGrant`、`PreserveValid`、`DecoupledAccess` 与 `LeaseRevokedWithPermission`。
+- [SenderRevocation.cfg](SenderRevocation.cfg) 检查单个发送线程从能力探测、采集、应答、逐包提交到退出。基础 `fixed` 模式 16 个状态导出 38 条转换供[发送端重放](../../crates/unbezel-runtime/src/usp_stream/revocation.rs)验证。扩展 `extended` 模式纳入同步租约清理、独立自动化开关与同空间他端隔离，共 32 个状态、导出 140 条转换（`phase9/SenderRevocation-extended.txt`），验证 `NoCapture`、`NoAccept`、`NoMedia`、`LeaseClearedOnRevoke`、`OtherPeerIsolated` 与活性 `Recovery`。
 - 日志和 206 条重放记录位于 `target/usp-verification/phase9/`。表中首列为十进制路径，每位对应模型注释中的操作。每个可达状态保留一条最短前缀，导出所有后继转换。
 
 ### 假设与边界
@@ -326,6 +337,34 @@ python3 scripts/usp_devices.py --check mac-viewer.zip win-viewer.zip
 如使用发布构建，采集时追加 `--profile release`。诊断包留在各自实例的证据目录，可能含设备信息，请勿公开。没有两台设备时，普通门禁明确输出 `NOT RUN`。在要求真机验收的任务中设置 `USP_REQUIRE_DEVICES=1`，并将 `USP_DEVICE_MAC_ZIP` 和 `USP_DEVICE_WIN_ZIP` 指向本轮两个诊断包。强制模式缺任何一个包或普通模式只提供单侧都会失败。
 
 [证据检查](../../scripts/usp_devices.py)匹配系统、版本、收发身份、两个不同的会话编号和原生采集及硬件编码日志。合成源、回退采集和缺少记录的旧包均不计入。每向要求首帧不超过 3 秒，覆盖至少 10 秒、120 个视频事件、2 个桌面事件和 2 次模式切换。至少 100 个连续视频帧间隔的 P95 不超过 80 ms，最大不超过 500 ms。视频关键帧占比须大于零且不超过 25%。这些是实验室回归阈值，需要按实际设备和链路校准。诊断包检查不能证明两端来自同一源码提交，也不测量玻璃到玻璃延迟或物理显示器的最终色彩。
+
+## 第十二阶段移动端远控生命周期、手势状态机与隐私黑屏
+
+本阶段为移动端零拷贝 GPU 远控、UU 风格全屏鼠标模拟手势与个人空间同空间接力隐私黑屏建立独立形式化规约，共 3 个模型、13 个负对照，导出 2,262 条转换表至 `target/usp-verification/phase12/`（供后续 Wave 2 运行时与移动端 Rust 重放对接）。
+
+### 反例与安全性质
+
+| 模型与负对照 | 反例场景 | 修复后检查的性质 |
+| --- | --- | --- |
+| [MobileLifecycle](MobileLifecycle.tla) · `async_detach` | 退后台或解绑 Surface 时未等待在途 GPU 提交同步 Drain 即进入 `Background` / `Detached` | `NoGpuSubmitAfterDetach` 禁止在 `Background` 或 `Detached` 状态提交 GPU 渲染帧（杜绝 iOS `0xdead10cc` 与 Android `BufferQueue abandoned`） |
+| MobileLifecycle · `blind_input` | 切换目标或路径升级后，在新会话首帧渲染确认前放行控制输入 | `NoBlindInputBeforeFirstFrame` 要求首帧门禁未开启前严禁盲操输入 |
+| MobileLifecycle · `stale_stop` | 旧会话或旧网络的迟到 `StreamStop`/断连回调误停当前新会话 | `NewSessionNeverStoppedByStaleEvent` 要求迟到旧事件只能被丢弃 |
+| MobileLifecycle · `reset_params` | Wi-Fi↔5G 触发 `UBRC` 重绑或 `Relay → DirectWan` 路径升级时丢失显示器编号/自适应分辨率/可控参数 | `UpgradePreservesParams` 要求重绑与路径升级严格保留既有查看参数 |
+| [MobileGesture](MobileGesture.tla) · `dual_gesture` | 80ms 消歧或双指滚动期间同时激活捏合缩放，产生互斥手势并发 | `SingleActiveGesture` 要求同一时刻至多激活一种手势语义 |
+| MobileGesture · `sticky_leak` | 切模式或退后台中断时清空手势态却遗漏粘滞修饰键 `sticky_mods` | `ZeroStuckButtonsOnInterrupt` 要求任意外部中断必清全部远端按键与本地粘滞修饰键 |
+| MobileGesture · `orphan_drag` | 结束拖拽回到 `Idle` 却未配对发出左键抬起 | `DragAlwaysPaired` 要求任何 `LeftDrag`/`DragLocked` 退出都配对释放左键 |
+| MobileGesture · `view_only_click` | 处于「仅查看」态仍放行右键/拖拽/滚轮/粘滞键注入 | `ViewOnlyBlocksMutation` 要求仅查看态只允许本地缩放平移，严禁任何远端变更输入 |
+| [PrivacyCurtain](PrivacyCurtain.tla) · `stale_owner` | 同空间新控制者抢占接管后，旧控制者仍保留隐私遮罩所有权 | `ExclusiveCurtainHolder` 要求活跃遮罩至多归属当前活跃租约持有者 |
+| PrivacyCurtain · `escape_locks` | 本机物理用户按 `Esc×3` 紧急撤幕时误触发 `lock_on_disconnect` 锁死实体屏幕 | `LocalEscapeAlwaysWins` 要求 `Esc×3` 必然撤幕、停控且绝不锁屏 |
+| PrivacyCurtain · `handoff_locks` | 桌面 A 与手机 C 同个人空间接力抢占时误触发断开自动锁屏 | `SameSpaceHandoffNeverLocks` 要求同空间无缝接力绝不误锁屏 |
+| PrivacyCurtain · `orphan_curtain`、`skip_lock` | 全部断开或进程崩溃后残留隐私遮罩，或已武装 `lock_on_disconnect` 却跳过锁屏 | `NoOrphanCurtainOnDisconnect` 要求断连/崩溃必撤遮罩，并在武装且非逃逸/非接力时必锁屏 |
+
+### 覆盖范围与假设
+
+- [MobileLifecycle](MobileLifecycle.tla) 穷举前后台三态（`Foreground`/`Resigning`/`Background`）、GPU Surface 三态（`Detached`/`Attached`/`Draining`）、在途 GPU 命令缓冲、`Relay`/`DirectWan` 与 `UBRC` 1-RTT 重绑、两代会话、`FirstFrameGate`、迟到停流与参数保持。共 301 个状态、导出 1,385 条转换。
+- [MobileGesture](MobileGesture.tla) 穷举全屏默认鼠标模拟（`PointerMode`）与直接触控（`DirectTouchMode`）双模式、「仅查看」开关、8 类多指手势（含 `PendingDisambig80ms`、`DragLocked`、`ThreeFingerSwitch`）、左右鼠标键、粘滞修饰键及 5 类外部中断（`SwitchMode`、`AppBackground`、`ControlEvicted`、`TargetSwitch`、`KeyboardToggle`）。共 92 个状态、导出 840 条转换。
+- [PrivacyCurtain](PrivacyCurtain.tla) 穷举同空间双控制者（如桌面 A 与手机 C）、本机物理用户、隐私遮罩归属、`lock_on_disconnect` 武装策略、同空间抢占接力、`Esc×3` 逃逸、全部断连与异常崩溃 RAII 清理。共 8 个状态、导出 37 条转换。
+- 上述模型验证状态机安全性与无死锁性，不穷举操作系统图形驱动内部队列、物理触摸采样率抖动或真实网络往返延迟。
 
 ## 本地和发布门禁
 

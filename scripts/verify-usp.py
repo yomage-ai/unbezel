@@ -23,6 +23,7 @@ PHASE8 = OUT / "phase8"
 PHASE9 = OUT / "phase9"
 PHASE10 = OUT / "phase10"
 PHASE11 = OUT / "phase11"
+PHASE12 = OUT / "phase12"
 URL = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
 SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
@@ -55,8 +56,12 @@ MODELS = {
                        "unannounced": "AgreedTransport"}),
     "ControlLease": (9, {"key": "FreshGrant", "button": "FreshGrant", "echo": "FreshGrant",
                          "motion": "FreshGrant", "handoff": "Handoff", "busy": "Exclusive",
-                         "timeout": "Metadata"}),
-    "InputFocus": (6, {"local": "LocalWins", "unlock": "UnlockClean", "failed": "LocalWins"}),
+                         "timeout": "Metadata", "bad_text": "FreshGrant",
+                         "no_evict": "EvictionDelivered", "ping_pong": "NoPingPong",
+                         "revoke_leak": "RevokeClearsLease"}),
+    "InputFocus": (6, {"local": "LocalWins", "unlock": "UnlockClean", "failed": "LocalWins",
+                       "bg_stuck": "UnlockClean", "evict_stuck": "LocalWins",
+                       "stale_delta": "NoStaleDelta"}),
     "Resolution": (5, {"size": "Current", "dpi": "Current", "scale": "Visible", "idle": "Idle"}),
     "ResolutionRetry": (5, {"once": "Recovery", "latest": "Recovery"}),
     "DecodeEpoch": (6, {"resize": "Current", "error": "Current", "warm": "Current",
@@ -68,9 +73,13 @@ MODELS = {
     "TileHistory": (4, {"overflow": "Mirrored", "clone": "Mirrored"}),
     "Settle": (5, {"tight": "Tracked", "blit": "Tracked", "region": "Tracked",
                    "stale": "CurrentMove", "starve": "Recovery"}),
-    "StreamPermission": (4, {"snapshot": "ContinuousGrant", "allPeers": "PreserveValid"}),
+    "StreamPermission": (4, {"snapshot": "ContinuousGrant", "allPeers": "PreserveValid",
+                             "coupled_agent": "DecoupledAccess",
+                             "blind_lease": "LeaseRevokedWithPermission"}),
     "SenderRevocation": (4, {"probe": "NoCapture", "checkedEarlier": "NoAccept",
-                             "frame": "NoMedia", "reopen": "NoCapture", "leak": "Recovery"}),
+                             "frame": "NoMedia", "reopen": "NoCapture", "leak": "Recovery",
+                             "keep_lease": "LeaseClearedOnRevoke",
+                             "agent_kills_remote": "OtherPeerIsolated"}),
     "QuicPacing": (6, {"unpaced": "NoSelfEviction", "headroom": "NoSelfEviction",
                        "blind": "NoQueueOverflow", "oversize": "BoundedSettle"}),
     "HybridRoi": (8, {"early": "FrameBound", "late": "FrameBound", "sticky": "FrameBound",
@@ -82,6 +91,26 @@ MODELS = {
                             "blind": "Responds", "stuck": "Recovery"}),
     "EdgeResistance": (3, {"raw": "Direction", "early": "Deliberate"}),
     "Presentation": (5, {"blank": "Visible", "stale": "Current", "toggle": "Stable"}),
+    "MobileLifecycle": (23, {"async_detach": "NoGpuSubmitAfterDetach",
+                             "blind_input": "NoBlindInputBeforeFirstFrame",
+                             "stale_stop": "NewSessionNeverStoppedByStaleEvent",
+                             "reset_params": "UpgradePreservesParams"}),
+    "MobileGesture": (17, {"dual_gesture": "SingleActiveGesture",
+                           "sticky_leak": "ZeroStuckButtonsOnInterrupt",
+                           "orphan_drag": "DragAlwaysPaired",
+                           "view_only_click": "ViewOnlyBlocksMutation"}),
+    "PrivacyCurtain": (10, {"stale_owner": "ExclusiveCurtainHolder",
+                            "escape_locks": "LocalEscapeAlwaysWins",
+                            "handoff_locks": "SameSpaceHandoffNeverLocks",
+                            "orphan_curtain": "NoOrphanCurtainOnDisconnect",
+                            "skip_lock": "NoOrphanCurtainOnDisconnect"}),
+}
+# Extended mobile/Personal-Space modes checked alongside base Rust replay tables.
+EXTENDED_MODES = {
+    "ControlLease": 19,
+    "InputFocus": 13,
+    "StreamPermission": 11,
+    "SenderRevocation": 11,
 }
 # A shared table can have independent consumers at both sides of a crate boundary.
 PIPELINE_REPLAYS = {
@@ -94,7 +123,15 @@ PIPELINE_REPLAYS = {
                        ("unbezel-runtime", "usp_stream::pipeline::tlc_congestion_loop")],
     "EdgeResistance": [("unbezel-runtime", "usp_stream::pipeline::tlc_edge_resistance")],
     "Presentation": [("unbezel-runtime", "usp_stream::pipeline::tlc_presentation")],
+    "MobileLifecycle": [("unbezel-runtime", "tlc_mobile_lifecycle")],
+    "MobileGesture": [("unbezel-core", "tlc_mobile_gesture")],
+    "PrivacyCurtain": [("unbezel-runtime", "hub::tests::privacy_curtain::tlc_privacy_curtain")],
 }
+PIPELINE_TARGETS = {
+    "MobileLifecycle": ["--test", "tlc_mobile_lifecycle"],
+    "MobileGesture": ["--test", "mobile_gesture_contract"],
+}
+MOBILE_MODELS = ("MobileLifecycle", "MobileGesture", "PrivacyCurtain")
 PACING_MODELS = ("QuicPacing",)
 PERMISSION_MODELS = ("StreamPermission", "SenderRevocation")
 TILE_MODELS = ("TileHistory", "Settle")
@@ -112,16 +149,18 @@ MODEL_DIRS = {
     **dict.fromkeys(TILE_MODELS, PHASE8),
     **dict.fromkeys(PERMISSION_MODELS, PHASE9),
     **dict.fromkeys(PACING_MODELS, PHASE10),
+    **dict.fromkeys(MOBILE_MODELS, PHASE12),
 }
 
 
-def check(jar, model, mode, prop=None):
+def check(jar, model, mode, prop=None, width=None):
     if not prop:
         code, expected = 0, "Model checking completed. No error has been found."
     elif prop == "Recovery":
         code, expected = 13, "Temporal properties were violated"
     else:
         code, expected = 12, f"Invariant {prop} is violated"
+    expected_width = MODELS[model][0] if width is None else width
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         directory = Path(tmp)
         shutil.copyfile(MODEL / f"{model}.tla", directory / f"{model}.tla")
@@ -148,7 +187,7 @@ def check(jar, model, mode, prop=None):
             rows = set()
             for edge in (directory / "edges.txt").read_text(encoding="utf-8").splitlines():
                 if not re.fullmatch(r"<<(?:\d+|TRUE|FALSE)(?:, (?:\d+|TRUE|FALSE))*>>", edge) or (
-                    edge.count(",") + 1 != MODELS[model][0]
+                    edge.count(",") + 1 != expected_width
                 ):
                     raise SystemExit(f"Malformed TLC export: {edge!r}")
                 rows.add(edge[2:-2].replace(" ", "").replace("FALSE", "0").replace("TRUE", "1"))
@@ -161,14 +200,16 @@ def check(jar, model, mode, prop=None):
                              "InputFocus": generated - 1, "HybridCommit": generated - 2,
                              "VideoCommit": generated - 1}.get(model)
             if model in (
-                RUNTIME_MODELS + DISPLAY_MODELS + TILE_MODELS + PERMISSION_MODELS + PACING_MODELS
+                RUNTIME_MODELS + DISPLAY_MODELS + TILE_MODELS + PERMISSION_MODELS
+                + PACING_MODELS + MOBILE_MODELS
             ):
                 expected_rows = generated - 1
             if model in PIPELINE_REPLAYS:
                 expected_rows = distinct if model == "ClockDomain" else generated - 1
             if expected_rows is not None and len(rows) != expected_rows:
                 raise SystemExit(f"Incomplete {model} export: {len(rows)} of {expected_rows}")
-            table = OUT / "transitions.txt" if model == "Desktop" else dest / f"{model}.txt"
+            suffix = f"-{mode}" if mode != "fixed" else ""
+            table = OUT / "transitions.txt" if model == "Desktop" else dest / f"{model}{suffix}.txt"
             table.write_text("\n".join(sorted(rows)) + "\n", encoding="utf-8")
             return table, len(rows)
 
@@ -216,18 +257,31 @@ def main():
     PHASE9.mkdir(parents=True, exist_ok=True)
     PHASE10.mkdir(parents=True, exist_ok=True)
     PHASE11.mkdir(parents=True, exist_ok=True)
+    PHASE12.mkdir(parents=True, exist_ok=True)
     jar = tools()
     tables = {}
+    extended_tables = {}
     for model, (_, controls) in MODELS.items():
         for mode, prop in controls.items():
             check(jar, model, mode, prop)
         tables[model] = check(jar, model, "fixed")
+        if model in EXTENDED_MODES:
+            extended_tables[model] = check(jar, model, "extended", width=EXTENDED_MODES[model])
+    if "--models-only" in sys.argv[1:]:
+        mobile_edges = sum(tables[name][1] for name in MOBILE_MODELS)
+        ext_edges = sum(n for _, n in extended_tables.values())
+        print(f"TLC models passed ({len(MODELS)} models, {ext_edges} extended edges, {mobile_edges} Phase 12 mobile edges)")
+        return
     pipeline_count = 0
+    mobile = {}
     for model, consumers in PIPELINE_REPLAYS.items():
         table, rows = tables.pop(model)
         pipeline_count += rows
+        if model in MOBILE_MODELS:
+            mobile[model] = rows
+        target = PIPELINE_TARGETS.get(model, ["--lib"])
         for package, test in consumers:
-            replay(["--lib"], test, {"USP_PIPELINE_TABLE": str(table)},
+            replay(target, test, {"USP_PIPELINE_TABLE": str(table)},
                    [f"Checked {rows} TLC cases for {model}"], package=package)
     desktop, count = tables.pop("Desktop")
     ltr, ltr_count = tables.pop("Ltr")
@@ -249,10 +303,17 @@ def main():
            {"USP_SESSION_DIR": str(PHASE4)},
            [f"Checked {n} TLC cases for {model}" for model, n in runtime.items()],
            package="unbezel-runtime")
-    replay(["--test", "input_focus"], "tlc_input_focus", {"USP_FOCUS_TABLE": str(focus)},
-           [f"Checked {focus_count} TLC cases for InputFocus"], package="unbezel-core")
+    focus_ext, focus_ext_count = extended_tables["InputFocus"]
+    replay(["--test", "input_focus"], "tlc_input_focus",
+           {"USP_FOCUS_TABLE": str(focus), "USP_FOCUS_EXTENDED_TABLE": str(focus_ext)},
+           [f"Checked {focus_count} TLC cases for InputFocus",
+            f"Checked {focus_ext_count} TLC cases for InputFocus (extended)"],
+           package="unbezel-core")
+    lease_ext, lease_ext_count = extended_tables["ControlLease"]
     replay(["--lib"], "hub::tests::focus_contract::tlc_control_lease",
-           {"USP_LEASE_TABLE": str(lease)}, [f"Checked {lease_count} TLC cases for ControlLease"],
+           {"USP_LEASE_TABLE": str(lease), "USP_LEASE_EXTENDED_TABLE": str(lease_ext)},
+           [f"Checked {lease_count} TLC cases for ControlLease",
+            f"Checked {lease_ext_count} TLC cases for ControlLease (extended)"],
            package="unbezel-runtime")
     replay(["--lib"], "receiver::tests::display::tlc_display", {"USP_DISPLAY_DIR": str(PHASE6)},
            [f"Checked {display[model]} TLC cases for {model}" for model in ("Resolution", "DecodeEpoch")])
@@ -263,20 +324,28 @@ def main():
            [f"Checked {n} TLC cases for {model}" for model, n in sender.items()])
     replay(["--test", "refinement"], "tlc_refinement", {"USP_TILE_DIR": str(PHASE8)},
            [f"Checked {n} TLC cases for {model}" for model, n in tiles.items()])
+    perm_messages = []
+    for model, n in permissions.items():
+        perm_messages.append(f"Checked {n} TLC cases for {model}")
+        if model in extended_tables:
+            perm_messages.append(f"Checked {extended_tables[model][1]} TLC cases for {model} (extended)")
     replay(["--lib"], "hub::tests::revocation::tlc_permissions",
            {"USP_PERMISSION_DIR": str(PHASE9)},
-           [f"Checked {n} TLC cases for {model}" for model, n in permissions.items()],
+           perm_messages,
            package="unbezel-runtime")
     replay(["--test", "quic_pacing"], "tlc_quic_pacing",
            {"USP_PACING_DIR": str(PHASE10)},
            [f"Checked {n} TLC cases for {model}" for model, n in pacing.items()])
-    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-runtime", "--test", "usp_stream_e2e"],
+    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-runtime",
+                    "--test", "usp_stream_e2e", "--test", "tlc_mobile_lifecycle"],
                    cwd=ROOT, check=True)
-    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-core", "--test", "input_focus"],
+    subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-core",
+                    "--test", "input_focus", "--test", "mobile_gesture_contract"],
                    cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-runtime", "--lib",
                     "--", "usp_stream::contracts::", "usp_stream::sender_commit::",
                     "hub::tests::usp_stale_control_", "hub::tests::revocation::",
+                    "hub::tests::privacy_curtain::",
                     "usp_stream::revocation::",
                     "hub::tests::focus_contract::", "session::tests::live_peer_input_",
                     "usp_stream::tests::mid_stream_reconfigure_sender_resolution_"],
@@ -290,11 +359,14 @@ def main():
                     "--test", "quic_pacing", "--test", "visual_quality", "--test", "e2e_pipeline"], cwd=ROOT, check=True)
     subprocess.run(["cargo", "test", "--locked", "-p", "unbezel-stream-hybrid",
                     "--test", "zero_alloc"], cwd=ROOT, check=True)
-    total = (pipeline_count + count + ltr_count + lease_count + focus_count
+    ext_edges = sum(n for _, n in extended_tables.values())
+    mobile_edges = sum(mobile.values())
+    total = (pipeline_count + count + ltr_count + lease_count + focus_count + ext_edges
              + sum(n for _, n in tables.values()) + sum(runtime.values())
              + sum(display.values()) + sum(sender.values()) + sum(tiles.values())
              + sum(permissions.values()) + sum(pacing.values()))
-    print(f"USP verification passed ({len(MODELS)} models, {total} Rust replay cases)")
+    print(f"USP verification passed ({len(MODELS)} models, {total} Rust replay cases, "
+          f"{ext_edges} extended Rust replay edges, {mobile_edges} Phase 12 mobile Rust replay edges)")
     print("Native Mac/Windows pair:", "passed" if all(pair) else "NOT RUN (no device archives)")
 
 

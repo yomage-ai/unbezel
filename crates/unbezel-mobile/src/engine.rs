@@ -21,8 +21,8 @@ use unbezel_proto::{
 };
 use unbezel_runtime::{
     mobile_space::{
-        LatestUspCursor, LatestUspFrame, MobileSpace, OtpDeliveryReport, mouse_button_from_code,
-        parse_key_code,
+        LatestUspCursor, LatestUspFrame, MobileNativeSurface, MobileSpace, OtpDeliveryReport,
+        ViewportTransform, mouse_button_from_code, parse_key_code,
     },
     personal::PersonalSpace,
     split_platform_bundle,
@@ -317,14 +317,115 @@ impl MobileEngine {
         self.engine_id
     }
 
-    /// Cancels in-flight screenshot requests, breaks hook references, and drains the ordered
-    /// event queue. Safe to call multiple times.
+    /// Cancels in-flight screenshot requests, synchronously detaches any attached GPU video
+    /// surface (`NoGpuSubmitAfterDetach`), breaks hook references, and drains the ordered event
+    /// queue. Safe to call multiple times.
     pub fn shutdown(&self) {
         let _ = self.personal.release_all_remote_input();
+        self.personal.detach_video_surface_sync();
         self.personal.clear_latest_usp_frame();
         self.bridge.clear_clipboard_write_hook();
         self.bridge.cancel_pending_screenshots();
         self.events.close_and_join();
+    }
+
+    /// Attaches a native mobile GPU surface (`CAMetalLayer` / `ANativeWindow` / `AndroidExternalOesWindow`)
+    /// for zero-copy USP presentation.
+    pub fn attach_video_surface(
+        &self,
+        surface: MobileNativeSurface,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> Result<(), String> {
+        self.personal
+            .attach_video_surface(surface, width, height, scale)
+    }
+
+    /// Resizes the attached mobile GPU surface drawable cleanly on rotation or split-view.
+    pub fn resize_video_surface(&self, width: u32, height: u32, scale: f32) -> Result<(), String> {
+        self.personal.resize_video_surface(width, height, scale)
+    }
+
+    /// Synchronously drains in-flight GPU work and detaches the native surface BEFORE returning.
+    pub fn detach_video_surface_sync(&self) {
+        self.personal.detach_video_surface_sync();
+    }
+
+    /// Returns whether a native mobile GPU surface is currently attached.
+    pub fn is_video_surface_attached(&self) -> bool {
+        self.personal.is_video_surface_attached()
+    }
+
+    /// Updates GPU pinch-to-zoom, pan, and inline 2.2x magnifier uniforms.
+    pub fn set_viewport_transform(&self, transform: ViewportTransform) {
+        self.personal.set_viewport_transform(transform);
+    }
+
+    /// Feeds a host hardware `VBlank` relative lead time (`delta_us` until next `VBlank`) and refresh period (microseconds) to the `VsyncPll`.
+    pub fn report_vblank(&self, delta_us: u64, period_us: u64) {
+        self.personal.report_vblank(delta_us, period_us);
+    }
+
+    /// Returns the OpenGL ES `GL_TEXTURE_EXTERNAL_OES` texture name bound for Android `SurfaceTexture`.
+    pub fn android_external_oes_texture_id(&self) -> u32 {
+        self.personal.android_external_oes_texture_id()
+    }
+
+    /// Updates the 4x4 column-major Android `SurfaceTexture.getTransformMatrix` matrix.
+    pub fn set_android_oes_transform_matrix(&self, matrix: [f32; 16]) {
+        self.personal.set_android_oes_transform_matrix(matrix);
+    }
+
+    /// Engages or releases relative pointer lock addressed by numeric `route_token`.
+    pub fn set_remote_relative_pointer_lock_by_token(
+        &self,
+        route_token: u64,
+        locked: bool,
+    ) -> Result<(), String> {
+        self.personal
+            .set_remote_relative_pointer_lock_by_token(route_token, locked)
+    }
+
+    /// Zero-allocation token-addressed UU-style relative pointer delta (`DatagramFrame::PointerDelta`).
+    pub fn send_remote_pointer_delta_by_token(
+        &self,
+        route_token: u64,
+        dx: f32,
+        dy: f32,
+    ) -> Result<(), String> {
+        self.personal
+            .send_remote_pointer_delta_by_token(route_token, dx, dy)
+    }
+
+    /// Zero-allocation token-addressed UU-style relative mouse button press/release.
+    pub fn send_remote_relative_mouse_button_by_token(
+        &self,
+        route_token: u64,
+        button: u8,
+        down: bool,
+    ) -> Result<(), String> {
+        self.personal.send_remote_relative_mouse_button_by_token(
+            route_token,
+            mouse_button_from_code(button),
+            down,
+        )
+    }
+
+    /// Zero-allocation token-addressed UU-style relative scroll.
+    pub fn send_remote_relative_scroll_by_token(
+        &self,
+        route_token: u64,
+        dx: f32,
+        dy: f32,
+    ) -> Result<(), String> {
+        self.personal
+            .send_remote_relative_scroll_by_token(route_token, dx, dy)
+    }
+
+    /// Sends lease-governed Unicode/IME text (`ControlMessage::InputText`) to the active remote target.
+    pub fn send_remote_input_text_active(&self, text: String) -> Result<(), String> {
+        self.personal.send_remote_input_text_active(text)
     }
 
     /// Returns the latest decoded RGBA8 USP live frame without JSON serialization.
@@ -343,7 +444,11 @@ impl MobileEngine {
     }
 
     /// Engages or releases remote window control (with optional hardware keyboard capture).
-    pub fn set_remote_control(&self, route: Option<&str>, keyboard_capture: bool) -> Result<(), String> {
+    pub fn set_remote_control(
+        &self,
+        route: Option<&str>,
+        keyboard_capture: bool,
+    ) -> Result<(), String> {
         self.personal.set_remote_control(route, keyboard_capture)
     }
 
@@ -361,13 +466,8 @@ impl MobileEngine {
         button: u8,
         down: bool,
     ) -> Result<(), String> {
-        self.personal.send_remote_mouse_button(
-            route,
-            nx,
-            ny,
-            mouse_button_from_code(button),
-            down,
-        )
+        self.personal
+            .send_remote_mouse_button(route, nx, ny, mouse_button_from_code(button), down)
     }
 
     /// Hot-path normalized two-axis scroll bypassing JSON serialization.
@@ -395,10 +495,7 @@ impl MobileEngine {
         modifiers: &[&str],
         key: &str,
     ) -> Result<(), String> {
-        let parsed_mods = modifiers
-            .iter()
-            .filter_map(|m| parse_key_code(m))
-            .collect();
+        let parsed_mods = modifiers.iter().filter_map(|m| parse_key_code(m)).collect();
         let parsed_key = parse_key_code(key).ok_or_else(|| format!("未知快捷键主按键: {key}"))?;
         self.personal
             .send_remote_hotkey(route, parsed_mods, parsed_key)
@@ -472,9 +569,9 @@ impl MobileEngine {
     }
 
     pub fn push_clipboard(&self, text: String, manual: bool) -> bool {
-        let Some(seq) = self
-            .bridge
-            .update_local_clipboard_for_publish(text, manual, Instant::now())
+        let Some(seq) =
+            self.bridge
+                .update_local_clipboard_for_publish(text, manual, Instant::now())
         else {
             return false;
         };

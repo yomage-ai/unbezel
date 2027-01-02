@@ -38,6 +38,10 @@ pub struct NativeVideoSurfaceCapabilities {
     pub supports_appkit_handle: bool,
     /// `true` when `RawWindowHandle::Win32` (`HWND`) handles are supported.
     pub supports_win32_handle: bool,
+    /// `true` when `RawWindowHandle::UiKit` (`UIView` / `CAMetalLayer`) handles are supported.
+    pub supports_uikit_handle: bool,
+    /// `true` when `RawWindowHandle::AndroidNdk` (`ANativeWindow`) handles are supported.
+    pub supports_android_ndk_handle: bool,
 }
 
 impl NativeVideoSurfaceCapabilities {
@@ -49,6 +53,8 @@ impl NativeVideoSurfaceCapabilities {
         match raw {
             RawWindowHandle::AppKit(_) => self.supports_appkit_handle,
             RawWindowHandle::Win32(_) => self.supports_win32_handle,
+            RawWindowHandle::UiKit(_) => self.supports_uikit_handle,
+            RawWindowHandle::AndroidNdk(_) => self.supports_android_ndk_handle,
             _ => false,
         }
     }
@@ -98,6 +104,8 @@ impl NativeVideoSurfaceHost {
                 supports_hybrid_cas: true,
                 supports_appkit_handle: true,
                 supports_win32_handle: false,
+                supports_uikit_handle: false,
+                supports_android_ndk_handle: false,
             }
         }
         #[cfg(target_os = "windows")]
@@ -109,9 +117,42 @@ impl NativeVideoSurfaceHost {
                 supports_hybrid_cas: supported,
                 supports_appkit_handle: false,
                 supports_win32_handle: supported,
+                supports_uikit_handle: false,
+                supports_android_ndk_handle: false,
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(target_os = "ios")]
+        {
+            let _ = is_windows_gpu_present_available();
+            NativeVideoSurfaceCapabilities {
+                supported_on_platform: true,
+                backend_name: "iOS CAMetalLayer + Metal",
+                supports_hybrid_cas: true,
+                supports_appkit_handle: false,
+                supports_win32_handle: false,
+                supports_uikit_handle: true,
+                supports_android_ndk_handle: false,
+            }
+        }
+        #[cfg(target_os = "android")]
+        {
+            let _ = is_windows_gpu_present_available();
+            NativeVideoSurfaceCapabilities {
+                supported_on_platform: true,
+                backend_name: "Android ANativeWindow + EGL/GLES3",
+                supports_hybrid_cas: true,
+                supports_appkit_handle: false,
+                supports_win32_handle: false,
+                supports_uikit_handle: false,
+                supports_android_ndk_handle: true,
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "ios",
+            target_os = "android"
+        )))]
         {
             let _ = is_windows_gpu_present_available();
             NativeVideoSurfaceCapabilities {
@@ -120,6 +161,8 @@ impl NativeVideoSurfaceHost {
                 supports_hybrid_cas: false,
                 supports_appkit_handle: false,
                 supports_win32_handle: false,
+                supports_uikit_handle: false,
+                supports_android_ndk_handle: false,
             }
         }
     }
@@ -553,6 +596,8 @@ mod tests {
             supports_hybrid_cas: true,
             supports_appkit_handle: false,
             supports_win32_handle: true,
+            supports_uikit_handle: false,
+            supports_android_ndk_handle: false,
         };
         let mac_caps = NativeVideoSurfaceCapabilities {
             supported_on_platform: true,
@@ -560,15 +605,45 @@ mod tests {
             supports_hybrid_cas: true,
             supports_appkit_handle: true,
             supports_win32_handle: false,
+            supports_uikit_handle: false,
+            supports_android_ndk_handle: false,
+        };
+        let ios_caps = NativeVideoSurfaceCapabilities {
+            supported_on_platform: true,
+            backend_name: "iOS CAMetalLayer + Metal",
+            supports_hybrid_cas: true,
+            supports_appkit_handle: false,
+            supports_win32_handle: false,
+            supports_uikit_handle: true,
+            supports_android_ndk_handle: false,
+        };
+        let android_caps = NativeVideoSurfaceCapabilities {
+            supported_on_platform: true,
+            backend_name: "Android ANativeWindow + EGL/GLES3",
+            supports_hybrid_cas: true,
+            supports_appkit_handle: false,
+            supports_win32_handle: false,
+            supports_uikit_handle: false,
+            supports_android_ndk_handle: true,
         };
         let fake_appkit = RawWindowHandle::AppKit(AppKitWindowHandle::new(NonNull::dangling()));
         let fake_win32 = RawWindowHandle::Win32(Win32WindowHandle::new(
             NonZeroIsize::new(0x5678).expect("non-zero hwnd"),
         ));
+        let fake_uikit = RawWindowHandle::UiKit(raw_window_handle::UiKitWindowHandle::new(
+            NonNull::dangling(),
+        ));
+        let fake_android = RawWindowHandle::AndroidNdk(
+            raw_window_handle::AndroidNdkWindowHandle::new(NonNull::dangling()),
+        );
 
         assert!(win_caps.matches_raw_window_handle(fake_win32));
         assert!(!win_caps.matches_raw_window_handle(fake_appkit));
         assert!(mac_caps.matches_raw_window_handle(fake_appkit));
         assert!(!mac_caps.matches_raw_window_handle(fake_win32));
+        assert!(ios_caps.matches_raw_window_handle(fake_uikit));
+        assert!(!ios_caps.matches_raw_window_handle(fake_android));
+        assert!(android_caps.matches_raw_window_handle(fake_android));
+        assert!(!android_caps.matches_raw_window_handle(fake_uikit));
     }
 }

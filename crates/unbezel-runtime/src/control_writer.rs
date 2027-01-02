@@ -107,6 +107,8 @@ pub(crate) const fn is_high_priority(msg: &ControlMessage) -> bool {
             | ControlMessage::Key { .. }
             | ControlMessage::MouseButton { .. }
             | ControlMessage::MouseButtonAt { .. }
+            | ControlMessage::InputText { .. }
+            | ControlMessage::InputFeedback { .. }
             | ControlMessage::FocusEnter { .. }
             | ControlMessage::FocusLeave { .. }
             | ControlMessage::ReleaseAllInputs

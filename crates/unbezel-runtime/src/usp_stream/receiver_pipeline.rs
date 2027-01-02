@@ -24,9 +24,9 @@ use unbezel_stream::{
     StreamMode, UspReceiver, wire_to_bit_depth, wire_to_chroma, wire_to_video_codec,
 };
 use unbezel_stream_hw::{
-    AudioRenderSink, CpuFrameSurface, DecodeConfig, HardwareVideoDecoder, HwResult,
-    NullAudioRenderSink, PixelFormat, create_hardware_audio_renderer, create_hardware_decoder,
-    monotonic_now_us,
+    AudioRenderSink, CpuFrameSurface, DecodeConfig, HardwareCursorOverlay, HardwareVideoDecoder,
+    HwResult, HybridOverlayInput, NullAudioRenderSink, PixelFormat, create_hardware_audio_renderer,
+    create_hardware_decoder, monotonic_now_us,
 };
 use unbezel_stream_transport::TransportKind;
 
@@ -161,7 +161,7 @@ pub(super) fn build_receiver_decoder(
         return Ok(None);
     };
     let mut cfg = DecodeConfig::low_latency(width, height, codec);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
     {
         cfg.output_format = if bit_depth == BitDepth::Bit10 || hdr {
             PixelFormat::P010
@@ -169,7 +169,7 @@ pub(super) fn build_receiver_decoder(
             PixelFormat::Nv12
         };
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
     {
         cfg.output_format = PixelFormat::Bgra8;
     }
@@ -2153,6 +2153,11 @@ pub(super) struct ReceiverPipeline {
     compositor_rgba_scratch: Arc<Vec<u8>>,
     compositor_rgba_dims: (u32, u32),
     compositor_rgba_gen: u64,
+    mobile_dirty_rects_scratch: Vec<unbezel_stream_hw::DirtyRect>,
+    mobile_gpu_dims: (u32, u32),
+    mobile_gpu_desktop_gen: Option<u64>,
+    mobile_gpu_lossless_gen: Option<u64>,
+    mobile_last_cursor_shape_id: u64,
     video_src_rgba_scratch: Arc<Vec<u8>>,
     scale_scratch: RgbaScaleScratch,
     last_pixels: Option<PresentedPixels>,
@@ -2182,6 +2187,10 @@ impl ReceiverPipeline {
         } else {
             unbezel_stream_hw::MacDisplayLinkVblank::new().ok()
         };
+        let initial_muted = args.audio_muted.load(Ordering::Acquire);
+        if initial_muted && let Some(ref sink) = args.audio_sink {
+            sink.set_muted(true);
+        }
         Self {
             request_id: args.request_id,
             session_id: args.session_id,
@@ -2205,10 +2214,15 @@ impl ReceiverPipeline {
             compositor_rgba_scratch: Arc::new(Vec::new()),
             compositor_rgba_dims: (0, 0),
             compositor_rgba_gen: u64::MAX,
+            mobile_dirty_rects_scratch: Vec::with_capacity(64),
+            mobile_gpu_dims: (0, 0),
+            mobile_gpu_desktop_gen: None,
+            mobile_gpu_lossless_gen: None,
+            mobile_last_cursor_shape_id: 0,
             video_src_rgba_scratch: Arc::new(Vec::new()),
             scale_scratch: RgbaScaleScratch::new(),
             last_pixels: None,
-            last_muted: false,
+            last_muted: initial_muted,
             consecutive_recv_errors: 0,
             stop_reason: None,
             #[cfg(target_os = "macos")]
@@ -2299,6 +2313,21 @@ impl ReceiverPipeline {
 
     fn prepare_desktop_frame(&mut self, frame_id: u32) -> PreparedVisualFrame {
         let (cur_w, cur_h) = self.receiver.resolution();
+        if self.try_present_mobile_gpu_desktop(cur_w, cur_h) {
+            self.telemetry.last_gpu_zero_copy = true;
+            self.telemetry.last_gpu_cas_active = false;
+            self.report_vblank_if_available(monotonic_now_us());
+            return PreparedVisualFrame {
+                frame_id,
+                width: cur_w,
+                height: cur_h,
+                rgba_width: 0,
+                rgba_height: 0,
+                decode_us: 0,
+                rgba: Some(Arc::from([])),
+                gpu_surface: None,
+            };
+        }
         let (_, want_gpu_surface, scale_target) = self.presentation.resolve(cur_w, cur_h);
         let desktop_gpu_surface =
             self.try_present_desktop_gpu_surface(want_gpu_surface, cur_w, cur_h);
@@ -2319,6 +2348,144 @@ impl ReceiverPipeline {
             rgba,
             gpu_surface: desktop_gpu_surface,
         }
+    }
+
+    fn try_present_mobile_gpu_desktop(&mut self, cur_w: u32, cur_h: u32) -> bool {
+        let Some((attached_flag, presenter_slot)) =
+            ViewerPresentationReader::active_mobile_gpu_presenter()
+        else {
+            return false;
+        };
+        if !attached_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        let comp_gen = self.receiver.compositor_generation();
+        let incremental = self.mobile_gpu_dims == (cur_w, cur_h)
+            && self
+                .mobile_gpu_desktop_gen
+                .is_some_and(|prev| comp_gen == prev.wrapping_add(1));
+        self.mobile_dirty_rects_scratch.clear();
+        {
+            let Some(c) = self.receiver.compositor() else {
+                return false;
+            };
+            let fb = c.framebuffer();
+            let expected = (cur_w as usize)
+                .saturating_mul(cur_h as usize)
+                .saturating_mul(4);
+            if fb.len() != expected || expected == 0 {
+                return false;
+            }
+            if incremental {
+                self.mobile_dirty_rects_scratch.extend(
+                    c.last_committed_dirty_rects()
+                        .iter()
+                        .map(|r| unbezel_stream_hw::DirtyRect::new(r.x, r.y, r.width, r.height)),
+                );
+            }
+            let scratch = Arc::make_mut(&mut self.compositor_rgba_scratch);
+            if scratch.len() != expected {
+                scratch.resize(expected, 0);
+            }
+            bgra_to_rgba_opaque_into(fb, scratch);
+        }
+        self.compositor_rgba_dims = (cur_w, cur_h);
+        self.compositor_rgba_gen = comp_gen;
+        let Ok(mut guard) = presenter_slot.lock() else {
+            return false;
+        };
+        if !attached_flag.load(Ordering::Acquire) || !guard.is_attached() {
+            return false;
+        }
+        let presented = guard
+            .present_rgba_dirty(
+                &self.compositor_rgba_scratch,
+                cur_w,
+                cur_h,
+                &self.mobile_dirty_rects_scratch,
+            )
+            .is_ok();
+        if presented {
+            self.mobile_gpu_dims = (cur_w, cur_h);
+            self.mobile_gpu_desktop_gen = Some(comp_gen);
+        }
+        presented
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_present_mobile_gpu_video(
+        &mut self,
+        surface: &dyn unbezel_stream_hw::FrameSurface,
+        has_roi: bool,
+        roi_mask_info: Option<(&[u8], u32, u32, u32)>,
+    ) -> Option<SurfacePresentOutput> {
+        let (attached_flag, presenter_slot) =
+            ViewerPresentationReader::active_mobile_gpu_presenter()?;
+        if !attached_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let w = surface.width();
+        let h = surface.height();
+        let comp_gen = self.receiver.compositor_generation();
+        self.mobile_dirty_rects_scratch.clear();
+        if has_roi
+            && self.mobile_gpu_dims == (w, h)
+            && self
+                .mobile_gpu_lossless_gen
+                .is_some_and(|prev| comp_gen == prev.wrapping_add(1))
+            && let Some(c) = self.receiver.compositor()
+        {
+            self.mobile_dirty_rects_scratch.extend(
+                c.last_committed_dirty_rects()
+                    .iter()
+                    .map(|r| unbezel_stream_hw::DirtyRect::new(r.x, r.y, r.width, r.height)),
+            );
+        }
+        let cas_sharpness = if self.telemetry.chroma == ChromaFormat::Yuv444 {
+            0.0
+        } else {
+            0.18
+        };
+        let overlay = if has_roi {
+            roi_mask_info.map(
+                |(mask, mask_cols, mask_rows, tile_size)| HybridOverlayInput {
+                    lossless_rgba: self.compositor_rgba_scratch.as_slice(),
+                    tile_mask_r8: mask,
+                    mask_cols,
+                    mask_rows,
+                    tile_size,
+                },
+            )
+        } else {
+            None
+        };
+        let Ok(mut guard) = presenter_slot.lock() else {
+            return None;
+        };
+        if !attached_flag.load(Ordering::Acquire) || !guard.is_attached() {
+            return None;
+        }
+        let timing = guard
+            .present_hybrid(
+                surface,
+                overlay,
+                &self.mobile_dirty_rects_scratch,
+                cas_sharpness,
+            )
+            .ok()?;
+        self.mobile_gpu_dims = (w, h);
+        self.mobile_gpu_desktop_gen = None;
+        if has_roi {
+            self.mobile_gpu_lossless_gen = Some(comp_gen);
+        }
+        self.telemetry.last_gpu_zero_copy = timing.zero_copy || surface.is_zero_copy_gpu();
+        Some(SurfacePresentOutput {
+            rgba: Some(Arc::from([])),
+            gpu_surface: None,
+            rgba_width: 0,
+            rgba_height: 0,
+            used_cas: timing.cas_applied,
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -2516,6 +2683,10 @@ impl ReceiverPipeline {
         has_roi: bool,
         roi_mask_info: Option<(&[u8], u32, u32, u32)>,
     ) -> SurfacePresentOutput {
+        if let Some(presented) = self.try_present_mobile_gpu_video(cpu, has_roi, roi_mask_info) {
+            self.telemetry.last_gpu_cas_active = presented.used_cas;
+            return presented;
+        }
         let src = cpu.bgra_pixels();
         if src.len() != expected {
             return SurfacePresentOutput {
@@ -2600,6 +2771,13 @@ impl ReceiverPipeline {
     ) -> SurfacePresentOutput {
         let is_gpu = surface.is_zero_copy_gpu();
         self.telemetry.last_gpu_zero_copy = is_gpu;
+
+        if let Some(presented) =
+            self.try_present_mobile_gpu_video(&**surface, has_roi, roi_mask_info)
+        {
+            self.telemetry.last_gpu_cas_active = presented.used_cas;
+            return presented;
+        }
 
         #[cfg(target_os = "macos")]
         let presented = self.present_macos_hw_video_surface(
@@ -3016,8 +3194,20 @@ impl ReceiverPipeline {
         })
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
     fn report_vblank_if_available(&mut self, decode_done_ts_us: u64) {
+        if !self.telemetry.relay_active
+            && let Some(vsync) = ViewerPresentationReader::active_mobile_vsync()
+        {
+            let sample = vsync.predict_next_vblank_us();
+            if sample.is_live {
+                self.receiver
+                    .set_vsync_nominal_period_us(sample.period_us as f64);
+                let _ = self
+                    .receiver
+                    .report_vblank(decode_done_ts_us, sample.next_vblank_ts_us);
+                return;
+            }
+        }
         #[cfg(target_os = "macos")]
         if !self.telemetry.relay_active
             && let Some(ref dl) = self.display_link_vblank
@@ -3050,7 +3240,7 @@ impl ReceiverPipeline {
     }
 
     fn handle_cursor_frame(
-        &self,
+        &mut self,
         x: i32,
         y: i32,
         visible: bool,
@@ -3064,6 +3254,63 @@ impl ReceiverPipeline {
             hotspot_y: s.hotspot_y,
             rgba: bgra_to_rgba_alpha_arc(&s.pixels),
         });
+        if let Some((attached_flag, presenter_slot)) =
+            ViewerPresentationReader::active_mobile_gpu_presenter()
+            && attached_flag.load(Ordering::Acquire)
+        {
+            // Single authoritative mobile GPU presenter cursor push:
+            // - Fresh shape packets upload directly.
+            // - Cached shape switches (`SelectCached` with `shape == None`) resolve from the
+            //   receiver compositor's cursor cache when `shape_id` changed.
+            // - High-frequency 120 Hz position moves keep `rgba: None` and `width/height = 0` so
+            //   `CursorUploadCache` preserves the uploaded texture and hotspot with zero upload.
+            let gpu_shape = if let Some(s) = shape_rgba.as_ref() {
+                Some((
+                    u32::from(s.width),
+                    u32::from(s.height),
+                    i32::from(s.hotspot_x),
+                    i32::from(s.hotspot_y),
+                    Arc::clone(&s.rgba),
+                ))
+            } else if shape_id != 0
+                && shape_id != self.mobile_last_cursor_shape_id
+                && let Some(comp) = self.receiver.compositor_mut()
+                && let Some(cached) = comp.active_cursor_shape()
+                && cached.shape_id == shape_id
+            {
+                Some((
+                    u32::from(cached.width),
+                    u32::from(cached.height),
+                    i32::from(cached.hotspot_x),
+                    i32::from(cached.hotspot_y),
+                    bgra_to_rgba_alpha_arc(&cached.pixels),
+                ))
+            } else {
+                None
+            };
+            if let Ok(mut guard) = presenter_slot.lock()
+                && guard.is_attached()
+            {
+                let (w, h, hx, hy, rgba) = match gpu_shape {
+                    Some((w, h, hx, hy, rgba)) => {
+                        self.mobile_last_cursor_shape_id = shape_id;
+                        (w, h, hx, hy, Some(rgba))
+                    }
+                    None => (0, 0, 0, 0, None),
+                };
+                guard.update_cursor(HardwareCursorOverlay {
+                    x: x as f32,
+                    y: y as f32,
+                    visible,
+                    shape_id,
+                    hotspot_x: hx,
+                    hotspot_y: hy,
+                    width: w,
+                    height: h,
+                    rgba,
+                });
+            }
+        }
         let _ = self
             .notify_tx
             .send(HubNotification::UspStreamCursor(UspCursorUpdate {

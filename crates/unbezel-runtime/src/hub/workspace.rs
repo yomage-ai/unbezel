@@ -735,7 +735,7 @@ impl DeskHubRuntime {
         let peer_policy = self.effective_peer_policy(peer_id);
         let allowed = peer_policy.relation != PeerRelation::CircleMember
             && (peer_policy.input_control
-                || (self.config.allow_agent && self.effective_agent_policy_for(peer_id).screenshot));
+                || Self::allows_usp_sender(&self.config, &self.peer_policies, peer_id));
         if !allowed {
             let _ = self.enqueue_control(
                 peer_id,
@@ -954,11 +954,9 @@ impl DeskHubRuntime {
             return;
         }
         let peer_policy = self.effective_peer_policy(peer_id);
-        let agent_policy = self.effective_agent_policy_for(peer_id);
         let allowed = peer_policy.relation != PeerRelation::CircleMember
             && peer_policy.input_control
-            && self.config.allow_agent
-            && agent_policy.screenshot;
+            && Self::allows_usp_sender(&self.config, &self.peer_policies, peer_id);
         if !allowed || !req.is_valid() {
             let error = if allowed {
                 "invalid_argument: 显示器分辨率参数无效".to_owned()
@@ -1806,6 +1804,24 @@ impl DeskHubRuntime {
         peer_id: Option<&DeviceId>,
         allow_lock_on_disconnect: bool,
     ) {
+        self.teardown_privacy_curtain_for_peer_ex(peer_id, allow_lock_on_disconnect, false);
+    }
+
+    /// Tears down any active privacy curtain owned by `peer_id` (or any peer when `None`).
+    ///
+    /// Same-Personal-Space handoff invariant (`PrivacyCurtain.tla::SameSpaceHandoffNeverLocks`):
+    /// when `handoff_to_same_space_peer` is `true` OR another same-Personal-Space peer is still
+    /// actively controlling or viewing this host, tearing down the departing peer's curtain MUST
+    /// NOT trigger `lock_on_disconnect`.
+    pub(super) fn teardown_privacy_curtain_for_peer_ex(
+        &mut self,
+        peer_id: Option<&DeviceId>,
+        allow_lock_on_disconnect: bool,
+        handoff_to_same_space_peer: bool,
+    ) {
+        let suppress_lock_for_handoff = handoff_to_same_space_peer
+            || peer_id.is_some_and(|p| self.has_other_active_same_space_controller(p));
+        let effective_allow_lock = allow_lock_on_disconnect && !suppress_lock_for_handoff;
         let mut locked_already = false;
         let matching_pending = self
             .pending_privacy_curtain
@@ -1827,7 +1843,7 @@ impl DeskHubRuntime {
                     .guard
                     .as_ref()
                     .is_some_and(PrivacyCurtainGuard::was_escaped_by_user);
-            let should_lock = allow_lock_on_disconnect
+            let should_lock = effective_allow_lock
                 && (active.lock_on_disconnect_armed || self.config.lock_on_remote_disconnect)
                 && !escaped;
             if let Some(guard) = active.guard.take() {
@@ -1852,7 +1868,7 @@ impl DeskHubRuntime {
         }
 
         if !locked_already
-            && allow_lock_on_disconnect
+            && effective_allow_lock
             && self.config.lock_on_remote_disconnect
             && let Some(id) = peer_id
             && self.had_remote_control_peers.contains(id)
@@ -1860,10 +1876,10 @@ impl DeskHubRuntime {
         {
             self.trigger_lock_screen();
         }
-        if allow_lock_on_disconnect {
+        if allow_lock_on_disconnect || handoff_to_same_space_peer {
             if let Some(id) = peer_id {
                 self.had_remote_control_peers.remove(id);
-            } else {
+            } else if allow_lock_on_disconnect {
                 self.had_remote_control_peers.clear();
             }
         }

@@ -215,6 +215,11 @@ pub(crate) struct AppConfig {
     pub(crate) owner_label: String,
     pub(crate) peer_side: String,
     pub(crate) allow_agent: bool,
+    /// Optional explicit toggle for Personal Space remote desktop viewing independent of automation
+    /// `allow_agent`. Defaults to `None` in legacy `app-config.json` (follows `allow_agent &&
+    /// permission_policy.screenshot`).
+    #[serde(default)]
+    pub(crate) allow_remote_access: Option<bool>,
     pub(crate) permission_policy: PermissionPolicy,
     pub(crate) edge_dwell_ms: u64,
     pub(crate) auto_listen: bool,
@@ -290,6 +295,7 @@ impl Default for AppConfig {
             },
             // Privacy-first default: require explicit opt-in before exposing remote AI control.
             allow_agent: false,
+            allow_remote_access: None,
             permission_policy: PermissionPolicy::default(),
             edge_dwell_ms: 0,
             // Discoverable & ready to accept pairings on LAN out of the box (no manual "Start Listen" hurdle).

@@ -20,14 +20,40 @@ impl Phone {
         Self::open(name, platform, tempfile::tempdir().unwrap())
     }
 
+    fn new_desktop(name: &str, platform: Platform) -> Self {
+        Self::open_with(
+            name,
+            platform,
+            DeviceRole::Control,
+            DeviceCapabilities::desktop_full(),
+            tempfile::tempdir().unwrap(),
+        )
+    }
+
     fn open(name: &str, platform: Platform, dir: tempfile::TempDir) -> Self {
+        Self::open_with(
+            name,
+            platform,
+            DeviceRole::Pocket,
+            DeviceCapabilities::mobile_pocket(),
+            dir,
+        )
+    }
+
+    fn open_with(
+        name: &str,
+        platform: Platform,
+        role: DeviceRole,
+        capabilities: DeviceCapabilities,
+        dir: tempfile::TempDir,
+    ) -> Self {
         let local = DeviceInfo::new(
             name.into(),
             name,
             platform,
-            DeviceRole::Pocket,
+            role,
             DisplaySpec::from_diagonal_inches(1080, 1920, 7., 1.),
-            DeviceCapabilities::mobile_pocket(),
+            capabilities,
         );
         let (identity, space) = MobileSpace::load(&dir.path().join("identity.json"), name).unwrap();
         let fp = identity.fingerprint().full_hex();
@@ -759,18 +785,26 @@ async fn nearby_table_sleeps_and_wakes_for_download_publish_and_removal() {
     let data = vec![72; 512_000];
     std::fs::write(&path, &data).unwrap();
     a.table(&json!({"action":"post","circle":circle,"path":path}));
-    a.tea("catalog", |p| p["cards"][0]["name"] == "source.bin").await;
+    a.tea("catalog", |p| p["cards"][0]["name"] == "source.bin")
+        .await;
     a.invite(&mut b, &circle, true).await;
     let joined = b.tea("catalog", |p| p["cards"][0]["online"] == true).await;
     let key = &joined["cards"][0]["key"];
-    let party = joined["members"].as_array().unwrap().iter()
-        .find(|m| m["mine"] == true).unwrap();
+    let party = joined["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["mine"] == true)
+        .unwrap();
     parked(&a, &b).await;
     tokio::time::sleep(Duration::from_millis(900)).await;
     assert!(a.client.tables.parked(&b.fp) && b.client.tables.parked(&a.fp));
     b.table(&json!({"action":"take","circle":circle,"key":key}));
     let saved = b.tea("saved", |p| p["key"] == *key).await;
-    assert_eq!(std::fs::read(saved["paths"][0].as_str().unwrap()).unwrap(), data);
+    assert_eq!(
+        std::fs::read(saved["paths"][0].as_str().unwrap()).unwrap(),
+        data
+    );
     parked(&a, &b).await;
     while b.rx.try_recv().is_ok() {}
     b.send(&json!({"action":"nearby","peers":[]}));
@@ -780,7 +814,8 @@ async fn nearby_table_sleeps_and_wakes_for_download_publish_and_removal() {
     b.tea("catalog", |p| p["cards"][0]["online"] == true).await;
     parked(&a, &b).await;
     a.table(&json!({"action":"post","circle":circle,"text":"after sleep"}));
-    b.tea("catalog", |p| p["cards"][0]["text"] == "after sleep").await;
+    b.tea("catalog", |p| p["cards"][0]["text"] == "after sleep")
+        .await;
     parked(&a, &b).await;
     a.table(&json!({"action":"leave","circle":circle,"party":party["id"]}));
     b.tea("catalog", |p| p["circles"] == json!([])).await;
@@ -918,8 +953,14 @@ async fn oneshot_otp_fails_closed_when_blocked_and_confirms_legacy_bulk_receipt(
     let remove_res = space.remove(&mac.fp);
     std::fs::remove_dir(&roster_path).unwrap();
     unbezel_transport::storage::rename(&saved_roster, &roster_path).unwrap();
-    assert!(remove_res.is_err(), "remove must fail while the roster cannot be replaced");
-    assert!(space.is_blocked(), "failed roster persistence must block live space");
+    assert!(
+        remove_res.is_err(),
+        "remove must fail while the roster cannot be replaced"
+    );
+    assert!(
+        space.is_blocked(),
+        "failed roster persistence must block live space"
+    );
 
     // Live push_otp_confirmed and shared-space oneshot must both fail closed (0 delivered).
     let live_report = iphone
@@ -1046,10 +1087,7 @@ async fn oneshot_otp_fails_closed_when_blocked_and_confirms_legacy_bulk_receipt(
     .await
     .unwrap();
     assert_eq!(report.confirmed_fps.len(), 1);
-    let received_bytes = timeout(PATIENCE, legacy_task)
-        .await
-        .unwrap()
-        .unwrap();
+    let received_bytes = timeout(PATIENCE, legacy_task).await.unwrap().unwrap();
     assert_eq!(received_bytes, b"654321");
 }
 
@@ -1084,15 +1122,17 @@ async fn relay_config_persists_atomically_redacts_secret_and_roundtrips_uri() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&secret_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "relay-secret.json must be mode 0600");
     }
 
     // Export URI sideband roundtrips the persisted profile.
     phone.send(&json!({ "action": "export_relay_uri" }));
-    let exported = phone
-        .wait("relay_uri", |v| v["uri"].is_string())
-        .await;
+    let exported = phone.wait("relay_uri", |v| v["uri"].is_string()).await;
     let exported_uri = exported["uri"].as_str().unwrap();
     assert!(exported_uri.starts_with("unbezel-relay://relay.example.com:44781?"));
     assert!(exported_uri.contains(pin));
@@ -1129,7 +1169,8 @@ async fn fast_remote_input_tracks_and_releases_held_keys_with_zero_stuck_keys() 
         },
     )
     .unwrap();
-    let target_addr = json!({"code": target_code, "addr": format!("127.0.0.1:{}", target_client.info()["port"])});
+    let target_addr =
+        json!({"code": target_code, "addr": format!("127.0.0.1:{}", target_client.info()["port"])});
     let mut target = Phone {
         client: target_client,
         rx: trx,
@@ -1193,7 +1234,9 @@ async fn fast_remote_input_tracks_and_releases_held_keys_with_zero_stuck_keys() 
         }
     })
     .await
-    .expect("first KeyDown/KeyUp after control activation must not be dropped by dual-channel race");
+    .expect(
+        "first KeyDown/KeyUp after control activation must not be dropped by dual-channel race",
+    );
 
     // Hotkey clears tracked held keys in FastInputController so sticky modifiers never desync.
     controller
@@ -1226,14 +1269,27 @@ fn mobile_punctuation_key_parsing_and_stream_mode_coercion() {
         "Slash",
         "Grave",
     ] {
-        let parsed = parse_key_code(name).unwrap_or_else(|| panic!("punctuation {name} must parse"));
+        let parsed =
+            parse_key_code(name).unwrap_or_else(|| panic!("punctuation {name} must parse"));
         assert_eq!(key_code_to_canonical_name(parsed), name);
     }
     assert_eq!(mouse_button_from_code(1), MouseButton::Right);
 
-    // Stream mode defaults to SharpDesktop, maps "lossless" -> SharpDesktop, and coerces
-    // video-dependent modes to SharpDesktop when no mobile HW video decoder exists.
-    assert_eq!(parse_stream_mode(None), crate::UspStreamMode::SharpDesktop);
+    // Stream mode defaults to HybridAdaptive, maps "sharp"/"lossless" -> SharpDesktop, allows
+    // HybridAdaptive and UltraLowLatencyVideo when a HW video decoder exists, and falls back to
+    // SharpDesktop when no HW video decoder is available.
+    assert_eq!(
+        parse_stream_mode(None),
+        crate::UspStreamMode::HybridAdaptive
+    );
+    assert_eq!(
+        parse_stream_mode(Some("hybrid")),
+        crate::UspStreamMode::HybridAdaptive
+    );
+    assert_eq!(
+        parse_stream_mode(Some("video")),
+        crate::UspStreamMode::UltraLowLatencyVideo
+    );
     assert_eq!(
         parse_stream_mode(Some("sharp")),
         crate::UspStreamMode::SharpDesktop
@@ -1243,6 +1299,14 @@ fn mobile_punctuation_key_parsing_and_stream_mode_coercion() {
         crate::UspStreamMode::SharpDesktop
     );
     assert_eq!(
+        coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::HybridAdaptive, true),
+        crate::UspStreamMode::HybridAdaptive
+    );
+    assert_eq!(
+        coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::UltraLowLatencyVideo, true),
+        crate::UspStreamMode::UltraLowLatencyVideo
+    );
+    assert_eq!(
         coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::HybridAdaptive, false),
         crate::UspStreamMode::SharpDesktop
     );
@@ -1250,7 +1314,89 @@ fn mobile_punctuation_key_parsing_and_stream_mode_coercion() {
         coerce_mobile_stream_mode_for_caps(crate::UspStreamMode::UltraLowLatencyVideo, false),
         crate::UspStreamMode::SharpDesktop
     );
-    assert!(!mobile_audio_playback_supported());
+    assert_eq!(
+        mobile_audio_playback_supported(),
+        cfg!(any(target_os = "ios", target_os = "android"))
+            || unbezel_stream_hw::hardware_capabilities().low_latency_audio
+    );
+    // Default USP request negotiates audio when supported, while starting muted by default.
+    let (default_req, default_muted) = build_usp_request(None, None, None, None, None);
+    assert_eq!(default_req.enable_audio, mobile_audio_playback_supported());
+    assert!(default_muted);
+}
+
+#[tokio::test]
+async fn mobile_space_gpu_surface_lifecycle_vsync_and_token_relative_lock() {
+    let mut phone = Phone::new("gpu-phone", Platform::Ios);
+    let mut desktop = Phone::new_desktop("gpu-mac", Platform::MacOs);
+    phone.pair(&mut desktop).await;
+    let route = phone.route(&desktop).await;
+    let token = phone
+        .client
+        .route_token_for(&route)
+        .expect("online route must have token");
+
+    assert!(!phone.client.is_video_surface_attached());
+    phone
+        .client
+        .attach_video_surface(
+            MobileNativeSurface::IosMetalLayer { layer_ptr: 0x1000 },
+            1179,
+            2556,
+            3.0,
+        )
+        .expect("attach headless mobile GPU surface");
+    assert!(phone.client.is_video_surface_attached());
+
+    phone
+        .client
+        .resize_video_surface(2556, 1179, 3.0)
+        .expect("resize mobile GPU surface");
+    phone.client.set_viewport_transform(ViewportTransform {
+        zoom: 2.0,
+        pan_x: 0.25,
+        pan_y: 0.75,
+        magnifier_active: true,
+        magnifier_x: 0.5,
+        magnifier_y: 0.5,
+        magnifier_zoom: 2.2,
+    });
+    let vblank_before = unbezel_stream_hw::monotonic_now_us();
+    phone.client.report_vblank(4_000, 8_333);
+    let vsync_sample = phone.client.gpu.vsync.bridge().predict_next_vblank_us();
+    let vblank_after = unbezel_stream_hw::monotonic_now_us();
+    assert!(vsync_sample.is_live);
+    assert_eq!(vsync_sample.refresh_hz, 120);
+    assert_eq!(vsync_sample.period_us, 8_333);
+    assert!(
+        vsync_sample.next_vblank_ts_us >= vblank_before
+            && vsync_sample.next_vblank_ts_us <= vblank_after.saturating_add(8_333 * 2),
+        "MobileSpace::report_vblank must align next_vblank_ts_us={} into monotonic_now_us() epoch [{vblank_before}, {}]",
+        vsync_sample.next_vblank_ts_us,
+        vblank_after.saturating_add(8_333 * 2),
+    );
+    assert_eq!(phone.client.android_external_oes_texture_id(), 0);
+    phone
+        .client
+        .set_android_oes_transform_matrix(IDENTITY_MAT4_F32);
+
+    // Token-addressed relative pointer lock & active input text forwarding.
+    phone
+        .client
+        .set_remote_relative_pointer_lock_by_token(token, true)
+        .expect("engage relative pointer lock by token");
+    phone
+        .client
+        .send_remote_input_text_active("hello-gpu".to_owned())
+        .expect("send lease-governed InputText on active controlled route");
+    phone
+        .client
+        .set_remote_relative_pointer_lock_by_token(0, false)
+        .expect("release relative pointer lock");
+
+    // Synchronous detach enforces NoGpuSubmitAfterDetach before returning.
+    phone.client.detach_video_surface_sync();
+    assert!(!phone.client.is_video_surface_attached());
 }
 
 #[tokio::test]
@@ -1383,4 +1529,202 @@ async fn mobile_space_bidirectional_device_notifications_and_pause_isolation() {
             "paused PersonalSpace peer must never receive notifications: {v}"
         );
     }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn mobile_space_remote_control_view_only_token_delta_foreground_probe_wol_and_away_notify() {
+    let mut phone = Phone::new("phone-rc", Platform::Ios);
+    let mut desktop = Phone::new_desktop("mac-rc", Platform::MacOs);
+
+    // Advertise multi-monitor TLV + WoL MAC TLV from desktop BEFORE pairing.
+    let expected_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+    let monitors = vec![
+        unbezel_proto::MonitorRect {
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        },
+        unbezel_proto::MonitorRect {
+            x: 2560,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+    ];
+    crate::advertise_local_v4_tlvs(
+        &desktop.client.initial_node,
+        &unbezel_proto::DisplaySpec {
+            pixel_width: 2560,
+            pixel_height: 1440,
+            physical_width_mm: 597.0,
+            physical_height_mm: 336.0,
+            scale_factor: 2.0,
+        },
+        &monitors,
+        &[expected_mac],
+    );
+
+    phone.pair(&mut desktop).await;
+    let route = phone.route(&desktop).await;
+
+    // 1. Verify roster snapshot carries full displays metadata, route_token, InputText, WoL MACs,
+    //    and away_desktop_notifications defaults to false.
+    phone.send(&json!({"action": "refresh"}));
+    let roster = phone
+        .wait("roster", |v| {
+            v["members"].as_array().is_some_and(|arr| {
+                arr.iter().any(|m| {
+                    m["fingerprint"] == desktop.fp && m["route"].as_str() == Some(route.as_str())
+                })
+            })
+        })
+        .await;
+    assert_eq!(roster["away_desktop_notifications"], false);
+    let member = roster["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["fingerprint"] == desktop.fp)
+        .unwrap();
+    assert_eq!(member["supports_input_text"], true);
+    assert_eq!(member["supports_wake_on_lan"], true);
+    assert_eq!(member["monitor_count"], 2);
+    assert_eq!(member["displays"].as_array().unwrap().len(), 2);
+    assert_eq!(member["wol_mac_addrs"][0], "02:11:22:33:44:55");
+    let token = member["route_token"]
+        .as_u64()
+        .expect("non-zero route_token");
+    assert_eq!(phone.client.route_token_for(&route), Some(token));
+
+    // 2. Verify SetViewOnly(true) immediately blocks mutations & releases held inputs,
+    //    and SetViewOnly(false) restores UU-style token-addressed PointerDelta & InputText.
+    phone.client.set_view_only(true);
+    assert!(phone.client.is_view_only());
+    assert!(
+        phone
+            .client
+            .send_remote_pointer_delta_by_token(token, 15.0, -4.0)
+            .is_err()
+    );
+    assert!(
+        phone
+            .client
+            .send_remote_input_text(&route, "blocked".into())
+            .is_err()
+    );
+
+    phone.client.set_view_only(false);
+    assert!(!phone.client.is_view_only());
+    phone
+        .client
+        .send_remote_pointer_delta_by_token(token, 18.0, -6.0)
+        .expect("token delta succeeds when controllable");
+    phone
+        .client
+        .send_remote_relative_mouse_button_by_token(token, MouseButton::Left, true)
+        .expect("token relative button down succeeds");
+    phone
+        .client
+        .send_remote_relative_mouse_button_by_token(token, MouseButton::Left, false)
+        .expect("token relative button up succeeds");
+    phone
+        .client
+        .send_remote_input_text(&route, "你好手机远控".into())
+        .expect("lease-governed InputText succeeds");
+    timeout(PATIENCE, async {
+        while !desktop.mock.injected_actions().iter().any(|a| {
+            matches!(
+                a,
+                unbezel_platform::mock::InjectedAction::TypeText(s) if s == "你好手机远控"
+            )
+        }) {
+            time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("desktop must receive lease-governed InputText over QUIC");
+
+    // 3. Verify SetAppForeground(false -> true) keeps the healthy connection alive via fast 1.5s
+    //    control probe without tearing down the listening port.
+    let old_port = phone.client.info()["port"].clone();
+    phone.client.set_app_foreground(false).unwrap();
+    phone.wait("roster", |v| v["app_foreground"] == false).await;
+    phone.client.set_app_foreground(true).unwrap();
+    phone.wait("roster", |v| v["app_foreground"] == true).await;
+    assert_eq!(
+        phone.client.info()["port"],
+        old_port,
+        "foreground fast probe on healthy link must preserve existing socket/port"
+    );
+    assert_eq!(phone.route(&desktop).await, route);
+
+    // 4. Verify opt-in away desktop -> mobile notifications: disabled by default, metadata-only
+    //    (summary stripped) when enabled.
+    let phone_route = desktop.route(&phone).await;
+    while phone.rx.try_recv().is_ok() {}
+    desktop.send(&json!({
+        "action": "publish_device_notification",
+        "target": phone_route,
+        "notification": {
+            "notification_id": "away-1",
+            "app_id": "com.apple.Terminal",
+            "app_name": "Terminal",
+            "summary": "secret body must be stripped",
+            "kind": "task_event",
+            "timestamp_ms": 1_765_000_000_900u64,
+        },
+    }));
+    let _ = phone
+        .wait("device_notification", |v| {
+            v["notification"]["notification_id"] == "away-1"
+        })
+        .await;
+    while let Ok(v) = phone.rx.try_recv() {
+        assert_ne!(
+            v["event"], "away_desktop_notification",
+            "away_desktop_notification must be OFF by default"
+        );
+    }
+
+    phone.send(&json!({"action": "set_away_desktop_notifications", "enabled": true}));
+    let _ = phone
+        .wait("roster", |v| v["away_desktop_notifications"] == true)
+        .await;
+    desktop.send(&json!({
+        "action": "publish_device_notification",
+        "target": phone_route,
+        "notification": {
+            "notification_id": "away-2",
+            "app_id": "com.apple.Terminal",
+            "app_name": "Terminal",
+            "summary": "secret body must never leak",
+            "kind": "task_event",
+            "timestamp_ms": 1_765_000_001_000u64,
+        },
+    }));
+    let away_ev = phone
+        .wait("away_desktop_notification", |v| {
+            v["notification_id"] == "away-2"
+        })
+        .await;
+    assert_eq!(away_ev["app_name"], "Terminal");
+    assert!(
+        away_ev.get("summary").is_none(),
+        "away_desktop_notification must strictly omit message summary/body: {away_ev}"
+    );
+
+    // 5. Verify WakeOnLan rejects foreign/unknown fingerprints cleanly.
+    phone.send(&json!({
+        "action": "wake_on_lan",
+        "target_fingerprint": "00".repeat(32),
+        "mac_address": "02:11:22:33:44:55",
+    }));
+    let err_ev = phone
+        .wait("error", |v| {
+            v["message"].as_str().unwrap_or("").contains("安全拒绝")
+        })
+        .await;
+    assert!(err_ev["message"].as_str().unwrap().contains("个人空间"));
 }

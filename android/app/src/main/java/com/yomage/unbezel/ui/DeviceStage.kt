@@ -15,7 +15,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,6 +42,8 @@ internal data class StageScreen(
     val name: String,
     val kind: String,
     val standby: Boolean = false,
+    val screenOff: Boolean = false,
+    val streaming: Boolean = false,
 )
 
 private val Glass = Brush.linearGradient(
@@ -122,16 +128,42 @@ private fun ScreenFrame(screen: StageScreen, selected: Boolean, onSelect: (Strin
                 .softShadow(6.dp, glass)
                 .clip(glass)
                 .background(if (screen.standby) StandbyGlass else Glass)
+                .then(
+                    if (screen.screenOff) {
+                        Modifier.background(Color(0xFF0F131C).copy(alpha = 0.55f))
+                    } else {
+                        Modifier
+                    },
+                )
                 .border(3.dp, Color(0xFF171B26), glass)
                 .padding(horizontal = 6.dp, vertical = 5.dp),
         ) {
-            if (screen.standby) {
+            if (screen.streaming) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(StageColors.ok)
+                        .border(1.dp, Color.White.copy(alpha = 0.9f), CircleShape),
+                )
+            } else if (screen.screenOff) {
+                Icon(
+                    imageVector = Icons.Rounded.DarkMode,
+                    contentDescription = "已息屏",
+                    tint = Color.White.copy(alpha = 0.88f),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(11.dp),
+                )
+            } else if (screen.standby) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .size(7.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color(0xFF93C5FD)),
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.85f))
+                        .border(1.dp, UnbezelColors.cobalt.copy(alpha = 0.85f), CircleShape),
                 )
             }
             Text(

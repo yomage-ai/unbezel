@@ -57,7 +57,10 @@
         "screen_off": false,
         "monitor_count": 1,
         "streaming": false,
-        "view_action_label": "回到画面"
+        "view_action_label": "回到画面",
+        "route_token": 0,
+        "screen_locked": false,
+        "wol_supported": false
       }
     ],
     "online_targets": [
@@ -142,6 +145,16 @@
     "view_target_fingerprint": "FP-MAC",
     "target_screen_off": false,
     "monitor_count": 1,
+    "displays": [],
+    "route_token": 0,
+    "screen_locked": false,
+    "privacy_curtain_active": false,
+    "privacy_mask_display": false,
+    "privacy_lock_on_disconnect": false,
+    "privacy_curtain_supported": false,
+    "user_view_only": false,
+    "control_holder_label": null,
+    "input_feedback": null,
     "stream": {
       "active": false,
       "session_id": 0,
@@ -154,14 +167,14 @@
       "rtt_ms": 0.0,
       "bitrate_kbps": 0,
       "transport": "",
-      "mode": "sharp",
+      "mode": "hybrid",
       "codec": "",
       "display_index": 0,
-      "audio_supported": false,
+      "audio_supported": true,
       "audio_active": false,
       "audio_muted": true,
       "adaptive_resolution": false,
-      "pointer_mode": "direct"
+      "pointer_mode": "trackpad"
     }
   },
   "table": {
@@ -283,5 +296,6 @@
       "input": true,
       "active": true
     }
-  ]
+  ],
+  "away_desktop_notifications_enabled": false
 }

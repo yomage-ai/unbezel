@@ -19,6 +19,7 @@ struct MobileUiSnapshot: Decodable, Equatable {
     var table = CoffeeTableUiSnapshot()
     var relay = RelayUiSnapshot()
     var workspaceSwitcher: [WorkspaceSwitcherItemUi] = []
+    var awayDesktopNotificationsEnabled: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case engineId = "engine_id"
@@ -29,6 +30,7 @@ struct MobileUiSnapshot: Decodable, Equatable {
         case nearbyPeers = "nearby_peers"
         case clipboard, files, remote, table, relay
         case workspaceSwitcher = "workspace_switcher"
+        case awayDesktopNotificationsEnabled = "away_desktop_notifications_enabled"
     }
 
     init() {}
@@ -47,6 +49,8 @@ struct MobileUiSnapshot: Decodable, Equatable {
         table = try c.decodeIfPresent(CoffeeTableUiSnapshot.self, forKey: .table) ?? CoffeeTableUiSnapshot()
         relay = try c.decodeIfPresent(RelayUiSnapshot.self, forKey: .relay) ?? RelayUiSnapshot()
         workspaceSwitcher = try c.decodeIfPresent([WorkspaceSwitcherItemUi].self, forKey: .workspaceSwitcher) ?? []
+        awayDesktopNotificationsEnabled =
+            try c.decodeIfPresent(Bool.self, forKey: .awayDesktopNotificationsEnabled) ?? false
     }
 }
 
@@ -264,6 +268,9 @@ struct PersonalMemberUi: Decodable, Identifiable, Equatable {
     let monitorCount: Int
     let streaming: Bool
     let viewActionLabel: String
+    let routeToken: UInt64
+    let screenLocked: Bool
+    let wolSupported: Bool
 
     var id: String { fingerprint }
 
@@ -284,6 +291,9 @@ struct PersonalMemberUi: Decodable, Identifiable, Equatable {
         case screenOff = "screen_off"
         case monitorCount = "monitor_count"
         case viewActionLabel = "view_action_label"
+        case routeToken = "route_token"
+        case screenLocked = "screen_locked"
+        case wolSupported = "wol_supported"
     }
 
     init(from decoder: Decoder) throws {
@@ -313,6 +323,9 @@ struct PersonalMemberUi: Decodable, Identifiable, Equatable {
         monitorCount = max(1, try c.decodeIfPresent(Int.self, forKey: .monitorCount) ?? 1)
         streaming = try c.decodeIfPresent(Bool.self, forKey: .streaming) ?? false
         viewActionLabel = try c.decodeIfPresent(String.self, forKey: .viewActionLabel) ?? "进入画面"
+        routeToken = try c.decodeIfPresent(UInt64.self, forKey: .routeToken) ?? 0
+        screenLocked = try c.decodeIfPresent(Bool.self, forKey: .screenLocked) ?? false
+        wolSupported = try c.decodeIfPresent(Bool.self, forKey: .wolSupported) ?? false
     }
 }
 
@@ -425,6 +438,37 @@ struct ReceivedFileUi: Decodable, Identifiable, Equatable {
     }
 }
 
+struct RemoteDisplayUi: Decodable, Identifiable, Equatable {
+    let index: UInt32
+    let name: String
+    let width: UInt32
+    let height: UInt32
+    let x: Int32
+    let y: Int32
+    let isPrimary: Bool
+    let scaleFactor: Float
+
+    var id: UInt32 { index }
+
+    enum CodingKeys: String, CodingKey {
+        case index, name, width, height, x, y
+        case isPrimary = "is_primary"
+        case scaleFactor = "scale_factor"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        index = try c.decodeIfPresent(UInt32.self, forKey: .index) ?? 0
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        width = try c.decodeIfPresent(UInt32.self, forKey: .width) ?? 0
+        height = try c.decodeIfPresent(UInt32.self, forKey: .height) ?? 0
+        x = try c.decodeIfPresent(Int32.self, forKey: .x) ?? 0
+        y = try c.decodeIfPresent(Int32.self, forKey: .y) ?? 0
+        isPrimary = try c.decodeIfPresent(Bool.self, forKey: .isPrimary) ?? false
+        scaleFactor = try c.decodeIfPresent(Float.self, forKey: .scaleFactor) ?? 1.0
+    }
+}
+
 struct RemoteStreamUiSnapshot: Decodable, Equatable {
     var active: Bool = false
     var sessionId: UInt64 = 0
@@ -437,14 +481,14 @@ struct RemoteStreamUiSnapshot: Decodable, Equatable {
     var rttMs: Float = 0
     var bitrateKbps: UInt32 = 0
     var transport: String = ""
-    var mode: String = "sharp"
+    var mode: String = "hybrid"
     var codec: String = ""
     var displayIndex: UInt32 = 0
-    var audioSupported: Bool = false
+    var audioSupported: Bool = true
     var audioActive: Bool = false
     var audioMuted: Bool = true
     var adaptiveResolution: Bool = false
-    var pointerMode: String = "direct"
+    var pointerMode: String = "trackpad"
 
     enum CodingKeys: String, CodingKey {
         case active, connecting, waking, width, height, fps, transport, mode, codec
@@ -475,14 +519,14 @@ struct RemoteStreamUiSnapshot: Decodable, Equatable {
         rttMs = try c.decodeIfPresent(Float.self, forKey: .rttMs) ?? 0
         bitrateKbps = try c.decodeIfPresent(UInt32.self, forKey: .bitrateKbps) ?? 0
         transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? ""
-        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "sharp"
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "hybrid"
         codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? ""
         displayIndex = try c.decodeIfPresent(UInt32.self, forKey: .displayIndex) ?? 0
-        audioSupported = try c.decodeIfPresent(Bool.self, forKey: .audioSupported) ?? false
+        audioSupported = try c.decodeIfPresent(Bool.self, forKey: .audioSupported) ?? true
         audioActive = try c.decodeIfPresent(Bool.self, forKey: .audioActive) ?? false
         audioMuted = try c.decodeIfPresent(Bool.self, forKey: .audioMuted) ?? true
         adaptiveResolution = try c.decodeIfPresent(Bool.self, forKey: .adaptiveResolution) ?? false
-        pointerMode = try c.decodeIfPresent(String.self, forKey: .pointerMode) ?? "direct"
+        pointerMode = try c.decodeIfPresent(String.self, forKey: .pointerMode) ?? "trackpad"
     }
 }
 
@@ -504,10 +548,20 @@ struct RemoteUiSnapshot: Decodable, Equatable {
     var viewTargetFingerprint: String?
     var targetScreenOff: Bool = false
     var monitorCount: Int = 1
+    var displays: [RemoteDisplayUi] = []
+    var routeToken: UInt64 = 0
+    var screenLocked: Bool = false
+    var privacyCurtainActive: Bool = false
+    var privacyMaskDisplay: Bool = false
+    var privacyLockOnDisconnect: Bool = false
+    var privacyCurtainSupported: Bool = false
+    var userViewOnly: Bool = false
+    var controlHolderLabel: String?
+    var inputFeedback: String?
     var stream = RemoteStreamUiSnapshot()
 
     enum CodingKeys: String, CodingKey {
-        case interactive, error, stream
+        case interactive, error, stream, displays
         case viewTarget = "view_target"
         case viewTargetLabel = "view_target_label"
         case canPreview = "can_preview"
@@ -523,6 +577,15 @@ struct RemoteUiSnapshot: Decodable, Equatable {
         case viewTargetFingerprint = "view_target_fingerprint"
         case targetScreenOff = "target_screen_off"
         case monitorCount = "monitor_count"
+        case routeToken = "route_token"
+        case screenLocked = "screen_locked"
+        case privacyCurtainActive = "privacy_curtain_active"
+        case privacyMaskDisplay = "privacy_mask_display"
+        case privacyLockOnDisconnect = "privacy_lock_on_disconnect"
+        case privacyCurtainSupported = "privacy_curtain_supported"
+        case userViewOnly = "user_view_only"
+        case controlHolderLabel = "control_holder_label"
+        case inputFeedback = "input_feedback"
     }
 
     init() {}
@@ -546,6 +609,16 @@ struct RemoteUiSnapshot: Decodable, Equatable {
         viewTargetFingerprint = try c.decodeIfPresent(String.self, forKey: .viewTargetFingerprint)
         targetScreenOff = try c.decodeIfPresent(Bool.self, forKey: .targetScreenOff) ?? false
         monitorCount = max(1, try c.decodeIfPresent(Int.self, forKey: .monitorCount) ?? 1)
+        displays = try c.decodeIfPresent([RemoteDisplayUi].self, forKey: .displays) ?? []
+        routeToken = try c.decodeIfPresent(UInt64.self, forKey: .routeToken) ?? 0
+        screenLocked = try c.decodeIfPresent(Bool.self, forKey: .screenLocked) ?? false
+        privacyCurtainActive = try c.decodeIfPresent(Bool.self, forKey: .privacyCurtainActive) ?? false
+        privacyMaskDisplay = try c.decodeIfPresent(Bool.self, forKey: .privacyMaskDisplay) ?? false
+        privacyLockOnDisconnect = try c.decodeIfPresent(Bool.self, forKey: .privacyLockOnDisconnect) ?? false
+        privacyCurtainSupported = try c.decodeIfPresent(Bool.self, forKey: .privacyCurtainSupported) ?? false
+        userViewOnly = try c.decodeIfPresent(Bool.self, forKey: .userViewOnly) ?? false
+        controlHolderLabel = try c.decodeIfPresent(String.self, forKey: .controlHolderLabel)
+        inputFeedback = try c.decodeIfPresent(String.self, forKey: .inputFeedback)
         stream = try c.decodeIfPresent(RemoteStreamUiSnapshot.self, forKey: .stream) ?? RemoteStreamUiSnapshot()
     }
 }
@@ -823,11 +896,18 @@ private struct PendingPasteboardWrite {
 @MainActor
 final class UnbezelStore: ObservableObject {
     @Published private(set) var snapshot = MobileUiSnapshot()
-    @Published var remoteScreenshot: UIImage?
+    @Published private(set) var remoteScreenshot: UIImage?
     @Published private(set) var remoteScreenshotRoute: String?
     @Published private(set) var remoteScreenshotFrameSeq: UInt64 = 0
     @Published private(set) var remoteScreenshotIsUspLive: Bool = false
     @Published private(set) var remoteScreenshotSessionId: UInt64 = 0
+    @Published private(set) var isMetalSurfaceAttached: Bool = false
+    @Published var autoUnmuteOnHeadphones: Bool = false {
+        didSet {
+            defaults.set(autoUnmuteOnHeadphones, forKey: autoUnmuteOnHeadphonesKey)
+        }
+    }
+    @Published var pendingRemoteDeepLinkQuery: String?
     @Published var activeNotice: UiNotice?
     @Published var tablePreviews: [String: UIImage] = [:]
     private var tablePreviewOrder: [String] = []
@@ -867,11 +947,14 @@ final class UnbezelStore: ObservableObject {
     private var pendingUspFrame: DecodedUspFrame?
     private var noticeDismissTask: Task<Void, Never>?
     private let discovery = BonjourDiscovery()
+    private var networkMonitor: NetworkPathMonitorService?
+    private var deepLinkObserver: NSObjectProtocol?
     private let defaults = UserDefaults.standard
     private var foreground = true
     private var backgroundedAt: Date?
     private let deviceIdKey = "unbezel.ios.device_id"
     private let skippedUpdateVersionKey = "unbezel.ios.skipped_update_version"
+    private let autoUnmuteOnHeadphonesKey = "unbezel.ios.auto_unmute_on_headphones"
     nonisolated static let lastOtpSyncSummaryKey = "unbezel.ios.last_otp_sync_summary"
     private static let manifestURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest/download/latest.json")!
     private static let releasePageURL = URL(string: "https://github.com/yomage-ai/unbezel/releases/latest")!
@@ -900,9 +983,15 @@ final class UnbezelStore: ObservableObject {
               !remote.stream.connecting,
               !remote.stream.waking,
               let target = remote.viewTarget,
-              remoteScreenshot != nil,
-              remoteScreenshotRoute == target,
               remote.frameSeq > 0 else {
+            return false
+        }
+        // Zero-copy Metal surface mode: frames present directly on GPU without CPU `UIImage` copies.
+        if isMetalSurfaceAttached && remote.stream.active && remote.hasFrame {
+            return true
+        }
+        guard remoteScreenshot != nil,
+              remoteScreenshotRoute == target else {
             return false
         }
         if remoteScreenshotIsUspLive {
@@ -914,7 +1003,9 @@ final class UnbezelStore: ObservableObject {
     }
 
     var activeRemoteFrameSeq: UInt64 {
-        remoteScreenshotIsUspLive ? snapshot.remote.frameSeq : remoteScreenshotFrameSeq
+        (isMetalSurfaceAttached && snapshot.remote.stream.active) || remoteScreenshotIsUspLive
+            ? snapshot.remote.frameSeq
+            : remoteScreenshotFrameSeq
     }
 
     init() {
@@ -948,12 +1039,18 @@ final class UnbezelStore: ObservableObject {
         }
 
         self.skippedUpdateVersion = defaults.string(forKey: skippedUpdateVersionKey).map(Self.normalizeVersion)
+        self.autoUnmuteOnHeadphones = defaults.bool(forKey: autoUnmuteOnHeadphonesKey)
         setupCallbacks()
         bootEngine()
+        startNetworkPathMonitor()
+        setupDeepLinkObserver()
         ensureBackgroundReadableStorage()
         loadExistingInboxFilesAsync()
         refreshOtpSyncSummary()
         scheduleInitialUpdateCheck()
+        if let pending = RemoteDesktopDeepLinkBridge.shared.consumePendingTargetQuery() {
+            pendingRemoteDeepLinkQuery = pending
+        }
     }
 
     static func resolvedDeviceIdentity() -> (inboxDir: String, deviceId: String, deviceName: String) {
@@ -1265,7 +1362,8 @@ final class UnbezelStore: ObservableObject {
 
     // MARK: - Targets & Clipboard
 
-    func selectFileTarget(_ route: String?) {
+    @discardableResult
+    func selectFileTarget(_ route: String?) -> Bool {
         dispatchAction("select_file_target", ["route": route ?? NSNull()])
     }
 
@@ -1371,11 +1469,22 @@ final class UnbezelStore: ObservableObject {
         return (false, nil, "暂未送到在线设备，请确认两台设备在同一局域网且保持连接。")
     }
 
+    func onAppWillResignActive() {
+        releaseAllInput()
+        if isMetalSurfaceAttached {
+            detachVideoSurfaceSync()
+        }
+    }
+
     func onAppEnteredBackground() {
         guard foreground else { return }
         foreground = false
         backgroundedAt = Date()
         releaseAllInput()
+        detachVideoSurfaceSync()
+        if personalPort > 0 {
+            setAppForeground(false)
+        }
         if snapshot.remote.stream.active || snapshot.remote.stream.connecting || snapshot.remote.stream.waking {
             stopRemoteStream()
         }
@@ -1387,6 +1496,9 @@ final class UnbezelStore: ObservableObject {
     func onAppBecameActive() {
         let currentCount = UIPasteboard.general.changeCount
         foreground = true
+        if personalPort > 0 {
+            setAppForeground(true)
+        }
         validatePendingPasteboardWrite(against: snapshot.personal)
         if let pending = pendingPasteboardWrite {
             pendingPasteboardWrite = nil
@@ -1403,6 +1515,9 @@ final class UnbezelStore: ObservableObject {
             PasteboardCoordinator.shared.syncChangeCount()
         }
         refreshOtpSyncSummary()
+        if let pendingQuery = RemoteDesktopDeepLinkBridge.shared.consumePendingTargetQuery() {
+            pendingRemoteDeepLinkQuery = pendingQuery
+        }
         if let since = backgroundedAt {
             backgroundedAt = nil
             let elapsed = max(0, Int(Date().timeIntervalSince(since) * 1000))
@@ -1413,6 +1528,95 @@ final class UnbezelStore: ObservableObject {
         refreshDiscovery()
         syncShareExtension()
         publishSharedContent()
+    }
+
+    private func startNetworkPathMonitor() {
+        let monitor = NetworkPathMonitorService { [weak self] epoch in
+            Task { @MainActor [weak self] in
+                guard let self, self.personalPort > 0 else { return }
+                self.lanIp = self.bridge.detectLanIp() ?? self.lanIp
+                self.notifyNetworkChanged(interfaceEpoch: epoch)
+            }
+        }
+        networkMonitor = monitor
+        monitor.start()
+    }
+
+    private func setupDeepLinkObserver() {
+        deepLinkObserver = NotificationCenter.default.addObserver(
+            forName: RemoteDesktopDeepLinkBridge.pendingTargetNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                if let query = RemoteDesktopDeepLinkBridge.shared.consumePendingTargetQuery() {
+                    self?.pendingRemoteDeepLinkQuery = query
+                }
+            }
+        }
+    }
+
+    func handleDeepLink(_ url: URL) {
+        guard url.scheme?.lowercased() == "unbezel" else { return }
+        let host = url.host?.lowercased() ?? ""
+        if host == "remote" || url.path.lowercased().contains("remote") {
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let target = comps?.queryItems?.first(where: { $0.name == "target" || $0.name == "device" })?.value
+            let cleaned = target?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            pendingRemoteDeepLinkQuery = cleaned.isEmpty ? "__auto__" : cleaned
+        }
+    }
+
+    func resolveMemberForDeepLink(query: String) -> PersonalMemberUi? {
+        let members = snapshot.personal.members.filter { !$0.paused }
+        if query == "__auto__" || query.isEmpty {
+            return members.first(where: { $0.reachable && $0.platformKind != "mobile" })
+                ?? members.first(where: \.reachable)
+        }
+        let lower = query.lowercased()
+        if let exact = members.first(where: {
+            $0.fingerprint.lowercased() == lower
+                || $0.route?.lowercased() == lower
+                || $0.peerId?.lowercased() == lower
+                || $0.displayName.lowercased() == lower
+                || $0.code.lowercased() == lower
+        }) {
+            return exact
+        }
+        return members.first(where: {
+            $0.displayName.lowercased().contains(lower) || $0.name.lowercased().contains(lower)
+        })
+    }
+
+    func sendPickedPhotosToTarget(_ items: [PhotosPickerItem], expectedTarget: String) {
+        guard !items.isEmpty, !expectedTarget.isEmpty else { return }
+        let count = items.count
+        showNotice(level: "info", message: "正在投递 \(count) 项相册内容到当前桌面…")
+        Task { [weak self] in
+            guard let self else { return }
+            let stagingDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("unbezel-outgoing", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            do {
+                let staged = try await Task.detached(priority: .userInitiated) { () -> [URL] in
+                    try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                    return try await TableStaging.load(items, into: stagingDir)
+                }.value
+                var sentCount = 0
+                for fileUrl in staged {
+                    if self.dispatchAction("send_file", ["expected_target": expectedTarget, "path": fileUrl.path]) {
+                        sentCount += 1
+                    }
+                }
+                if sentCount > 0 {
+                    self.showNotice(level: "ok", message: "已将 \(sentCount) 项相册内容投递至当前桌面收件箱")
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: stagingDir)
+                self.appendLog(level: "error", message: "读取所选相册内容失败: \(error.localizedDescription)")
+                self.showNotice(level: "error", message: "读取所选照片失败，请重试")
+            }
+        }
     }
 
     // MARK: - Direct File Transfer & Remote Control
@@ -1597,6 +1801,50 @@ final class UnbezelStore: ObservableObject {
         dispatchAction("set_pointer_mode", ["mode": mode])
     }
 
+    @discardableResult
+    func setRemotePrivacyCurtain(maskDisplay: Bool, lockOnDisconnect: Bool) -> Bool {
+        dispatchAction("set_remote_privacy_curtain", [
+            "mask_display": maskDisplay,
+            "lock_on_disconnect": lockOnDisconnect,
+        ])
+    }
+
+    @discardableResult
+    func setRemoteViewOnly(_ viewOnly: Bool) -> Bool {
+        dispatchAction("set_remote_view_only", ["view_only": viewOnly])
+    }
+
+    @discardableResult
+    func setRemoteAudioMuted(_ muted: Bool) -> Bool {
+        dispatchAction("set_remote_audio_muted", ["muted": muted])
+    }
+
+    @discardableResult
+    func setAppForeground(_ foreground: Bool) -> Bool {
+        dispatchAction("set_app_foreground", ["foreground": foreground])
+    }
+
+    @discardableResult
+    func notifyNetworkChanged(interfaceEpoch: UInt64) -> Bool {
+        dispatchAction("notify_network_changed", ["interface_epoch": interfaceEpoch])
+    }
+
+    @discardableResult
+    func sendWakeOnLan(peerId: String) -> Bool {
+        dispatchAction("send_wake_on_lan", ["peer_id": peerId])
+    }
+
+    @discardableResult
+    func setAwayDesktopNotifications(_ enabled: Bool) -> Bool {
+        dispatchAction("set_away_desktop_notifications", ["enabled": enabled])
+    }
+
+    @discardableResult
+    func sendRemoteInputText(_ text: String) -> Bool {
+        guard !text.isEmpty else { return false }
+        return dispatchAction("send_remote_input_text", ["text": text])
+    }
+
     // MARK: - Hot-Path Remote Input Wrappers
 
     func setRemoteControl(route: String?, keyboardCapture: Bool) {
@@ -1639,6 +1887,76 @@ final class UnbezelStore: ObservableObject {
 
     func releaseAllInput() {
         bridge.releaseAllInput()
+    }
+
+    // MARK: - Zero-Copy Metal Surface, Viewport Transform, Relative Token Input & Cursor
+
+    func setMetalSurfaceAttached(_ attached: Bool) {
+        if isMetalSurfaceAttached != attached {
+            isMetalSurfaceAttached = attached
+        }
+    }
+
+    func detachVideoSurfaceSync() {
+        isMetalSurfaceAttached = false
+        bridge.detachVideoSurface()
+    }
+
+    func setViewportTransform(_ transform: ViewportTransformState) {
+        let t = transform.sanitized()
+        bridge.setViewportTransform(
+            zoom: t.zoom,
+            panX: t.panX,
+            panY: t.panY,
+            magnifierActive: t.magnifierActive,
+            magnifierX: t.magnifierX,
+            magnifierY: t.magnifierY,
+            magnifierZoom: t.magnifierZoom
+        )
+    }
+
+    func setRelativeLock(routeToken: UInt64, locked: Bool) {
+        bridge.setRelativeLock(routeToken: routeToken, locked: locked)
+    }
+
+    func sendPointerDelta(routeToken: UInt64, dx: Float, dy: Float) {
+        guard canInteractWithRemote, routeToken != 0 else { return }
+        bridge.pointerDelta(routeToken: routeToken, dx: dx, dy: dy)
+    }
+
+    func sendRelativeMouseButton(routeToken: UInt64, button: UInt8, down: Bool) {
+        guard routeToken != 0 else { return }
+        if down && !canInteractWithRemote { return }
+        bridge.relativeMouseButton(routeToken: routeToken, button: button, down: down)
+    }
+
+    func sendRelativeScroll(routeToken: UInt64, dx: Float, dy: Float) {
+        guard canInteractWithRemote, routeToken != 0 else { return }
+        bridge.relativeScroll(routeToken: routeToken, dx: dx, dy: dy)
+    }
+
+    func sendRemoteInputTextDirect(_ text: String) {
+        guard !text.isEmpty, canInteractWithRemote else { return }
+        bridge.inputText(text)
+    }
+
+    func latestCursor() -> RemoteCursorMeta? {
+        bridge.latestCursor()
+    }
+
+    func latestCursorNormalized() -> CGPoint? {
+        guard let meta = bridge.latestCursor() else { return nil }
+        let remote = snapshot.remote
+        let srcW = remote.stream.width > 0
+            ? Float(remote.stream.width)
+            : max(remote.logicalWidth, 1.0)
+        let srcH = remote.stream.height > 0
+            ? Float(remote.stream.height)
+            : max(remote.logicalHeight, 1.0)
+        guard srcW > 1, srcH > 1 else { return nil }
+        let nx = min(max(meta.x / srcW, 0.0), 1.0)
+        let ny = min(max(meta.y / srcH, 0.0), 1.0)
+        return CGPoint(x: CGFloat(nx), y: CGFloat(ny))
     }
 
     func sendRemoteClick(

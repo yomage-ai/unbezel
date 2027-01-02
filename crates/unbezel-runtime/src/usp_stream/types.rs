@@ -21,6 +21,8 @@ use unbezel_stream::{
     BitDepth, ChromaFormat, CodecMode, StreamAccept, StreamCapabilities, StreamError, StreamMode,
     StreamOffer, TransportMode, VideoCodec, negotiate_stream_accept, wire_to_video_codec,
 };
+#[cfg(any(target_os = "ios", target_os = "android"))]
+use unbezel_stream_hw::hardware_capabilities;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use unbezel_stream_hw::has_hardware_hevc_444_encoder;
 use unbezel_stream_hw::{HwError, has_hardware_hevc_444_decoder, has_hardware_video_decoder};
@@ -841,7 +843,55 @@ pub(super) fn local_usp_capabilities() -> StreamCapabilities {
             vec![ChromaFormat::Yuv420]
         };
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let hw = hardware_capabilities();
+        let mut codecs = Vec::with_capacity(5);
+        if hw.hevc_decode {
+            codecs.push(CodecMode::Hevc);
+        }
+        if hw.h264_decode {
+            codecs.push(CodecMode::H264);
+        }
+        codecs.push(CodecMode::YCoCgRLossless);
+        codecs.push(CodecMode::BlitOps);
+        if hw.low_latency_audio {
+            codecs.push(CodecMode::Opus);
+        }
+        let has_video = hw.hevc_decode || hw.h264_decode;
+        caps.supported_codecs = codecs;
+        caps.supported_modes = if has_video {
+            vec![
+                StreamMode::HybridAdaptive,
+                StreamMode::UltraLowLatencyVideo,
+                StreamMode::SharpDesktop,
+            ]
+        } else {
+            vec![StreamMode::SharpDesktop, StreamMode::HybridAdaptive]
+        };
+        caps.supported_chroma_formats = if hw.hevc_decode && hw.hevc_444_decode {
+            vec![ChromaFormat::Yuv444, ChromaFormat::Yuv420]
+        } else {
+            vec![ChromaFormat::Yuv420]
+        };
+        caps.supported_bit_depths = if hw.hevc_decode && hw.hevc_main10_decode {
+            vec![BitDepth::Bit10, BitDepth::Bit8]
+        } else {
+            vec![BitDepth::Bit8]
+        };
+        caps.max_fps = hw.display_refresh_hz.clamp(60, 120) as u16;
+        caps.supports_ltr = has_video;
+        caps.supports_ltr_recovery = has_video;
+        caps.supports_audio_opus = hw.low_latency_audio;
+        caps.supports_cursor_overlay = hw.hardware_cursor_overlay;
+        caps.supports_hardware_cursor = hw.hardware_cursor_overlay;
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android"
+    )))]
     {
         caps.supported_codecs = vec![CodecMode::YCoCgRLossless, CodecMode::BlitOps];
         caps.supported_modes = vec![StreamMode::SharpDesktop, StreamMode::HybridAdaptive];

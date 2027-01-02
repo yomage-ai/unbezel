@@ -532,6 +532,7 @@ struct QuicNodeInner {
     trust: TrustStore,
     config: QuicConfig,
     local_space_attestation: Arc<StdRwLock<Option<SpaceAttestation>>>,
+    local_capability_tlvs: Arc<StdRwLock<Vec<CapabilityTlv>>>,
     last_peer_v4: StdMutex<HashMap<SocketAddr, bool>>,
     accepted_rx: Mutex<mpsc::UnboundedReceiver<PeerSession>>,
     active_err_tx: ActiveErrSlot,
@@ -700,6 +701,8 @@ impl QuicNode {
         let active_err_tx: ActiveErrSlot = Arc::new(StdMutex::new(None));
         let local_space_attestation: Arc<StdRwLock<Option<SpaceAttestation>>> =
             Arc::new(StdRwLock::new(None));
+        let local_capability_tlvs: Arc<StdRwLock<Vec<CapabilityTlv>>> =
+            Arc::new(StdRwLock::new(Vec::new()));
 
         let acceptor_task = tokio::spawn(run_acceptor(
             endpoint.clone(),
@@ -710,6 +713,7 @@ impl QuicNode {
             config.clone(),
             Arc::clone(&pairing),
             Arc::clone(&local_space_attestation),
+            Arc::clone(&local_capability_tlvs),
             sessions_tx,
             Arc::clone(&active_err_tx),
         ));
@@ -726,6 +730,7 @@ impl QuicNode {
                 trust,
                 config,
                 local_space_attestation,
+                local_capability_tlvs,
                 last_peer_v4: StdMutex::new(HashMap::new()),
                 accepted_rx: Mutex::new(sessions_rx),
                 active_err_tx,
@@ -741,6 +746,36 @@ impl QuicNode {
         if let Ok(mut guard) = self.inner.local_space_attestation.write() {
             *guard = attestation;
         }
+    }
+
+    /// Replaces the custom v4 handshake [`CapabilityTlv`] list advertised on future `unbezel/2`
+    /// connections (e.g. display metadata or Wake-on-LAN MAC addresses).
+    pub fn set_local_capability_tlvs(&self, tlvs: Vec<CapabilityTlv>) {
+        if let Ok(mut guard) = self.inner.local_capability_tlvs.write() {
+            *guard = tlvs;
+        }
+    }
+
+    /// Inserts or replaces a single custom v4 handshake TLV entry by `tag`.
+    pub fn upsert_local_capability_tlv(&self, tag: u16, value: Vec<u8>) {
+        if let Ok(tlv) = CapabilityTlv::new(tag, value)
+            && let Ok(mut guard) = self.inner.local_capability_tlvs.write()
+        {
+            if let Some(existing) = guard.iter_mut().find(|entry| entry.tag == tag) {
+                *existing = tlv;
+            } else {
+                guard.push(tlv);
+            }
+        }
+    }
+
+    /// Returns a snapshot of custom v4 handshake TLVs configured on this node.
+    #[must_use]
+    pub fn local_capability_tlvs(&self) -> Vec<CapabilityTlv> {
+        self.inner
+            .local_capability_tlvs
+            .read()
+            .map_or_default(|g| g.clone())
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
@@ -1241,11 +1276,13 @@ impl QuicNode {
                     Ok((mut tx, rx)) => {
                         let _ = tx.set_priority(ctrl_prio);
                         let res = if early_is_v4 {
+                            let tlvs = self.local_capability_tlvs();
                             let hs = build_client_v4_handshake(
                                 &self.inner.local_device,
                                 &self.inner.config,
                                 &InitialHandshakePayload::None,
                                 declare_dual.then_some(token),
+                                &tlvs,
                             );
                             write_v4_handshake_frame(&mut tx, true, &hs).await
                         } else if declare_dual {
@@ -1337,11 +1374,13 @@ impl QuicNode {
             let (mut tx, rx) = primary_conn.open_bi().await?;
             let _ = tx.set_priority(ctrl_prio);
             if is_v4 {
+                let tlvs = self.local_capability_tlvs();
                 let hs = build_client_v4_handshake(
                     &self.inner.local_device,
                     &self.inner.config,
                     &InitialHandshakePayload::None,
                     (bulk_bind_accepted && bulk_conn.is_some()).then_some(token),
+                    &tlvs,
                 );
                 write_v4_handshake_frame(&mut tx, true, &hs).await?;
             } else if bulk_bind_accepted && bulk_conn.is_some() {
@@ -1463,11 +1502,13 @@ impl QuicNode {
 
         let (remote_device, server_attestation, protocol) = if is_v4_alpn(&connection) {
             let mode = initial_payload.handshake_mode();
+            let tlvs = self.local_capability_tlvs();
             let client_hs = build_client_v4_handshake(
                 &self.inner.local_device,
                 &self.inner.config,
                 &initial_payload,
                 pair_token,
+                &tlvs,
             );
             let local_caps = client_hs.capabilities;
             write_v4_handshake_frame(&mut ctrl_tx, true, &client_hs).await?;
@@ -1692,6 +1733,7 @@ async fn run_acceptor(
     config: QuicConfig,
     pairing: Arc<BulkPairingTable>,
     local_space_attestation: Arc<StdRwLock<Option<SpaceAttestation>>>,
+    local_capability_tlvs: Arc<StdRwLock<Vec<CapabilityTlv>>>,
     sessions_tx: mpsc::UnboundedSender<PeerSession>,
     active_err_tx: ActiveErrSlot,
 ) {
@@ -1701,6 +1743,7 @@ async fn run_acceptor(
         let config = config.clone();
         let pairing = Arc::clone(&pairing);
         let local_space_attestation = Arc::clone(&local_space_attestation);
+        let local_capability_tlvs = Arc::clone(&local_capability_tlvs);
         let sessions_tx = sessions_tx.clone();
         let active_err_tx = Arc::clone(&active_err_tx);
 
@@ -1745,6 +1788,7 @@ async fn run_acceptor(
                 &config,
                 &pairing,
                 &local_space_attestation,
+                &local_capability_tlvs,
             )
             .await
             {
@@ -1813,6 +1857,7 @@ async fn handle_incoming_primary(
     config: &QuicConfig,
     pairing: &Arc<BulkPairingTable>,
     local_space_attestation: &Arc<StdRwLock<Option<SpaceAttestation>>>,
+    local_capability_tlvs: &Arc<StdRwLock<Vec<CapabilityTlv>>>,
 ) -> Result<PeerSession, TransportError> {
     let remote_fp = extract_peer_fingerprint(&connection)?;
     let trusted = trust.verify_or_record(remote_fp);
@@ -1834,6 +1879,7 @@ async fn handle_incoming_primary(
             config,
             pairing,
             local_space_attestation,
+            local_capability_tlvs,
         )
         .await;
     }
@@ -2028,6 +2074,7 @@ async fn handle_incoming_primary_v4(
     config: &QuicConfig,
     pairing: &Arc<BulkPairingTable>,
     local_space_attestation: &Arc<StdRwLock<Option<SpaceAttestation>>>,
+    local_capability_tlvs: &Arc<StdRwLock<Vec<CapabilityTlv>>>,
 ) -> Result<PeerSession, TransportError> {
     let (mut ctrl_tx, mut ctrl_rx) = connection.accept_bi().await?;
     let _ = ctrl_tx.set_priority(config.control_stream_priority);
@@ -2112,6 +2159,11 @@ async fn handle_incoming_primary_v4(
         local_device.clone(),
         local_caps,
     );
+    if mode != HandshakeMode::TableOnly
+        && let Ok(tlvs) = local_capability_tlvs.read()
+    {
+        attach_local_capability_tlvs(&mut server_hs, &tlvs);
+    }
     server_hs.space_attestation = server_attestation.map(Box::new);
     write_v4_handshake_frame(&mut ctrl_tx, false, &server_hs).await?;
 
@@ -2144,11 +2196,21 @@ async fn handle_incoming_primary_v4(
     Ok(session)
 }
 
+pub(super) fn attach_local_capability_tlvs(hs: &mut ControlHandshakeV4, tlvs: &[CapabilityTlv]) {
+    for tlv in tlvs {
+        if hs.tlvs.iter().any(|existing| existing.tag == tlv.tag) {
+            continue;
+        }
+        let _ = hs.push_tlv(tlv.tag, tlv.value.clone());
+    }
+}
+
 fn build_client_v4_handshake(
     local_device: &DeviceInfo,
     config: &QuicConfig,
     initial_payload: &InitialHandshakePayload<'_>,
     pair_token: Option<[u8; 16]>,
+    local_tlvs: &[CapabilityTlv],
 ) -> ControlHandshakeV4 {
     let mode = initial_payload.handshake_mode();
     let local_caps = config.effective_capabilities_for(local_device.platform, mode);
@@ -2160,6 +2222,7 @@ fn build_client_v4_handshake(
     );
     if mode != HandshakeMode::TableOnly {
         hs.bulk_pair_token = pair_token;
+        attach_local_capability_tlvs(&mut hs, local_tlvs);
     }
     match initial_payload {
         InitialHandshakePayload::CircleInvite(offer) => {
@@ -2499,6 +2562,7 @@ struct PeerSessionExtras {
     port_mapping: StdMutex<Option<PortMappingLease>>,
     transport_path_kind: AtomicU8,
     relay_peer_observed_ip: StdMutex<Option<IpAddr>>,
+    relay_socket: StdMutex<Option<Arc<relay::RelaySocket>>>,
     /// Lock-free shutdown signal for background port-mapping lease renewal. Fired on both
     /// `PeerSession::close()` and `Drop` of the last `Arc<PeerSessionExtras>` clone so the
     /// renewal task never holds a strong `quinn::Connection` clone alive.
@@ -2585,6 +2649,7 @@ impl PeerSession {
                 port_mapping: StdMutex::new(None),
                 transport_path_kind: AtomicU8::new(PATH_KIND_UNSET),
                 relay_peer_observed_ip: StdMutex::new(None),
+                relay_socket: StdMutex::new(None),
                 lease_stop: watch::channel(false).0,
             }),
             protocol,
@@ -2637,6 +2702,37 @@ impl PeerSession {
             .iter()
             .find(|tlv| tlv.tag == tag)
             .map(|tlv| tlv.value.as_slice())
+    }
+
+    fn set_relay_socket(&self, socket: Arc<relay::RelaySocket>) {
+        if let Ok(mut guard) = self.extras.relay_socket.lock() {
+            *guard = Some(socket);
+        }
+    }
+
+    /// Returns `true` when this session runs over a `UBR3` relay socket capable of in-place
+    /// 1-RTT `UBRC` UDP rebinding on mobile network changes (Wi-Fi <-> 5G).
+    #[must_use]
+    pub fn supports_relay_rebind(&self) -> bool {
+        self.extras.relay_socket.lock().is_ok_and(|g| g.is_some())
+    }
+
+    /// Opens a fresh local UDP socket and performs a 1-RTT `UBRC` return-routability rebind on
+    /// the live relay circuit without dropping the QUIC session.
+    pub async fn rebind_relay_udp(
+        &self,
+        timeout: Duration,
+    ) -> Result<RelayPathStatus, TransportError> {
+        let socket = self
+            .extras
+            .relay_socket
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| {
+                TransportError::Handshake("session does not use a rebindable relay socket".into())
+            })?;
+        socket.rebind_udp(timeout).await
     }
 
     /// Takes the initial [`CircleInviteOffer`] delivered atomically in the handshake, if any.

@@ -28,6 +28,13 @@ struct DecodedUspFrame: @unchecked Sendable {
     let image: UIImage
 }
 
+struct RemoteCursorMeta: Sendable {
+    let x: Float
+    let y: Float
+    let visible: Bool
+    let shapeId: UInt64
+}
+
 /// Thin Swift-to-C-ABI bridge wrapping `UnbezelCore.xcframework` (`libunbezel_ios.a`).
 final class UnbezelCoreBridge {
     static let shared = UnbezelCoreBridge()
@@ -482,6 +489,84 @@ final class UnbezelCoreBridge {
 
     func releaseAllInput() {
         unbezel_ios_release_all_input()
+    }
+
+    // MARK: - Zero-Copy Metal Surface, VSync, Token Input & Cursor Metadata
+
+    @discardableResult
+    func attachVideoSurface(
+        metalLayerPtr: UnsafeMutableRawPointer?,
+        width: UInt32,
+        height: UInt32,
+        scale: Float
+    ) -> Bool {
+        unbezel_ios_attach_video_surface(metalLayerPtr, width, height, scale)
+    }
+
+    func resizeVideoSurface(width: UInt32, height: UInt32, scale: Float) {
+        unbezel_ios_resize_video_surface(width, height, scale)
+    }
+
+    func detachVideoSurface() {
+        unbezel_ios_detach_video_surface()
+    }
+
+    func setViewportTransform(
+        zoom: Float,
+        panX: Float,
+        panY: Float,
+        magnifierActive: Bool,
+        magnifierX: Float,
+        magnifierY: Float,
+        magnifierZoom: Float
+    ) {
+        unbezel_ios_set_viewport_transform(
+            zoom,
+            panX,
+            panY,
+            magnifierActive,
+            magnifierX,
+            magnifierY,
+            magnifierZoom
+        )
+    }
+
+    func reportVblank(deltaUs: UInt64, periodUs: UInt64) {
+        unbezel_ios_report_vblank(deltaUs, periodUs)
+    }
+
+    func setRelativeLock(routeToken: UInt64, locked: Bool) {
+        unbezel_ios_set_relative_lock(routeToken, locked)
+    }
+
+    func pointerDelta(routeToken: UInt64, dx: Float, dy: Float) {
+        unbezel_ios_pointer_delta(routeToken, dx, dy)
+    }
+
+    func relativeMouseButton(routeToken: UInt64, button: UInt8, down: Bool) {
+        unbezel_ios_relative_mouse_button(routeToken, button, down)
+    }
+
+    func relativeScroll(routeToken: UInt64, dx: Float, dy: Float) {
+        unbezel_ios_relative_scroll(routeToken, dx, dy)
+    }
+
+    func inputText(_ text: String) {
+        guard !text.isEmpty else { return }
+        text.withCString { cText in
+            unbezel_ios_input_text(cText)
+        }
+    }
+
+    func latestCursor() -> RemoteCursorMeta? {
+        var x: Float = 0
+        var y: Float = 0
+        var visible = false
+        var shapeId: UInt64 = 0
+        guard unbezel_ios_latest_cursor(&x, &y, &visible, &shapeId) else {
+            return nil
+        }
+        return RemoteCursorMeta(x: x, y: y, visible: visible, shapeId: shapeId)
     }
 
     static func parseJson(_ raw: String) -> [String: Any] {

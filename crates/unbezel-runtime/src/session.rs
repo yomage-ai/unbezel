@@ -1628,7 +1628,11 @@ impl LivePeerRuntime {
             | ControlMessage::PortalLayoutSync(_)
             | ControlMessage::DeviceNotification(_)
             | ControlMessage::FileDrag(_)
-            | ControlMessage::DeviceNotificationDismiss(_) => {}
+            | ControlMessage::DeviceNotificationDismiss(_)
+            | ControlMessage::InputText { .. }
+            | ControlMessage::InputFeedback { .. }
+            | ControlMessage::WakeOnLanRequest(_)
+            | ControlMessage::WakeOnLanResult(_) => {}
         }
     }
 

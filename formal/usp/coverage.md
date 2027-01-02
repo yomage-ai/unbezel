@@ -11,6 +11,22 @@
 | 拥塞反馈、限速、Quinn 队列 | `CongestionLoop.LocalOnly` | [发送器](../../crates/unbezel-stream/src/sender/tests/commit.rs)或[传输层](../../crates/unbezel-stream-transport/src/fallback.rs)的 `tlc_congestion_loop` |
 | Windows 边界位移、阻力计时 | `EdgeResistance.Direction` | [tlc_edge_resistance](../../crates/unbezel-runtime/src/usp_stream/pipeline.rs) |
 | CPU 与 GPU 呈现、颜色转换 | `Presentation.Visible` | [tlc_presentation](../../crates/unbezel-runtime/src/usp_stream/pipeline.rs) |
+| 移动端硬件呈现、GPU Surface 同步 Drain、漫游与首帧门禁 | `MobileLifecycle.NoGpuSubmitAfterDetach` | [tlc_mobile_lifecycle](../../crates/unbezel-runtime/tests/tlc_mobile_lifecycle.rs) |
+| 移动端 UU 全屏鼠标手势、80ms 消歧、粘滞修饰键与中断清零 | `MobileGesture.ZeroStuckButtonsOnInterrupt` | [tlc_mobile_gesture](../../crates/unbezel-core/tests/mobile_gesture_contract.rs) |
+| 受控端隐私黑屏归属独占、本机 Esc×3 逃逸与同空间接力不锁屏 | `PrivacyCurtain.SameSpaceHandoffNeverLocks` | [tlc_privacy_curtain](../../crates/unbezel-runtime/src/hub/tests/privacy_curtain.rs) |
+
+### 移动端远控与个人空间扩展验证模型（Phase 5 / 9 扩展与 Phase 12）
+
+下列 7 份扩展/新增模型已全量接入 `scripts/verify-usp.py` 与 `scripts/usp_coverage.py`，经 TLC 全状态空间穷举、负例校验与真实 Rust 逐边重放（7,960 条新增/扩展转换全覆盖）：
+
+| 模型 | 覆盖边界 | 核心性质 | Rust 重放 |
+| --- | --- | --- | --- |
+| [ControlLease](ControlLease.tla)（`extended`，4,616 边） | `Personal` 模式抢占 `ControlBusy` 回收、租约受控 `InputText`、撤权同步清租约 | `Exclusive`、`FreshGrant`、`EvictionDelivered`、`NoPingPong`、`RevokeClearsLease` | [tlc_control_lease](../../crates/unbezel-runtime/src/hub/tests/focus_contract.rs) |
+| [InputFocus](InputFocus.tla)（`extended`，366 边） | 移动端 `RemoteWindow` + `RelativeLock`（UU 风格 `PointerDelta`）、退后台与 `ControlBusy` 回收 | `LocalWins`、`UnlockClean`、`Ownership`、`NoStaleDelta` | [tlc_input_focus](../../crates/unbezel-core/tests/input_focus.rs) |
+| [StreamPermission](StreamPermission.tla)（`extended`，576 边） / [SenderRevocation](SenderRevocation.tla)（`extended`，140 边） | 个人空间远程访问权限与 `allow_agent` 解耦、撤权同步清租约且隔离同空间他端 | `ContinuousGrant`、`PreserveValid`、`DecoupledAccess`、`LeaseRevokedWithPermission`、`LeaseClearedOnRevoke`、`OtherPeerIsolated`、`Recovery` | [tlc_permissions](../../crates/unbezel-runtime/src/hub/tests/revocation.rs) |
+| [MobileLifecycle](MobileLifecycle.tla)（1,385 边） | 前后台切换、GPU Surface 同步 Drain 解绑、Wi-Fi↔5G `UBRC` 重绑 / `DirectWan` 路径升级与首帧门禁 | `NoGpuSubmitAfterDetach`、`NoBlindInputBeforeFirstFrame`、`NewSessionNeverStoppedByStaleEvent`、`UpgradePreservesParams` | [tlc_mobile_lifecycle](../../crates/unbezel-runtime/tests/tlc_mobile_lifecycle.rs) |
+| [MobileGesture](MobileGesture.tla)（840 边） | 全屏默认鼠标模拟 / 直接触控双模式、80ms 消歧、拖拽配对、粘滞修饰键与外部中断清零 | `SingleActiveGesture`、`ZeroStuckButtonsOnInterrupt`、`DragAlwaysPaired`、`ViewOnlyBlocksMutation` | [tlc_mobile_gesture](../../crates/unbezel-core/tests/mobile_gesture_contract.rs) |
+| [PrivacyCurtain](PrivacyCurtain.tla)（37 边） | 隐私黑屏归属独占、本机 `Esc×3` 撤幕不锁屏、同空间无缝接力不误锁屏与断连/崩溃 RAII 锁屏 | `ExclusiveCurtainHolder`、`LocalEscapeAlwaysWins`、`SameSpaceHandoffNeverLocks`、`NoOrphanCurtainOnDisconnect` | [tlc_privacy_curtain](../../crates/unbezel-runtime/src/hub/tests/privacy_curtain.rs) |
 
 每个受影响的边界都要更新对应的实现重放。新增事件、状态、假设或性质时，同步修改模型和故障对照。现有抽象仍然成立时，可在下面另起一行，写明已有动作怎样覆盖新情况，以及实现重放增加了哪项断言。格式为 `- 模型名.性质名 说明`。脚本只认可本次差异新增的记录，评审人仍须核对说明和断言是否充分。
 
@@ -25,3 +41,8 @@
 - EdgeResistance.Direction 移除 PortalSlot 后，边缘推送方向判定、内缩清零与停留计时保持不变；2D 共享边分段仅按全局坐标计算预热区间与目标邻居。重放在保留全部轨迹逐向核对的基础上，增加同边双设备 2D 堆叠场景，核对推边方向与 `EdgeApproach` 子区间、内缩撤回清零及达标越界切入目标。
 - Presentation.Visible 拆分 `usp_stream` 为模块化目录并接入 Windows D3D11 + DirectComposition 零拷贝呈现后，接收管线通过会话级 `ViewerPresentationHandle`/`ViewerPresentationReader` 无锁读取呈现目标，沿用原有原始画面与只读降级路径（Windows 端在启用 `PREFER_GPU_SURFACE` 时优先交付 `WinD3D11HybridCasComposer` / 共享句柄零拷贝 `WinDxgiSurface`，降级或不可用时安全回落 CPU RGBA）。重放在 `tlc_presentation` 中全程经由 `ViewerPresentationHandle::standalone` 与 `reader.resolve` 驱动每一条轨迹，并核对句柄释放后状态清零且未污染可见画面。
 - CongestionLoop.LocalOnly 拆分 `MediaTransportDialer` 与 `SenderPipeline` 后，Peer QUIC 发送回退沿用 1.25x 微秒限速、64 KiB 内部缓冲上限与 32 KiB 紧急预留，WAN 发送配置保持限速与有界细化而不污染网络速率估算。新增运行时重放 `usp_stream::pipeline::tlc_congestion_loop` 对每条 `CongestionLoop` 轨迹核对运行时限速比例、缓冲上限和 WAN 发送器配置。
+- MobileGesture.ZeroStuckButtonsOnInterrupt 在 `crates/unbezel-core/src/mobile_gesture.rs` 实现纯 Rust 确定的 UU 风格全屏鼠标手势状态机 `MobileGestureMachine`（默认 `Pointer` / `DirectTouch` 双模式、80ms 双指扩散率与质心位移消歧、1.0x–4.0x GPU 缩放、拖拽锁、粘滞修饰键与只读门禁）。`tlc_mobile_gesture` 通过 BFS 最短见证路径逐边重放 `MobileGesture.tla` 全部 840 条 TLC 转换，核对全部 5 类外部中断与进入 `view_only` 时的原子成对抬键/清零与单活手势约束。
+- MobileLifecycle.NoGpuSubmitAfterDetach 新增 `crates/unbezel-runtime/tests/tlc_mobile_lifecycle.rs`，通过 BFS 逐边重放 `MobileLifecycle.tla` 全部 1,385 条 TLC 转换驱动真实 `HeadlessMobilePresenter`、`UspStreamRequest`、`DeskEngine` 与 `MobileGestureMachine`，核对 `detach_sync()` 同步栅栏阻断后台 GPU 提交、`FirstFrameGate` 首帧前阻断盲操、过期会话 `StreamStop` 不停新会话以及漫游/路径升级严格保持显示与控制参数。
+- PrivacyCurtain.SameSpaceHandoffNeverLocks 新增 `crates/unbezel-runtime/src/hub/tests/privacy_curtain.rs`，通过 BFS 逐边重放 `PrivacyCurtain.tla` 全部 37 条 TLC 转换驱动真实 `DeskHubRuntime`，核对隐私黑屏持有者独占、`Esc×3` 本机物理逃逸优先且不锁屏、同个人空间成员接力抢占绝不误触 `lock_on_disconnect` 以及断连/崩溃 RAII 撤幕并按策略锁屏；同时 `hub.rs::handle_incoming_input_text` 修复无副作用精确活跃代次校验并通过 `ControlLease.tla` 扩展 4,616 边逐边重放。
+- Presentation.Visible 移动端（iOS Metal / Android GLES3）通过 `ViewerPresentationHandle::register_mobile_gpu_presenter` 与 `ViewerPresentationReader::active_mobile_gpu_presenter` 挂载零拷贝 `MobileSurfacePresenter`，接收管线仅在 `attached` 门禁为真时直呈解码帧、脏矩形与硬件光标，解绑或注销后立即停止移动端提交并保持既有桌面原始画面与只读降级路径不变。重放在 `crates/unbezel-runtime/src/usp_stream/pipeline.rs::tlc_presentation` 中增加对 `ViewerPresentationHandle::register_mobile_gpu_presenter`、`ViewerPresentationReader::active_mobile_gpu_presenter` 与 `unregister_mobile_gpu_presenter` 的回归断言，核对挂载可见、解绑门禁阻断与注销清理均不污染既有可见画面。
+- MobileLifecycle.NoGpuSubmitAfterDetach 在 `AndroidGlesPresenter` 增加 RAII `EglCurrentGuard` 跨线程自动解绑、`IosMetalPresenter`/`AndroidGlesPresenter`/`HeadlessMobilePresenter` 补充静态 0 B/f 桌面轻量零拷贝缓存重绘 `re_present_cached_frame`、`PlatformVsyncTracker::report_vblank_delta` 对齐 `monotonic_now_us()` 纪元并修复 iOS `CADisplayLink` 主队列异步销毁 UAF；所有缓存重绘与帧提交仍严格受 `attached` 与 `detach_sync()` 同步栅栏约束。重放在 `crates/unbezel-runtime/tests/tlc_mobile_lifecycle.rs::tlc_mobile_lifecycle` 末尾增加静态缩放/旋转/光标缓存重绘在 `detach_sync()` 后严格归零阻断的回归断言。

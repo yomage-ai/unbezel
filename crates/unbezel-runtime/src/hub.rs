@@ -9,6 +9,7 @@ mod mobile;
 mod notify;
 mod screens;
 mod table_metadata;
+pub mod wol;
 mod workspace;
 
 use std::{
@@ -33,7 +34,7 @@ use unbezel_core::{
     default_alignment_for_edge,
 };
 use unbezel_platform::{
-    ClipboardBackend, DisplayProfileGuard, EdgeCatcher, InputCapture, InputInjector,
+    ClipboardBackend, DisplayProfileGuard, EdgeCatcher, InputCapture, InputInjector, PlatformError,
     PlatformEvent, PrivacyCurtainGuard, ScreenCapture,
 };
 use unbezel_proto::{
@@ -43,13 +44,16 @@ use unbezel_proto::{
     DeviceInfo, DeviceMode, DeviceNotification, DeviceNotificationDismiss, DeviceRole,
     DeviceUpdateStatus, DisplayProfileAck, DisplaySpec, Edge, FileEntry, FileOpResponse,
     FileReadRequest, FileWritePrepareRequest, FocusState, InlineClipboard, KeyCode, KeyState,
-    MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT, MODIFIER_CONTROL_LEFT, MODIFIER_CONTROL_RIGHT,
-    MODIFIER_META_LEFT, MODIFIER_META_RIGHT, MODIFIER_SHIFT_LEFT, MODIFIER_SHIFT_RIGHT,
-    MouseButton, OverwritePolicy, PayloadId, PayloadKind, PayloadOffer, PeerAccessPolicy,
-    PermissionPolicy, Platform, PrivacyCurtainConfig, PrivacyCurtainState, RemoteCommandRequest,
-    RemoteCommandResult, RemoteDiagnosticsResponse, ScreenCaptureRequest, SharedTableItem,
-    SharedTableKind, ShelfItem, SpaceSyncMessage, UiTreeRequest, UiTreeResponse, UnbezelLogEntry,
-    UpdateTriggerRequest, WakeDisplayResult, WanP2pSignal, is_modifier_in_mask,
+    MAX_INPUT_TEXT_BYTES, MODIFIER_ALT_LEFT, MODIFIER_ALT_RIGHT, MODIFIER_CONTROL_LEFT,
+    MODIFIER_CONTROL_RIGHT, MODIFIER_META_LEFT, MODIFIER_META_RIGHT, MODIFIER_SHIFT_LEFT,
+    MODIFIER_SHIFT_RIGHT, MouseButton, OverwritePolicy, PayloadId, PayloadKind, PayloadOffer,
+    PeerAccessPolicy, PeerRelation, PermissionPolicy, Platform, PrivacyCurtainConfig,
+    PrivacyCurtainState, RemoteCommandRequest, RemoteCommandResult, RemoteDiagnosticsResponse,
+    RemoteDisplayInfo, RemoteInputErrorCode, ScreenCaptureRequest, SharedTableItem,
+    SharedTableKind, ShelfItem, SpaceSyncMessage, TLV_TAG_DISPLAY_METADATA, TLV_TAG_WOL_MAC_ADDRS,
+    UiTreeRequest, UiTreeResponse, UnbezelLogEntry, UpdateTriggerRequest, WakeDisplayResult,
+    WakeOnLanRequest, WakeOnLanResult, WanP2pSignal, decode_display_metadata_tlv,
+    decode_wol_macs_tlv, is_modifier_in_mask, is_valid_wol_mac,
 };
 use unbezel_stream_transport::{USP_HEADER_LEN, USP_VERSION};
 use unbezel_transport::{
@@ -333,6 +337,19 @@ pub struct HubPeerSnapshot {
     /// `true` when `seam_edge` is currently established through chain offline bridge-collapse.
     #[serde(default)]
     pub is_bridged: bool,
+    /// Complete per-display geometry and label metadata (populated from v4 TLV or synthesized
+    /// from `device.display` + `monitors`).
+    #[serde(default)]
+    pub displays: Vec<RemoteDisplayInfo>,
+    /// `true` when this peer supports lease-governed `ControlMessage::InputText`.
+    #[serde(default)]
+    pub supports_input_text: bool,
+    /// `true` when this peer supports same-Personal-Space Wake-on-LAN proxy requests.
+    #[serde(default)]
+    pub supports_wake_on_lan: bool,
+    /// Hardware LAN MAC addresses advertised by this peer via `TLV_TAG_WOL_MAC_ADDRS`.
+    #[serde(default)]
+    pub wol_mac_addrs: Vec<[u8; 6]>,
 }
 
 impl HubPeerSnapshot {
@@ -393,6 +410,10 @@ pub struct HubConfig {
     /// Automatically materialize incoming `Personal` clipboard offers up to this byte limit (`0` = manual/lazy only).
     pub auto_materialize_clipboard_max_bytes: u64,
     pub allow_agent: bool,
+    /// Explicit override decoupling Personal Space remote desktop viewing/adaptive-display from
+    /// automation `allow_agent`. When `None` (legacy default), follows `allow_agent &&
+    /// permission_policy.screenshot`.
+    pub allow_remote_access: Option<bool>,
     pub permission_policy: PermissionPolicy,
     pub local_fingerprint: String,
     pub device_mode: DeviceMode,
@@ -441,6 +462,7 @@ impl HubConfig {
             file_clipboard: true,
             auto_materialize_clipboard_max_bytes: 0,
             allow_agent: true,
+            allow_remote_access: None,
             permission_policy: PermissionPolicy::from_allow_agent(true),
             local_fingerprint: String::new(),
             device_mode: DeviceMode::Personal,
@@ -879,6 +901,57 @@ pub enum HubCommand {
         modifiers: Vec<KeyCode>,
         key: KeyCode,
     },
+    /// Sends a relative pointer movement delta (`DatagramFrame::PointerDelta`) for UU-style
+    /// mobile mouse emulation without forcing an absolute cursor warp.
+    RemoteWindowPointerDelta {
+        target: DeviceId,
+        dx: f32,
+        dy: f32,
+    },
+    /// Sends a mouse button press/release at the remote host's current cursor position.
+    RemoteWindowRelativeMouseButton {
+        target: DeviceId,
+        button: MouseButton,
+        state: ButtonState,
+    },
+    /// Sends a scroll gesture at the remote host's current cursor position.
+    RemoteWindowRelativeScroll {
+        target: DeviceId,
+        dx: f32,
+        dy: f32,
+    },
+    /// Sends a lease-governed Unicode/IME text commit (`ControlMessage::InputText`) to `target`.
+    RemoteWindowInputText {
+        target: DeviceId,
+        text: String,
+    },
+    /// Updates the Personal Space remote desktop access override independent of automation `allow_agent`.
+    SetAllowRemoteAccess {
+        allow: Option<bool>,
+    },
+    /// Dispatches a Wake-on-LAN magic packet locally (`proxy_peer == None`) or via an online
+    /// same-Personal-Space LAN peer (`proxy_peer == Some(id)`).
+    SendWakeOnLan {
+        target_fingerprint: String,
+        target_device_id: Option<DeviceId>,
+        mac_address: [u8; 6],
+        broadcast_ipv4: Option<[u8; 4]>,
+        proxy_peer: Option<DeviceId>,
+        reply: oneshot::Sender<Result<WakeOnLanResult, String>>,
+    },
+    /// Attempts in-place 1-RTT `UBRC` UDP rebinding on a relayed peer session (Wi-Fi <-> 5G).
+    RebindPeerRelayUdp {
+        peer_id: DeviceId,
+        timeout: Duration,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Sends an immediate control-channel heartbeat probe and reports whether an ACK arrived
+    /// within `timeout` (used on mobile foreground resume before deciding to reconnect).
+    ProbePeerControl {
+        peer_id: DeviceId,
+        timeout: Duration,
+        reply: oneshot::Sender<bool>,
+    },
     /// Triggers an outer-edge crossing from the active `SlideScreen` viewport on `monitor_index`
     /// (stepping back to a chained parent / local host, chaining into an adjacent `SlideScreen`
     /// peer, or occupied-return-edge toggle-back when `return_edge` is `OsInternal`).
@@ -1306,6 +1379,13 @@ pub enum HubNotification {
         from: DeviceId,
         dismiss: DeviceNotificationDismiss,
     },
+    /// Emitted when the controlled host reports a structured input error (e.g. Windows SAS
+    /// requires the elevated input helper).
+    RemoteInputFeedback {
+        source: DeviceId,
+        code: RemoteInputErrorCode,
+        message: String,
+    },
     Warning(String),
 }
 
@@ -1618,6 +1698,104 @@ impl DeskHubClient {
             modifiers,
             key,
         })
+    }
+
+    pub fn remote_window_pointer_delta(
+        &self,
+        target: DeviceId,
+        dx: f32,
+        dy: f32,
+    ) -> Result<(), String> {
+        self.send(HubCommand::RemoteWindowPointerDelta { target, dx, dy })
+    }
+
+    pub fn remote_window_relative_mouse_button(
+        &self,
+        target: DeviceId,
+        button: MouseButton,
+        state: ButtonState,
+    ) -> Result<(), String> {
+        self.send(HubCommand::RemoteWindowRelativeMouseButton {
+            target,
+            button,
+            state,
+        })
+    }
+
+    pub fn remote_window_relative_scroll(
+        &self,
+        target: DeviceId,
+        dx: f32,
+        dy: f32,
+    ) -> Result<(), String> {
+        self.send(HubCommand::RemoteWindowRelativeScroll { target, dx, dy })
+    }
+
+    pub fn remote_window_input_text(&self, target: DeviceId, text: String) -> Result<(), String> {
+        self.send(HubCommand::RemoteWindowInputText { target, text })
+    }
+
+    pub fn set_allow_remote_access(&self, allow: Option<bool>) -> Result<(), String> {
+        self.send(HubCommand::SetAllowRemoteAccess { allow })
+    }
+
+    pub async fn send_wake_on_lan(
+        &self,
+        target_fingerprint: String,
+        target_device_id: Option<DeviceId>,
+        mac_address: [u8; 6],
+        broadcast_ipv4: Option<[u8; 4]>,
+        proxy_peer: Option<DeviceId>,
+    ) -> Result<WakeOnLanResult, String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::SendWakeOnLan {
+            target_fingerprint,
+            target_device_id,
+            mac_address,
+            broadcast_ipv4,
+            proxy_peer,
+            reply: tx,
+        })?;
+        tokio::time::timeout(Duration::from_secs(6), rx)
+            .await
+            .map_err(|_| "Wake-on-LAN request timed out".to_owned())?
+            .map_err(|_| "hub closed before Wake-on-LAN reply".to_owned())?
+    }
+
+    pub async fn rebind_peer_relay_udp(
+        &self,
+        peer_id: DeviceId,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.send(HubCommand::RebindPeerRelayUdp {
+            peer_id,
+            timeout,
+            reply: tx,
+        })?;
+        tokio::time::timeout(timeout + Duration::from_secs(1), rx)
+            .await
+            .map_err(|_| "relay UDP rebind timed out".to_owned())?
+            .map_err(|_| "hub closed before relay UDP rebind reply".to_owned())?
+    }
+
+    pub async fn probe_peer_control(&self, peer_id: DeviceId, timeout: Duration) -> bool {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .send(HubCommand::ProbePeerControl {
+                peer_id,
+                timeout,
+                reply: tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        tokio::time::timeout(timeout + Duration::from_millis(200), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
     }
 
     pub async fn exec_local_action(
@@ -2406,6 +2584,10 @@ struct ConnectedPeer {
     supports_wan_p2p_symmetric_v2: bool,
     supports_workspace_v1: bool,
     supports_device_notify: bool,
+    supports_input_text: bool,
+    supports_wake_on_lan: bool,
+    remote_displays: Vec<RemoteDisplayInfo>,
+    wol_mac_addrs: Vec<[u8; 6]>,
     echoed_inline_cap_probe: bool,
     notify_gate: notify::PeerNotifyGate,
     table_drops: TableDrops,
@@ -2715,6 +2897,9 @@ pub struct DeskHubRuntime {
     pending_file_pushes: HashMap<u64, PendingPeerRpc<FileOpResponse>>,
     pending_file_pulls: HashMap<u64, PendingHubPull>,
     pending_diagnostics: HashMap<u64, PendingDiagRpc>,
+    pending_wol: HashMap<u64, PendingPeerRpc<WakeOnLanResult>>,
+    pending_probes: HashMap<(DeviceId, u64), (Instant, oneshot::Sender<bool>)>,
+    next_probe_seq: u64,
     active_cmd_cancels: Arc<OrderedMutex<HashMap<u64, watch::Sender<bool>>>>,
     agent_lease_until: Option<Instant>,
     flight: FlightRecorder,
@@ -2976,6 +3161,9 @@ impl DeskHubRuntime {
             pending_file_pushes: HashMap::new(),
             pending_file_pulls: HashMap::new(),
             pending_diagnostics: HashMap::new(),
+            pending_wol: HashMap::new(),
+            pending_probes: HashMap::new(),
+            next_probe_seq: 1,
             active_cmd_cancels: Arc::new(OrderedMutex::new(
                 HashMap::new(),
                 LockRank::SESSION_STATE,
@@ -3438,6 +3626,18 @@ impl DeskHubRuntime {
         let v4_supports_usp_stream = is_v4 && remote_caps.contains(ControlCapabilities::USP_STREAM);
         let v4_supports_workspace_v1 =
             is_v4 && remote_caps.contains(ControlCapabilities::WORKSPACE_V1);
+        let v4_supports_input_text =
+            is_v4 && negotiated_caps.contains(ControlCapabilities::INPUT_TEXT);
+        let v4_supports_wake_on_lan =
+            is_v4 && is_personal_link && negotiated_caps.contains(ControlCapabilities::WAKE_ON_LAN);
+        let v4_remote_displays = session
+            .remote_capability_tlv(TLV_TAG_DISPLAY_METADATA)
+            .and_then(|raw| decode_display_metadata_tlv(raw).ok())
+            .unwrap_or_default();
+        let v4_wol_mac_addrs = session
+            .remote_capability_tlv(TLV_TAG_WOL_MAC_ADDRS)
+            .and_then(|raw| decode_wol_macs_tlv(raw).ok())
+            .unwrap_or_default();
         let v4_full_fp_hex = v4_supports_wan_p2p.then(|| session.remote_fingerprint().full_hex());
 
         self.peers.insert(
@@ -3470,6 +3670,10 @@ impl DeskHubRuntime {
                 supports_workspace_v1: v4_supports_workspace_v1,
                 supports_device_notify: is_v4
                     && remote_caps.contains(ControlCapabilities::DEVICE_NOTIFY),
+                supports_input_text: v4_supports_input_text,
+                supports_wake_on_lan: v4_supports_wake_on_lan,
+                remote_displays: v4_remote_displays,
+                wol_mac_addrs: v4_wol_mac_addrs,
                 echoed_inline_cap_probe: false,
                 notify_gate: notify::PeerNotifyGate::new(now),
                 table_drops,
@@ -4047,8 +4251,33 @@ impl DeskHubRuntime {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn remove_peer_internal(&mut self, peer_id: &DeviceId, reason: &str, close_quic: bool) {
         self.revoke_drag(peer_id);
+        let departing_is_personal_space = self.is_same_personal_space_peer(peer_id);
+        let probe_keys: Vec<(DeviceId, u64)> = self
+            .pending_probes
+            .keys()
+            .filter(|(id, _)| id == peer_id)
+            .cloned()
+            .collect();
+        for key in probe_keys {
+            if let Some((_, reply)) = self.pending_probes.remove(&key) {
+                let _ = reply.send(false);
+            }
+        }
+        let wol_ids: Vec<u64> = self
+            .pending_wol
+            .iter()
+            .filter_map(|(&id, p)| (p.peer_id == *peer_id).then_some(id))
+            .collect();
+        for id in wol_ids {
+            if let Some(pending) = self.pending_wol.remove(&id) {
+                let _ = pending
+                    .reply
+                    .send(Err(format!("Wake-on-LAN proxy `{peer_id}` disconnected")));
+            }
+        }
         self.revoke_file_clipboard(Some(peer_id));
         if let Some(entry) = self.peers.remove(peer_id) {
             if let Some(placed) = self.engine.layout().get(peer_id) {
@@ -4084,7 +4313,9 @@ impl DeskHubRuntime {
             .retain(|_, lease| lease.peer_id != *peer_id);
         self.clear_usp_viewer_for_peer(peer_id);
         self.restore_display_profiles_for_peer(Some(peer_id));
-        self.teardown_privacy_curtain_for_peer(Some(peer_id), true);
+        let handoff_active =
+            departing_is_personal_space && self.has_active_same_space_controller_excluding(peer_id);
+        self.teardown_privacy_curtain_for_peer_ex(Some(peer_id), true, handoff_active);
         self.remote_privacy_states.remove(peer_id);
         self.had_remote_control_peers.remove(peer_id);
         self.locally_escaped_peers.remove(peer_id);
@@ -6327,6 +6558,118 @@ impl DeskHubRuntime {
                     });
                 }
             }
+            HubCommand::RemoteWindowPointerDelta { target, dx, dy } => {
+                if self.peers.contains_key(&target)
+                    && self.effective_peer_policy(&target).input_control
+                {
+                    self.dispatch_engine(EngineInput::RemoteWindowPointerDelta { target, dx, dy });
+                }
+            }
+            HubCommand::RemoteWindowRelativeMouseButton {
+                target,
+                button,
+                state,
+            } => {
+                if self.peers.contains_key(&target)
+                    && self.effective_peer_policy(&target).input_control
+                {
+                    self.dispatch_engine(EngineInput::RemoteWindowRelativeMouseButton {
+                        target,
+                        button,
+                        state,
+                    });
+                }
+            }
+            HubCommand::RemoteWindowRelativeScroll { target, dx, dy } => {
+                if self.peers.contains_key(&target)
+                    && self.effective_peer_policy(&target).input_control
+                {
+                    self.dispatch_engine(EngineInput::RemoteWindowRelativeScroll {
+                        target,
+                        dx,
+                        dy,
+                    });
+                }
+            }
+            HubCommand::RemoteWindowInputText { target, text } => {
+                if self
+                    .peers
+                    .get(&target)
+                    .is_some_and(|p| p.supports_input_text)
+                    && self.effective_peer_policy(&target).input_control
+                {
+                    self.dispatch_engine(EngineInput::RemoteWindowInputText { target, text });
+                }
+            }
+            HubCommand::SetAllowRemoteAccess { allow } => {
+                self.config.allow_remote_access = allow;
+                self.enforce_usp_sender_permissions();
+            }
+            HubCommand::SendWakeOnLan {
+                target_fingerprint,
+                target_device_id,
+                mac_address,
+                broadcast_ipv4,
+                proxy_peer,
+                reply,
+            } => {
+                self.handle_send_wake_on_lan(
+                    target_fingerprint,
+                    target_device_id,
+                    mac_address,
+                    broadcast_ipv4,
+                    proxy_peer,
+                    reply,
+                );
+            }
+            HubCommand::RebindPeerRelayUdp {
+                peer_id,
+                timeout,
+                reply,
+            } => {
+                let Some(peer) = self.peers.get(&peer_id) else {
+                    let _ = reply.send(Err("peer is not connected".to_owned()));
+                    return false;
+                };
+                if !peer.session.supports_relay_rebind() {
+                    let _ = reply.send(Err(
+                        "peer session does not use a rebindable relay socket".to_owned()
+                    ));
+                    return false;
+                }
+                let session = peer.session.clone();
+                tokio::spawn(async move {
+                    let res = session
+                        .rebind_relay_udp(timeout)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string());
+                    let _ = reply.send(res);
+                });
+            }
+            HubCommand::ProbePeerControl {
+                peer_id,
+                timeout,
+                reply,
+            } => {
+                if !self.peers.contains_key(&peer_id) {
+                    let _ = reply.send(false);
+                    return false;
+                }
+                // Tag probe timestamps in the upper bit range so normal wall-clock heartbeats
+                // never collide with active foreground control probes.
+                let token = (1_u64 << 62) | self.next_probe_seq;
+                self.next_probe_seq = self.next_probe_seq.wrapping_add(1).max(1);
+                if self
+                    .enqueue_control(&peer_id, ControlMessage::Heartbeat { sent_at_ms: token })
+                    .is_err()
+                {
+                    let _ = reply.send(false);
+                    return false;
+                }
+                self.pending_probes
+                    .insert((peer_id, token), (Instant::now() + timeout, reply));
+            }
             HubCommand::SlideCrossOuterEdge {
                 monitor_index,
                 edge,
@@ -6600,7 +6943,11 @@ impl DeskHubRuntime {
                     ControlMessage::HeartbeatAck { sent_at_ms },
                 );
             }
-            ControlMessage::HeartbeatAck { .. } => {
+            ControlMessage::HeartbeatAck { sent_at_ms } => {
+                if let Some((_, reply)) = self.pending_probes.remove(&(peer_id.clone(), sent_at_ms))
+                {
+                    let _ = reply.send(true);
+                }
                 self.dispatch_engine(EngineInput::HeartbeatReceived {
                     device: peer_id.clone(),
                     now_ms,
@@ -6667,7 +7014,30 @@ impl DeskHubRuntime {
                         held.contains(&KeyCode::AltLeft) || held.contains(&KeyCode::AltRight);
                     if has_ctrl && has_alt {
                         let _ = self.injector.release_all();
-                        let _ = self.injector.send_sas();
+                        if let Err(err) = self.injector.send_sas() {
+                            let code = match err {
+                                PlatformError::PermissionDenied(_) => {
+                                    RemoteInputErrorCode::SasElevationRequired
+                                }
+                                _ => RemoteInputErrorCode::Unspecified,
+                            };
+                            let message = format!(
+                                "Windows 安全选项（Ctrl+Alt+Del）发送失败：{err}。请在 Windows 端开启提权输入助手或以管理员身份运行。"
+                            );
+                            let _ = self
+                                .notify_tx
+                                .send(HubNotification::Warning(message.clone()));
+                            if self
+                                .peers
+                                .get(peer_id)
+                                .is_some_and(|p| p.supports_input_text)
+                            {
+                                let _ = self.enqueue_control(
+                                    peer_id,
+                                    ControlMessage::InputFeedback { code, message },
+                                );
+                            }
+                        }
                         return;
                     }
                 }
@@ -7137,6 +7507,13 @@ impl DeskHubRuntime {
                 });
             }
             ControlMessage::ControlLeaseChanged(info) => {
+                if info
+                    .holder
+                    .as_ref()
+                    .is_some_and(|h| *h != self.local_device.id)
+                {
+                    self.revoke_local_control_of_peer(peer_id, now_ms);
+                }
                 let _ = self.notify_tx.send(HubNotification::ControlLeaseChanged(info));
             }
             ControlMessage::MobileTable(request) => self.mobile_request(peer_id, *request),
@@ -7544,6 +7921,26 @@ impl DeskHubRuntime {
             ControlMessage::DeviceNotificationDismiss(dismiss) => {
                 self.handle_incoming_device_notification_dismiss(peer_id, *dismiss);
             }
+            ControlMessage::InputText { generation, text } => {
+                self.handle_incoming_input_text(peer_id, generation, &text);
+            }
+            ControlMessage::InputFeedback { code, message } => {
+                let _ = self.notify_tx.send(HubNotification::RemoteInputFeedback {
+                    source: peer_id.clone(),
+                    code,
+                    message,
+                });
+            }
+            ControlMessage::WakeOnLanRequest(req) => {
+                self.handle_incoming_wake_on_lan_request(peer_id, &req);
+            }
+            ControlMessage::WakeOnLanResult(res) => {
+                if let Some(pending) = self.pending_wol.remove(&res.request_id)
+                    && pending.peer_id == *peer_id
+                {
+                    let _ = pending.reply.send(Ok(*res));
+                }
+            }
             // Legacy v0.3.x clients may still send `PortalLayoutSync`; global 2D coordinates are
             // the single source of truth so ignore wire portal slots gracefully.
             ControlMessage::PortalLayoutSync(_)
@@ -7825,16 +8222,22 @@ impl DeskHubRuntime {
             .personal_desk
             .as_ref()
             .and_then(|d| d.space().member_admission(&fp));
+        let monitors = self
+            .engine
+            .layout()
+            .get(id)
+            .map_or_default(|p| p.monitors().to_vec());
+        let displays = if entry.remote_displays.is_empty() {
+            RemoteDisplayInfo::from_display_and_monitors(&device.display, &monitors)
+        } else {
+            entry.remote_displays.clone()
+        };
         Some(HubPeerSnapshot {
             native_file_drag: self.drag_allowed(id),
             generation: entry.conn_gen,
             layout_conflict: self.screen_conflict(id),
             screen_off: self.engine.layout().is_asleep(id),
-            monitors: self
-                .engine
-                .layout()
-                .get(id)
-                .map_or_default(|p| p.monitors().to_vec()),
+            monitors,
             device,
             fingerprint: fp,
             admission,
@@ -7852,6 +8255,10 @@ impl DeskHubRuntime {
             can_demote_to_physical: self.engine.can_demote_slide_to_physical(id),
             seam_edge,
             is_bridged,
+            displays,
+            supports_input_text: entry.supports_input_text,
+            supports_wake_on_lan: entry.supports_wake_on_lan,
+            wol_mac_addrs: entry.wol_mac_addrs.clone(),
         })
     }
 
@@ -7886,16 +8293,18 @@ impl DeskHubRuntime {
                 .as_ref()
                 .and_then(|d| d.space().member_admission(&dormant.fingerprint));
             let (seam_edge, is_bridged) = self.peer_seam_info(id);
+            let monitors = self
+                .engine
+                .layout()
+                .get(id)
+                .map_or_default(|p| p.monitors().to_vec());
+            let displays = RemoteDisplayInfo::from_display_and_monitors(&device.display, &monitors);
             out.push(HubPeerSnapshot {
                 native_file_drag: false,
                 generation: 0,
                 layout_conflict: self.screen_conflict(id),
                 screen_off: self.engine.layout().is_asleep(id),
-                monitors: self
-                    .engine
-                    .layout()
-                    .get(id)
-                    .map_or_default(|p| p.monitors().to_vec()),
+                monitors,
                 device,
                 fingerprint: dormant.fingerprint.clone(),
                 admission,
@@ -7913,6 +8322,10 @@ impl DeskHubRuntime {
                 can_demote_to_physical: false,
                 seam_edge,
                 is_bridged,
+                displays,
+                supports_input_text: false,
+                supports_wake_on_lan: false,
+                wol_mac_addrs: Vec::new(),
             });
         }
         // Include non-paused offline Personal Space members using their collision-safe spatial
@@ -7935,12 +8348,15 @@ impl DeskHubRuntime {
                 .and_then(|d| d.space().member_admission(fp_lower));
             seen_fps.insert(fp_lower.clone());
             let (seam_edge, is_bridged) = self.peer_seam_info(dev_id);
+            let monitors = placed.monitors().to_vec();
+            let displays =
+                RemoteDisplayInfo::from_display_and_monitors(&placed.info.display, &monitors);
             out.push(HubPeerSnapshot {
                 native_file_drag: false,
                 generation: 0,
                 layout_conflict: self.screen_conflict(dev_id),
                 screen_off: false,
-                monitors: placed.monitors().to_vec(),
+                monitors,
                 device: placed.info.clone(),
                 fingerprint: fp_lower.clone(),
                 admission,
@@ -7958,6 +8374,10 @@ impl DeskHubRuntime {
                 can_demote_to_physical: false,
                 seam_edge,
                 is_bridged,
+                displays,
+                supports_input_text: false,
+                supports_wake_on_lan: false,
+                wol_mac_addrs: Vec::new(),
             });
         }
         out.sort_by(|a, b| a.device.id.cmp(&b.device.id));
@@ -8773,18 +9193,38 @@ impl DeskHubRuntime {
         }
     }
 
-    fn allows_usp_sender(
+    pub(super) fn allows_usp_sender(
         config: &HubConfig,
         policies: &HashMap<DeviceId, PeerAccessPolicy>,
         id: &DeviceId,
     ) -> bool {
-        config.allow_agent
-            && policies
-                .get(id)
-                .cloned()
-                .unwrap_or_default()
-                .effective_agent_policy(&config.permission_policy)
-                .screenshot
+        let peer_policy = policies.get(id).cloned().unwrap_or_default();
+        if peer_policy.relation == PeerRelation::CircleMember {
+            return false;
+        }
+        match config.allow_remote_access {
+            Some(false) => false,
+            Some(true) => {
+                // Personal Space remote desktop viewing is decoupled from automation `allow_agent`,
+                // while still honoring explicit per-peer `agent_override` denials and SharedDevice bounds.
+                if peer_policy.relation == PeerRelation::Personal {
+                    peer_policy
+                        .agent_override
+                        .as_ref()
+                        .is_none_or(|override_policy| override_policy.screenshot)
+                } else {
+                    peer_policy
+                        .effective_agent_policy(&config.permission_policy)
+                        .screenshot
+                }
+            }
+            None => {
+                config.allow_agent
+                    && peer_policy
+                        .effective_agent_policy(&config.permission_policy)
+                        .screenshot
+            }
+        }
     }
 
     fn enforce_usp_sender_permissions(&mut self) {
@@ -8792,6 +9232,7 @@ impl DeskHubRuntime {
         let allowed =
             |id: &DeviceId| Self::allows_usp_sender(&self.config, &self.peer_policies, id);
         let revoked = self.usp_streams.enforce_sender_permissions(allowed);
+        let mut revoked_peers: HashSet<DeviceId> = HashSet::new();
         // A permission snapshot at completion cannot detect revoke -> regrant.
         // Retire the token on this hub turn, before a later grant can be processed.
         for (id, peer) in &mut self.peers {
@@ -8809,6 +9250,7 @@ impl DeskHubRuntime {
             }
         }
         for (peer_id, session_id) in revoked {
+            revoked_peers.insert(peer_id.clone());
             let _ = self.enqueue_control(
                 &peer_id,
                 ControlMessage::StreamStop {
@@ -8816,6 +9258,30 @@ impl DeskHubRuntime {
                     reason: Some(REVOKED.to_owned()),
                 },
             );
+        }
+        // Close the blind-input race window on the SAME hub tick: if the current lease holder
+        // lost remote-viewing permission (e.g. a mobile/viewer controller whose screen stream
+        // was just revoked), synchronously release its lease, force-revoke its entry generation,
+        // restore display profiles, and tear down any privacy curtain without locking the host.
+        if let Some(holder) = self.controlling_peer.clone()
+            && !allowed(&holder)
+        {
+            if let Some(peer) = self.peers.get_mut(&holder) {
+                peer.entry_warp.force_revoke();
+            }
+            self.release_control_lease_internal(false, false);
+            let _ = self.enqueue_control(
+                &holder,
+                ControlMessage::ControlBusy {
+                    holder: self.local_device.id.clone(),
+                    holder_label: self.local_device.name.clone(),
+                },
+            );
+            revoked_peers.insert(holder);
+        }
+        for peer_id in revoked_peers {
+            self.restore_display_profiles_for_peer(Some(&peer_id));
+            self.teardown_privacy_curtain_for_peer(Some(&peer_id), false);
         }
         self.sync_host_control_status();
     }
@@ -8980,6 +9446,31 @@ impl DeskHubRuntime {
             let active = self.engine.focus().active_device.clone();
             let mask = self.engine.remote_modifier_mask();
             let _ = self.enqueue_control(&active, ControlMessage::ModifierSync { mask });
+        } else if let Some(target) = self.engine.remote_window_target().cloned() {
+            let mask = self.engine.remote_window_modifier_mask();
+            let _ = self.enqueue_control(&target, ControlMessage::ModifierSync { mask });
+        }
+        let expired_probes: Vec<(DeviceId, u64)> = self
+            .pending_probes
+            .iter()
+            .filter_map(|(k, (deadline, _))| (now >= *deadline).then_some(k.clone()))
+            .collect();
+        for key in expired_probes {
+            if let Some((_, reply)) = self.pending_probes.remove(&key) {
+                let _ = reply.send(false);
+            }
+        }
+        let expired_wol: Vec<u64> = self
+            .pending_wol
+            .iter()
+            .filter_map(|(&id, pending)| (now >= pending.deadline).then_some(id))
+            .collect();
+        for id in expired_wol {
+            if let Some(pending) = self.pending_wol.remove(&id) {
+                let _ = pending
+                    .reply
+                    .send(Err("Wake-on-LAN proxy timed out".to_owned()));
+            }
         }
         let sweep = now.saturating_duration_since(self.last_table_sweep_at) >= TABLE_SWEEP_INTERVAL;
         let active_focus = self.engine.focus().active_device.clone();
@@ -10194,11 +10685,235 @@ impl DeskHubRuntime {
         self.authorize_remote_input(peer_id, legacy_acquire)
     }
 
-    fn authorize_remote_input(&mut self, peer_id: &DeviceId, acquire: bool) -> bool {
-        if !self.effective_peer_policy(peer_id).input_control
-            || self.engine.layout().is_blocked(peer_id)
-            || self.engine.layout().is_blocked(&self.local_device.id)
+    pub(super) fn is_same_personal_space_peer(&self, peer_id: &DeviceId) -> bool {
+        if self.effective_peer_policy(peer_id).relation != PeerRelation::Personal {
+            return false;
+        }
+        let Some(peer) = self.peers.get(peer_id) else {
+            return false;
+        };
+        if let Some(space) = self.config.personal_space.as_ref() {
+            return peer.session.personal_link().is_some()
+                && space.allows(&peer.session.remote_fingerprint().full_hex());
+        }
+        // In non-roster unit tests / legacy Personal mode, any `PeerRelation::Personal` peer on a
+        // `DeviceMode::Personal` host belongs to the same personal space.
+        self.config.device_mode == DeviceMode::Personal
+    }
+
+    pub(super) fn has_active_same_space_controller_excluding(
+        &mut self,
+        departing: &DeviceId,
+    ) -> bool {
+        if let Some(holder) = self.controlling_peer.as_ref()
+            && holder != departing
+            && self.is_same_personal_space_peer(holder)
         {
+            return true;
+        }
+        let viewers: Vec<DeviceId> = self
+            .usp_streams
+            .active_outgoing_viewers()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        viewers
+            .into_iter()
+            .any(|id| id != *departing && self.is_same_personal_space_peer(&id))
+    }
+
+    pub(super) fn has_other_active_same_space_controller(&mut self, departing: &DeviceId) -> bool {
+        self.is_same_personal_space_peer(departing)
+            && self.has_active_same_space_controller_excluding(departing)
+    }
+
+    fn handle_incoming_input_text(&mut self, peer_id: &DeviceId, generation: u64, text: &str) {
+        if text.is_empty()
+            || text.len() > MAX_INPUT_TEXT_BYTES
+            || !self.effective_peer_policy(peer_id).input_control
+        {
+            return;
+        }
+        let seq = generation as u32;
+        let matches_active_gen = self.peers.get(peer_id).is_some_and(|peer| {
+            // Side-effect-free exact active generation check (`ControlLease.tla::FreshGrant`):
+            // `InputText` must NEVER open a new generation or accept a stale/completed generation.
+            let mut probe = peer.entry_warp;
+            peer.entry_warp.allows_input()
+                && peer.entry_warp.is_live_after_completed(seq)
+                && probe.observe_entry(seq) == WarpDecision::Duplicate
+        });
+        if !matches_active_gen || !self.authorize_input_event(peer_id, false) {
+            return;
+        }
+        if let Err(err) = self.injector.type_text(text)
+            && matches!(err, PlatformError::PermissionDenied(_))
+            && self
+                .peers
+                .get(peer_id)
+                .is_some_and(|p| p.supports_input_text)
+        {
+            let _ = self.enqueue_control(
+                peer_id,
+                ControlMessage::InputFeedback {
+                    code: RemoteInputErrorCode::PermissionDenied,
+                    message: format!("远端文本注入权限不足：{err}"),
+                },
+            );
+        }
+    }
+
+    fn is_personal_space_fingerprint_allowed(&self, fingerprint_hex: &str) -> bool {
+        let normalized = fingerprint_hex.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return false;
+        }
+        if let Some(space) = self.config.personal_space.as_ref() {
+            return space.allows(&normalized);
+        }
+        // Fallback for non-roster tests: allow only known connected/dormant Personal peers.
+        self.peers.iter().any(|(id, p)| {
+            self.effective_peer_policy(id).relation == PeerRelation::Personal
+                && p.session
+                    .remote_fingerprint()
+                    .full_hex()
+                    .eq_ignore_ascii_case(&normalized)
+        }) || self
+            .dormant_peers
+            .values()
+            .any(|d| d.fingerprint.eq_ignore_ascii_case(&normalized))
+    }
+
+    fn handle_send_wake_on_lan(
+        &mut self,
+        target_fingerprint: String,
+        target_device_id: Option<DeviceId>,
+        mac_address: [u8; 6],
+        broadcast_ipv4: Option<[u8; 4]>,
+        proxy_peer: Option<DeviceId>,
+        reply: oneshot::Sender<Result<WakeOnLanResult, String>>,
+    ) {
+        if !is_valid_wol_mac(mac_address) {
+            let _ = reply.send(Err("无效的 Wake-on-LAN MAC 地址".to_owned()));
+            return;
+        }
+        if !self.is_personal_space_fingerprint_allowed(&target_fingerprint) {
+            let _ = reply.send(Err(
+                "安全拒绝：仅允许向同个人空间内未暂停的成员发送 Wake-on-LAN".to_owned(),
+            ));
+            return;
+        }
+        self.next_remote_req_id = self.next_remote_req_id.wrapping_add(1).max(1);
+        let request_id = self.next_remote_req_id;
+        if let Some(proxy_id) = proxy_peer {
+            let valid_proxy = self.peers.get(&proxy_id).is_some_and(|p| {
+                p.supports_wake_on_lan && self.is_same_personal_space_peer(&proxy_id)
+            });
+            if !valid_proxy {
+                let _ = reply.send(Err(
+                    "指定的代理设备离线或不支持个人空间 Wake-on-LAN".to_owned()
+                ));
+                return;
+            }
+            let req = WakeOnLanRequest {
+                request_id,
+                target_fingerprint,
+                target_device_id,
+                mac_address,
+                broadcast_ipv4,
+            };
+            if let Err(err) =
+                self.enqueue_control(&proxy_id, ControlMessage::WakeOnLanRequest(Box::new(req)))
+            {
+                let _ = reply.send(Err(err));
+                return;
+            }
+            self.pending_wol.insert(
+                request_id,
+                PendingPeerRpc {
+                    peer_id: proxy_id,
+                    deadline: Instant::now() + Duration::from_secs(5),
+                    reply,
+                },
+            );
+            return;
+        }
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || {
+                wol::send_wol_magic_packet(mac_address, broadcast_ipv4)
+            })
+            .await
+            .map_err(|e| format!("WoL task panicked: {e}"))
+            .and_then(|r| r);
+            let _ = reply.send(res.map(|()| WakeOnLanResult {
+                request_id,
+                sent: true,
+                proxy_device_id: None,
+                error: None,
+            }));
+        });
+    }
+
+    fn handle_incoming_wake_on_lan_request(&mut self, peer_id: &DeviceId, req: &WakeOnLanRequest) {
+        let local_id = self.local_device.id.clone();
+        let reject = |this: &Self, reason: &str| {
+            let _ = this.enqueue_control(
+                peer_id,
+                ControlMessage::WakeOnLanResult(Box::new(WakeOnLanResult {
+                    request_id: req.request_id,
+                    sent: false,
+                    proxy_device_id: Some(local_id.clone()),
+                    error: Some(reason.to_owned()),
+                })),
+            );
+        };
+        if self.config.device_mode != DeviceMode::Personal
+            || !self.is_same_personal_space_peer(peer_id)
+        {
+            reject(self, "user_denied: 仅同个人空间成员可请求代理唤醒");
+            return;
+        }
+        if !is_valid_wol_mac(req.mac_address) {
+            reject(self, "invalid_argument: 无效的 MAC 地址");
+            return;
+        }
+        if !self.is_personal_space_fingerprint_allowed(&req.target_fingerprint) {
+            reject(self, "user_denied: 目标设备不属于当前个人空间或已暂停");
+            return;
+        }
+        let Some(control) = self.peers.get(peer_id).map(|p| p.control.clone()) else {
+            return;
+        };
+        let request_id = req.request_id;
+        let mac = req.mac_address;
+        let bcast = req.broadcast_ipv4;
+        tokio::spawn(async move {
+            let res = tokio::task::spawn_blocking(move || wol::send_wol_magic_packet(mac, bcast))
+                .await
+                .map_err(|e| format!("WoL task panicked: {e}"))
+                .and_then(|r| r);
+            let reply = match res {
+                Ok(()) => WakeOnLanResult {
+                    request_id,
+                    sent: true,
+                    proxy_device_id: Some(local_id),
+                    error: None,
+                },
+                Err(err) => WakeOnLanResult {
+                    request_id,
+                    sent: false,
+                    proxy_device_id: Some(local_id),
+                    error: Some(err),
+                },
+            };
+            let _ = control.try_send(ControlMessage::WakeOnLanResult(Box::new(reply)));
+        });
+    }
+
+    fn authorize_remote_input(&mut self, peer_id: &DeviceId, acquire: bool) -> bool {
+        // Explicit remote-window / mobile control is decoupled from 2D physical layout overlap
+        // (`layout.is_blocked`), which only gates physical edge crossing and slide seams.
+        if !self.effective_peer_policy(peer_id).input_control {
             return false;
         }
         let now = Instant::now();
@@ -10208,6 +10923,10 @@ impl DeskHubRuntime {
             }
             self.host_disconnect_cooldown.remove(peer_id);
         }
+        let new_label = self.peers.get(peer_id).map_or_else(
+            || peer_id.to_string(),
+            |p| p.session.remote_device().name.clone(),
+        );
         if let Some(holder) = self.controlling_peer.clone() {
             if holder == *peer_id {
                 self.controlling_last_input_at = Some(now);
@@ -10236,18 +10955,41 @@ impl DeskHubRuntime {
                 }
                 return false;
             }
-            // Previous lease expired or device is in Personal mode: release synthetic keys cleanly.
-            self.release_control_lease();
+            // Previous lease expired or device is in Personal mode: release synthetic keys cleanly,
+            // force-revoke the preempted peer's active generation, suppress lock-on-disconnect
+            // during same-Personal-Space handoffs, and send `ControlBusy` to the evicted peer so
+            // its local capture / FastInputController releases immediately without ping-ponging.
+            let handoff_to_same_space = self.is_same_personal_space_peer(&holder)
+                && self.is_same_personal_space_peer(peer_id);
+            if let Some(old_peer) = self.peers.get_mut(&holder) {
+                old_peer.entry_warp.force_revoke();
+            }
+            self.release_control_lease_internal(false, false);
+            if !self.is_peer_streaming_outgoing(&holder) {
+                self.restore_display_profiles_for_peer(Some(&holder));
+            }
+            // Always release exclusive curtain ownership of the preempted peer; never trigger
+            // `lock_on_disconnect` when handing off between peers in the same Personal Space.
+            self.teardown_privacy_curtain_for_peer_ex(
+                Some(&holder),
+                !handoff_to_same_space,
+                handoff_to_same_space,
+            );
+            if acquire {
+                let _ = self.enqueue_control(
+                    &holder,
+                    ControlMessage::ControlBusy {
+                        holder: peer_id.clone(),
+                        holder_label: new_label.clone(),
+                    },
+                );
+            }
         }
 
         if acquire {
-            let label = self
-                .peers
-                .get(peer_id)
-                .map_or_else(|| peer_id.to_string(), |p| p.session.remote_device().name.clone());
             self.controlling_peer = Some(peer_id.clone());
             self.had_remote_control_peers.insert(peer_id.clone());
-            self.controlling_peer_label = Some(label);
+            self.controlling_peer_label = Some(new_label);
             self.controlling_lease_acquired_ms = now_epoch_ms();
             self.controlling_last_input_at = Some(now);
             self.broadcast_lease_state();
@@ -14094,6 +14836,7 @@ mod tests {
 
     mod focus_contract;
     mod mesh;
+    mod privacy_curtain;
     mod revocation;
 
     #[tokio::test]
@@ -18554,5 +19297,582 @@ mod tests {
         node_direct_client.close("done");
         node_direct.close("done");
         let _ = server.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn personal_preemption_notifies_evicted_peer_blocks_stale_input_text_and_skips_handoff_lock()
+     {
+        use std::net::Ipv4Addr;
+        use unbezel_platform::MockPlatform;
+        use unbezel_platform::mock::InjectedAction;
+        use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
+
+        let make_dev = |id: &str, name: &str, platform: Platform, role: DeviceRole| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                name,
+                platform,
+                role,
+                DisplaySpec {
+                    pixel_width: 1920,
+                    pixel_height: 1080,
+                    physical_width_mm: 520.0,
+                    physical_height_mm: 295.0,
+                    scale_factor: 1.0,
+                },
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let dev_host = make_dev("host-b", "Host B", Platform::MacOs, DeviceRole::Control);
+        let dev_desk_a = make_dev("desk-a", "Desk A", Platform::MacOs, DeviceRole::Control);
+        let dev_phone_c = make_dev("phone-c", "iPhone C", Platform::Ios, DeviceRole::Pocket);
+
+        let node_host = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_host.clone(),
+            NodeIdentity::generate("host-b").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let host_addr = node_host.local_addr().unwrap();
+        let node_a = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_desk_a.clone(),
+            NodeIdentity::generate("desk-a").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let node_c = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_phone_c.clone(),
+            NodeIdentity::generate("phone-c").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+
+        let (sa_remote, sa_host) = tokio::join!(node_a.connect(host_addr), node_host.accept());
+        let sa_remote = sa_remote.unwrap();
+        let sa_host = sa_host.unwrap().unwrap();
+        let (sc_remote, sc_host) = tokio::join!(node_c.connect(host_addr), node_host.accept());
+        let sc_remote = sc_remote.unwrap();
+        let sc_host = sc_host.unwrap().unwrap();
+
+        let (mock_host, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.device_mode = DeviceMode::Personal;
+        cfg.allow_agent = false;
+        cfg.allow_remote_access = Some(true);
+        cfg.allow_privacy_curtain = true;
+        cfg.lock_on_remote_disconnect = true;
+        let (mut rt, _client, _cmd_rx, _wire_rx, _notify_rx) =
+            DeskHubRuntime::build(dev_host.clone(), services, cfg).unwrap();
+
+        rt.add_peer(sa_host, Some(Edge::Left), None);
+        rt.add_peer(sc_host, Some(Edge::Right), None);
+        let gen_a = rt.peers[&dev_desk_a.id].conn_gen;
+        let gen_c = rt.peers[&dev_phone_c.id].conn_gen;
+
+        // 1. Even when 2D physical layout marks host-b and desk-a blocked, explicit remote control
+        //    MUST remain allowed (decoupled from 2D overlap blocking).
+        rt.engine
+            .set_blocked_screens([dev_host.id.clone(), dev_desk_a.id.clone()]);
+
+        // 2. Desk A acquires lease (gen=10), holds a key, and arms lock_on_disconnect curtain.
+        rt.handle_incoming_control(
+            &dev_desk_a.id,
+            gen_a,
+            ControlMessage::FocusEnter {
+                target: dev_host.id.clone(),
+                entry_x_px: 300.0,
+                entry_y_px: 300.0,
+                generation: 10,
+            },
+        )
+        .await;
+        assert_eq!(rt.controlling_peer.as_ref(), Some(&dev_desk_a.id));
+        rt.handle_incoming_control(
+            &dev_desk_a.id,
+            gen_a,
+            ControlMessage::Key {
+                code: KeyCode::KeyA,
+                state: KeyState::Down,
+            },
+        )
+        .await;
+        assert!(mock_host.held_keys().contains(&KeyCode::KeyA));
+        rt.active_privacy_curtain = Some(workspace::ActivePrivacyCurtain {
+            peer_id: dev_desk_a.id.clone(),
+            conn_gen: gen_a,
+            request_seq: 1,
+            guard: None,
+            lock_on_disconnect_armed: true,
+            locally_dismissed: false,
+        });
+
+        // 3. Phone C preempts Host B in Personal mode (gen=20).
+        rt.handle_incoming_control(
+            &dev_phone_c.id,
+            gen_c,
+            ControlMessage::FocusEnter {
+                target: dev_host.id.clone(),
+                entry_x_px: 500.0,
+                entry_y_px: 400.0,
+                generation: 20,
+            },
+        )
+        .await;
+        assert_eq!(rt.controlling_peer.as_ref(), Some(&dev_phone_c.id));
+        assert!(
+            mock_host.held_keys().is_empty(),
+            "preemption must release all synthetic keys from evicted holder"
+        );
+        assert_eq!(
+            rt.test_lock_screen_calls.load(Ordering::Acquire),
+            0,
+            "same-Personal-Space handoff from Desk A to Phone C MUST NOT trigger lock_on_disconnect"
+        );
+
+        // 4. Evicted Desk A MUST receive ControlBusy { holder: phone-c } so it releases local capture.
+        let mut saw_eviction_busy = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Ok(Some(msg))) =
+                tokio::time::timeout(Duration::from_millis(200), sa_remote.recv_control()).await
+                && matches!(
+                    msg,
+                    ControlMessage::ControlBusy { ref holder, .. } if *holder == dev_phone_c.id
+                )
+            {
+                saw_eviction_busy = true;
+                break;
+            }
+        }
+        assert!(
+            saw_eviction_busy,
+            "evicted Personal peer must receive ControlBusy carrying the new holder"
+        );
+
+        // 5. Late stale InputText(gen=10) & Key from Desk A MUST be strictly rejected.
+        rt.handle_incoming_control(
+            &dev_desk_a.id,
+            gen_a,
+            ControlMessage::InputText {
+                generation: 10,
+                text: "stale-from-a".to_owned(),
+            },
+        )
+        .await;
+        rt.handle_incoming_control(
+            &dev_desk_a.id,
+            gen_a,
+            ControlMessage::Key {
+                code: KeyCode::KeyB,
+                state: KeyState::Down,
+            },
+        )
+        .await;
+        assert_eq!(rt.controlling_peer.as_ref(), Some(&dev_phone_c.id));
+        assert!(mock_host.held_keys().is_empty());
+
+        // 6. Active Phone C sends lease-governed InputText(gen=20) even with allow_agent=false!
+        rt.handle_incoming_control(
+            &dev_phone_c.id,
+            gen_c,
+            ControlMessage::InputText {
+                generation: 20,
+                text: "你好 Unbezel 🚀".to_owned(),
+            },
+        )
+        .await;
+        let typed: Vec<String> = mock_host
+            .injected_actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                InjectedAction::TypeText(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, vec!["你好 Unbezel 🚀".to_owned()]);
+
+        // 7. When Desk A disconnects while Phone C is still controlling, lock_on_disconnect stays suppressed.
+        rt.remove_peer_internal(&dev_desk_a.id, "desk left", true);
+        assert_eq!(
+            rt.test_lock_screen_calls.load(Ordering::Acquire),
+            0,
+            "disconnecting an inactive peer while another Personal Space peer controls must not lock"
+        );
+
+        // 8. When the LAST remote controller (Phone C) disconnects, lock_on_disconnect fires.
+        rt.remove_peer_internal(&dev_phone_c.id, "phone left", true);
+        assert_eq!(
+            rt.test_lock_screen_calls.load(Ordering::Acquire),
+            1,
+            "disconnecting the last active controller with lock_on_remote_disconnect must lock host"
+        );
+
+        rt.shutdown_all_peers();
+        sa_remote.close("done");
+        sc_remote.close("done");
+        node_a.close("done");
+        node_c.close("done");
+        node_host.close("done");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn permission_split_and_revocation_synchronously_releases_lease_and_closes_blind_window()
+    {
+        use std::net::Ipv4Addr;
+        use unbezel_platform::MockPlatform;
+        use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
+
+        let make_dev = |id: &str, platform: Platform, role: DeviceRole| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                id,
+                platform,
+                role,
+                DisplaySpec {
+                    pixel_width: 1920,
+                    pixel_height: 1080,
+                    physical_width_mm: 520.0,
+                    physical_height_mm: 295.0,
+                    scale_factor: 1.0,
+                },
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let dev_host = make_dev("host-perm", Platform::Windows, DeviceRole::Control);
+        let dev_phone = make_dev("phone-perm", Platform::Ios, DeviceRole::Pocket);
+
+        let node_host = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_host.clone(),
+            NodeIdentity::generate("host-perm").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let node_phone = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_phone.clone(),
+            NodeIdentity::generate("phone-perm").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let (sp_remote, sp_host) = tokio::join!(
+            node_phone.connect(node_host.local_addr().unwrap()),
+            node_host.accept()
+        );
+        let sp_remote = sp_remote.unwrap();
+        let sp_host = sp_host.unwrap().unwrap();
+
+        let (mock_host, bundle) = MockPlatform::create();
+        let (services, _rx) = split_platform_bundle(bundle).unwrap();
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        cfg.allow_agent = false;
+        cfg.permission_policy.screenshot = false;
+        cfg.allow_remote_access = Some(true);
+        let (mut rt, _client, _cmd_rx, _wire_rx, _notify_rx) =
+            DeskHubRuntime::build(dev_host.clone(), services, cfg).unwrap();
+        rt.add_peer(sp_host, Some(Edge::Right), None);
+        let gen_p = rt.peers[&dev_phone.id].conn_gen;
+
+        // Remote desktop viewing is allowed independently of allow_agent == false.
+        assert!(DeskHubRuntime::allows_usp_sender(
+            &rt.config,
+            &rt.peer_policies,
+            &dev_phone.id
+        ));
+
+        // Phone acquires lease and holds a key.
+        rt.handle_incoming_control(
+            &dev_phone.id,
+            gen_p,
+            ControlMessage::FocusEnter {
+                target: dev_host.id.clone(),
+                entry_x_px: 100.0,
+                entry_y_px: 100.0,
+                generation: 5,
+            },
+        )
+        .await;
+        rt.handle_incoming_control(
+            &dev_phone.id,
+            gen_p,
+            ControlMessage::Key {
+                code: KeyCode::ShiftLeft,
+                state: KeyState::Down,
+            },
+        )
+        .await;
+        assert_eq!(rt.controlling_peer.as_ref(), Some(&dev_phone.id));
+
+        // Revoking remote access synchronously releases the lease, clears held keys, force-revokes
+        // entry_warp, and notifies the controller with ControlBusy on the exact same tick.
+        rt.handle_command(HubCommand::SetAllowRemoteAccess { allow: Some(false) })
+            .await;
+        assert!(!DeskHubRuntime::allows_usp_sender(
+            &rt.config,
+            &rt.peer_policies,
+            &dev_phone.id
+        ));
+        assert_eq!(rt.controlling_peer, None);
+        assert!(mock_host.held_keys().is_empty());
+        assert!(!rt.peers[&dev_phone.id].entry_warp.allows_input());
+
+        // Late blind input from the revoked generation MUST NOT inject or reacquire.
+        rt.handle_incoming_control(
+            &dev_phone.id,
+            gen_p,
+            ControlMessage::InputText {
+                generation: 5,
+                text: "blind-after-revoke".to_owned(),
+            },
+        )
+        .await;
+        assert_eq!(rt.controlling_peer, None);
+        assert!(mock_host.injected_actions().iter().all(|a| !matches!(
+            a,
+            unbezel_platform::mock::InjectedAction::TypeText(s) if s == "blind-after-revoke"
+        )));
+
+        let mut saw_busy = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Ok(Some(msg))) =
+                tokio::time::timeout(Duration::from_millis(200), sp_remote.recv_control()).await
+                && matches!(msg, ControlMessage::ControlBusy { ref holder, .. } if *holder == dev_host.id)
+            {
+                saw_busy = true;
+                break;
+            }
+        }
+        assert!(saw_busy, "revoked controller must receive ControlBusy");
+
+        rt.shutdown_all_peers();
+        sp_remote.close("done");
+        node_phone.close("done");
+        node_host.close("done");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn windows_sas_error_reports_feedback_wol_enforces_space_and_remote_window_syncs_modifiers()
+     {
+        use std::net::Ipv4Addr;
+        use unbezel_platform::MockPlatform;
+        use unbezel_transport::{NodeIdentity, QuicConfig, QuicNode, TrustStore};
+
+        #[derive(Debug)]
+        struct DeniedSasInjector(Arc<dyn InputInjector>);
+        impl InputInjector for DeniedSasInjector {
+            fn warp_absolute(&self, x: f32, y: f32) -> Result<(), PlatformError> {
+                self.0.warp_absolute(x, y)
+            }
+            fn move_delta(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
+                self.0.move_delta(dx, dy)
+            }
+            fn mouse_button(&self, b: MouseButton, s: ButtonState) -> Result<(), PlatformError> {
+                self.0.mouse_button(b, s)
+            }
+            fn scroll(&self, dx: f32, dy: f32) -> Result<(), PlatformError> {
+                self.0.scroll(dx, dy)
+            }
+            fn key(&self, c: KeyCode, s: KeyState) -> Result<(), PlatformError> {
+                self.0.key(c, s)
+            }
+            fn send_sas(&self) -> Result<(), PlatformError> {
+                Err(PlatformError::PermissionDenied(
+                    "elevated helper not connected".to_owned(),
+                ))
+            }
+            fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+                self.0.type_text(text)
+            }
+            fn release_all(&self) -> Result<(), PlatformError> {
+                self.0.release_all()
+            }
+            fn cursor_position(&self) -> (f32, f32) {
+                self.0.cursor_position()
+            }
+            fn held_keys(&self) -> Vec<KeyCode> {
+                self.0.held_keys()
+            }
+            fn held_buttons(&self) -> Vec<MouseButton> {
+                self.0.held_buttons()
+            }
+        }
+
+        let make_dev = |id: &str, platform: Platform, role: DeviceRole| {
+            DeviceInfo::new(
+                DeviceId::new(id),
+                id,
+                platform,
+                role,
+                DisplaySpec {
+                    pixel_width: 1920,
+                    pixel_height: 1080,
+                    physical_width_mm: 520.0,
+                    physical_height_mm: 295.0,
+                    scale_factor: 1.0,
+                },
+                DeviceCapabilities::desktop_full(),
+            )
+        };
+        let dev_win = make_dev("win-sas", Platform::Windows, DeviceRole::Control);
+        let dev_phone = make_dev("phone-sas", Platform::Ios, DeviceRole::Pocket);
+
+        let node_win = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_win.clone(),
+            NodeIdentity::generate("win-sas").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let node_phone = QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            dev_phone.clone(),
+            NodeIdentity::generate("phone-sas").unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::v4(),
+        )
+        .unwrap();
+        let (sp_phone, sp_win) = tokio::join!(
+            node_phone.connect(node_win.local_addr().unwrap()),
+            node_win.accept()
+        );
+        let sp_phone = sp_phone.unwrap();
+        let sp_win = sp_win.unwrap().unwrap();
+
+        let (_mock, bundle) = MockPlatform::create();
+        let (mut services, _rx) = split_platform_bundle(bundle).unwrap();
+        services.injector = Arc::new(DeniedSasInjector(services.injector));
+        let mut cfg = HubConfig::new(Edge::Right, std::env::temp_dir());
+        cfg.poll_local_clipboard = false;
+        let (mut rt_win, _client, _cmd_rx, _wire_rx, _notify_rx) =
+            DeskHubRuntime::build(dev_win.clone(), services, cfg).unwrap();
+        rt_win.add_peer(sp_win, Some(Edge::Right), None);
+        let gen_p = rt_win.peers[&dev_phone.id].conn_gen;
+
+        // 1. Ctrl+Alt+Delete on Windows with denied SAS MUST emit InputFeedback(SasElevationRequired).
+        rt_win
+            .handle_incoming_control(
+                &dev_phone.id,
+                gen_p,
+                ControlMessage::FocusEnter {
+                    target: dev_win.id.clone(),
+                    entry_x_px: 100.0,
+                    entry_y_px: 100.0,
+                    generation: 1,
+                },
+            )
+            .await;
+        for code in [KeyCode::ControlLeft, KeyCode::AltLeft, KeyCode::Delete] {
+            rt_win
+                .handle_incoming_control(
+                    &dev_phone.id,
+                    gen_p,
+                    ControlMessage::Key {
+                        code,
+                        state: KeyState::Down,
+                    },
+                )
+                .await;
+        }
+        let mut saw_sas_feedback = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Ok(Some(msg))) =
+                tokio::time::timeout(Duration::from_millis(200), sp_phone.recv_control()).await
+                && matches!(
+                    msg,
+                    ControlMessage::InputFeedback {
+                        code: RemoteInputErrorCode::SasElevationRequired,
+                        ..
+                    }
+                )
+            {
+                saw_sas_feedback = true;
+                break;
+            }
+        }
+        assert!(
+            saw_sas_feedback,
+            "Windows SAS PermissionDenied must be reported back to controller as InputFeedback"
+        );
+
+        // 2. WakeOnLanRequest targeting an unknown foreign fingerprint MUST be rejected.
+        rt_win
+            .handle_incoming_control(
+                &dev_phone.id,
+                gen_p,
+                ControlMessage::WakeOnLanRequest(Box::new(WakeOnLanRequest {
+                    request_id: 77,
+                    target_fingerprint: "deadbeef".repeat(8),
+                    target_device_id: None,
+                    mac_address: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+                    broadcast_ipv4: Some([127, 0, 0, 1]),
+                })),
+            )
+            .await;
+        let mut saw_wol_denied = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Ok(Some(msg))) =
+                tokio::time::timeout(Duration::from_millis(200), sp_phone.recv_control()).await
+                && let ControlMessage::WakeOnLanResult(res) = msg
+                && res.request_id == 77
+            {
+                assert!(!res.sent);
+                assert!(res.error.as_deref().unwrap_or("").contains("user_denied"));
+                saw_wol_denied = true;
+                break;
+            }
+        }
+        assert!(saw_wol_denied, "foreign WoL target must be denied");
+
+        // 3. Periodic ModifierSync heartbeat covers remote_window_target().is_some().
+        rt_win
+            .handle_command(HubCommand::SetRemoteWindowControl {
+                target: Some(dev_phone.id.clone()),
+                keyboard_capture: true,
+            })
+            .await;
+        rt_win.dispatch_engine(EngineInput::LocalKey {
+            code: KeyCode::ShiftLeft,
+            state: KeyState::Down,
+            now_ms: rt_win.now_ms(),
+        });
+        rt_win.handle_heartbeat_tick();
+        let mut saw_mod_sync = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(Ok(Some(msg))) =
+                tokio::time::timeout(Duration::from_millis(200), sp_phone.recv_control()).await
+                && matches!(msg, ControlMessage::ModifierSync { mask } if mask == MODIFIER_SHIFT_LEFT)
+            {
+                saw_mod_sync = true;
+                break;
+            }
+        }
+        assert!(
+            saw_mod_sync,
+            "handle_heartbeat_tick must emit ModifierSync for remote_window_target"
+        );
+
+        rt_win.shutdown_all_peers();
+        sp_phone.close("done");
+        node_phone.close("done");
+        node_win.close("done");
     }
 }

@@ -143,11 +143,92 @@ private final class BoxedPeers: @unchecked Sendable {
     var peers: [(code: String, addr: String)] = []
 }
 
+/// Shared deep-link / AppIntent handoff bridge supporting both warm-start and cold-start launches
+/// from Siri, Shortcuts, Control Center, and Lock Screen widgets directly into a Personal Space desktop.
+@MainActor
+final class RemoteDesktopDeepLinkBridge {
+    static let shared = RemoteDesktopDeepLinkBridge()
+    static let pendingTargetNotification = Notification.Name("com.unbezel.ios.openRemoteDesktopTarget")
+    private static let pendingTargetDefaultsKey = "unbezel.ios.pending_remote_target_query"
+    private static let pendingTimestampDefaultsKey = "unbezel.ios.pending_remote_target_ts"
+
+    private init() {}
+
+    func requestOpen(targetQuery: String?) {
+        let cleaned = targetQuery?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let payload = cleaned.isEmpty ? "__auto__" : cleaned
+        UserDefaults.standard.set(payload, forKey: Self.pendingTargetDefaultsKey)
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.pendingTimestampDefaultsKey)
+        NotificationCenter.default.post(
+            name: Self.pendingTargetNotification,
+            object: nil,
+            userInfo: ["target": payload]
+        )
+    }
+
+    func consumePendingTargetQuery() -> String? {
+        guard let raw = UserDefaults.standard.string(forKey: Self.pendingTargetDefaultsKey) else {
+            return nil
+        }
+        let ts = UserDefaults.standard.double(forKey: Self.pendingTimestampDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingTargetDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingTimestampDefaultsKey)
+        // Ignore stale requests older than 30 seconds (e.g. aborted launch).
+        if ts > 0 && Date().timeIntervalSince1970 - ts > 30 {
+            return nil
+        }
+        return raw
+    }
+}
+
+@available(iOS 16.0, *)
+struct OpenRemoteDesktopIntent: AppIntent {
+    static var title: LocalizedStringResource = "打开远控桌面"
+    static var description = IntentDescription(
+        "一键直达个人空间中的指定电脑远程桌面（支持按需跨网接通与息屏唤醒）。",
+        categoryName: "远程控制",
+        searchKeywords: ["远控", "桌面", "电脑", "控制", "Remote", "Desktop", "Unbezel"]
+    )
+    static var openAppWhenRun: Bool = true
+
+    @Parameter(
+        title: "电脑名称或配对码",
+        description: "留空时自动连接个人空间中最近或第一台可达桌面。",
+        requestValueDialog: IntentDialog("要打开哪台电脑的远程桌面？")
+    )
+    var targetDevice: String?
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("打开 \(\.$targetDevice) 的远程桌面")
+    }
+
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let query = targetDevice?.trimmingCharacters(in: .whitespacesAndNewlines)
+        await MainActor.run {
+            RemoteDesktopDeepLinkBridge.shared.requestOpen(targetQuery: query)
+        }
+        if let query, !query.isEmpty {
+            return .result(dialog: "正在打开「\(query)」的远程桌面")
+        }
+        return .result(dialog: "正在打开个人空间远程桌面")
+    }
+}
+
 @available(iOS 16.0, *)
 struct UnbezelAppShortcuts: AppShortcutsProvider {
     static var shortcutTileColor: ShortcutTileColor = .blue
 
     static var appShortcuts: [AppShortcut] {
+        AppShortcut(
+            intent: OpenRemoteDesktopIntent(),
+            phrases: [
+                "用 \(.applicationName) 打开远控桌面",
+                "用 \(.applicationName) 远控电脑",
+                "使用 \(.applicationName) 连接我的电脑",
+            ],
+            shortTitle: "打开远控桌面",
+            systemImageName: "display"
+        )
         AppShortcut(
             intent: SyncSmsCodeIntent(),
             phrases: [

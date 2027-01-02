@@ -32,6 +32,7 @@ data class MobileUiSnapshot(
     val table: CoffeeTableUiSnapshot = CoffeeTableUiSnapshot(),
     val relay: RelayUiSnapshot = RelayUiSnapshot(),
     @SerialName("workspace_switcher") val workspaceSwitcher: List<WorkspaceSwitcherItemUi> = emptyList(),
+    @SerialName("away_desktop_notifications_enabled") val awayDesktopNotificationsEnabled: Boolean = false,
 )
 
 @Serializable
@@ -154,6 +155,9 @@ data class PersonalMemberUi(
     @SerialName("monitor_count") val monitorCount: Int = 1,
     val streaming: Boolean = false,
     @SerialName("view_action_label") val viewActionLabel: String = "进入画面",
+    @SerialName("route_token") val routeToken: Long = 0L,
+    @SerialName("screen_locked") val screenLocked: Boolean = false,
+    @SerialName("wol_supported") val wolSupported: Boolean = false,
 )
 
 @Serializable
@@ -223,6 +227,18 @@ data class ReceivedFileUi(
 )
 
 @Serializable
+data class RemoteDisplayUi(
+    val index: Int = 0,
+    val name: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val x: Int = 0,
+    val y: Int = 0,
+    @SerialName("is_primary") val isPrimary: Boolean = false,
+    @SerialName("scale_factor") val scaleFactor: Float = 1f,
+)
+
+@Serializable
 data class RemoteStreamUiSnapshot(
     val active: Boolean = false,
     @SerialName("session_id") val sessionId: Long = 0L,
@@ -235,14 +251,14 @@ data class RemoteStreamUiSnapshot(
     @SerialName("rtt_ms") val rttMs: Float = 0f,
     @SerialName("bitrate_kbps") val bitrateKbps: Int = 0,
     val transport: String = "",
-    val mode: String = "sharp",
+    val mode: String = "hybrid",
     val codec: String = "",
     @SerialName("display_index") val displayIndex: Int = 0,
-    @SerialName("audio_supported") val audioSupported: Boolean = false,
+    @SerialName("audio_supported") val audioSupported: Boolean = true,
     @SerialName("audio_active") val audioActive: Boolean = false,
     @SerialName("audio_muted") val audioMuted: Boolean = true,
     @SerialName("adaptive_resolution") val adaptiveResolution: Boolean = false,
-    @SerialName("pointer_mode") val pointerMode: String = "direct",
+    @SerialName("pointer_mode") val pointerMode: String = "trackpad",
 )
 
 @Serializable
@@ -264,6 +280,16 @@ data class RemoteUiSnapshot(
     @SerialName("view_target_fingerprint") val viewTargetFingerprint: String? = null,
     @SerialName("target_screen_off") val targetScreenOff: Boolean = false,
     @SerialName("monitor_count") val monitorCount: Int = 1,
+    val displays: List<RemoteDisplayUi> = emptyList(),
+    @SerialName("route_token") val routeToken: Long = 0L,
+    @SerialName("screen_locked") val screenLocked: Boolean = false,
+    @SerialName("privacy_curtain_active") val privacyCurtainActive: Boolean = false,
+    @SerialName("privacy_mask_display") val privacyMaskDisplay: Boolean = false,
+    @SerialName("privacy_lock_on_disconnect") val privacyLockOnDisconnect: Boolean = false,
+    @SerialName("privacy_curtain_supported") val privacyCurtainSupported: Boolean = false,
+    @SerialName("user_view_only") val userViewOnly: Boolean = false,
+    @SerialName("control_holder_label") val controlHolderLabel: String? = null,
+    @SerialName("input_feedback") val inputFeedback: String? = null,
     val stream: RemoteStreamUiSnapshot = RemoteStreamUiSnapshot(),
 )
 
@@ -626,6 +652,34 @@ object MobileActions {
         dispatch("remote_hotkey", "route" to route, "modifiers" to modifiers, "key" to key)
 
     fun remoteReleaseAllInput(): Boolean = dispatch("remote_release_all_input")
+
+    fun setRemotePrivacyCurtain(maskDisplay: Boolean, lockOnDisconnect: Boolean): Boolean =
+        dispatch(
+            "set_remote_privacy_curtain",
+            "mask_display" to maskDisplay,
+            "lock_on_disconnect" to lockOnDisconnect,
+        )
+
+    fun setRemoteViewOnly(viewOnly: Boolean): Boolean =
+        dispatch("set_remote_view_only", "view_only" to viewOnly)
+
+    fun setRemoteAudioMuted(muted: Boolean): Boolean =
+        dispatch("set_remote_audio_muted", "muted" to muted)
+
+    fun setAppForeground(foreground: Boolean): Boolean =
+        dispatch("set_app_foreground", "foreground" to foreground)
+
+    fun notifyNetworkChanged(interfaceEpoch: Long): Boolean =
+        dispatch("notify_network_changed", "interface_epoch" to interfaceEpoch)
+
+    fun sendWakeOnLan(peerId: String): Boolean =
+        dispatch("send_wake_on_lan", "peer_id" to peerId)
+
+    fun setAwayDesktopNotifications(enabled: Boolean): Boolean =
+        dispatch("set_away_desktop_notifications", "enabled" to enabled)
+
+    fun sendRemoteInputText(text: String): Boolean =
+        dispatch("send_remote_input_text", "text" to text)
 
     fun tableSelectCircle(circleId: String): Boolean =
         dispatch("table_select_circle", "circle_id" to circleId)

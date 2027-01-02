@@ -16,6 +16,13 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.display.DisplayManager
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Environment
@@ -41,6 +48,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Foreground Service keeping the Rust QUIC 3-lane runtime, NSD discovery, and clipboard sync alive.
@@ -57,11 +65,31 @@ class UnbezelService : Service(), UnbezelCallback {
         const val ACTION_SEND_FILE = "com.yomage.unbezel.SEND_FILE"
         const val ACTION_TAKE_SHELF = "com.yomage.unbezel.TAKE_SHELF"
         const val ACTION_REFRESH_DISCOVERY = "com.yomage.unbezel.REFRESH_DISCOVERY"
+        const val ACTION_SET_FOREGROUND = "com.yomage.unbezel.SET_FOREGROUND"
 
         const val EXTRA_ROLE = "role"
         const val EXTRA_ALLOW_AGENT = "allow_agent"
         const val EXTRA_FILE_PATH = "file_path"
         const val EXTRA_PAYLOAD_ID = "payload_id"
+        const val EXTRA_FOREGROUND = "foreground"
+
+        private const val NETWORK_CHANGE_DEBOUNCE_MS = 300L
+
+        internal fun isHeadphoneOutputType(type: Int): Boolean {
+            if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                type == AudioDeviceInfo.TYPE_USB_HEADSET
+            ) {
+                return true
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+            ) {
+                return true
+            }
+            return false
+        }
 
         private const val PREFS_NAME = "unbezel_prefs"
         private const val CHANNEL_ID = "unbezel_live"
@@ -358,6 +386,51 @@ class UnbezelService : Service(), UnbezelCallback {
     private var personalPort = 0
     private var personalProtocol = 0
     private var nearby: List<DiscoveredDesktopPeer>? = null
+    private var lastShortcutMembersKey: String = ""
+
+    private val networkInterfaceEpoch = AtomicLong(0L)
+    private var networkCallbackRegistered = false
+    private var networkInitialSignalSeen = false
+    private val networkChangeDebouncer = Runnable {
+        if (initializedRole == null) return@Runnable
+        val epoch = networkInterfaceEpoch.incrementAndGet()
+        UnbezelState.lanIp = UnbezelNative.nativeDetectLanIp().ifBlank { UnbezelState.lanIp }
+        MobileActions.notifyNetworkChanged(epoch)
+    }
+
+    private fun scheduleNetworkChangeNotification() {
+        if (!networkInitialSignalSeen) {
+            networkInitialSignalSeen = true
+            return
+        }
+        mainHandler.removeCallbacks(networkChangeDebouncer)
+        mainHandler.postDelayed(networkChangeDebouncer, NETWORK_CHANGE_DEBOUNCE_MS)
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) = scheduleNetworkChangeNotification()
+        override fun onLost(network: Network) = scheduleNetworkChangeNotification()
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) =
+            scheduleNetworkChangeNotification()
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+            scheduleNetworkChangeNotification()
+    }
+
+    private var audioCallbackRegistered = false
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            if (addedDevices.isNullOrEmpty()) return
+            val hasHeadphones = addedDevices.any { it.isSink && isHeadphoneOutputType(it.type) }
+            if (!hasHeadphones) return
+            if (!prefs.getBoolean(MainActivity.KEY_AUTO_UNMUTE_HEADPHONES, false)) return
+            val stream = UnbezelState.snapshot.value.remote.stream
+            if (stream.active && stream.audioSupported && stream.audioMuted) {
+                if (MobileActions.setRemoteAudioMuted(false)) {
+                    UnbezelState.emitNotice("info", "已连接耳机，自动开启远端声音")
+                }
+            }
+        }
+    }
 
     private fun advertisePersonal() {
         if (personalPort > 0) {
@@ -457,6 +530,16 @@ class UnbezelService : Service(), UnbezelCallback {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.addPrimaryClipChangedListener(clipListener)
         refreshSmsInboxObserver()
+        runCatching {
+            val cmNet = getSystemService(ConnectivityManager::class.java)
+            cmNet?.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = cmNet != null
+        }
+        runCatching {
+            val am = getSystemService(AudioManager::class.java)
+            am?.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+            audioCallbackRegistered = am != null
+        }
         nsdManager = NsdDiscoveryManager(this, deviceId).apply { startDiscovery() }
         try {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -489,7 +572,12 @@ class UnbezelService : Service(), UnbezelCallback {
                 if (prefs.getBoolean(MainActivity.KEY_ENHANCED_MODE, false)) {
                     EnhancedShellManager.refreshStatusAsync(applicationContext)
                 }
+                MobileActions.setAppForeground(UnbezelState.appVisible)
                 MobileActions.refresh()
+            }
+            ACTION_SET_FOREGROUND -> {
+                val fg = intent.getBooleanExtra(EXTRA_FOREGROUND, UnbezelState.appVisible)
+                MobileActions.setAppForeground(fg)
             }
             ACTION_REFRESH_OTP -> refreshSmsInboxObserver()
             ACTION_SET_ALLOW_AGENT -> {
@@ -542,6 +630,15 @@ class UnbezelService : Service(), UnbezelCallback {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(networkChangeDebouncer)
+        if (networkCallbackRegistered) {
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback) }
+            networkCallbackRegistered = false
+        }
+        if (audioCallbackRegistered) {
+            runCatching { getSystemService(AudioManager::class.java)?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+            audioCallbackRegistered = false
+        }
         getSystemService(DisplayManager::class.java).unregisterDisplayListener(displayListener)
         unregisterReceiver(screenPowerReceiver)
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -656,6 +753,10 @@ class UnbezelService : Service(), UnbezelCallback {
             AppUpdater.addListener(updateReporter)
             nearby = null
             syncRemotePermissionsToNative()
+            MobileActions.setAppForeground(UnbezelState.appVisible)
+            if (prefs.getBoolean(MainActivity.KEY_AWAY_DESKTOP_NOTIFICATIONS, false)) {
+                MobileActions.setAwayDesktopNotifications(true)
+            }
             advertisePersonal()
             val peers = UnbezelState.snapshotPeers()
             if (peers.isNotEmpty()) {
@@ -814,6 +915,13 @@ class UnbezelService : Service(), UnbezelCallback {
                         val prevTarget = UnbezelState.snapshot.value.remote.viewTarget
                         if (UnbezelState.updateSnapshot(snap)) {
                             refreshNotification(snap.notificationText)
+                            val shortcutKey = snap.personal.members.joinToString("|") {
+                                "${it.fingerprint}:${it.displayName}:${it.paused}:${it.reachable}:${it.online}:${it.platformKind}"
+                            }
+                            if (shortcutKey != lastShortcutMembersKey) {
+                                lastShortcutMembersKey = shortcutKey
+                                WorkspaceShortcuts.refreshDynamicShortcuts(this, snap.personal.members)
+                            }
                             if (snap.remote.viewTarget != prevTarget && prevTarget != null) {
                                 pendingUspFrame = null
                             }
@@ -871,10 +979,30 @@ class UnbezelService : Service(), UnbezelCallback {
                         }
                     }
                 }
-                "notice" -> UnbezelState.emitNotice(
-                    event.optString("level", "info"),
-                    event.optString("message", "")
-                )
+                "notice" -> {
+                    val level = event.optString("level", "info")
+                    val message = event.optString("message", "")
+                    UnbezelState.emitNotice(level, message)
+                    maybePostAwayDesktopNotificationFromNotice(message)
+                }
+                "away_desktop_notification" -> {
+                    val snap = UnbezelState.snapshot.value
+                    if (!UnbezelState.appVisible && snap.awayDesktopNotificationsEnabled) {
+                        val target = event.optString("target", "").ifBlank {
+                            event.optString("fingerprint", "")
+                        }
+                        val sourceName = event.optString("source_name", "个人桌面")
+                        val appName = event.optString("app_name", "重要提醒")
+                        val resolved = target.ifBlank {
+                            snap.personal.members.firstOrNull {
+                                it.displayName.equals(sourceName, ignoreCase = true)
+                            }?.let { it.route ?: it.fingerprint }.orEmpty()
+                        }
+                        if (resolved.isNotBlank()) {
+                            DesktopNotifications.showAwayAlert(this, resolved, sourceName, appName)
+                        }
+                    }
+                }
                 "staged_cleanup" -> {
                     val path = event.optString("path", "")
                     if (path.isNotEmpty()) {
@@ -951,6 +1079,22 @@ class UnbezelService : Service(), UnbezelCallback {
         }
     }
 
+    private fun maybePostAwayDesktopNotificationFromNotice(message: String) {
+        if (UnbezelState.appVisible) return
+        val snap = UnbezelState.snapshot.value
+        if (!snap.awayDesktopNotificationsEnabled) return
+        val sepIdx = message.indexOf(" · ")
+        if (sepIdx <= 0) return
+        val sourceName = message.substring(0, sepIdx).trim()
+        val appMeta = message.substring(sepIdx + 3).trim()
+        if (sourceName.isEmpty() || appMeta.isEmpty()) return
+        val matched = snap.personal.members.firstOrNull { m ->
+            !m.paused && m.platformKind != "mobile" && m.displayName.equals(sourceName, ignoreCase = true)
+        } ?: return
+        val targetKey = matched.route ?: matched.fingerprint
+        DesktopNotifications.showAwayAlert(this, targetKey, matched.displayName, appMeta)
+    }
+
     override fun onUspFrameReady(
         sessionId: Long,
         frameId: Int,
@@ -960,6 +1104,8 @@ class UnbezelService : Service(), UnbezelCallback {
         logicalHeight: Int,
     ) {
         if (initializedRole == null) return
+        // Zero-copy SurfaceView + EGL/GLES3 presentation is active: never copy RGBA8 to CPU Bitmap.
+        if (UnbezelState.videoSurfaceAttached.value) return
         if (!uspPullScheduled.compareAndSet(false, true)) return
         val generation = engineGeneration
         val expectedEngineId = currentEngineId
