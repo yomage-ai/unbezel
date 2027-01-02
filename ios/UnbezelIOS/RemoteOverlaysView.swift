@@ -135,18 +135,28 @@ struct MultiDisplayMiniMapView: View {
 
     private var effectiveDisplays: [RemoteDisplayUi] {
         if !displays.isEmpty { return displays }
-        return (0..<max(monitorCount, 1)).map { idx in
-            RemoteDisplayUi(
-                syntheticIndex: UInt32(idx),
-                name: "显示器 \(idx + 1)",
-                width: 1920,
-                height: 1080,
-                x: Int32(idx * 1920),
-                y: 0,
-                isPrimary: idx == 0,
-                scaleFactor: 1.0
+        let count: Int = max(monitorCount, 1)
+        var result: [RemoteDisplayUi] = []
+        result.reserveCapacity(count)
+        for idx in 0..<count {
+            let syntheticIndex = UInt32(idx)
+            let displayNumber = idx + 1
+            let xPos = Int32(idx * 1920)
+            let primary = idx == 0
+            result.append(
+                RemoteDisplayUi(
+                    syntheticIndex: syntheticIndex,
+                    name: "显示器 \(displayNumber)",
+                    width: 1920,
+                    height: 1080,
+                    x: xPos,
+                    y: 0,
+                    isPrimary: primary,
+                    scaleFactor: 1.0
+                )
             )
         }
+        return result
     }
 
     var body: some View {
