@@ -1,5 +1,5 @@
-//! A single pinned, 1-RTT personal Resume connection over a pre-authorized
-//! circuit. It has no LAN addresses, migration, companion ports or pairing.
+//! A single pinned, 1-RTT personal (`Pair` or `Resume`) connection over a
+//! pre-authorized relay circuit.
 use std::{
     io::{self, IoSliceMut},
     net::{Ipv4Addr, Ipv6Addr, UdpSocket},
@@ -17,15 +17,15 @@ use tokio::io::Interest;
 use unbezel_relay_proto::{ControlPacket, MAX_PACKET, MTU, Ticket};
 
 use super::{
-    Arc, ConnectionPath, ControlCapabilities, ControlHandshakeV4, ControlMessage, Endpoint,
-    EndpointConfig, HandshakeMode, HandshakeRole, InitialHandshakePayload, NegotiatedProtocol,
-    Ordering, PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PeerFingerprint, PeerSession, PersonalLink,
-    QuicNode, RESUME, SocketAddr, TransportConfig, TransportError, TrustStore,
-    UDP_SOCKET_BUFFER_TARGETS, attach_local_capability_tlvs, build_interactive_client_config,
-    build_server_config, extract_peer_fingerprint, is_v4_alpn, read_control_frame,
-    read_v4_handshake_frame,
+    Arc, Connecting, ConnectionPath, ControlCapabilities, ControlHandshakeV4, ControlMessage,
+    Endpoint, EndpointConfig, HandshakeMode, HandshakeRole, NegotiatedProtocol, Ordering, PAIR,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V4, PeerFingerprint, PeerSession, PersonalLink, QuicNode,
+    RESUME, SocketAddr, TransportConfig, TransportError, TrustStore, UDP_SOCKET_BUFFER_TARGETS,
+    VarInt, attach_local_capability_tlvs, build_interactive_client_config, build_server_config,
+    extract_peer_fingerprint, is_v4_alpn, read_control_frame, read_v4_handshake_frame,
     relay_client::{RelayPathStatus, validate_relay_path_from_seq},
-    validate_hello, write_control_frame, write_v4_handshake_frame,
+    validate_hello, validate_v4_server_handshake, write_control_frame,
+    write_prefixed_control_frame, write_v4_handshake_frame,
 };
 
 /// Maximum QUIC datagrams Quinn may pack into a single `Transmit` for `RelaySocket::try_send`.
@@ -363,6 +363,28 @@ impl UdpPoller for Writable {
 }
 
 impl QuicNode {
+    /// Establishes a 1-RTT `PersonalLink` (`Pair` or `Resume`) QUIC session over an already
+    /// validated relay UDP socket and one-direction [`Ticket`].
+    ///
+    /// - `PersonalLink::Resume` requires `expected` to be globally pinned in this node's [`TrustStore`].
+    /// - `PersonalLink::Pair` pins `expected` (full 64-hex SHA-256) in a per-connection
+    ///   [`TrustStore::pinned_only`] without requiring or mutating global node trust.
+    ///
+    /// As on LAN, the runtime must complete user approval (for `Pair`) and `PersonalSpace::admit`
+    /// before admitting the session into `DeskHubRuntime`.
+    pub async fn connect_via_relay(
+        &self,
+        socket: UdpSocket,
+        relay: SocketAddr,
+        ticket: Ticket,
+        expected: PeerFingerprint,
+        mode: PersonalLink,
+    ) -> Result<PeerSession, TransportError> {
+        let side = u8::from(self.fingerprint().0 >= expected.0);
+        self.connect_via_relay_with_rebind(socket, relay, ticket, side, 10_000, expected, mode)
+            .await
+    }
+
     /// Both sides call this with their own reserved socket and one-use direction
     /// ticket. As on LAN, the runtime must call `PersonalSpace::admit` before use.
     pub async fn resume_via_relay(
@@ -372,12 +394,12 @@ impl QuicNode {
         ticket: Ticket,
         expected: PeerFingerprint,
     ) -> Result<PeerSession, TransportError> {
-        let side = u8::from(self.fingerprint().0 >= expected.0);
-        self.resume_via_relay_with_rebind(socket, relay, ticket, side, 10_000, expected)
+        self.connect_via_relay(socket, relay, ticket, expected, PersonalLink::Resume)
             .await
     }
 
-    pub(super) async fn resume_via_relay_with_rebind(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn connect_via_relay_with_rebind(
         &self,
         socket: UdpSocket,
         relay: SocketAddr,
@@ -385,8 +407,11 @@ impl QuicNode {
         side: u8,
         initial_control_seq: u64,
         expected: PeerFingerprint,
+        mode: PersonalLink,
     ) -> Result<PeerSession, TransportError> {
-        if expected == self.fingerprint() || !self.inner.trust.is_pinned(expected) {
+        if expected == self.fingerprint()
+            || (mode == PersonalLink::Resume && !self.inner.trust.is_pinned(expected))
+        {
             return Err(TransportError::Handshake(
                 "relay requires a trusted peer".into(),
             ));
@@ -397,12 +422,21 @@ impl QuicNode {
         let handshake_timeout = self.inner.config.idle_timeout.min(RELAY_HANDSHAKE_TIMEOUT);
         tokio::time::timeout(
             handshake_timeout,
-            self.handshake_relay(socket, relay, ticket, side, initial_control_seq, expected),
+            self.handshake_relay(
+                socket,
+                relay,
+                ticket,
+                side,
+                initial_control_seq,
+                expected,
+                mode,
+            ),
         )
         .await
         .map_err(|_| TransportError::Handshake("relay QUIC handshake timed out".into()))?
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handshake_relay(
         &self,
         socket: UdpSocket,
@@ -411,6 +445,7 @@ impl QuicNode {
         side: u8,
         initial_control_seq: u64,
         expected: PeerFingerprint,
+        mode: PersonalLink,
     ) -> Result<PeerSession, TransportError> {
         let outbound = self.fingerprint().0 < expected.0;
         let pins = TrustStore::pinned_only();
@@ -460,16 +495,15 @@ impl QuicNode {
                 build_interactive_client_config(&self.inner.identity, pins, &cfg, false)?;
             client.transport_config(transport);
             let connecting = ep.connect_with(client, relay, "unbezel.local")?;
-            self.connect_full_1rtt(
-                connecting,
-                None,
-                InitialHandshakePayload::Personal(PersonalLink::Resume),
-            )
-            .await?
+            self.connect_relay_outbound(connecting, expected, mode, cfg)
+                .await?
         } else {
-            self.accept_relay(&ep, expected, cfg).await?
+            self.accept_relay_with_mode(&ep, expected, mode, cfg)
+                .await?
         };
-        if session.remote_fingerprint() != expected || !self.inner.trust.is_pinned(expected) {
+        if session.remote_fingerprint() != expected
+            || (mode == PersonalLink::Resume && !self.inner.trust.is_pinned(expected))
+        {
             session.close("relay identity changed");
             return Err(TransportError::Handshake(
                 "relay peer identity changed".into(),
@@ -483,17 +517,103 @@ impl QuicNode {
         Ok(session)
     }
 
+    async fn connect_relay_outbound(
+        &self,
+        connecting: Connecting,
+        expected: PeerFingerprint,
+        mode: PersonalLink,
+        cfg: super::QuicConfig,
+    ) -> Result<PeerSession, TransportError> {
+        let connection = connecting.await?;
+        let fp = extract_peer_fingerprint(&connection)?;
+        if fp != expected || (mode == PersonalLink::Resume && !self.inner.trust.is_pinned(fp)) {
+            connection.close(VarInt::from_u32(0), b"relay peer identity changed");
+            return Err(TransportError::Handshake(
+                "relay peer identity changed".into(),
+            ));
+        }
+        let (mut tx, mut rx) = connection.open_bi().await?;
+        let _ = tx.set_priority(cfg.control_stream_priority);
+        let (peer, protocol) = if is_v4_alpn(&connection) {
+            let hs_mode = match mode {
+                PersonalLink::Pair => HandshakeMode::PersonalPair,
+                PersonalLink::Resume => HandshakeMode::PersonalResume,
+            };
+            let local_caps = cfg.effective_capabilities_for(self.local_device().platform, hs_mode);
+            let mut client_hs = ControlHandshakeV4::new(
+                HandshakeRole::Client,
+                hs_mode,
+                self.local_device().clone(),
+                local_caps,
+            );
+            attach_local_capability_tlvs(&mut client_hs, &self.local_capability_tlvs());
+            write_v4_handshake_frame(&mut tx, true, &client_hs).await?;
+
+            let server_hs = read_v4_handshake_frame(&mut rx, false)
+                .await?
+                .ok_or_else(|| {
+                    TransportError::Handshake("server closed before relay v4 handshake".into())
+                })?;
+            if server_hs.bulk_pair_token.is_some() {
+                connection.close(VarInt::from_u32(0), b"unexpected relay bulk token");
+                return Err(TransportError::Handshake(
+                    "unexpected bulk token in relay handshake".into(),
+                ));
+            }
+            let (dev, remote_caps, remote_tlvs, _) =
+                validate_v4_server_handshake(server_hs, hs_mode).inspect_err(|_| {
+                    connection.close(VarInt::from_u32(0), b"relay handshake rejected");
+                })?;
+            (
+                dev,
+                NegotiatedProtocol::v4(local_caps, remote_caps, remote_tlvs),
+            )
+        } else {
+            let tag = match mode {
+                PersonalLink::Pair => PAIR,
+                PersonalLink::Resume => RESUME,
+            };
+            let hello = ControlMessage::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                device: self.local_device().clone(),
+            };
+            write_prefixed_control_frame(&mut tx, &[tag], &hello).await?;
+            let peer_hello = read_control_frame(&mut rx).await?.ok_or_else(|| {
+                TransportError::Handshake("server closed before relay Hello".into())
+            })?;
+            let peer = validate_hello(peer_hello)?;
+            (peer, NegotiatedProtocol::legacy_v3())
+        };
+        let mut session = PeerSession::new(
+            connection, None, peer, fp, tx, rx, cfg, true, false, None, None, protocol,
+        );
+        session.personal_link = Some(mode);
+        Ok(session)
+    }
+
     pub(super) async fn accept_relay(
         &self,
         ep: &Endpoint,
         expected: PeerFingerprint,
         cfg: super::QuicConfig,
     ) -> Result<PeerSession, TransportError> {
+        self.accept_relay_with_mode(ep, expected, PersonalLink::Resume, cfg)
+            .await
+    }
+
+    async fn accept_relay_with_mode(
+        &self,
+        ep: &Endpoint,
+        expected: PeerFingerprint,
+        mode: PersonalLink,
+        cfg: super::QuicConfig,
+    ) -> Result<PeerSession, TransportError> {
         let incoming = ep.accept().await.ok_or(TransportError::Disconnected)?;
         let connection = incoming.await?;
         ep.set_server_config(None);
         let fp = extract_peer_fingerprint(&connection)?;
-        if fp != expected || !self.inner.trust.is_pinned(fp) {
+        if fp != expected || (mode == PersonalLink::Resume && !self.inner.trust.is_pinned(fp)) {
+            connection.close(VarInt::from_u32(0), b"relay peer identity changed");
             return Err(TransportError::Handshake(
                 "relay peer identity changed".into(),
             ));
@@ -501,10 +621,15 @@ impl QuicNode {
         let (mut tx, mut rx) = connection.accept_bi().await?;
         let _ = tx.set_priority(cfg.control_stream_priority);
         let (peer, protocol) = if is_v4_alpn(&connection) {
+            let expected_hs_mode = match mode {
+                PersonalLink::Pair => HandshakeMode::PersonalPair,
+                PersonalLink::Resume => HandshakeMode::PersonalResume,
+            };
             let client_hs = read_v4_handshake_frame(&mut rx, true)
                 .await?
                 .ok_or(TransportError::Disconnected)?;
             if client_hs.role != HandshakeRole::Client {
+                connection.close(VarInt::from_u32(0), b"expected Client role");
                 return Err(TransportError::Handshake(
                     "expected Client role in relay v4 handshake".into(),
                 ));
@@ -526,20 +651,17 @@ impl QuicNode {
                     remote_version: client_hs.protocol_version,
                 });
             }
-            if client_hs.mode != HandshakeMode::PersonalResume
-                || client_hs.bulk_pair_token.is_some()
-            {
+            if client_hs.mode != expected_hs_mode || client_hs.bulk_pair_token.is_some() {
+                connection.close(VarInt::from_u32(0), b"relay personal link mode mismatch");
                 return Err(TransportError::Handshake(
-                    "only personal resume is allowed".into(),
+                    "relay personal link mode mismatch".into(),
                 ));
             }
-            let local_caps = cfg.effective_capabilities_for(
-                self.local_device().platform,
-                HandshakeMode::PersonalResume,
-            );
+            let local_caps =
+                cfg.effective_capabilities_for(self.local_device().platform, expected_hs_mode);
             let mut server_hs = ControlHandshakeV4::new(
                 HandshakeRole::Server,
-                HandshakeMode::PersonalResume,
+                expected_hs_mode,
                 self.local_device().clone(),
                 local_caps,
             );
@@ -550,11 +672,16 @@ impl QuicNode {
                 NegotiatedProtocol::v4(local_caps, client_hs.capabilities, client_hs.tlvs),
             )
         } else {
+            let expected_tag = match mode {
+                PersonalLink::Pair => PAIR,
+                PersonalLink::Resume => RESUME,
+            };
             let mut tag = [0];
             rx.read_exact(&mut tag).await?;
-            if tag != [RESUME] {
+            if tag != [expected_tag] {
+                connection.close(VarInt::from_u32(0), b"relay personal link mode mismatch");
                 return Err(TransportError::Handshake(
-                    "only personal resume is allowed".into(),
+                    "relay personal link mode mismatch".into(),
                 ));
             }
             let peer = validate_hello(
@@ -575,7 +702,7 @@ impl QuicNode {
         let mut session = PeerSession::new(
             connection, None, peer, fp, tx, rx, cfg, false, false, None, None, protocol,
         );
-        session.personal_link = Some(PersonalLink::Resume);
+        session.personal_link = Some(mode);
         Ok(session)
     }
 }
@@ -846,5 +973,223 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(payload, b"after-rebind!");
+    }
+
+    async fn spawn_packet_pair_relay(
+        circuit: Circuit,
+        secret_a: [u8; 32],
+        addr_a: SocketAddr,
+        secret_b: [u8; 32],
+        addr_b: SocketAddr,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let relay = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let ticket_a = Ticket::new(circuit, &secret_a);
+        let ticket_b = Ticket::new(circuit, &secret_b);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; MAX_PACKET];
+            while let Ok((n, from)) = relay.recv_from(&mut buf).await {
+                let Some(pkt) = Packet::parse(&buf[..n]) else {
+                    continue;
+                };
+                if pkt.circuit() != circuit {
+                    continue;
+                }
+                if from == addr_a {
+                    if let Some((_, body)) = pkt.verify(&ticket_a) {
+                        let _ = relay.send_to(body, addr_b).await;
+                    }
+                } else if from == addr_b
+                    && let Some((_, body)) = pkt.verify(&ticket_b)
+                {
+                    let _ = relay.send_to(body, addr_a).await;
+                }
+            }
+        });
+        (relay_addr, task)
+    }
+
+    fn make_relay_test_node(name: &str, v4: bool) -> (QuicNode, TrustStore) {
+        use unbezel_proto::{
+            DeviceCapabilities, DeviceId, DeviceInfo, DeviceRole, DisplaySpec, Platform,
+        };
+
+        let id = super::super::NodeIdentity::generate(name).unwrap();
+        let info = DeviceInfo::new(
+            DeviceId::new(name),
+            name,
+            Platform::MacOs,
+            DeviceRole::Control,
+            DisplaySpec::from_diagonal_inches(1920, 1080, 24.0, 1.0),
+            DeviceCapabilities::desktop_full(),
+        );
+        let trust = TrustStore::pinned_only();
+        let base = if v4 {
+            super::super::QuicConfig::app_listener()
+        } else {
+            super::super::QuicConfig {
+                require_signed_links: true,
+                accept_personal_links: true,
+                ..super::super::QuicConfig::legacy_v3()
+            }
+        };
+        let cfg = super::super::QuicConfig {
+            heartbeat_interval: Duration::from_millis(200),
+            idle_timeout: Duration::from_secs(3),
+            ..base
+        };
+        let node = QuicNode::bind(
+            (Ipv4Addr::LOCALHOST, 0).into(),
+            info,
+            id,
+            trust.clone(),
+            cfg,
+        )
+        .unwrap();
+        (node, trust)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn connect_via_relay_pair_pins_expected_without_polluting_trust_and_rejects_mode_mismatch()
+     {
+        for use_v4 in [true, false] {
+            let (node_a, trust_a) = make_relay_test_node("pair-a", use_v4);
+            let (node_b, trust_b) = make_relay_test_node("pair-b", use_v4);
+            let fp_a = node_a.fingerprint();
+            let fp_b = node_b.fingerprint();
+
+            let circuit = Circuit {
+                id: if use_v4 { 901 } else { 902 },
+                generation: 1,
+            };
+            let secret_0 = [0x41; 32];
+            let secret_1 = [0x42; 32];
+            let (sec_a, sec_b) = if fp_a.0 < fp_b.0 {
+                (secret_0, secret_1)
+            } else {
+                (secret_1, secret_0)
+            };
+
+            let sock_a = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let sock_b = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let (relay_addr, relay_task) = spawn_packet_pair_relay(
+                circuit,
+                sec_a,
+                sock_a.local_addr().unwrap(),
+                sec_b,
+                sock_b.local_addr().unwrap(),
+            )
+            .await;
+
+            let (sa, sb) = tokio::try_join!(
+                node_a.connect_via_relay(
+                    sock_a,
+                    relay_addr,
+                    Ticket::new(circuit, &sec_a),
+                    fp_b,
+                    PersonalLink::Pair,
+                ),
+                node_b.connect_via_relay(
+                    sock_b,
+                    relay_addr,
+                    Ticket::new(circuit, &sec_b),
+                    fp_a,
+                    PersonalLink::Pair,
+                ),
+            )
+            .unwrap();
+            assert_eq!(sa.personal_link(), Some(PersonalLink::Pair));
+            assert_eq!(sb.personal_link(), Some(PersonalLink::Pair));
+            assert_ne!(sa.is_outbound(), sb.is_outbound());
+            assert!(!trust_a.is_trusted(fp_b));
+            assert!(!trust_b.is_trusted(fp_a));
+            sa.close("done");
+            sb.close("done");
+            relay_task.abort();
+
+            // 2. Mode disagreement (`Pair` vs `Resume`) is strictly rejected on both v4 and v3.
+            trust_b.trust_code(&fp_a.full_hex());
+            let circuit_mis = Circuit {
+                id: if use_v4 { 903 } else { 904 },
+                generation: 1,
+            };
+            let sock_a2 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let sock_b2 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let (relay_addr2, relay_task2) = spawn_packet_pair_relay(
+                circuit_mis,
+                sec_a,
+                sock_a2.local_addr().unwrap(),
+                sec_b,
+                sock_b2.local_addr().unwrap(),
+            )
+            .await;
+
+            let (res_a, res_b) = tokio::join!(
+                node_a.connect_via_relay(
+                    sock_a2,
+                    relay_addr2,
+                    Ticket::new(circuit_mis, &sec_a),
+                    fp_b,
+                    PersonalLink::Pair,
+                ),
+                node_b.connect_via_relay(
+                    sock_b2,
+                    relay_addr2,
+                    Ticket::new(circuit_mis, &sec_b),
+                    fp_a,
+                    PersonalLink::Resume,
+                ),
+            );
+            assert!(res_a.is_err() && res_b.is_err());
+            relay_task2.abort();
+
+            // 3. Wrong expected fingerprint on `Pair` fails mTLS certificate verification.
+            let fp_c = loop {
+                let candidate = super::super::NodeIdentity::generate("intruder")
+                    .unwrap()
+                    .fingerprint();
+                if candidate != fp_b && (fp_a.0 < candidate.0) == (fp_a.0 < fp_b.0) {
+                    break candidate;
+                }
+            };
+            let circuit_mitm = Circuit {
+                id: if use_v4 { 905 } else { 906 },
+                generation: 1,
+            };
+            let sock_a3 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let sock_b3 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let (relay_addr3, relay_task3) = spawn_packet_pair_relay(
+                circuit_mitm,
+                sec_a,
+                sock_a3.local_addr().unwrap(),
+                sec_b,
+                sock_b3.local_addr().unwrap(),
+            )
+            .await;
+
+            let (mitm_a, mitm_b) = tokio::join!(
+                node_a.connect_via_relay(
+                    sock_a3,
+                    relay_addr3,
+                    Ticket::new(circuit_mitm, &sec_a),
+                    fp_c,
+                    PersonalLink::Pair,
+                ),
+                node_b.connect_via_relay(
+                    sock_b3,
+                    relay_addr3,
+                    Ticket::new(circuit_mitm, &sec_b),
+                    fp_a,
+                    PersonalLink::Pair,
+                ),
+            );
+            assert!(mitm_a.is_err() && mitm_b.is_err());
+            relay_task3.abort();
+            node_a.close("test done");
+            node_b.close("test done");
+        }
     }
 }

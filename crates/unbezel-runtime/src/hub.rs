@@ -327,7 +327,7 @@ pub struct HubPeerSnapshot {
     /// Saved per-peer crossing mode ignoring `WorkspaceMode::Portable` and temporary overrides.
     #[serde(default, with = "workspace::crossing_mode_serde")]
     pub configured_crossing_mode: CrossingMode,
-    /// `true` when this peer supports `CrossingMode::Physical` (LAN adjacent screen crossing).
+    /// `true` when this peer supports `CrossingMode::Physical` (adjacent desktop screen crossing).
     #[serde(default)]
     pub physical_capable: bool,
     /// `true` when an active `SlideScreen` session on this peer can be demoted in-place back to
@@ -3558,8 +3558,7 @@ impl DeskHubRuntime {
             .map_or_default(|p| p.monitors().to_vec());
         self.last_seen_geometries
             .insert(peer_fp_lower, (remote_device.display, initial_monitors));
-        let physical_capable =
-            !is_wan && policy.input_control && remote_device.role.accepts_edge_crossing();
+        let physical_capable = policy.input_control && remote_device.role.accepts_edge_crossing();
 
         // Keep any preserved RAII display profile / privacy curtain bound to the new generation
         // across seamless connection-path upgrades (Relay -> DirectWan -> DirectLan).
@@ -5321,13 +5320,9 @@ impl DeskHubRuntime {
                         )
                         .is_ok()
                     {
-                        let is_wan = self
-                            .peers
-                            .get(&device_id)
-                            .is_some_and(|p| p.session.connection_path().is_wan());
                         self.engine.set_peer_physical_capable(
                             &device_id,
-                            !is_wan && new_input && updated_role.accepts_edge_crossing(),
+                            new_input && updated_role.accepts_edge_crossing(),
                         );
                         self.project_screens(true);
                         let _ = self

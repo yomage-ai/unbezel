@@ -16,9 +16,9 @@
 
 use std::{
     collections::HashMap,
-    fmt, fs,
+    fmt,
     fmt::Write as _,
-    io,
+    fs, io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
@@ -62,6 +62,9 @@ const SSE_CHANNEL_CAPACITY: usize = 64;
 const PROBE_TTL_SECS: u32 = 15;
 const RENDEZVOUS_WINDOW: Duration = Duration::from_secs(60);
 const RENDEZVOUS_MAX_PER_WINDOW: u32 = 60;
+const PAIR_RENDEZVOUS_MAX_PER_WINDOW: u32 = 12;
+const MAX_DISCOVERY_FIELD_BYTES: usize = 128;
+const MAX_RAW_DISCOVERY_PARAM_BYTES: usize = 2048;
 
 /// TLS certificate source for the control/signaling HTTPS listener.
 #[derive(Debug, Clone)]
@@ -160,7 +163,11 @@ pub fn parse_token_file_str(raw: &str) -> io::Result<TokenFile> {
             if account_id == 0 {
                 return Err(io::Error::other("account id must be >= 1"));
             }
-            if parsed.account_tokens.iter().any(|(id, _)| *id == account_id) {
+            if parsed
+                .account_tokens
+                .iter()
+                .any(|(id, _)| *id == account_id)
+            {
                 return Err(io::Error::other(format!(
                     "duplicate account id {account_id} in token file"
                 )));
@@ -206,6 +213,7 @@ struct RateWindow {
 enum CircuitPurpose {
     Control,
     Media,
+    Pair,
 }
 
 impl CircuitPurpose {
@@ -213,6 +221,7 @@ impl CircuitPurpose {
         match raw {
             None | Some("control") => Some(Self::Control),
             Some("media") => Some(Self::Media),
+            Some("pair") => Some(Self::Pair),
             Some(_) => None,
         }
     }
@@ -221,13 +230,28 @@ impl CircuitPurpose {
         match self {
             Self::Control => "control",
             Self::Media => "media",
+            Self::Pair => "pair",
         }
     }
+}
+
+/// Sanitized optional same-account discovery card attached to an active SSE presence session.
+/// Never implements revealing `Debug` or logging so device names and IDs never hit server logs.
+#[derive(Clone, PartialEq, Eq)]
+struct PresencePeerMeta {
+    discoverable: bool,
+    id: String,
+    name: String,
+    platform: String,
+    proto: u16,
+    app_ver: String,
+    supports_tables: bool,
 }
 
 struct PresenceEntry {
     conn_id: u64,
     observed_ip: Option<IpAddr>,
+    meta: Option<PresencePeerMeta>,
     tx: mpsc::Sender<String>,
 }
 
@@ -255,6 +279,7 @@ struct ControlState {
     pairs: Mutex<HashMap<PairKey, ActivePair>>,
     circuit_owners: Mutex<HashMap<u64, (u64, usize)>>,
     rendezvous_rates: Mutex<HashMap<u64, RateWindow>>,
+    pair_rates: Mutex<HashMap<u64, RateWindow>>,
     presence: Mutex<HashMap<u64, HashMap<[u8; 32], PresenceEntry>>>,
     sse_sem: Arc<Semaphore>,
     shutdown_watch: watch::Sender<bool>,
@@ -294,35 +319,61 @@ impl ControlState {
     }
 
     fn check_rendezvous_rate(&self, account_id: u64) -> bool {
-        let Ok(mut map) = self.rendezvous_rates.lock() else {
-            return false;
-        };
-        let now = Instant::now();
-        let entry = map.entry(account_id).or_insert(RateWindow {
-            window_start: now,
-            count: 0,
-        });
-        if now.saturating_duration_since(entry.window_start) >= RENDEZVOUS_WINDOW {
-            entry.window_start = now;
-            entry.count = 0;
-        }
-        if entry.count >= RENDEZVOUS_MAX_PER_WINDOW {
-            return false;
-        }
-        entry.count += 1;
-        true
+        check_rate_window(
+            &self.rendezvous_rates,
+            account_id,
+            RENDEZVOUS_WINDOW,
+            RENDEZVOUS_MAX_PER_WINDOW,
+        )
     }
 
-    fn format_presence_event(account_map: &HashMap<[u8; 32], PresenceEntry>, exclude_fp: &[u8; 32]) -> String {
-        let mut online: Vec<String> = account_map
-            .keys()
-            .filter(|fp| *fp != exclude_fp)
-            .map(encode_hex_32)
+    fn check_pair_rate(&self, account_id: u64) -> bool {
+        check_rate_window(
+            &self.pair_rates,
+            account_id,
+            RENDEZVOUS_WINDOW,
+            PAIR_RENDEZVOUS_MAX_PER_WINDOW,
+        )
+    }
+
+    fn format_presence_event(
+        account_map: &HashMap<[u8; 32], PresenceEntry>,
+        exclude_fp: &[u8; 32],
+    ) -> String {
+        let mut items: Vec<(String, Option<&PresencePeerMeta>)> = account_map
+            .iter()
+            .filter(|(fp, _)| *fp != exclude_fp)
+            .map(|(fp, entry)| (encode_hex_32(fp), entry.meta.as_ref()))
             .collect();
-        online.sort_unstable();
+        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        let online: Vec<&str> = items.iter().map(|(fp, _)| fp.as_str()).collect();
+        let peers: Vec<serde_json::Value> = items
+            .iter()
+            .map(|(fp, meta)| match meta {
+                Some(m) if m.discoverable => serde_json::json!({
+                    "fp": fp,
+                    "discoverable": true,
+                    "id": m.id,
+                    "name": m.name,
+                    "platform": m.platform,
+                    "proto": m.proto,
+                    "app_ver": m.app_ver,
+                    "supports_tables": m.supports_tables,
+                }),
+                _ => serde_json::json!({
+                    "fp": fp,
+                    "discoverable": false,
+                }),
+            })
+            .collect();
+
         format!(
             "event: presence\ndata: {}\n\n",
-            serde_json::json!({ "online": online })
+            serde_json::json!({
+                "online": online,
+                "peers": peers,
+            })
         )
     }
 
@@ -331,6 +382,7 @@ impl ControlState {
         account_id: u64,
         fp: [u8; 32],
         observed_ip: Option<IpAddr>,
+        meta: Option<PresencePeerMeta>,
     ) -> Option<(u64, mpsc::Receiver<String>, String)> {
         let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(SSE_CHANNEL_CAPACITY);
@@ -340,19 +392,21 @@ impl ControlState {
             };
             let account_map = map.entry(account_id).or_default();
             // Replacing an older connection drops its `Sender`, terminating that SSE stream.
-            let replaced = account_map
-                .insert(
-                    fp,
-                    PresenceEntry {
-                        conn_id,
-                        observed_ip,
-                        tx,
-                    },
-                )
-                .is_some();
+            // Also notify peers in the same `account_id` whenever presence membership or
+            // discovery metadata changes.
+            let should_notify = account_map.get(&fp).is_none_or(|old| old.meta != meta);
+            account_map.insert(
+                fp,
+                PresenceEntry {
+                    conn_id,
+                    observed_ip,
+                    meta,
+                    tx,
+                },
+            );
             let initial = Self::format_presence_event(account_map, &fp);
             let mut notify = Vec::new();
-            if !replaced {
+            if should_notify {
                 for (other_fp, entry) in account_map.iter() {
                     if other_fp != &fp {
                         let event = Self::format_presence_event(account_map, other_fp);
@@ -427,8 +481,10 @@ impl ControlState {
         if !self.check_rendezvous_rate(account_id) {
             return Err((429, "rendezvous rate limit exceeded"));
         }
-        let purpose = CircuitPurpose::parse(req.purpose.as_deref())
-            .ok_or((400, "invalid purpose (expected \"control\" or \"media\")"))?;
+        let purpose = CircuitPurpose::parse(req.purpose.as_deref()).ok_or((
+            400,
+            "invalid purpose (expected \"control\", \"media\", or \"pair\")",
+        ))?;
         let local_fp = parse_hex_32(&req.local_fingerprint)
             .ok_or((400, "invalid local_fingerprint (expected 64 hex chars)"))?;
         let peer_fp = parse_hex_32(&req.peer_fingerprint)
@@ -506,6 +562,9 @@ impl ControlState {
             if let Some(reused) = reuse_result {
                 reused
             } else {
+                if purpose == CircuitPurpose::Pair && !self.check_pair_rate(account_id) {
+                    return Err((429, "pair rendezvous rate limit exceeded"));
+                }
                 if let Some((old_id, old_shard)) = rotate_old {
                     let _ = self.workers[old_shard].revoke_circuit(old_id);
                     if let Ok(mut owners) = self.circuit_owners.lock() {
@@ -804,9 +863,7 @@ impl ControlState {
 
     fn revoke_account(&self, account_id: u64) -> u64 {
         let shard = self.shard_for_account(account_id);
-        let removed = self.workers[shard]
-            .revoke_account(account_id)
-            .unwrap_or(0);
+        let removed = self.workers[shard].revoke_account(account_id).unwrap_or(0);
         if let Ok(mut pairs) = self.pairs.lock() {
             pairs.retain(|(acc, _, _, _), _| *acc != account_id);
         }
@@ -815,6 +872,12 @@ impl ControlState {
         }
         if let Ok(mut presence) = self.presence.lock() {
             presence.remove(&account_id);
+        }
+        if let Ok(mut rates) = self.rendezvous_rates.lock() {
+            rates.remove(&account_id);
+        }
+        if let Ok(mut pair_rates) = self.pair_rates.lock() {
+            pair_rates.remove(&account_id);
         }
         removed
     }
@@ -1106,13 +1169,13 @@ impl RelayServer {
             workers.push(handle);
         }
 
-        let public_host = config.public_host.unwrap_or_else(|| {
-            match config.udp_listen.ip() {
+        let public_host = config
+            .public_host
+            .unwrap_or_else(|| match config.udp_listen.ip() {
                 IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_owned(),
                 IpAddr::V6(ip) if ip.is_unspecified() => "::1".to_owned(),
                 ip => ip.to_string(),
-            }
-        });
+            });
 
         let control_listener = TcpListener::bind(config.control_listen).await?;
         let control_addr = control_listener.local_addr()?;
@@ -1121,9 +1184,7 @@ impl RelayServer {
             Some(addr) => Some(TcpListener::bind(addr).await?),
             None => None,
         };
-        let metrics_addr = metrics_listener
-            .as_ref()
-            .and_then(|l| l.local_addr().ok());
+        let metrics_addr = metrics_listener.as_ref().and_then(|l| l.local_addr().ok());
 
         let (shutdown_watch, _) = watch::channel(false);
         let state = Arc::new(ControlState {
@@ -1142,6 +1203,7 @@ impl RelayServer {
             pairs: Mutex::new(HashMap::new()),
             circuit_owners: Mutex::new(HashMap::new()),
             rendezvous_rates: Mutex::new(HashMap::new()),
+            pair_rates: Mutex::new(HashMap::new()),
             presence: Mutex::new(HashMap::new()),
             sse_sem: Arc::new(Semaphore::new(MAX_SSE_CONNS)),
             shutdown_watch,
@@ -1305,7 +1367,11 @@ async fn serve_http_connection<S>(
                     .to_string(),
                 )
             }
-            _ => (404, "application/json", r#"{"error":"not found"}"#.to_owned()),
+            _ => (
+                404,
+                "application/json",
+                r#"{"error":"not found"}"#.to_owned(),
+            ),
         }
     } else {
         dispatch_control_request(state, peer_ip, &req)
@@ -1354,8 +1420,10 @@ impl Drop for PresenceDropGuard<'_> {
 }
 
 async fn write_sse_frame<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> bool {
-    matches!(timeout(HTTP_IO_TIMEOUT, writer.write_all(bytes)).await, Ok(Ok(())))
-        && matches!(timeout(HTTP_IO_TIMEOUT, writer.flush()).await, Ok(Ok(())))
+    matches!(
+        timeout(HTTP_IO_TIMEOUT, writer.write_all(bytes)).await,
+        Ok(Ok(()))
+    ) && matches!(timeout(HTTP_IO_TIMEOUT, writer.flush()).await, Ok(Ok(())))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1407,6 +1475,19 @@ async fn serve_sse_events<S>(
         .await;
         return;
     };
+    let meta = match parse_presence_meta_query(req.query.as_deref()) {
+        Ok(meta) => meta,
+        Err(msg) => {
+            write_http_response(
+                &mut stream,
+                400,
+                "application/json",
+                &serde_json::json!({ "error": msg }).to_string(),
+            )
+            .await;
+            return;
+        }
+    };
 
     let Ok(_sse_permit) = Arc::clone(&state.sse_sem).try_acquire_owned() else {
         write_http_response(
@@ -1424,7 +1505,8 @@ async fn serve_sse_events<S>(
         return;
     }
 
-    let Some((conn_id, mut rx, initial_event)) = state.register_presence(account_id, fp, peer_ip)
+    let Some((conn_id, mut rx, initial_event)) =
+        state.register_presence(account_id, fp, peer_ip, meta)
     else {
         write_http_response(
             &mut stream,
@@ -1689,7 +1771,9 @@ fn dispatch_control_request(
                     r#"{"error":"unauthorized"}"#.to_owned(),
                 );
             }
-            let Some(id) = path.strip_prefix("/v1/grants/").and_then(|s| s.parse::<u64>().ok())
+            let Some(id) = path
+                .strip_prefix("/v1/grants/")
+                .and_then(|s| s.parse::<u64>().ok())
             else {
                 return (
                     400,
@@ -1729,7 +1813,11 @@ fn dispatch_control_request(
                 serde_json::json!({ "revoked_circuits": revoked }).to_string(),
             )
         }
-        _ => (404, "application/json", r#"{"error":"not found"}"#.to_owned()),
+        _ => (
+            404,
+            "application/json",
+            r#"{"error":"not found"}"#.to_owned(),
+        ),
     }
 }
 
@@ -1779,7 +1867,9 @@ pub fn parse_http_request_head(header_bytes: &[u8]) -> io::Result<ParsedHttpHead
     let header_text =
         std::str::from_utf8(header_bytes).map_err(|_| io::Error::other("non-utf8 headers"))?;
     let mut lines = header_text.split("\r\n");
-    let request_line = lines.next().ok_or_else(|| io::Error::other("missing request line"))?;
+    let request_line = lines
+        .next()
+        .ok_or_else(|| io::Error::other("missing request line"))?;
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
@@ -1854,7 +1944,10 @@ async fn read_http_request<S: AsyncRead + Unpin>(stream: &mut S) -> io::Result<H
         let take = remaining.min(chunk.len());
         let n = stream.read(&mut chunk[..take]).await?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated body"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated body",
+            ));
         }
         body.extend_from_slice(&chunk[..n]);
     }
@@ -1930,7 +2023,12 @@ fn build_tls_server_config(mode: &TlsMode) -> io::Result<(RustlsServerConfig, St
 
 fn generate_self_signed_cert(
     sans: &[String],
-) -> io::Result<(String, String, CertificateDer<'static>, PrivateKeyDer<'static>)> {
+) -> io::Result<(
+    String,
+    String,
+    CertificateDer<'static>,
+    PrivateKeyDer<'static>,
+)> {
     let mut alt_names = sans.to_vec();
     if alt_names.is_empty() {
         alt_names.push("localhost".to_owned());
@@ -2057,4 +2155,261 @@ const fn hex_nibble(b: u8) -> Option<u8> {
 #[allow(deprecated)]
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     ring::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
+fn check_rate_window(
+    table: &Mutex<HashMap<u64, RateWindow>>,
+    account_id: u64,
+    window: Duration,
+    max_per_window: u32,
+) -> bool {
+    let Ok(mut map) = table.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    let entry = map.entry(account_id).or_insert(RateWindow {
+        window_start: now,
+        count: 0,
+    });
+    if now.saturating_duration_since(entry.window_start) >= window {
+        entry.window_start = now;
+        entry.count = 0;
+    }
+    if entry.count >= max_per_window {
+        return false;
+    }
+    entry.count += 1;
+    true
+}
+
+fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn percent_decode_query_param(raw: &str) -> Result<String, &'static str> {
+    if raw.len() > MAX_RAW_DISCOVERY_PARAM_BYTES {
+        return Err("discovery query parameter too large");
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("truncated percent-escape in query parameter");
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or("invalid percent-escape in query parameter")?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or("invalid percent-escape in query parameter")?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "invalid UTF-8 in query parameter")
+}
+
+fn sanitize_discovery_query_str(raw: &str) -> Result<String, &'static str> {
+    let decoded = percent_decode_query_param(raw)?;
+    let stripped: String = decoded.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = stripped.trim();
+    Ok(truncate_utf8_boundary(trimmed, MAX_DISCOVERY_FIELD_BYTES).to_owned())
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_presence_meta_query(
+    query: Option<&str>,
+) -> Result<Option<PresencePeerMeta>, &'static str> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut disc: Option<bool> = None;
+    let mut id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut platform: Option<String> = None;
+    let mut proto: Option<u16> = None;
+    let mut app_ver: Option<String> = None;
+    let mut supports_tables: Option<bool> = None;
+    let mut has_any = false;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err("malformed query parameter");
+        };
+        match k {
+            "fp" => {}
+            "disc" => {
+                if disc.is_some() {
+                    return Err("duplicate disc query parameter");
+                }
+                disc = Some(match v {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err("invalid disc query parameter (expected 0 or 1)"),
+                });
+                has_any = true;
+            }
+            "id" => {
+                if id.is_some() {
+                    return Err("duplicate id query parameter");
+                }
+                id = Some(sanitize_discovery_query_str(v)?);
+                has_any = true;
+            }
+            "name" => {
+                if name.is_some() {
+                    return Err("duplicate name query parameter");
+                }
+                name = Some(sanitize_discovery_query_str(v)?);
+                has_any = true;
+            }
+            "plat" => {
+                if platform.is_some() {
+                    return Err("duplicate plat query parameter");
+                }
+                platform = Some(sanitize_discovery_query_str(v)?);
+                has_any = true;
+            }
+            "proto" => {
+                if proto.is_some() {
+                    return Err("duplicate proto query parameter");
+                }
+                let parsed = v
+                    .parse::<u16>()
+                    .map_err(|_| "invalid proto query parameter")?;
+                proto = Some(parsed);
+                has_any = true;
+            }
+            "ver" => {
+                if app_ver.is_some() {
+                    return Err("duplicate ver query parameter");
+                }
+                app_ver = Some(sanitize_discovery_query_str(v)?);
+                has_any = true;
+            }
+            "tea" => {
+                if supports_tables.is_some() {
+                    return Err("duplicate tea query parameter");
+                }
+                supports_tables = Some(match v {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err("invalid tea query parameter (expected 0 or 1)"),
+                });
+                has_any = true;
+            }
+            "" => return Err("empty query parameter key"),
+            _ => {
+                let _ = percent_decode_query_param(v)?;
+            }
+        }
+    }
+
+    if !has_any {
+        return Ok(None);
+    }
+
+    let discoverable = disc.unwrap_or(false);
+    if !discoverable {
+        return Ok(Some(PresencePeerMeta {
+            discoverable: false,
+            id: String::new(),
+            name: String::new(),
+            platform: String::new(),
+            proto: 0,
+            app_ver: String::new(),
+            supports_tables: false,
+        }));
+    }
+
+    Ok(Some(PresencePeerMeta {
+        discoverable: true,
+        id: id.unwrap_or_default(),
+        name: name.unwrap_or_default(),
+        platform: platform.unwrap_or_default(),
+        proto: proto.unwrap_or(0),
+        app_ver: app_ver.unwrap_or_default(),
+        supports_tables: supports_tables.unwrap_or(false),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_meta_query_sanitizes_utf8_bounds_control_chars_and_hides_non_discoverable() {
+        assert!(parse_presence_meta_query(None).unwrap().is_none());
+        let fp = "a".repeat(64);
+        assert!(
+            parse_presence_meta_query(Some(&format!("fp={fp}")))
+                .unwrap()
+                .is_none()
+        );
+
+        // Multi-byte UTF-8 > 128 bytes must truncate cleanly on a valid UTF-8 char boundary
+        // and strip all control characters.
+        let long_zh = "小熊的工作站🦀".repeat(20);
+        let mut encoded_name = String::new();
+        for b in format!("  \r\n{long_zh}\x00\x7f  ").bytes() {
+            let _ = write!(encoded_name, "%{b:02X}");
+        }
+        let q = format!(
+            "fp={fp}&disc=1&id=office-win%0A&name={encoded_name}&plat=Windows&proto=4&ver=0.4.0&tea=1"
+        );
+        let meta = parse_presence_meta_query(Some(&q))
+            .unwrap()
+            .expect("discoverable meta");
+        assert!(meta.discoverable);
+        assert_eq!(meta.id, "office-win");
+        assert!(meta.name.len() <= MAX_DISCOVERY_FIELD_BYTES);
+        assert!(meta.name.starts_with("小熊的工作站🦀"));
+        assert!(!meta.name.chars().any(char::is_control));
+        assert_eq!(meta.platform, "Windows");
+        assert_eq!(meta.proto, 4);
+        assert_eq!(meta.app_ver, "0.4.0");
+        assert!(meta.supports_tables);
+
+        // When `disc=0` (or omitted), non-discoverable peers drop `id`/`name` metadata.
+        let hidden_q = format!(
+            "fp={fp}&disc=0&id=secret-id&name=Secret%20Mac&plat=macOS&proto=4&ver=0.4.0&tea=1"
+        );
+        let hidden = parse_presence_meta_query(Some(&hidden_q))
+            .unwrap()
+            .expect("non-discoverable meta");
+        assert!(!hidden.discoverable);
+        assert!(hidden.id.is_empty());
+        assert!(hidden.name.is_empty());
+        assert!(hidden.platform.is_empty());
+        assert_eq!(hidden.proto, 0);
+        assert!(hidden.app_ver.is_empty());
+        assert!(!hidden.supports_tables);
+
+        // Malformed percent-escapes, non-UTF8 bytes, and invalid flags must fail without echoing input.
+        for bad in [
+            format!("fp={fp}&disc=2"),
+            format!("fp={fp}&disc=1&tea=yes"),
+            format!("fp={fp}&disc=1&proto=99999"),
+            format!("fp={fp}&disc=1&name=bad%ZZ"),
+            format!("fp={fp}&disc=1&name=trunc%E4%B8"),
+            format!("fp={fp}&disc=1&name=%FF%FEsecret-val"),
+        ] {
+            let err = parse_presence_meta_query(Some(&bad))
+                .err()
+                .expect("must fail");
+            assert!(!err.contains("secret-val"));
+            assert!(!err.contains(&fp));
+        }
+    }
 }
