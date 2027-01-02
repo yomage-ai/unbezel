@@ -339,7 +339,7 @@ pub struct HubPeerSnapshot {
     /// Saved per-peer crossing mode ignoring `WorkspaceMode::Portable` and temporary overrides.
     #[serde(default, with = "workspace::crossing_mode_serde")]
     pub configured_crossing_mode: CrossingMode,
-    /// `true` when this peer supports `CrossingMode::Physical` (LAN adjacent screen crossing).
+    /// `true` when this peer supports `CrossingMode::Physical` (adjacent desktop screen crossing).
     #[serde(default)]
     pub physical_capable: bool,
     /// `true` when an active `SlideScreen` session on this peer can be demoted in-place back to
@@ -3645,8 +3645,7 @@ impl DeskHubRuntime {
             .map_or_default(|p| p.monitors().to_vec());
         self.last_seen_geometries
             .insert(peer_fp_lower, (remote_device.display, initial_monitors));
-        let physical_capable =
-            !is_wan && policy.input_control && remote_device.role.accepts_edge_crossing();
+        let physical_capable = policy.input_control && remote_device.role.accepts_edge_crossing();
 
         // Keep any preserved RAII display profile / privacy curtain bound to the new generation
         // across seamless connection-path upgrades (Relay -> DirectWan -> DirectLan).
@@ -5422,13 +5421,9 @@ impl DeskHubRuntime {
                         )
                         .is_ok()
                     {
-                        let is_wan = self
-                            .peers
-                            .get(&device_id)
-                            .is_some_and(|p| p.session.connection_path().is_wan());
                         self.engine.set_peer_physical_capable(
                             &device_id,
-                            !is_wan && new_input && updated_role.accepts_edge_crossing(),
+                            new_input && updated_role.accepts_edge_crossing(),
                         );
                         self.project_screens(true);
                         let _ = self
@@ -8368,6 +8363,10 @@ impl DeskHubRuntime {
         } else {
             entry.remote_displays.clone()
         };
+        let connection_path = entry.session.connection_path();
+        let configured_crossing_mode = self.engine.configured_peer_crossing_mode(id);
+        let can_demote_to_physical = self.engine.can_demote_slide_to_physical(id)
+            && (!connection_path.is_wan() || configured_crossing_mode == CrossingMode::Physical);
         Some(HubPeerSnapshot {
             native_file_drag: self.drag_allowed(id),
             generation: entry.conn_gen,
@@ -8382,13 +8381,13 @@ impl DeskHubRuntime {
             rtt_ms: entry.session.rtt().as_secs_f64() * 1000.0,
             remote_addr: entry.session.remote_addr().to_string(),
             connected: true,
-            connection_path: entry.session.connection_path(),
+            connection_path,
             reachable: self.engine.is_peer_reachable(id),
             availability: self.engine.peer_availability(id),
             crossing_mode: self.effective_peer_crossing_mode(id),
-            configured_crossing_mode: self.engine.configured_peer_crossing_mode(id),
+            configured_crossing_mode,
             physical_capable: self.engine.peer_state(id).is_some_and(|p| p.physical_capable),
-            can_demote_to_physical: self.engine.can_demote_slide_to_physical(id),
+            can_demote_to_physical,
             seam_edge,
             is_bridged,
             displays,

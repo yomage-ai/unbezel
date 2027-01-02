@@ -175,6 +175,9 @@ impl RelaySecretStore {
     pub(crate) fn save_to(&self, path: &Path) -> Result<(), String> {
         let trimmed = self.bearer_token.trim();
         if trimmed.is_empty() {
+            if path.try_exists().unwrap_or(false) {
+                let _ = write_atomic(path, b"{\"bearer_token\":\"\"}\n");
+            }
             return match fs::remove_file(path) {
                 Ok(()) => Ok(()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -184,8 +187,8 @@ impl RelaySecretStore {
         let payload = Self {
             bearer_token: trimmed.to_owned(),
         };
-        let body =
-            serde_json::to_string_pretty(&payload).map_err(|e| format!("序列化中继凭据失败: {e}"))?;
+        let body = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("序列化中继凭据失败: {e}"))?;
         write_atomic(path, body.as_bytes()).map_err(|e| format!("写入中继凭据失败: {e}"))?;
         #[cfg(unix)]
         {
@@ -264,6 +267,11 @@ pub(crate) struct AppConfig {
     /// Peer keys (normalized peer fingerprint, falling back to device ID) configured for Stage 2
     /// virtual edge slide-in (`CrossingMode::SlideScreen`).
     pub(crate) slide_screen_peers: Vec<String>,
+    /// Peer keys (normalized peer fingerprint, falling back to device ID) explicitly configured for
+    /// physical adjacent edge crossing (`CrossingMode::Physical`), overriding the WAN `SlideScreen`
+    /// safety default in `Desk` mode.
+    #[serde(default)]
+    pub(crate) physical_screen_peers: Vec<String>,
     /// Host-level local workspace mode (`Desk` = 同桌态 vs `Portable` = 随身态).
     pub(crate) workspace_mode: WorkspaceModePref,
     /// Automatically unmute remote audio when entering full-screen slide-in and mute when exiting.
@@ -320,6 +328,7 @@ impl Default for AppConfig {
             skipped_update_version: None,
             win_elevated_input: false,
             slide_screen_peers: Vec::new(),
+            physical_screen_peers: Vec::new(),
             workspace_mode: WorkspaceModePref::Desk,
             slide_audio_follow: true,
             allow_privacy_curtain: false,
@@ -396,7 +405,10 @@ impl AppConfig {
             ] {
                 changed |= fields.remove(key).is_some();
             }
-            if let Some(relay_obj) = fields.get_mut("relay").and_then(serde_json::Value::as_object_mut) {
+            if let Some(relay_obj) = fields
+                .get_mut("relay")
+                .and_then(serde_json::Value::as_object_mut)
+            {
                 changed |= relay_obj.remove("bearer_token").is_some();
             }
         }
@@ -444,11 +456,7 @@ impl AppConfig {
 
     /// Returns whether the peer identified by `device_id` / optional `fingerprint` is configured
     /// for virtual edge slide-in (`SlideScreen`).
-    pub(crate) fn is_slide_screen_peer(
-        &self,
-        device_id: &str,
-        fingerprint: Option<&str>,
-    ) -> bool {
+    pub(crate) fn is_slide_screen_peer(&self, device_id: &str, fingerprint: Option<&str>) -> bool {
         let fp = fingerprint.map(str::trim).filter(|s| !s.is_empty());
         let dev = device_id.trim();
         self.slide_screen_peers.iter().any(|entry| {
@@ -459,24 +467,44 @@ impl AppConfig {
         })
     }
 
+    /// Returns whether the peer identified by `device_id` / optional `fingerprint` is explicitly
+    /// configured for physical adjacent edge crossing (`CrossingMode::Physical`).
+    pub(crate) fn is_physical_screen_peer(
+        &self,
+        device_id: &str,
+        fingerprint: Option<&str>,
+    ) -> bool {
+        if self.is_slide_screen_peer(device_id, fingerprint) {
+            return false;
+        }
+        let fp = fingerprint.map(str::trim).filter(|s| !s.is_empty());
+        let dev = device_id.trim();
+        self.physical_screen_peers.iter().any(|entry| {
+            let trimmed = entry.trim();
+            !trimmed.is_empty()
+                && (fp.is_some_and(|f| trimmed.eq_ignore_ascii_case(f))
+                    || (!dev.is_empty() && trimmed.eq_ignore_ascii_case(dev)))
+        })
+    }
+
     /// Enables or disables virtual edge slide-in for a peer, preferring its normalized fingerprint
     /// as the persistent key and falling back to `device_id` when no fingerprint is known yet.
-    /// Returns `true` if `slide_screen_peers` changed.
+    /// Returns `true` if `slide_screen_peers` or `physical_screen_peers` changed.
     pub(crate) fn set_slide_screen_peer(
         &mut self,
         device_id: &str,
         fingerprint: Option<&str>,
         enabled: bool,
     ) -> bool {
-        let before = self.slide_screen_peers.clone();
+        let before_slide = self.slide_screen_peers.clone();
+        let before_phys = self.physical_screen_peers.clone();
         let fp = fingerprint
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_uppercase);
         let dev = device_id.trim();
 
-        // Remove any prior entry matching either fingerprint or device_id to avoid duplicates.
-        self.slide_screen_peers.retain(|entry| {
+        let retain_non_matching = |entry: &String| {
             let trimmed = entry.trim();
             if trimmed.is_empty() {
                 return false;
@@ -486,9 +514,13 @@ impl AppConfig {
                 .is_some_and(|f| trimmed.eq_ignore_ascii_case(f));
             let matches_dev = !dev.is_empty() && trimmed.eq_ignore_ascii_case(dev);
             !(matches_fp || matches_dev)
-        });
+        };
+
+        // Remove any prior entry matching either fingerprint or device_id to avoid duplicates.
+        self.slide_screen_peers.retain(retain_non_matching);
 
         if enabled {
+            self.physical_screen_peers.retain(retain_non_matching);
             let key = fp.unwrap_or_else(|| dev.to_owned());
             if !key.is_empty() {
                 self.slide_screen_peers.push(key);
@@ -496,7 +528,48 @@ impl AppConfig {
                 self.slide_screen_peers.dedup();
             }
         }
-        self.slide_screen_peers != before
+        self.slide_screen_peers != before_slide || self.physical_screen_peers != before_phys
+    }
+
+    /// Explicitly enables or clears physical adjacent edge crossing (`CrossingMode::Physical`) for
+    /// a peer, maintaining strict mutual exclusion with `slide_screen_peers`.
+    pub(crate) fn set_physical_screen_peer(
+        &mut self,
+        device_id: &str,
+        fingerprint: Option<&str>,
+        enabled: bool,
+    ) -> bool {
+        let before_phys = self.physical_screen_peers.clone();
+        let before_slide = self.slide_screen_peers.clone();
+        let fp = fingerprint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let dev = device_id.trim();
+
+        let retain_non_matching = |entry: &String| {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let matches_fp = fp
+                .as_deref()
+                .is_some_and(|f| trimmed.eq_ignore_ascii_case(f));
+            let matches_dev = !dev.is_empty() && trimmed.eq_ignore_ascii_case(dev);
+            !(matches_fp || matches_dev)
+        };
+
+        self.physical_screen_peers.retain(retain_non_matching);
+        if enabled {
+            self.slide_screen_peers.retain(retain_non_matching);
+            let key = fp.unwrap_or_else(|| dev.to_owned());
+            if !key.is_empty() {
+                self.physical_screen_peers.push(key);
+                self.physical_screen_peers.sort();
+                self.physical_screen_peers.dedup();
+            }
+        }
+        self.physical_screen_peers != before_phys || self.slide_screen_peers != before_slide
     }
 
     /// Enables or disables persisted "适配本屏尺寸" preference for a peer.
@@ -819,13 +892,47 @@ mod tests {
         // Save via write_atomic and reload cleanly.
         cfg.save_to(&path).unwrap();
         let mut reloaded = AppConfig::load_from(&path, &space).unwrap();
-        assert_eq!(reloaded.slide_screen_peers, vec!["AA11-BB22-CC33".to_owned()]);
+        assert_eq!(
+            reloaded.slide_screen_peers,
+            vec!["AA11-BB22-CC33".to_owned()]
+        );
         assert!(reloaded.is_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33")));
 
         // Disabling clears it cleanly.
         assert!(reloaded.set_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33"), false));
         assert!(reloaded.slide_screen_peers.is_empty());
         assert!(!reloaded.is_slide_screen_peer("mac-mini", Some("aa11-bb22-cc33")));
+    }
+
+    #[test]
+    fn physical_screen_peers_persist_and_remain_mutually_exclusive_with_slide_screen_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app-config.json");
+        let space = dir.path().join("space.json");
+
+        let mut cfg = AppConfig::default();
+        assert!(cfg.set_physical_screen_peer("wan-desk", Some("bb11-cc22-dd33"), true));
+        assert!(cfg.is_physical_screen_peer("wan-desk", Some("bb11-cc22-dd33")));
+        assert!(!cfg.is_slide_screen_peer("wan-desk", Some("bb11-cc22-dd33")));
+        assert_eq!(cfg.physical_screen_peers, vec!["BB11-CC22-DD33".to_owned()]);
+
+        // Switching to explicit SlideScreen automatically clears physical_screen_peers.
+        assert!(cfg.set_slide_screen_peer("wan-desk", Some("bb11-cc22-dd33"), true));
+        assert!(cfg.is_slide_screen_peer("wan-desk", Some("bb11-cc22-dd33")));
+        assert!(!cfg.is_physical_screen_peer("wan-desk", Some("bb11-cc22-dd33")));
+        assert!(cfg.physical_screen_peers.is_empty());
+
+        // Switching back to explicit Physical clears slide_screen_peers and persists cleanly.
+        assert!(cfg.set_physical_screen_peer("wan-desk", Some("bb11-cc22-dd33"), true));
+        assert!(cfg.slide_screen_peers.is_empty());
+        cfg.save_to(&path).unwrap();
+
+        let reloaded = AppConfig::load_from(&path, &space).unwrap();
+        assert_eq!(
+            reloaded.physical_screen_peers,
+            vec!["BB11-CC22-DD33".to_owned()]
+        );
+        assert!(reloaded.is_physical_screen_peer("wan-desk", Some("bb11-cc22-dd33")));
     }
 
     #[test]
@@ -913,8 +1020,14 @@ mod tests {
     fn relay_secret_store_roundtrip_permissions_redaction_and_data_dir_isolation() {
         let dir = tempfile::tempdir().unwrap();
         let secret_path = RelaySecretStore::path_in(dir.path());
-        assert_eq!(RelaySecretStore::path(), data_dir().join("relay-secret.json"));
-        assert_eq!(RelaySecretStore::path().parent(), AppConfig::path().parent());
+        assert_eq!(
+            RelaySecretStore::path(),
+            data_dir().join("relay-secret.json")
+        );
+        assert_eq!(
+            RelaySecretStore::path().parent(),
+            AppConfig::path().parent()
+        );
 
         // Missing file loads cleanly as empty store.
         let empty = RelaySecretStore::load_from(&secret_path).unwrap();
@@ -927,7 +1040,10 @@ mod tests {
             bearer_token: format!("  {token}  "),
         };
         let dbg = format!("{store:?}");
-        assert!(!dbg.contains(token), "Debug output leaked bearer token: {dbg}");
+        assert!(
+            !dbg.contains(token),
+            "Debug output leaked bearer token: {dbg}"
+        );
         assert!(dbg.contains("has_token: true"));
 
         store.save_to(&secret_path).unwrap();
@@ -936,7 +1052,10 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "relay-secret.json must have 0600 permissions on Unix");
+            assert_eq!(
+                mode, 0o600,
+                "relay-secret.json must have 0600 permissions on Unix"
+            );
         }
 
         let loaded = RelaySecretStore::load_from(&secret_path).unwrap();
@@ -952,7 +1071,11 @@ mod tests {
         // Saving empty token removes the secret file cleanly.
         RelaySecretStore::default().save_to(&secret_path).unwrap();
         assert!(!secret_path.exists());
-        assert!(!RelaySecretStore::load_from(&secret_path).unwrap().has_token());
+        assert!(
+            !RelaySecretStore::load_from(&secret_path)
+                .unwrap()
+                .has_token()
+        );
 
         // Verify isolation under custom data directory via child process UNBEZEL_HOME.
         let isolated = tempfile::tempdir().unwrap();
@@ -977,8 +1100,11 @@ mod tests {
         let old_space = dir.path().join("space.json");
 
         // Legacy JSON missing all P1–P3 fields deserializes safely with documented defaults.
-        fs::write(&cfg_path, r#"{"device_id": "Mac-Legacy", "workspace_mode": "unknown_future"}"#)
-            .unwrap();
+        fs::write(
+            &cfg_path,
+            r#"{"device_id": "Mac-Legacy", "workspace_mode": "unknown_future"}"#,
+        )
+        .unwrap();
         let loaded = AppConfig::load_from(&cfg_path, &old_space).unwrap();
         assert_eq!(loaded.workspace_mode, WorkspaceModePref::Desk);
         assert!(loaded.slide_audio_follow);

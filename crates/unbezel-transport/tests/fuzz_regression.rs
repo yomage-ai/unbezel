@@ -113,7 +113,10 @@ fn p2p_punch_packet_decoder_rejects_malformed_and_forged_tokens() {
     let wrong = [0xA5u8; 16];
 
     let probe = encode_p2p_punch_packet(PUNCH_OP_PROBE, secret);
-    assert_eq!(decode_p2p_punch_packet(&probe, secret), Some(PUNCH_OP_PROBE));
+    assert_eq!(
+        decode_p2p_punch_packet(&probe, secret),
+        Some(PUNCH_OP_PROBE)
+    );
     assert_eq!(decode_p2p_punch_packet(&probe, wrong), None);
 
     let ack = encode_p2p_punch_packet(PUNCH_OP_ACK, secret);
@@ -214,4 +217,257 @@ fn relay_uri_rejects_non_ascii_scheme_boundaries_without_echoing_secrets() {
             assert!(!error.contains("private-value"));
         }
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn relay_discovery_query_and_sse_parsing_enforce_utf8_bounds_and_strip_controls() {
+    use unbezel_transport::{
+        MAX_RELAY_DISCOVERY_FIELD_BYTES, PeerFingerprint, RelayDiscoveryCard,
+        decode_relay_discovery_query, encode_relay_discovery_query, parse_relay_presence_payload,
+    };
+
+    let fp_local = PeerFingerprint([0x3A; 32]);
+    let fp_peer = PeerFingerprint([0x7B; 32]);
+
+    // 1. Multi-byte UTF-8 (2B, 3B, 4B scalars) crossing the 128-byte limit at every possible offset
+    //    plus embedded C0/DEL/C1 control characters must never panic, must strip all control chars,
+    //    and must stay `<= 128` UTF-8 bytes on both query roundtrip and SSE JSON parsing.
+    for ch in ['é', '中', '🦀'] {
+        for prefix_ascii in 120..=132 {
+            let raw_val = format!(
+                "{}\0\r\n\u{0085}{}{}{}",
+                "a".repeat(prefix_ascii),
+                ch,
+                ch,
+                "tail"
+            );
+            let card = RelayDiscoveryCard {
+                device_id: raw_val.clone(),
+                name: raw_val.clone(),
+                platform: raw_val.clone(),
+                protocol_version: 4,
+                app_version: raw_val.clone(),
+                supports_tables: true,
+                discoverable: true,
+            };
+
+            let query = encode_relay_discovery_query(fp_local, Some(&card));
+            let decoded = decode_relay_discovery_query(&query)
+                .expect("encoded discovery query must decode")
+                .expect("discoverable card must roundtrip");
+            for field in [
+                &decoded.device_id,
+                &decoded.name,
+                &decoded.platform,
+                &decoded.app_version,
+            ] {
+                assert!(field.len() <= MAX_RELAY_DISCOVERY_FIELD_BYTES);
+                assert!(!field.chars().any(char::is_control));
+            }
+
+            let sse_json = serde_json::json!({
+                "online": [fp_peer.full_hex()],
+                "peers": [{
+                    "fp": fp_peer.full_hex(),
+                    "discoverable": true,
+                    "id": raw_val,
+                    "name": raw_val,
+                    "platform": raw_val,
+                    "proto": 4,
+                    "app_ver": raw_val,
+                    "supports_tables": true,
+                }]
+            })
+            .to_string();
+            let (online, peers) =
+                parse_relay_presence_payload(&sse_json).expect("valid SSE presence JSON");
+            assert_eq!(online, vec![fp_peer.full_hex()]);
+            assert_eq!(peers.len(), 1);
+            let parsed_card = peers[0].card.as_ref().expect("discoverable card");
+            for field in [
+                &parsed_card.device_id,
+                &parsed_card.name,
+                &parsed_card.platform,
+                &parsed_card.app_version,
+            ] {
+                assert!(field.len() <= MAX_RELAY_DISCOVERY_FIELD_BYTES);
+                assert!(!field.chars().any(char::is_control));
+            }
+        }
+    }
+
+    // 2. Non-discoverable cards must omit identifying metadata in outbound queries AND hide card
+    //    metadata in SSE parsing even if a remote server sends `id`/`name` with `discoverable: false`.
+    let hidden = RelayDiscoveryCard {
+        device_id: "secret-office-id".to_owned(),
+        name: "Secret Office Mac".to_owned(),
+        platform: "macOS".to_owned(),
+        protocol_version: 4,
+        app_version: "0.4.0".to_owned(),
+        supports_tables: true,
+        discoverable: false,
+    };
+    let hidden_q = encode_relay_discovery_query(fp_local, Some(&hidden));
+    assert!(!hidden_q.contains("secret-office-id"));
+    assert!(!hidden_q.contains("Secret"));
+    assert_eq!(decode_relay_discovery_query(&hidden_q).unwrap(), None);
+
+    let legacy_sse = serde_json::json!({
+        "online": [fp_peer.full_hex()],
+    })
+    .to_string();
+    let (_, legacy_peers) = parse_relay_presence_payload(&legacy_sse).unwrap();
+    assert_eq!(legacy_peers.len(), 1);
+    assert!(legacy_peers[0].card.is_none());
+
+    let leaky_non_disc_sse = serde_json::json!({
+        "online": [fp_peer.full_hex()],
+        "peers": [{
+            "fp": fp_peer.full_hex(),
+            "discoverable": false,
+            "id": "should-be-hidden",
+            "name": "Should Be Hidden",
+        }]
+    })
+    .to_string();
+    let (_, non_disc_peers) = parse_relay_presence_payload(&leaky_non_disc_sse).unwrap();
+    assert_eq!(non_disc_peers.len(), 1);
+    assert!(non_disc_peers[0].card.is_none());
+
+    // 3. Malformed percent-escapes, invalid UTF-8 sequences, oversized parameters, and fuzz inputs
+    //    must never panic or echo secret substrings.
+    let fp_hex = fp_local.full_hex();
+    let secret = "super-secret-bearer-value-998877";
+    let malformed_queries = [
+        String::new(),
+        format!("fp={fp_hex}&disc=2&name={secret}"),
+        format!("fp={fp_hex}&disc=1&tea=maybe&name={secret}"),
+        format!("fp={fp_hex}&disc=1&proto=70000&name={secret}"),
+        format!("fp={fp_hex}&disc=1&name=%"),
+        format!("fp={fp_hex}&disc=1&name=%2"),
+        format!("fp={fp_hex}&disc=1&name=%ZZ{secret}"),
+        format!("fp={fp_hex}&disc=1&name=%E4%B8{secret}"),
+        format!("fp={fp_hex}&disc=1&name=%C0%AF{secret}"),
+        format!("fp={fp_hex}&disc=1&name=%ED%A0%80{secret}"),
+        format!("fp={fp_hex}&disc=1&name=%FF{secret}"),
+        format!("fp={fp_hex}&disc=1&name={}", "a".repeat(3000)),
+    ];
+    for bad in &malformed_queries {
+        let err = decode_relay_discovery_query(bad).expect_err("malformed query must be rejected");
+        assert!(
+            !err.contains(secret),
+            "discovery query error leaked secret: {err}"
+        );
+    }
+
+    let tokens = [
+        "fp=",
+        &fp_hex,
+        "&",
+        "=",
+        "disc=1",
+        "disc=0",
+        "name=",
+        "id=",
+        "%E4%B8%AD",
+        "%F0%9F%A6%80",
+        "%FF",
+        "%00",
+        "%0D%0A",
+        "%2",
+        "🦀中é",
+    ];
+    let mut state = 0xCAFE_F00D_1234_5678u64;
+    for _ in 0..2_000 {
+        let mut q = String::new();
+        let parts = ((state >> 56) as usize % 8) + 1;
+        for _ in 0..parts {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            q.push_str(tokens[(state >> 48) as usize % tokens.len()]);
+        }
+        if let Ok(Some(card)) = decode_relay_discovery_query(&q) {
+            assert!(card.discoverable);
+            assert!(card.device_id.len() <= MAX_RELAY_DISCOVERY_FIELD_BYTES);
+            assert!(card.name.len() <= MAX_RELAY_DISCOVERY_FIELD_BYTES);
+            assert!(card.platform.len() <= MAX_RELAY_DISCOVERY_FIELD_BYTES);
+            assert!(card.app_version.len() <= MAX_RELAY_DISCOVERY_FIELD_BYTES);
+            assert!(!card.name.chars().any(char::is_control));
+        }
+        let _ = parse_relay_presence_payload(&q);
+    }
+}
+
+#[tokio::test]
+async fn relay_uri_and_control_errors_never_leak_bearer_tokens() {
+    use std::time::Duration;
+    use unbezel_transport::{
+        PeerFingerprint, RelayControlEndpoint, RelayDiscoveryCard, RelayPresenceClient,
+        RelayPresenceEvent, RelayProfileUri, rendezvous_pair_via_relay,
+    };
+
+    let secret = "bearer-secret-tok-dont-leak-4242";
+    let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let valid_uri = RelayProfileUri {
+        control_addr: "127.0.0.1:44781".to_owned(),
+        tls_sha256_pin: pin.to_owned(),
+        bearer_token: secret.to_owned(),
+        name: Some("测试节点".to_owned()),
+    };
+    assert!(!format!("{valid_uri:?}").contains(secret));
+    assert!(!format!("{:?}", valid_uri.to_endpoint()).contains(secret));
+
+    for bad_uri in [
+        format!("http://127.0.0.1:44781?pin={pin}&token={secret}"),
+        format!("unbezel-relay://127.0.0.1?pin={pin}&token={secret}"),
+        format!("unbezel-relay://127.0.0.1:44781?pin=bad&token={secret}"),
+        format!("unbezel-relay://127.0.0.1:44781?pin={pin}&token={secret}%0D%0A"),
+        format!("unbezel-relay://127.0.0.1:44781?pin={pin}&token={secret}%FF"),
+        format!("unbezel-relay://127.0.0.1:44781?pin={pin}&token={secret}#frag"),
+    ] {
+        let err = RelayProfileUri::parse(&bad_uri).unwrap_err();
+        assert!(
+            !err.contains(secret),
+            "URI error leaked bearer token: {err}"
+        );
+    }
+
+    let bad_ep = RelayControlEndpoint {
+        control_addr: "127.0.0.1:9".to_owned(),
+        bearer_token: format!("{secret}\r\nX-Inject: 1"),
+        tls_sha256_pin: pin.to_owned(),
+    };
+    let fp_a = PeerFingerprint([0x11; 32]);
+    let fp_b = PeerFingerprint([0x22; 32]);
+    let pair_err = rendezvous_pair_via_relay(&bad_ep, fp_a, fp_b, Some(60), false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !pair_err.contains(secret),
+        "rendezvous_pair_via_relay error leaked token: {pair_err}"
+    );
+
+    let card = RelayDiscoveryCard {
+        device_id: "mac".to_owned(),
+        name: "Mac".to_owned(),
+        platform: "macOS".to_owned(),
+        protocol_version: 4,
+        app_version: "0.4.0".to_owned(),
+        supports_tables: true,
+        discoverable: true,
+    };
+    let (handle, mut rx) = RelayPresenceClient::spawn_with_card(bad_ep, fp_a, Some(card));
+    if let Ok(Some(RelayPresenceEvent::Disconnected(reason))) =
+        tokio::time::timeout(Duration::from_secs(2), rx.recv()).await
+    {
+        assert!(
+            !reason.contains(secret),
+            "SSE Disconnected event leaked bearer token: {reason}"
+        );
+    }
+    handle.stop();
 }

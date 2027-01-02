@@ -7,9 +7,14 @@
 //!
 //! Security invariants:
 //! - Only already-paired, non-paused [`PersonalSpace`] members can appear in reachability,
-//!   dial out, auto-answer inbound rendezvous, or negotiate P2P hole-punching.
+//!   dial out via `PersonalLink::Resume`, auto-answer `"control"` rendezvous, or negotiate P2P
+//!   hole-punching.
+//! - Same-account unpaired peers that explicitly advertise `discoverable: true` may appear in
+//!   [`WanDiscoveredPeer`] and initiate or receive rate-limited `"pair"` rendezvous using per-session
+//!   pinned `PersonalLink::Pair`; inbound `"pair"` handshakes NEVER auto-admit into
+//!   [`PersonalSpace`] and always require explicit local user confirmation.
 //! - [`WanRelaySecret`] never prints raw bearer tokens in `Debug`, snapshots, or error strings,
-//!   and persists via `storage::write_atomic` (mode `0600` on Unix).
+//!   and persists via `storage::write_atomic_with` (mode `0600` on Unix).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -26,18 +31,19 @@ use tokio::{
     task::JoinHandle,
     time::{self, Instant, MissedTickBehavior},
 };
-use unbezel_proto::{DeviceId, DeviceInfo, WanP2pSignal};
+use unbezel_proto::{APP_VERSION, DeviceId, DeviceInfo, PROTOCOL_VERSION, Platform, WanP2pSignal};
 use unbezel_transport::{
     ConnectionPath, NodeIdentity, P2pDiscoveryOptions, P2pPathBundle, P2pPunchOptions, P2pV2Secret,
-    PeerFingerprint, PeerSession, PunchRole, QuicConfig, QuicNode, RelayControlEndpoint,
-    RelayLease, RelayPresenceClient, RelayPresenceEvent, RelayPresenceHandle, RelayProbeReport,
-    RelayProfileUri, TrustStore, generate_p2p_punch_token, probe_relay_endpoint,
-    rendezvous_via_relay, renew_relay_circuit, revoke_relay_circuit,
+    PeerFingerprint, PeerSession, PersonalLink, PunchRole, QuicConfig, QuicNode,
+    RelayControlEndpoint, RelayDiscoveryCard, RelayLease, RelayPresenceClient, RelayPresenceEvent,
+    RelayPresenceHandle, RelayProbeReport, RelayProfileUri, TrustStore, generate_p2p_punch_token,
+    probe_relay_endpoint, rendezvous_pair_via_relay, rendezvous_via_relay, renew_relay_circuit,
+    revoke_relay_circuit,
     storage::{data_dir, write_atomic, write_atomic_with},
 };
 
 use crate::{
-    personal::PersonalSpace,
+    personal::{PersonalSpace, WorkspaceRelayInput, relay_token_blake3},
     telemetry::{P2pAttemptOutcome, P2pAttemptRecord},
 };
 
@@ -59,8 +65,11 @@ const RELAY_RENEW_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const RELAY_FALLBACK_ROTATE_LEAD: Duration = Duration::from_secs(180);
 /// Short stagger for the higher-fingerprint peer during background auto-dial to prevent simultaneous glare.
 const RELAY_SECONDARY_AUTO_DIAL_STAGGER: Duration = Duration::from_secs(3);
-/// Maximum wait for a newly established relay circuit to be confirmed by Hub before pruning it.
-const PENDING_RELAY_CIRCUIT_TTL: Duration = Duration::from_secs(30);
+/// Maximum wait for a newly established relay circuit (including a 60s inbound pairing approval
+/// window) to be confirmed by Hub before pruning it.
+const PENDING_RELAY_CIRCUIT_TTL: Duration = Duration::from_secs(75);
+/// Maximum concurrent unauthenticated inbound `"pair"` QUIC handshakes in flight.
+const MAX_INBOUND_PAIR_TASKS: usize = 2;
 const DRIVE_TICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Non-secret cross-WAN relay settings safe to persist in regular JSON config files.
@@ -95,7 +104,7 @@ impl Default for WanRelayConfig {
             tls_sha256_pin: String::new(),
             node_name: String::new(),
             on_demand_only: true,
-            sync_clipboard_over_wan: false,
+            sync_clipboard_over_wan: true,
             auto_upgrade_lan: true,
             enable_p2p: true,
         }
@@ -226,6 +235,88 @@ impl WanRelaySecret {
     }
 }
 
+/// Derives the effective `(WanRelayConfig, WanRelaySecret, workspace_synced)` for a runtime by
+/// layering `PersonalSpace`'s signed [`WorkspaceRelayView`](crate::personal::WorkspaceRelayView)
+/// and verified `0600` workspace secret over per-machine local preferences (`on_demand_only`,
+/// `auto_upgrade_lan`, and `sync_clipboard_over_wan`).
+pub fn effective_wan_relay_config(
+    space: &PersonalSpace,
+    local_cfg: &WanRelayConfig,
+    local_secret: &WanRelaySecret,
+) -> (WanRelayConfig, WanRelaySecret, bool) {
+    let mut cfg = local_cfg.clone();
+    cfg.normalize();
+    if space.joined()
+        && let Some(ws) = space.workspace_relay()
+    {
+        cfg.enabled = ws.enabled;
+        cfg.mode.clone_from(&ws.mode);
+        cfg.control_addr.clone_from(&ws.control_addr);
+        cfg.tls_sha256_pin.clone_from(&ws.tls_sha256_pin);
+        cfg.node_name.clone_from(&ws.node_name);
+        cfg.enable_p2p = ws.enable_p2p;
+        cfg.normalize();
+
+        let secret = if let Some(tok) = space.workspace_relay_secret() {
+            WanRelaySecret::new(&tok).unwrap_or_default()
+        } else if let Some(ref expected_digest) = ws.token_blake3 {
+            if local_secret.has_token()
+                && relay_token_blake3(local_secret.token()).eq_ignore_ascii_case(expected_digest)
+            {
+                local_secret.clone()
+            } else {
+                WanRelaySecret::default()
+            }
+        } else {
+            WanRelaySecret::default()
+        };
+        return (cfg, secret, true);
+    }
+    (cfg, local_secret.clone(), false)
+}
+
+/// Converts a non-empty pre-join or upgraded local `(WanRelayConfig, WanRelaySecret)` into a
+/// [`WorkspaceRelayInput`] suitable for `PersonalSpace::seed_workspace_relay_if_absent`.
+///
+/// Returns `None` if local relay settings are still untouched defaults or fail enabled custom
+/// endpoint validation so empty configs never pollute a newly paired `PersonalSpace`.
+pub fn local_relay_to_workspace_input(
+    cfg: &WanRelayConfig,
+    secret: &WanRelaySecret,
+) -> Option<WorkspaceRelayInput> {
+    let mut norm = cfg.clone();
+    norm.normalize();
+    let valid_custom = norm.mode == "custom"
+        && norm.is_control_addr_valid()
+        && norm.is_pin_valid()
+        && secret.has_token();
+    let valid_official = norm.enabled && norm.mode == "official";
+    if !valid_custom && !valid_official {
+        return None;
+    }
+    let tok = secret.token();
+    Some(WorkspaceRelayInput {
+        enabled: norm.enabled,
+        mode: norm.mode,
+        control_addr: norm.control_addr,
+        tls_sha256_pin: norm.tls_sha256_pin,
+        node_name: norm.node_name,
+        enable_p2p: norm.enable_p2p,
+        bearer_token: (!tok.is_empty()).then(|| tok.to_owned()),
+        clear_token: false,
+    })
+}
+
+const fn platform_wire_label(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Windows => "Windows",
+        Platform::MacOs => "macOS",
+        Platform::Linux => "Linux",
+        Platform::Android => "Android",
+        Platform::Ios => "iOS",
+    }
+}
+
 /// Parses an `unbezel-relay://host:port?pin=<64hex>&token=<secret>[&name=<label>]` profile URI.
 pub fn parse_relay_uri(uri: &str) -> Result<RelayProfileUri, String> {
     RelayProfileUri::parse(uri)
@@ -268,13 +359,7 @@ pub fn build_relay_endpoint(
     config: &WanRelayConfig,
     secret: &WanRelaySecret,
 ) -> Result<RelayControlEndpoint, String> {
-    build_relay_endpoint_for_probe(
-        config,
-        secret,
-        None,
-        None,
-        None,
-    )
+    build_relay_endpoint_for_probe(config, secret, None, None, None)
 }
 
 /// Builds a validated [`RelayControlEndpoint`] allowing optional unsaved draft field overrides
@@ -429,13 +514,35 @@ pub struct WanPeerReachability {
     pub detail: Option<String>,
 }
 
+/// Unpaired same-account peer advertising `discoverable: true` on the active relay node.
+///
+/// Kept strictly separate from physical LAN mDNS/beacon discovery tables so `auto_upgrade_lan`
+/// and LAN reconnect never confuse relay presence with local `SocketAddr`s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WanDiscoveredPeer {
+    /// Lowercase 64-hex peer TLS SHA-256 fingerprint.
+    pub fingerprint: String,
+    /// User-verifiable 12-char pairing code (`XXXX-XXXX-XXXX`).
+    pub short_code: String,
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub protocol_version: u16,
+    pub app_version: String,
+    pub supports_tables: bool,
+}
+
 /// Combined snapshot returned by [`WanRelayClient::snapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WanRelaySnapshot {
     pub config: WanRelayConfig,
     pub has_token: bool,
+    #[serde(default)]
+    pub workspace_synced: bool,
     pub status: WanRelayStatus,
     pub peers: Vec<WanPeerReachability>,
+    #[serde(default)]
+    pub discovered_peers: Vec<WanDiscoveredPeer>,
 }
 
 /// Events emitted by [`WanRelayClient`] to its hosting desktop or mobile runtime.
@@ -443,6 +550,8 @@ pub struct WanRelaySnapshot {
 pub enum WanRelayEvent {
     StatusChanged(WanRelayStatus),
     ReachabilityChanged(Vec<WanPeerReachability>),
+    /// Unpaired `discoverable: true` peers online under the same relay account changed.
+    DiscoveredPeersChanged(Vec<WanDiscoveredPeer>),
     /// A Personal Space peer completed mTLS QUIC + `PersonalSpace::admit` over Relay or P2P `DirectWan`.
     SessionEstablished {
         fingerprint: String,
@@ -450,10 +559,23 @@ pub enum WanRelayEvent {
         via_p2p: bool,
         manual: bool,
     },
+    /// An inbound `"pair"` rendezvous completed its per-session pinned `PersonalLink::Pair` QUIC
+    /// handshake and awaits explicit local user pairing confirmation (`PersonalSpace::admit` has
+    /// NOT been called yet).
+    IncomingPairRequest {
+        fingerprint: String,
+        session: Box<PeerSession>,
+    },
     /// An outbound on-demand or auto relay dial failed.
     DialFailed {
         fingerprint: String,
         manual: bool,
+        error: String,
+    },
+    /// An outbound cross-relay initial pairing (`pair_peer`) failed or was aborted before completion.
+    PairFailed {
+        fingerprint: String,
+        aborted: bool,
         error: String,
     },
     /// Outbound P2P NAT hole-punching signal to forward over the active mTLS control stream.
@@ -487,6 +609,9 @@ enum RelayCmd {
         fingerprint: String,
         manual: bool,
     },
+    PairPeer {
+        fingerprint: String,
+    },
     ProbeEndpoint {
         override_endpoint: Option<RelayControlEndpoint>,
     },
@@ -516,6 +641,8 @@ enum RelayCmd {
         signal: WanP2pSignal,
     },
     SetPaused(bool),
+    SetDiscoverable(bool),
+    ReconnectPresence,
     GetSnapshot {
         reply: oneshot::Sender<WanRelaySnapshot>,
     },
@@ -542,6 +669,20 @@ enum InternalMsg {
         dial_id: u64,
         fp: String,
         manual: bool,
+        lease_meta: Option<(u64, u32, RelayControlEndpoint)>,
+        result: Result<PeerSession, String>,
+    },
+    PairOutboundFinished {
+        dial_gen: u64,
+        pair_id: u64,
+        fp: String,
+        lease_meta: Option<(u64, u32, RelayControlEndpoint)>,
+        result: Result<PeerSession, String>,
+    },
+    PairInboundReady {
+        dial_gen: u64,
+        pair_id: u64,
+        fp: String,
         lease_meta: Option<(u64, u32, RelayControlEndpoint)>,
         result: Result<PeerSession, String>,
     },
@@ -697,6 +838,14 @@ impl WanRelayClient {
             .map_err(|_| "wan relay actor closed".to_owned())
     }
 
+    /// Initiates a cross-relay initial pairing (`"pair"` rendezvous + per-session pinned
+    /// `PersonalLink::Pair` + `PersonalSpace::admit`) with an unpaired same-account peer.
+    pub fn pair_peer(&self, fingerprint: String) -> Result<(), String> {
+        self.cmd_tx
+            .send(RelayCmd::PairPeer { fingerprint })
+            .map_err(|_| "wan relay actor closed".to_owned())
+    }
+
     /// Runs a TLS + bearer auth + UDP relay connectivity probe against `override_endpoint`
     /// (or the currently configured endpoint if `None`).
     pub fn probe_endpoint(
@@ -783,6 +932,21 @@ impl WanRelayClient {
             .map_err(|_| "wan relay actor closed".to_owned())
     }
 
+    /// Controls whether this device advertises `discoverable: true` and accepts inbound `"pair"`
+    /// rendezvous requests from unpaired peers sharing the same relay account.
+    pub fn set_discoverable(&self, discoverable: bool) -> Result<(), String> {
+        self.cmd_tx
+            .send(RelayCmd::SetDiscoverable(discoverable))
+            .map_err(|_| "wan relay actor closed".to_owned())
+    }
+
+    /// Forces a fresh relay presence SSE connection after mobile suspension or socket renewal.
+    pub fn reconnect_presence(&self) -> Result<(), String> {
+        self.cmd_tx
+            .send(RelayCmd::ReconnectPresence)
+            .map_err(|_| "wan relay actor closed".to_owned())
+    }
+
     /// Queries the current status, config, and reachable peer list.
     pub async fn snapshot(&self) -> Result<WanRelaySnapshot, String> {
         let (tx, rx) = oneshot::channel();
@@ -812,8 +976,11 @@ struct WanRelayActor {
     local_device: DeviceInfo,
     identity: NodeIdentity,
     space: PersonalSpace,
+    local_config: WanRelayConfig,
+    local_secret: WanRelaySecret,
     config: WanRelayConfig,
     secret: WanRelaySecret,
+    workspace_synced: bool,
     trust_store: TrustStore,
     relay_node: Option<QuicNode>,
     presence_handle: Option<RelayPresenceHandle>,
@@ -821,13 +988,19 @@ struct WanRelayActor {
     dial_gen: u64,
     presence_connected: bool,
     paused: bool,
+    discoverable: bool,
     last_space_rev: u64,
+    last_relay_rev: u64,
     status: WanRelayStatus,
     online_fps: HashSet<String>,
+    discovered_peers: Vec<WanDiscoveredPeer>,
     connected_paths: HashMap<String, ConnectionPath>,
     wan_peers: HashMap<String, WanPeerReachability>,
     in_flight_dials: HashMap<String, InFlightDial>,
+    in_flight_outbound_pair: Option<(u64, String, tokio::task::AbortHandle)>,
+    in_flight_inbound_pairs: HashMap<String, (u64, u64, tokio::task::AbortHandle)>,
     next_dial_id: u64,
+    next_pair_id: u64,
     ever_relayed_fps: HashSet<String>,
     /// Newly established relay circuits waiting for Hub `MarkPeerConnected` confirmation.
     pending_relay_circuits: HashMap<String, ActiveRelayCircuit>,
@@ -851,18 +1024,25 @@ impl WanRelayActor {
         local_device: DeviceInfo,
         identity: NodeIdentity,
         space: PersonalSpace,
-        config: WanRelayConfig,
-        secret: WanRelaySecret,
+        mut local_config: WanRelayConfig,
+        local_secret: WanRelaySecret,
         event_tx: mpsc::UnboundedSender<WanRelayEvent>,
     ) -> Self {
+        local_config.normalize();
+        let (config, secret, workspace_synced) =
+            effective_wan_relay_config(&space, &local_config, &local_secret);
         let (internal_tx, internal_rx) = mpsc::unbounded_channel();
         let last_space_rev = space.revision();
+        let last_relay_rev = space.relay_revision();
         Self {
             local_device,
             identity,
             space,
+            local_config,
+            local_secret,
             config,
             secret,
+            workspace_synced,
             trust_store: TrustStore::allow_pairing_tofu(),
             relay_node: None,
             presence_handle: None,
@@ -870,13 +1050,19 @@ impl WanRelayActor {
             dial_gen: 0,
             presence_connected: false,
             paused: false,
+            discoverable: true,
             last_space_rev,
+            last_relay_rev,
             status: WanRelayStatus::default(),
             online_fps: HashSet::new(),
+            discovered_peers: Vec::new(),
             connected_paths: HashMap::new(),
             wan_peers: HashMap::new(),
             in_flight_dials: HashMap::new(),
+            in_flight_outbound_pair: None,
+            in_flight_inbound_pairs: HashMap::new(),
             next_dial_id: 1,
+            next_pair_id: 1,
             ever_relayed_fps: HashSet::new(),
             pending_relay_circuits: HashMap::new(),
             active_relay_circuits: HashMap::new(),
@@ -899,6 +1085,8 @@ impl WanRelayActor {
             .internal_rx
             .take()
             .expect("internal receiver present at start");
+        let mut space_watcher = self.space.watch();
+        let mut space_watch_open = true;
         self.reconcile_presence();
 
         let mut tick = time::interval(DRIVE_TICK_INTERVAL);
@@ -914,12 +1102,20 @@ impl WanRelayActor {
                 Some(msg) = internal_rx.recv() => {
                     self.handle_internal(msg);
                 }
+                changed = space_watcher.changed(), if space_watch_open => {
+                    if changed {
+                        self.on_space_changed();
+                    } else {
+                        space_watch_open = false;
+                    }
+                }
                 _ = tick.tick() => {
                     self.drive_periodic();
                 }
             }
         }
 
+        self.abort_in_flight_pairs(false);
         for (_, dial) in self.in_flight_dials.drain() {
             if let Some(handle) = dial.abort_handle {
                 handle.abort();
@@ -934,6 +1130,103 @@ impl WanRelayActor {
         if let Some(node) = self.relay_node.take() {
             node.close("wan relay shutdown");
         }
+    }
+
+    fn effective_discoverable(&self) -> bool {
+        self.discoverable && !self.paused && !self.space.is_blocked()
+    }
+
+    fn local_discovery_card(&self) -> RelayDiscoveryCard {
+        RelayDiscoveryCard {
+            device_id: self.local_device.id.as_str().to_owned(),
+            name: self.local_device.name.clone(),
+            platform: platform_wire_label(self.local_device.platform).to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            app_version: APP_VERSION.to_owned(),
+            supports_tables: true,
+            discoverable: self.effective_discoverable(),
+        }
+    }
+
+    fn abort_in_flight_pairs(&mut self, notify: bool) {
+        if let Some((_, fp, abort)) = self.in_flight_outbound_pair.take() {
+            abort.abort();
+            if notify {
+                let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                    fingerprint: fp,
+                    aborted: true,
+                    error: "跨网中继连接已变更，配对已取消".to_owned(),
+                });
+            }
+        }
+        for (_, (_, _, abort)) in self.in_flight_inbound_pairs.drain() {
+            abort.abort();
+        }
+    }
+
+    fn clear_discovered_peers(&mut self) {
+        if !self.discovered_peers.is_empty() {
+            self.discovered_peers.clear();
+            let _ = self
+                .event_tx
+                .send(WanRelayEvent::DiscoveredPeersChanged(Vec::new()));
+        }
+    }
+
+    fn on_space_changed(&mut self) {
+        self.last_space_rev = self.space.revision();
+        self.last_relay_rev = self.space.relay_revision();
+        let (next_cfg, next_secret, next_ws_synced) =
+            effective_wan_relay_config(&self.space, &self.local_config, &self.local_secret);
+        let presence_dirty = next_cfg.enabled != self.config.enabled
+            || next_cfg.mode != self.config.mode
+            || next_cfg.control_addr != self.config.control_addr
+            || next_cfg.tls_sha256_pin != self.config.tls_sha256_pin
+            || next_secret.token() != self.secret.token();
+        let p2p_reenabled = next_cfg.enable_p2p && !self.config.enable_p2p;
+        self.config = next_cfg;
+        self.secret = next_secret;
+        self.workspace_synced = next_ws_synced;
+        if p2p_reenabled {
+            self.p2p_attempts.clear();
+        }
+        self.sync_trust_store();
+        if presence_dirty {
+            self.reconcile_presence();
+        } else {
+            self.recompute_wan_peers();
+            self.recompute_discovered_peers();
+        }
+    }
+
+    fn respawn_presence_stream_only(&mut self) {
+        let Some(endpoint) = self.build_active_endpoint() else {
+            return;
+        };
+        if let Some(handle) = self.presence_handle.take() {
+            handle.stop();
+        }
+        self.presence_gen = self.presence_gen.saturating_add(1);
+        self.presence_connected = false;
+        let card = self.local_discovery_card();
+        let (handle, mut rx) =
+            RelayPresenceClient::spawn_with_card(endpoint, self.identity.fingerprint(), Some(card));
+        self.presence_handle = Some(handle);
+        let presence_gen = self.presence_gen;
+        let tx = self.internal_tx.clone();
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if tx
+                    .send(InternalMsg::Presence {
+                        presence_gen,
+                        event,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
     }
 
     fn build_active_endpoint(&self) -> Option<RelayControlEndpoint> {
@@ -981,9 +1274,7 @@ impl WanRelayActor {
     fn emit_reachability(&self) {
         let mut list: Vec<WanPeerReachability> = self.wan_peers.values().cloned().collect();
         list.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
-        let _ = self
-            .event_tx
-            .send(WanRelayEvent::ReachabilityChanged(list));
+        let _ = self.event_tx.send(WanRelayEvent::ReachabilityChanged(list));
     }
 
     #[allow(clippy::too_many_lines)]
@@ -995,6 +1286,7 @@ impl WanRelayActor {
         self.dial_gen = self.dial_gen.saturating_add(1);
         self.presence_connected = false;
         self.online_fps.clear();
+        self.abort_in_flight_pairs(true);
         for (_, dial) in self.in_flight_dials.drain() {
             if let Some(handle) = dial.abort_handle {
                 handle.abort();
@@ -1038,6 +1330,7 @@ impl WanRelayActor {
                 online_peer_count: 0,
             };
             self.wan_peers.clear();
+            self.clear_discovered_peers();
             self.emit_status();
             self.emit_reachability();
             return;
@@ -1052,6 +1345,7 @@ impl WanRelayActor {
                 online_peer_count: 0,
             };
             self.wan_peers.clear();
+            self.clear_discovered_peers();
             self.emit_status();
             self.emit_reachability();
             return;
@@ -1073,12 +1367,15 @@ impl WanRelayActor {
                 online_peer_count: 0,
             };
             self.wan_peers.clear();
+            self.clear_discovered_peers();
             self.emit_status();
             self.emit_reachability();
             return;
         };
 
-        let (handle, mut rx) = RelayPresenceClient::spawn(endpoint, self.identity.fingerprint());
+        let card = self.local_discovery_card();
+        let (handle, mut rx) =
+            RelayPresenceClient::spawn_with_card(endpoint, self.identity.fingerprint(), Some(card));
         self.presence_handle = Some(handle);
         let presence_gen = self.presence_gen;
         let tx = self.internal_tx.clone();
@@ -1103,8 +1400,84 @@ impl WanRelayActor {
             online_peer_count: 0,
         };
         self.wan_peers.clear();
+        self.clear_discovered_peers();
         self.emit_status();
         self.emit_reachability();
+    }
+
+    fn active_personal_member_fps(&self) -> HashSet<String> {
+        if !self.space.joined() {
+            return HashSet::new();
+        }
+        self.space
+            .devices()
+            .into_iter()
+            .map(|d| d.fingerprint.trim().to_ascii_lowercase())
+            .filter(|fp| !fp.is_empty())
+            .collect()
+    }
+
+    fn recompute_discovered_peers(&mut self) {
+        if !self.config.enabled {
+            self.clear_discovered_peers();
+            return;
+        }
+        let Some(ref handle) = self.presence_handle else {
+            self.clear_discovered_peers();
+            return;
+        };
+        let local_fp = self.identity.fingerprint();
+        let active_members = self.active_personal_member_fps();
+        let mut next = Vec::new();
+        for peer in handle.online_peers_meta() {
+            let fp = peer.fingerprint.trim().to_ascii_lowercase();
+            let Some(parsed_fp) = PeerFingerprint::from_hex(&fp) else {
+                continue;
+            };
+            if parsed_fp == local_fp || active_members.contains(&fp) {
+                continue;
+            }
+            let Some(card) = peer.card else {
+                continue;
+            };
+            if !card.discoverable {
+                continue;
+            }
+            let short_code = parsed_fp.short_code();
+            let device_id = if card.device_id.trim().is_empty() {
+                short_code.clone()
+            } else {
+                card.device_id.trim().to_owned()
+            };
+            let name = if card.name.trim().is_empty() {
+                device_id.clone()
+            } else {
+                card.name.trim().to_owned()
+            };
+            let platform = if card.platform.trim().is_empty() {
+                "unknown".to_owned()
+            } else {
+                card.platform.trim().to_owned()
+            };
+            next.push(WanDiscoveredPeer {
+                fingerprint: fp,
+                short_code,
+                device_id,
+                name,
+                platform,
+                protocol_version: card.protocol_version,
+                app_version: card.app_version,
+                supports_tables: card.supports_tables,
+            });
+        }
+        next.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+        next.dedup_by(|a, b| a.fingerprint == b.fingerprint);
+        if next != self.discovered_peers {
+            self.discovered_peers.clone_from(&next);
+            let _ = self
+                .event_tx
+                .send(WanRelayEvent::DiscoveredPeersChanged(next));
+        }
     }
 
     fn allowed_personal_fps(&self) -> HashSet<String> {
@@ -1177,18 +1550,21 @@ impl WanRelayActor {
         match cmd {
             RelayCmd::UpdateConfig { mut config, secret } => {
                 config.normalize();
-                let presence_dirty = config.enabled != self.config.enabled
-                    || config.mode != self.config.mode
-                    || config.control_addr != self.config.control_addr
-                    || config.tls_sha256_pin != self.config.tls_sha256_pin
-                    || secret
-                        .as_ref()
-                        .is_some_and(|s| s.token() != self.secret.token());
-                let p2p_reenabled = config.enable_p2p && !self.config.enable_p2p;
-                self.config = config;
+                self.local_config = config;
                 if let Some(s) = secret {
-                    self.secret = s;
+                    self.local_secret = s;
                 }
+                let (next_cfg, next_secret, next_ws_synced) =
+                    effective_wan_relay_config(&self.space, &self.local_config, &self.local_secret);
+                let presence_dirty = next_cfg.enabled != self.config.enabled
+                    || next_cfg.mode != self.config.mode
+                    || next_cfg.control_addr != self.config.control_addr
+                    || next_cfg.tls_sha256_pin != self.config.tls_sha256_pin
+                    || next_secret.token() != self.secret.token();
+                let p2p_reenabled = next_cfg.enable_p2p && !self.config.enable_p2p;
+                self.config = next_cfg;
+                self.secret = next_secret;
+                self.workspace_synced = next_ws_synced;
                 if p2p_reenabled {
                     self.p2p_attempts.clear();
                 }
@@ -1199,15 +1575,16 @@ impl WanRelayActor {
                 }
             }
             RelayCmd::SyncPersonalRoster => {
-                self.last_space_rev = self.space.revision();
-                self.sync_trust_store();
-                self.recompute_wan_peers();
+                self.on_space_changed();
             }
             RelayCmd::DialPeer {
                 fingerprint,
                 manual,
             } => {
                 self.start_outbound_dial(&fingerprint, manual);
+            }
+            RelayCmd::PairPeer { fingerprint } => {
+                self.start_outbound_pair(&fingerprint);
             }
             RelayCmd::ProbeEndpoint { override_endpoint } => {
                 let endpoint = match override_endpoint {
@@ -1342,16 +1719,43 @@ impl WanRelayActor {
                 );
             }
             RelayCmd::SetPaused(paused) => {
+                let prev_disc = self.effective_discoverable();
                 self.paused = paused;
+                if paused {
+                    self.abort_in_flight_pairs(true);
+                }
+                if self.effective_discoverable() != prev_disc && self.presence_handle.is_some() {
+                    self.respawn_presence_stream_only();
+                }
+            }
+            RelayCmd::SetDiscoverable(discoverable) => {
+                let prev_disc = self.effective_discoverable();
+                self.discoverable = discoverable;
+                if !discoverable {
+                    for (_, (_, _, abort)) in self.in_flight_inbound_pairs.drain() {
+                        abort.abort();
+                    }
+                }
+                if self.effective_discoverable() != prev_disc && self.presence_handle.is_some() {
+                    self.respawn_presence_stream_only();
+                }
+            }
+            RelayCmd::ReconnectPresence => {
+                if self.config.enabled {
+                    self.reconcile_presence();
+                }
             }
             RelayCmd::GetSnapshot { reply } => {
-                let mut peers: Vec<WanPeerReachability> = self.wan_peers.values().cloned().collect();
+                let mut peers: Vec<WanPeerReachability> =
+                    self.wan_peers.values().cloned().collect();
                 peers.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
                 let _ = reply.send(WanRelaySnapshot {
                     config: self.config.clone(),
                     has_token: self.secret.has_token(),
+                    workspace_synced: self.workspace_synced,
                     status: self.status.clone(),
                     peers,
+                    discovered_peers: self.discovered_peers.clone(),
                 });
             }
             RelayCmd::GetActiveEndpoint { reply } => {
@@ -1449,13 +1853,13 @@ impl WanRelayActor {
                         }
                         let safe = redact_relay_secret(&err, self.secret.token());
                         let friendly = format_relay_error(&safe);
-                        let retry = self
-                            .auto_dial_attempts
-                            .entry(fp.clone())
-                            .or_insert(RetryBackoff {
-                                next: None,
-                                failures: 0,
-                            });
+                        let retry =
+                            self.auto_dial_attempts
+                                .entry(fp.clone())
+                                .or_insert(RetryBackoff {
+                                    next: None,
+                                    failures: 0,
+                                });
                         let delay = (2_u64 << retry.failures.min(4)).min(30);
                         retry.failures = retry.failures.saturating_add(1);
                         retry.next = Some(Instant::now() + Duration::from_secs(delay));
@@ -1474,6 +1878,87 @@ impl WanRelayActor {
                             error: friendly,
                         });
                     }
+                }
+            }
+            InternalMsg::PairOutboundFinished {
+                dial_gen,
+                pair_id,
+                fp,
+                lease_meta,
+                result,
+            } => {
+                if dial_gen != self.dial_gen
+                    || self
+                        .in_flight_outbound_pair
+                        .as_ref()
+                        .is_none_or(|(id, _, _)| *id != pair_id)
+                {
+                    if let Ok(session) = result {
+                        session.close("stale wan relay pair");
+                    }
+                    return;
+                }
+                self.in_flight_outbound_pair = None;
+                match result {
+                    Ok(session) => {
+                        self.sync_trust_store();
+                        self.recompute_wan_peers();
+                        self.recompute_discovered_peers();
+                        self.record_established_relay_session(fp, true, lease_meta, session);
+                    }
+                    Err(err) => {
+                        let safe = redact_relay_secret(&err, self.secret.token());
+                        let friendly = format_relay_error(&safe);
+                        let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                            fingerprint: fp,
+                            aborted: false,
+                            error: friendly,
+                        });
+                    }
+                }
+            }
+            InternalMsg::PairInboundReady {
+                dial_gen,
+                pair_id,
+                fp,
+                lease_meta,
+                result,
+            } => {
+                if dial_gen != self.dial_gen
+                    || self
+                        .in_flight_inbound_pairs
+                        .get(&fp)
+                        .is_none_or(|(id, _, _)| *id != pair_id)
+                {
+                    if let Ok(session) = result {
+                        session.close("stale inbound wan relay pair");
+                    }
+                    return;
+                }
+                self.in_flight_inbound_pairs.remove(&fp);
+                if let Ok(session) = result {
+                    if let Some((circuit_id, ttl_secs, endpoint)) = lease_meta
+                        && session.connection_path().is_relay()
+                    {
+                        let now = Instant::now();
+                        self.pending_relay_circuits.insert(
+                            fp.clone(),
+                            ActiveRelayCircuit {
+                                circuit_id,
+                                endpoint,
+                                installed_at: now,
+                                expires_at: now + Duration::from_secs(u64::from(ttl_secs)),
+                                ttl_secs,
+                                renew_in_flight: false,
+                                last_renew_attempt: None,
+                                server_lacks_renew: false,
+                            },
+                        );
+                    }
+                    let _ = self.event_tx.send(WanRelayEvent::IncomingPairRequest {
+                        fingerprint: fp,
+                        session: Box::new(session),
+                    });
                 }
             }
             InternalMsg::CircuitRenewed {
@@ -1508,9 +1993,8 @@ impl WanRelayActor {
                 matches_active,
                 report,
             } => {
-                let affects_live = self.config.enabled
-                    && matches_active
-                    && presence_gen == self.presence_gen;
+                let affects_live =
+                    self.config.enabled && matches_active && presence_gen == self.presence_gen;
                 if affects_live {
                     apply_probe_to_status(&mut self.status, self.presence_connected, &report);
                     self.emit_status();
@@ -1677,13 +2161,21 @@ impl WanRelayActor {
                     self.peer_ready_at.entry(fp.clone()).or_insert(now);
                 }
                 self.recompute_wan_peers();
+                self.recompute_discovered_peers();
             }
             RelayPresenceEvent::IncomingRendezvous {
                 peer_fp,
                 purpose,
                 lease,
             } => {
-                if purpose != "control" || !self.config.enabled || self.paused {
+                if !self.config.enabled || self.paused {
+                    return;
+                }
+                if purpose == "pair" {
+                    self.handle_incoming_pair_rendezvous(&peer_fp, lease);
+                    return;
+                }
+                if purpose != "control" {
                     return;
                 }
                 let fp = peer_fp.trim().to_ascii_lowercase();
@@ -1774,8 +2266,241 @@ impl WanRelayActor {
                 self.online_fps.clear();
                 self.peer_ready_at.clear();
                 self.recompute_wan_peers();
+                self.clear_discovered_peers();
                 self.emit_status();
             }
+        }
+    }
+
+    fn allocate_pair_id(&mut self) -> u64 {
+        let id = self.next_pair_id;
+        self.next_pair_id = self.next_pair_id.wrapping_add(1).max(1);
+        id
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn start_outbound_pair(&mut self, fingerprint: &str) {
+        let fp = fingerprint.trim().to_ascii_lowercase();
+        if fp.is_empty() {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                fingerprint: fp,
+                aborted: false,
+                error: "无法识别目标设备指纹".to_owned(),
+            });
+            return;
+        }
+        if self.space.is_blocked() {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                fingerprint: fp,
+                aborted: false,
+                error: "本机个人空间名册状态异常，请先重试保存".to_owned(),
+            });
+            return;
+        }
+        let Some(expected_fp) = PeerFingerprint::from_hex(&fp) else {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                fingerprint: fp,
+                aborted: false,
+                error: "无法识别目标设备指纹".to_owned(),
+            });
+            return;
+        };
+        if expected_fp == self.identity.fingerprint() {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                fingerprint: fp,
+                aborted: false,
+                error: "不能与本机自身配对".to_owned(),
+            });
+            return;
+        }
+        if self.active_personal_member_fps().contains(&fp) {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                fingerprint: fp,
+                aborted: false,
+                error: "该设备已在我的设备名册中".to_owned(),
+            });
+            return;
+        }
+        if self.in_flight_outbound_pair.is_some() {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                fingerprint: fp,
+                aborted: false,
+                error: "请先完成当前配对".to_owned(),
+            });
+            return;
+        }
+        let Some(endpoint) = self.build_active_endpoint() else {
+            let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                fingerprint: fp,
+                aborted: false,
+                error: "跨网连接未就绪，请先完成中继节点配置并开启服务".to_owned(),
+            });
+            return;
+        };
+        let node = match self.ensure_relay_node() {
+            Ok(n) => n,
+            Err(err) => {
+                let _ = self.event_tx.send(WanRelayEvent::PairFailed {
+                    fingerprint: fp,
+                    aborted: false,
+                    error: err,
+                });
+                return;
+            }
+        };
+
+        let pair_id = self.allocate_pair_id();
+        let space = self.space.clone();
+        let device = self.local_device.clone();
+        let tx = self.internal_tx.clone();
+        let dial_gen = self.dial_gen;
+        let secret_tok = self.secret.token().to_owned();
+        let local_fp = self.identity.fingerprint();
+        let ep_for_meta = endpoint.clone();
+        let fp_task = fp.clone();
+        let handle = tokio::spawn(async move {
+            let outcome = async {
+                let lease = rendezvous_pair_via_relay(
+                    &endpoint,
+                    local_fp,
+                    expected_fp,
+                    Some(RELAY_LEASE_TTL_SECS),
+                    true,
+                )
+                .await
+                .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                let allocated_cid = lease.circuit.id;
+                let res = async {
+                    let (session, info) = node
+                        .connect_via_relay_lease(
+                            &lease,
+                            expected_fp,
+                            PersonalLink::Pair,
+                            RELAY_DIAL_TIMEOUT,
+                        )
+                        .await
+                        .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                    if session.remote_device().id == device.id {
+                        session.close("duplicate device name");
+                        return Err("两台设备同名，请先修改其中一台的设备名".to_owned());
+                    }
+                    if session.personal_link() != Some(PersonalLink::Pair) {
+                        session.close("unexpected link mode");
+                        return Err("跨网配对握手模式不匹配".to_owned());
+                    }
+                    space.admit(&session, &device).await?;
+                    Ok((
+                        session,
+                        (info.circuit.id, info.expires_in_secs, ep_for_meta),
+                    ))
+                }
+                .await;
+                if res.is_err() {
+                    let _ = revoke_relay_circuit(&endpoint, allocated_cid).await;
+                }
+                res
+            }
+            .await;
+            let (lease_meta, result) = match outcome {
+                Ok((session, meta)) => (Some(meta), Ok(session)),
+                Err(err) => (None, Err(err)),
+            };
+            let _ = tx.send(InternalMsg::PairOutboundFinished {
+                dial_gen,
+                pair_id,
+                fp: fp_task,
+                lease_meta,
+                result,
+            });
+        });
+        self.in_flight_outbound_pair = Some((pair_id, fp, handle.abort_handle()));
+    }
+
+    fn handle_incoming_pair_rendezvous(&mut self, peer_fp: &str, lease: RelayLease) {
+        if !self.effective_discoverable() {
+            return;
+        }
+        let fp = peer_fp.trim().to_ascii_lowercase();
+        let Some(expected_fp) = PeerFingerprint::from_hex(&fp) else {
+            return;
+        };
+        if expected_fp == self.identity.fingerprint()
+            || self.active_personal_member_fps().contains(&fp)
+        {
+            return;
+        }
+        if self
+            .in_flight_outbound_pair
+            .as_ref()
+            .is_some_and(|(_, out_fp, _)| out_fp == &fp)
+        {
+            return;
+        }
+        if self
+            .in_flight_inbound_pairs
+            .get(&fp)
+            .is_some_and(|(_, cid, _)| *cid == lease.circuit.id)
+            || self
+                .pending_relay_circuits
+                .get(&fp)
+                .is_some_and(|c| c.circuit_id == lease.circuit.id)
+        {
+            return;
+        }
+        if !self.in_flight_inbound_pairs.contains_key(&fp)
+            && self.in_flight_inbound_pairs.len() >= MAX_INBOUND_PAIR_TASKS
+        {
+            return;
+        }
+        let Ok(node) = self.ensure_relay_node() else {
+            return;
+        };
+        let endpoint = self.build_active_endpoint();
+        let pair_id = self.allocate_pair_id();
+        let circuit_id = lease.circuit.id;
+        let device = self.local_device.clone();
+        let tx = self.internal_tx.clone();
+        let dial_gen = self.dial_gen;
+        let secret_tok = self.secret.token().to_owned();
+        let lease_meta = endpoint.map(|ep| (lease.circuit.id, lease.expires_in_secs, ep));
+        let fp_task = fp.clone();
+        let handle = tokio::spawn(async move {
+            let result = async {
+                let (session, _info) = node
+                    .connect_via_relay_lease(
+                        &lease,
+                        expected_fp,
+                        PersonalLink::Pair,
+                        RELAY_DIAL_TIMEOUT,
+                    )
+                    .await
+                    .map_err(|e| redact_relay_secret(&e.to_string(), &secret_tok))?;
+                if session.remote_device().id == device.id {
+                    session.close("duplicate device name");
+                    return Err("两台设备同名，请先修改其中一台的设备名".to_owned());
+                }
+                if session.personal_link() != Some(PersonalLink::Pair) {
+                    session.close("unexpected link mode");
+                    return Err("跨网配对握手模式不匹配".to_owned());
+                }
+                // CRITICAL: Do NOT call `space.admit` here. Emit `IncomingPairRequest` so the
+                // local runtime prompts the user to verify the 12-char pairing code first.
+                Ok(session)
+            }
+            .await;
+            let _ = tx.send(InternalMsg::PairInboundReady {
+                dial_gen,
+                pair_id,
+                fp: fp_task,
+                lease_meta,
+                result,
+            });
+        });
+        if let Some((_, _, prev_abort)) = self
+            .in_flight_inbound_pairs
+            .insert(fp, (pair_id, circuit_id, handle.abort_handle()))
+        {
+            prev_abort.abort();
         }
     }
 
@@ -2023,10 +2748,9 @@ impl WanRelayActor {
 
     fn drive_periodic(&mut self) {
         let rev = self.space.revision();
-        if rev != self.last_space_rev {
-            self.last_space_rev = rev;
-            self.sync_trust_store();
-            self.recompute_wan_peers();
+        let relay_rev = self.space.relay_revision();
+        if rev != self.last_space_rev || relay_rev != self.last_relay_rev {
+            self.on_space_changed();
         }
         if self.paused || !self.config.enabled || self.space.is_blocked() || !self.space.joined() {
             return;
@@ -2824,7 +3548,11 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(&secret_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, 0o600, "relay-secret.json must be mode 0600 on Unix");
         }
         let reloaded = WanRelaySecret::load_from_path(&secret_path).unwrap();
@@ -2839,12 +3567,12 @@ mod tests {
         let peer_id = NodeIdentity::generate("relay-peer").unwrap();
 
         // Ensure remote fingerprint < local fingerprint so incoming Offer passes tie-break.
-        let (local_identity, remote_identity) = if peer_id.fingerprint().0 < local_id.fingerprint().0
-        {
-            (local_id, peer_id)
-        } else {
-            (peer_id, local_id)
-        };
+        let (local_identity, remote_identity) =
+            if peer_id.fingerprint().0 < local_id.fingerprint().0 {
+                (local_id, peer_id)
+            } else {
+                (peer_id, local_id)
+            };
         let remote_fp = remote_identity.fingerprint().full_hex();
 
         let local_dev = test_device("relay-local");

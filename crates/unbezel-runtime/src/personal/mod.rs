@@ -2,11 +2,16 @@
 //! and pairing code are never an authentication decision.
 pub(crate) mod layout;
 mod link;
+pub mod relay;
 mod roster;
 pub mod table;
 pub mod updates;
 
 pub use layout::default_display_for_platform;
+pub use relay::{
+    WorkspaceRelayBody, WorkspaceRelayInput, WorkspaceRelayRecord, WorkspaceRelayView,
+    relay_token_blake3,
+};
 
 use roster::{Ids, Records, Roster, encode, sign};
 use serde::{Deserialize, Serialize};
@@ -50,6 +55,10 @@ struct State {
     layout_revision: u64,
     geometries: layout::Geometries,
     geometry_revision: u64,
+    workspace_relay: Option<relay::WorkspaceRelayRecord>,
+    workspace_relay_secret: Option<relay::VerifiedRelaySecret>,
+    relay_initial_sync_pending: bool,
+    relay_revision: u64,
     paused: BTreeMap<String, String>,
     receipts: Receipts,
     failed: bool,
@@ -68,6 +77,10 @@ struct Stored {
     layout_clock: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     geometries: Vec<layout::Geometry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_relay: Option<relay::WorkspaceRelayRecord>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    relay_initial_sync_pending: bool,
     records: Records,
     paused: BTreeMap<String, String>,
     receipts: Receipts,
@@ -146,10 +159,26 @@ impl State {
         Ok(())
     }
 
-    fn reconcile(&mut self, owner: &str, identity: &NodeIdentity) -> Result<()> {
+    fn reconcile(
+        &mut self,
+        owner: &str,
+        identity: &NodeIdentity,
+        prior_owner_admission: Option<&str>,
+    ) -> Result<()> {
         self.reconcile_reports(owner);
         self.layout.reconcile(&self.roster, owner, identity)?;
         layout::reconcile_geometries(&mut self.geometries, &self.roster, owner);
+        relay::reconcile_relay(
+            &mut self.workspace_relay,
+            &mut self.workspace_relay_secret,
+            &self.roster,
+            owner,
+            identity,
+            prior_owner_admission,
+        )?;
+        if !self.roster.members.contains_key(owner) || self.workspace_relay.is_some() {
+            self.relay_initial_sync_pending = false;
+        }
         let members = &self.roster.members;
         self.paused
             .retain(|fp, id| members.get(fp).is_some_and(|m| m.admission == *id));
@@ -187,6 +216,8 @@ impl State {
             positions: self.layout.positions.values().cloned().collect(),
             layout_clock: self.layout.clock,
             geometries: self.geometries.values().cloned().collect(),
+            workspace_relay: self.workspace_relay.clone(),
+            relay_initial_sync_pending: self.relay_initial_sync_pending,
             records: self.roster.records.clone(),
             paused: self.paused.clone(),
             receipts: self.receipts.clone(),
@@ -194,7 +225,15 @@ impl State {
         if bytes.len() > MAX_BYTES {
             return Err("名册超出存储上限".into());
         }
-        write_atomic(path, &bytes).map_err(|e| format!("名册保存失败，请检查存储后重试：{e}"))
+        let secret_path = relay::secret_file_path(path);
+        if let Some(secret) = &self.workspace_relay_secret {
+            relay::save_secret_file(&secret_path, secret)?;
+        }
+        write_atomic(path, &bytes).map_err(|e| format!("名册保存失败，请检查存储后重试：{e}"))?;
+        if self.workspace_relay_secret.is_none() {
+            relay::remove_secret_file(&secret_path)?;
+        }
+        Ok(())
     }
 }
 
@@ -245,7 +284,18 @@ impl PersonalSpace {
             state.apply_geometries(stored.geometries)?;
             state.paused = stored.paused;
             state.apply_receipts(stored.receipts)?;
-            state.reconcile(&owner, &identity)?;
+            state.relay_initial_sync_pending = stored.relay_initial_sync_pending;
+            if let Some(record) = stored.workspace_relay {
+                state.apply_workspace_relay(Some(record), None)?;
+            }
+            state.workspace_relay_secret =
+                relay::load_secret_file(&relay::secret_file_path(&path))?;
+            let prior_owner_adm = state
+                .roster
+                .members
+                .get(&owner)
+                .map(|m| m.admission.clone());
+            state.reconcile(&owner, &identity, prior_owner_adm.as_deref())?;
         }
         Ok(Self {
             owner,
@@ -288,6 +338,14 @@ impl PersonalSpace {
 
     pub fn joined(&self) -> bool {
         self.state.borrow().active(&self.owner)
+    }
+
+    /// Returns `true` when this device newly joined or re-admitted via `pair()` and has not yet
+    /// completed its initial `RelaySync` exchange (persisted across crash/restart so pre-join
+    /// bootstrap relay credentials cannot overwrite an existing workspace's relay record).
+    pub fn is_initial_relay_sync_pending(&self) -> bool {
+        let s = self.state.borrow();
+        s.active(&self.owner) && s.relay_initial_sync_pending
     }
 
     pub fn has_history(&self) -> bool {
@@ -456,6 +514,7 @@ impl PersonalSpace {
             saved.revision += 1;
             saved.layout_revision += 1;
             saved.geometry_revision += 1;
+            saved.relay_revision += 1;
             self.state.send_replace(Arc::new(saved));
         }
         Ok(())
@@ -467,9 +526,15 @@ impl PersonalSpace {
         if current.failed {
             return Err("名册尚未保存，请重试".into());
         }
+        let prior_owner_adm = current
+            .roster
+            .members
+            .get(&self.owner)
+            .filter(|_| current.active(&self.owner))
+            .map(|m| m.admission.clone());
         let mut next = (*current).clone();
         change(&mut next)?;
-        next.reconcile(&self.owner, &self.identity)?;
+        next.reconcile(&self.owner, &self.identity, prior_owner_adm.as_deref())?;
         let roster_changed = next.roster.records.len() != current.roster.records.len()
             || next.paused != current.paused
             || next.receipts != current.receipts
@@ -477,12 +542,17 @@ impl PersonalSpace {
         let moved = next.layout != current.layout;
         let geometry_changed = next.geometries != current.geometries;
         let reported = next.reports != current.reports;
-        if !roster_changed && !moved && !geometry_changed && !reported {
+        let relay_changed = next.workspace_relay != current.workspace_relay
+            || next.workspace_relay_secret != current.workspace_relay_secret
+            || next.relay_initial_sync_pending != current.relay_initial_sync_pending;
+        if !roster_changed && !moved && !geometry_changed && !reported && !relay_changed {
             return Ok(());
         }
-        next.layout_revision = current.layout_revision + u64::from(moved || roster_changed);
+        next.layout_revision =
+            current.layout_revision + u64::from(moved || relay_changed || roster_changed);
         next.geometry_revision =
             current.geometry_revision + u64::from(geometry_changed || roster_changed);
+        next.relay_revision = current.relay_revision + u64::from(relay_changed || roster_changed);
         next.revision = current.revision + u64::from(roster_changed);
         next.report_revision = current.report_revision + u64::from(reported);
         if let Err(e) = next.persist(&self.path, &self.owner) {

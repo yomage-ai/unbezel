@@ -1728,3 +1728,492 @@ async fn mobile_space_remote_control_view_only_token_delta_foreground_probe_wol_
         .await;
     assert!(err_ev["message"].as_str().unwrap().contains("个人空间"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn mobile_cross_relay_discovery_two_sided_pair_bootstrap_promotion_and_workspace_gossip() {
+    let token_team = "mobile-workspace-relay-token-alpha";
+    let token_other = "mobile-workspace-relay-token-stranger";
+    let server = unbezel_relay::RelayServer::start(unbezel_relay::ServerConfig {
+        udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        public_host: Some("127.0.0.1".to_owned()),
+        control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_listen: None,
+        workers: 1,
+        dynamic: unbezel_relay::DynamicConfig::default(),
+        default_ttl_secs: 300,
+        admin_token: None,
+        account_tokens: vec![(1, token_team.to_owned()), (2, token_other.to_owned())],
+        tls: unbezel_relay::TlsMode::SelfSignedEphemeral {
+            sans: vec!["127.0.0.1".to_owned(), "localhost".to_owned()],
+        },
+    })
+    .await
+    .expect("start in-process RelayServer");
+    let control_addr = server.control_addr().to_string();
+    let pin = server.tls_sha256_hex().to_owned();
+
+    let mut phone_a = Phone::new("iphone-alice", Platform::Ios);
+    let mut phone_b = Phone::new_desktop("mac-bob", Platform::MacOs);
+    let mut stranger = Phone::new("pixel-stranger", Platform::Android);
+
+    let enable_prejoin_relay = |dev: &Phone, tok: &str, name: &str| {
+        dev.send(&json!({
+            "action": "save_relay_config",
+            "enabled": true,
+            "mode": "custom",
+            "control_addr": control_addr,
+            "tls_sha256_pin": pin,
+            "node_name": name,
+            "bearer_token": tok,
+            "clear_token": false,
+            "on_demand_only": true,
+            "auto_upgrade_lan": true,
+            "enable_p2p": false,
+        }));
+    };
+    enable_prejoin_relay(&phone_a, token_team, "Team Relay");
+    enable_prejoin_relay(&phone_b, token_team, "Team Relay");
+    enable_prejoin_relay(&stranger, token_other, "Other Relay");
+
+    // 1. Wait for all 3 nodes to connect presence; verify `phone_a` and `phone_b` discover each
+    //    other via `relay_discovered` (without any LAN `nearby`) and NEVER see `stranger`.
+    let _ = stranger
+        .wait("roster", |v| v["relay"]["state"] == "ready")
+        .await;
+    let b_code = phone_b.address["code"].as_str().unwrap().to_owned();
+    let a_code = phone_a.address["code"].as_str().unwrap().to_owned();
+
+    let a_disc = phone_a
+        .wait("roster", |v| {
+            v["relay"]["state"] == "ready"
+                && v["relay_discovered"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|p| p["fingerprint"] == phone_b.fp))
+        })
+        .await;
+    assert_eq!(a_disc["relay"]["workspace_synced"], false);
+    assert_eq!(a_disc["relay"]["sync_clipboard_over_wan"], true);
+    assert!(
+        !a_disc["relay_discovered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["fingerprint"] == stranger.fp),
+        "cross-account stranger must never appear in relay_discovered"
+    );
+    let _ = phone_b
+        .wait("roster", |v| {
+            v["relay"]["state"] == "ready"
+                && v["relay_discovered"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|p| p["fingerprint"] == phone_a.fp))
+        })
+        .await;
+
+    // 2. Verify declining an inbound cross-relay `Pair` request rejects admission cleanly.
+    phone_a.send(&json!({
+        "action": "pair",
+        "code": b_code,
+        "relay_fingerprint": phone_b.fp,
+    }));
+    let pending_decline = phone_b.wait("roster", |v| v["pending"].is_object()).await;
+    assert_eq!(pending_decline["pending"]["code"], a_code);
+    assert_eq!(
+        pending_decline["joined"], false,
+        "inbound relay Pair MUST NOT auto-admit before user confirmation"
+    );
+    phone_b.send(&json!({
+        "action": "respond",
+        "token": pending_decline["pending"]["token"],
+        "accept": false,
+    }));
+    let _ = phone_a.wait("error", |v| v["message"].is_string()).await;
+    let _ = phone_a.wait("roster", |v| v["pairing"] == false).await;
+    assert!(!phone_a.client.space.joined());
+    assert!(!phone_b.client.space.joined());
+
+    // 3. Perform full two-sided cross-relay `Pair` with approval -> verifies bootstrap promotion
+    //    into `PersonalSpace` (`workspace_synced == true`) and live relayed session!
+    phone_a.send(&json!({
+        "action": "pair",
+        "code": b_code,
+        "relay_fingerprint": phone_b.fp,
+    }));
+    let pending_accept = phone_b.wait("roster", |v| v["pending"].is_object()).await;
+    assert_eq!(pending_accept["pending"]["code"], a_code);
+    phone_b.send(&json!({
+        "action": "respond",
+        "token": pending_accept["pending"]["token"],
+        "accept": true,
+    }));
+
+    let joined_a = phone_a
+        .wait("roster", |v| {
+            v["joined"] == true
+                && v["relay"]["workspace_synced"] == true
+                && v["members"].as_array().is_some_and(|m| {
+                    m.iter()
+                        .any(|d| d["fingerprint"] == phone_b.fp && d["route"].is_string())
+                })
+        })
+        .await;
+    let joined_b = phone_b
+        .wait("roster", |v| {
+            v["joined"] == true
+                && v["relay"]["workspace_synced"] == true
+                && v["members"].as_array().is_some_and(|m| {
+                    m.iter()
+                        .any(|d| d["fingerprint"] == phone_a.fp && d["route"].is_string())
+                })
+        })
+        .await;
+    assert!(
+        !joined_a["relay_discovered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["fingerprint"] == phone_b.fp),
+        "paired member must be removed from relay_discovered"
+    );
+    assert_eq!(
+        joined_b["members"][0]["connection_path"], "relay",
+        "cross-relay pair session must attach directly over relay"
+    );
+
+    // Plaintext bearer token must NEVER appear in `personal-space-v1.json`, while sibling
+    // `workspace-relay-secret.json` persists with Unix mode `0600`.
+    let roster_raw =
+        std::fs::read_to_string(phone_a.dir.path().join("personal-space-v1.json")).unwrap();
+    assert!(!roster_raw.contains(token_team));
+    let ws_secret_path = phone_a.dir.path().join("workspace-relay-secret.json");
+    assert!(ws_secret_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&ws_secret_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "workspace-relay-secret.json must enforce 0600");
+    }
+
+    // 4. Spawn a 3rd device `tablet_c` with ZERO manual relay config, pair it on LAN with
+    //    `phone_b`, and verify `tablet_c` automatically inherits the workspace relay config &
+    //    secret via `PersonalSpace` mTLS gossip and becomes reachable over the relay from `phone_a`!
+    let mut tablet_c = Phone::new("ipad-carol", Platform::Ios);
+    tablet_c.pair(&mut phone_b).await;
+
+    let c_synced = tablet_c
+        .wait("roster", |v| {
+            v["joined"] == true
+                && v["relay"]["workspace_synced"] == true
+                && v["relay"]["enabled"] == true
+                && v["relay"]["has_token"] == true
+                && v["relay"]["state"] == "ready"
+        })
+        .await;
+    assert_eq!(c_synced["relay"]["control_addr"], control_addr);
+    assert_eq!(c_synced["relay"]["node_name"], "Team Relay");
+    assert!(!c_synced.to_string().contains(token_team));
+
+    // `phone_a` (never on LAN with `tablet_c`) sees `tablet_c` `wan_reachable` and connects on demand!
+    let _ = phone_a
+        .wait("roster", |v| {
+            v["members"].as_array().is_some_and(|m| {
+                m.iter()
+                    .any(|d| d["fingerprint"] == tablet_c.fp && d["wan_reachable"] == true)
+            })
+        })
+        .await;
+    phone_a.send(&json!({
+        "action": "connect_wan_peer",
+        "fingerprint": tablet_c.fp,
+        "open_stream": false,
+    }));
+    let a_connected_c = phone_a
+        .wait("roster", |v| {
+            v["members"].as_array().is_some_and(|m| {
+                m.iter()
+                    .any(|d| d["fingerprint"] == tablet_c.fp && d["route"].is_string())
+            })
+        })
+        .await;
+    let c_entry = a_connected_c["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["fingerprint"] == tablet_c.fp)
+        .unwrap();
+    assert_eq!(c_entry["connection_path"], "relay");
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn mobile_bootstrap_consumed_on_promotion_purged_on_leave_preserves_existing_workspace_and_resets_pairing_on_abort()
+ {
+    let pin_r1 = "11".repeat(32);
+    let pin_r2 = "22".repeat(32);
+    let tok_r1 = "workspace-a-authoritative-token-r1";
+    let tok_r2 = "newcomer-bootstrap-draft-token-r2";
+
+    // 1. [Major 4] Existing Workspace A (`host_a` + `peer_a2`) has `counter = 1` relay R1.
+    //    Pick `newcomer_n` with `newcomer_n.fp > host_a.fp` so `newcomer_n` would win a `counter = 1`
+    //    tie-break if bootstrap promotion raced ahead of `admit()`'s `RelaySync`!
+    let mut host_a = Phone::new("ws-host-a", Platform::Ios);
+    let mut peer_a2 = Phone::new("ws-peer-a2", Platform::Android);
+    host_a.pair(&mut peer_a2).await;
+
+    host_a.send(&json!({
+        "action": "import_relay_uri",
+        "uri": format!("unbezel-relay://r1-team.example.com:44781?pin={pin_r1}&token={tok_r1}&name=WorkspaceA"),
+    }));
+    let _ = host_a
+        .wait("roster", |v| {
+            v["relay"]["workspace_synced"] == true
+                && v["relay"]["control_addr"] == "r1-team.example.com:44781"
+                && v["relay"]["has_token"] == true
+        })
+        .await;
+    assert!(
+        !host_a.dir.path().join("relay-secret.json").exists(),
+        "joined ImportRelayUri must store secret exclusively in PersonalSpace, not local bootstrap file"
+    );
+
+    let mut newcomer_n = loop {
+        let cand = Phone::new("newcomer-n", Platform::Ios);
+        if cand.fp > host_a.fp {
+            break cand;
+        }
+    };
+    // Configure pre-join local bootstrap relay R2 on `newcomer_n`.
+    newcomer_n.send(&json!({
+        "action": "import_relay_uri",
+        "uri": format!("unbezel-relay://r2-draft.example.com:44781?pin={pin_r2}&token={tok_r2}&name=DraftR2"),
+    }));
+    let _ = newcomer_n
+        .wait("roster", |v| {
+            v["relay"]["control_addr"] == "r2-draft.example.com:44781"
+                && v["relay"]["has_token"] == true
+        })
+        .await;
+    assert!(newcomer_n.dir.path().join("relay-secret.json").is_file());
+
+    // Pair `newcomer_n` into `host_a` -> `admit()` ingests R1 before post-admit bootstrap check,
+    // preserving R1 and consuming/deleting `newcomer_n`'s unused local `relay-secret.json`!
+    newcomer_n.pair(&mut host_a).await;
+    let n_joined = newcomer_n
+        .wait("roster", |v| {
+            v["joined"] == true
+                && v["relay"]["workspace_synced"] == true
+                && v["relay"]["control_addr"] == "r1-team.example.com:44781"
+                && v["relay"]["has_token"] == true
+        })
+        .await;
+    assert_eq!(n_joined["relay"]["node_name"], "WorkspaceA");
+    assert_eq!(
+        host_a.client.space.workspace_relay().unwrap().control_addr,
+        "r1-team.example.com:44781"
+    );
+    assert_eq!(
+        newcomer_n.client.space.workspace_relay_secret().as_deref(),
+        Some(tok_r1)
+    );
+    assert!(
+        !newcomer_n.dir.path().join("relay-secret.json").exists(),
+        "unused local bootstrap relay-secret.json must be purged once joined into workspace with R1"
+    );
+
+    // 2. [Blocker 2] Leave Workspace A on `newcomer_n`, then pair into a brand-new Workspace B
+    //    (`fresh_b`, no relay) -> Workspace A's endpoint and token MUST NOT leak into Workspace B!
+    newcomer_n.send(&json!({ "action": "leave" }));
+    let n_left = newcomer_n
+        .wait("roster", |v| {
+            v["joined"] == false
+                && v["relay"]["workspace_synced"] == false
+                && v["relay"]["has_token"] == false
+        })
+        .await;
+    assert_eq!(n_left["relay"]["control_addr"], "");
+    assert_eq!(n_left["relay"]["enabled"], false);
+    assert!(!newcomer_n.dir.path().join("relay-secret.json").exists());
+    assert!(
+        !newcomer_n
+            .dir
+            .path()
+            .join("workspace-relay-secret.json")
+            .exists()
+    );
+
+    let mut fresh_b = Phone::new("fresh-ws-b", Platform::Android);
+    newcomer_n.pair(&mut fresh_b).await;
+    let n_in_b = newcomer_n.wait("roster", |v| v["joined"] == true).await;
+    let b_in_b = fresh_b.wait("roster", |v| v["joined"] == true).await;
+    assert_eq!(n_in_b["relay"]["workspace_synced"], false);
+    assert_eq!(n_in_b["relay"]["has_token"], false);
+    assert_eq!(n_in_b["relay"]["control_addr"], "");
+    assert_eq!(b_in_b["relay"]["workspace_synced"], false);
+    assert_eq!(b_in_b["relay"]["has_token"], false);
+    assert!(newcomer_n.client.space.workspace_relay().is_none());
+    assert!(fresh_b.client.space.workspace_relay().is_none());
+    assert!(fresh_b.client.space.workspace_relay_secret().is_none());
+
+    // 3. [Major 6] Reconfiguring/disabling relay while an outbound cross-relay `Pair` is suspended
+    //    waiting for user approval emits `PairFailed { aborted: true }`, resets `pairing = false`,
+    //    and allows immediately starting a new `Pair`!
+    let live_tok = "abort-pair-reset-live-token";
+    let server = unbezel_relay::RelayServer::start(unbezel_relay::ServerConfig {
+        udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        public_host: Some("127.0.0.1".to_owned()),
+        control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_listen: None,
+        workers: 1,
+        dynamic: unbezel_relay::DynamicConfig::default(),
+        default_ttl_secs: 300,
+        admin_token: None,
+        account_tokens: vec![(1, live_tok.to_owned())],
+        tls: unbezel_relay::TlsMode::SelfSignedEphemeral {
+            sans: vec!["127.0.0.1".to_owned(), "localhost".to_owned()],
+        },
+    })
+    .await
+    .unwrap();
+    let srv_addr = server.control_addr().to_string();
+    let srv_pin = server.tls_sha256_hex().to_owned();
+
+    let mut initiator = Phone::new("abort-init", Platform::Ios);
+    let mut responder = Phone::new("abort-resp", Platform::Android);
+    for dev in [&initiator, &responder] {
+        dev.send(&json!({
+            "action": "save_relay_config",
+            "enabled": true,
+            "mode": "custom",
+            "control_addr": srv_addr,
+            "tls_sha256_pin": srv_pin,
+            "node_name": "AbortTest",
+            "bearer_token": live_tok,
+            "on_demand_only": true,
+            "auto_upgrade_lan": true,
+            "enable_p2p": false,
+        }));
+    }
+    let _ = initiator
+        .wait("roster", |v| {
+            v["relay"]["state"] == "ready"
+                && v["relay_discovered"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|p| p["fingerprint"] == responder.fp))
+        })
+        .await;
+    let resp_code = responder.address["code"].as_str().unwrap().to_owned();
+
+    // Start cross-relay `Pair`, wait until `initiator` is `pairing == true` and `responder` holds
+    // the pending approval (leaving `initiator` suspended in `admit()`).
+    initiator.send(&json!({
+        "action": "pair",
+        "code": resp_code,
+        "relay_fingerprint": responder.fp,
+    }));
+    let _ = initiator.wait("roster", |v| v["pairing"] == true).await;
+    let _ = responder.wait("roster", |v| v["pending"].is_object()).await;
+
+    // Reconfigure/disable relay on `initiator` mid-pair -> must abort outbound pair and reset `pairing == false`!
+    initiator.send(&json!({
+        "action": "save_relay_config",
+        "enabled": false,
+        "mode": "custom",
+        "control_addr": srv_addr,
+        "tls_sha256_pin": srv_pin,
+        "node_name": "AbortTest",
+        "on_demand_only": true,
+        "auto_upgrade_lan": true,
+        "enable_p2p": false,
+    }));
+    let _ = initiator
+        .wait("roster", |v| {
+            v["pairing"] == false && v["relay"]["enabled"] == false
+        })
+        .await;
+
+    // Verify `initiator` can immediately start and complete a fresh pair!
+    let mut lan_peer = Phone::new("fresh-after-abort", Platform::MacOs);
+    initiator.pair(&mut lan_peer).await;
+    let _ = initiator.wait("roster", |v| v["joined"] == true).await;
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mobile_bare_leftover_token_is_never_promoted_and_local_pref_toggles_do_not_bump_workspace_relay()
+ {
+    use crate::wan_relay::{WanRelayConfig, WanRelaySecret, local_relay_to_workspace_input};
+
+    // 1. Even if a disabled/empty config still has a surviving token in `WanRelaySecret`,
+    //    `local_relay_to_workspace_input` MUST return `None` so it can never pollute a workspace!
+    let empty_disabled_cfg = WanRelayConfig {
+        enabled: false,
+        ..WanRelayConfig::default()
+    };
+    let surviving_secret = WanRelaySecret::new("surviving-old-workspace-token").unwrap();
+    assert!(
+        local_relay_to_workspace_input(&empty_disabled_cfg, &surviving_secret).is_none(),
+        "bare surviving token without valid control_addr and tls_sha256_pin must never be promoted"
+    );
+
+    // 2. Toggling mobile machine-local preferences (`on_demand_only` / `auto_upgrade_lan`) while
+    //    joined must NOT bump `WorkspaceRelayRecord.counter` or re-sign workspace relay!
+    let pin = "33".repeat(32);
+    let mut phone_a = Phone::new("pref-a", Platform::Ios);
+    let mut phone_b = Phone::new("pref-b", Platform::Android);
+    phone_a.pair(&mut phone_b).await;
+
+    phone_a.send(&json!({
+        "action": "save_relay_config",
+        "enabled": false,
+        "mode": "custom",
+        "control_addr": "198.51.100.77:44781",
+        "tls_sha256_pin": pin,
+        "node_name": "StableRelay",
+        "bearer_token": "stable-workspace-token",
+        "on_demand_only": true,
+        "auto_upgrade_lan": true,
+        "enable_p2p": true,
+    }));
+    let _ = phone_a
+        .wait("roster", |v| {
+            v["relay"]["workspace_synced"] == true
+                && v["relay"]["control_addr"] == "198.51.100.77:44781"
+        })
+        .await;
+    assert_eq!(phone_a.client.space.workspace_relay().unwrap().counter, 1);
+
+    // Toggle `on_demand_only` -> `false` and `auto_upgrade_lan` -> `false` with `bearer_token: null`.
+    phone_a.send(&json!({
+        "action": "save_relay_config",
+        "enabled": false,
+        "mode": "custom",
+        "control_addr": "198.51.100.77:44781",
+        "tls_sha256_pin": pin,
+        "node_name": "StableRelay",
+        "on_demand_only": false,
+        "auto_upgrade_lan": false,
+        "enable_p2p": true,
+    }));
+    let _ = phone_a
+        .wait("roster", |v| {
+            v["relay"]["on_demand_only"] == false && v["relay"]["auto_upgrade_lan"] == false
+        })
+        .await;
+    assert_eq!(
+        phone_a.client.space.workspace_relay().unwrap().counter,
+        1,
+        "changing machine-local preferences must not bump WorkspaceRelayRecord counter"
+    );
+    assert_eq!(
+        phone_a.client.space.workspace_relay_secret().as_deref(),
+        Some("stable-workspace-token")
+    );
+}

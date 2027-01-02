@@ -1210,6 +1210,26 @@ private fun WanRelaySettingsCard(
         nodeName = relay.nodeName
     }
 
+    val savePreferences: (Boolean, Boolean, Boolean, Boolean) -> Unit = {
+        enabled,
+        onDemand,
+        autoLan,
+        p2p ->
+        MobileActions.saveRelayConfig(
+            enabled = enabled,
+            mode = relay.mode.ifBlank { "custom" },
+            controlAddr = relay.controlAddr.trim(),
+            tlsSha256Pin = relay.tlsSha256Pin.trim(),
+            nodeName = relay.nodeName.trim(),
+            bearerToken = null,
+            clearToken = false,
+            onDemandOnly = onDemand,
+            syncClipboardOverWan = true,
+            autoUpgradeLan = autoLan,
+            enableP2p = p2p,
+        )
+    }
+
     val saveCurrent: (Boolean, Boolean, Boolean, Boolean, Boolean) -> Unit = {
         enabled,
         onDemand,
@@ -1262,10 +1282,9 @@ private fun WanRelaySettingsCard(
                     if (checked && !relay.enabled) {
                         showPrivacyDialog = true
                     } else {
-                        saveCurrent(
+                        savePreferences(
                             false,
                             relay.onDemandOnly,
-                            relay.syncClipboardOverWan,
                             relay.autoUpgradeLan,
                             relay.enableP2p,
                         )
@@ -1453,17 +1472,7 @@ private fun WanRelaySettingsCard(
             checked = relay.onDemandOnly,
             enabled = true,
             onCheckedChange = {
-                saveCurrent(relay.enabled, it, relay.syncClipboardOverWan, relay.autoUpgradeLan, relay.enableP2p)
-            },
-        )
-        HorizontalDivider(color = UnbezelColors.border)
-        SettingsSwitchRow(
-            title = "跨网同步剪贴板",
-            subtitle = "默认关闭，开启后跨网连接期间也自动同步文本剪贴板。",
-            checked = relay.syncClipboardOverWan,
-            enabled = true,
-            onCheckedChange = {
-                saveCurrent(relay.enabled, relay.onDemandOnly, it, relay.autoUpgradeLan, relay.enableP2p)
+                savePreferences(relay.enabled, it, relay.autoUpgradeLan, relay.enableP2p)
             },
         )
         HorizontalDivider(color = UnbezelColors.border)
@@ -1473,7 +1482,7 @@ private fun WanRelaySettingsCard(
             checked = relay.autoUpgradeLan,
             enabled = true,
             onCheckedChange = {
-                saveCurrent(relay.enabled, relay.onDemandOnly, relay.syncClipboardOverWan, it, relay.enableP2p)
+                savePreferences(relay.enabled, relay.onDemandOnly, it, relay.enableP2p)
             },
         )
         HorizontalDivider(color = UnbezelColors.border)
@@ -1483,7 +1492,7 @@ private fun WanRelaySettingsCard(
             checked = relay.enableP2p,
             enabled = true,
             onCheckedChange = {
-                saveCurrent(relay.enabled, relay.onDemandOnly, relay.syncClipboardOverWan, relay.autoUpgradeLan, it)
+                savePreferences(relay.enabled, relay.onDemandOnly, relay.autoUpgradeLan, it)
             },
         )
     }
@@ -1502,13 +1511,22 @@ private fun WanRelaySettingsCard(
                 Button(
                     onClick = {
                         showPrivacyDialog = false
-                        saveCurrent(
-                            true,
-                            relay.onDemandOnly,
-                            relay.syncClipboardOverWan,
-                            relay.autoUpgradeLan,
-                            relay.enableP2p,
-                        )
+                        if (relay.controlAddr.isNotBlank()) {
+                            savePreferences(
+                                true,
+                                relay.onDemandOnly,
+                                relay.autoUpgradeLan,
+                                relay.enableP2p,
+                            )
+                        } else {
+                            saveCurrent(
+                                true,
+                                relay.onDemandOnly,
+                                true,
+                                relay.autoUpgradeLan,
+                                relay.enableP2p,
+                            )
+                        }
                     },
                 ) { Text("确认启用") }
             },

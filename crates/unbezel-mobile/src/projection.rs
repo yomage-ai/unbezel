@@ -129,6 +129,18 @@ pub fn is_valid_nearby_peer(supports_tables: bool, fingerprint: &str) -> bool {
     supports_tables && !fp.is_empty() && !fp.eq_ignore_ascii_case("unknown")
 }
 
+/// Returns whether a same-relay discovered peer has a valid pairing code and 64-hex fingerprint
+/// eligible for `PersonalSpace` cross-relay `Pair` (independent of `supports_tables`, which is
+/// required only for LAN Coffee Table invitations).
+fn is_valid_relay_pair_peer(short_code: &str, full_fingerprint: &str) -> bool {
+    let code = short_code.trim();
+    let fp = full_fingerprint.trim();
+    !code.is_empty()
+        && !code.eq_ignore_ascii_case("unknown")
+        && fp.len() == 64
+        && fp.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Nearby peer reported by Android NSD or iOS Bonjour discovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredPeerInput {
@@ -263,7 +275,7 @@ pub enum MobileAction {
         clear_token: bool,
         #[serde(default = "default_true")]
         on_demand_only: bool,
-        #[serde(default)]
+        #[serde(default = "default_true")]
         sync_clipboard_over_wan: bool,
         #[serde(default = "default_true")]
         auto_upgrade_lan: bool,
@@ -626,6 +638,8 @@ pub struct RelayUiSnapshot {
     pub tls_sha256_pin: String,
     pub node_name: String,
     pub has_token: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_synced: bool,
     #[serde(default = "default_true")]
     pub on_demand_only: bool,
     pub sync_clipboard_over_wan: bool,
@@ -654,6 +668,7 @@ impl Default for RelayUiSnapshot {
             tls_sha256_pin: String::new(),
             node_name: String::new(),
             has_token: false,
+            workspace_synced: false,
             on_demand_only: true,
             sync_clipboard_over_wan: false,
             auto_upgrade_lan: true,
@@ -800,6 +815,8 @@ pub struct NearbyPeerUi {
     pub fingerprint: String,
     pub addr: String,
     pub can_pair: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1165,6 +1182,28 @@ struct TableCardState {
     files: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelayDiscoveredPeerState {
+    fingerprint: String,
+    short_code: String,
+    id: String,
+    name: String,
+    platform: String,
+    supports_tables: bool,
+}
+
+struct MergedNearbyCandidate<'a> {
+    id: &'a str,
+    name: &'a str,
+    platform: &'a str,
+    short_code: &'a str,
+    addr: &'a str,
+    supports_tables: bool,
+    relay_fingerprint: Option<String>,
+    via_relay_only: bool,
+    title: String,
+}
+
 /// Authoritative in-memory presentation state store shared across Android and iOS.
 #[derive(Debug)]
 pub struct MobileUiStore {
@@ -1183,8 +1222,9 @@ pub struct MobileUiStore {
     members: Vec<RosterMemberState>,
     personal_message: String,
 
-    // Discovery
+    // Discovery (physical LAN vs same-relay presence strictly isolated)
     discovered_peers: Vec<DiscoveredPeerInput>,
+    relay_discovered_peers: Vec<RelayDiscoveredPeerState>,
 
     // Clipboard
     clipboard_token: Option<String>,
@@ -1257,6 +1297,7 @@ impl MobileUiStore {
             members: Vec::new(),
             personal_message: String::new(),
             discovered_peers: Vec::new(),
+            relay_discovered_peers: Vec::new(),
             clipboard_token: None,
             clipboard_auto: false,
             clipboard_materialized: false,
@@ -1321,9 +1362,11 @@ impl MobileUiStore {
         seen_progress_seq: u64,
         reason: &str,
     ) -> ShelfWatchdogPoll {
-        let Some(item) = self.parked_items.iter_mut().find(|p| {
-            p.payload_id == payload_id && p.receiving && p.take_attempt == attempt
-        }) else {
+        let Some(item) = self
+            .parked_items
+            .iter_mut()
+            .find(|p| p.payload_id == payload_id && p.receiving && p.take_attempt == attempt)
+        else {
             return ShelfWatchdogPoll::Done;
         };
         if item.progress_seq != seen_progress_seq {
@@ -1460,11 +1503,12 @@ impl MobileUiStore {
                     m.wan_reachable,
                     online,
                 );
-                let view_action_label = if viewing_this && (self.remote_has_frame || self.stream.active) {
-                    "回到画面"
-                } else {
-                    "进入画面"
-                };
+                let view_action_label =
+                    if viewing_this && (self.remote_has_frame || self.stream.active) {
+                        "回到画面"
+                    } else {
+                        "进入画面"
+                    };
                 PersonalMemberUi {
                     fingerprint: m.fingerprint.clone(),
                     name: m.name.clone(),
@@ -1513,10 +1557,7 @@ impl MobileUiStore {
             .iter()
             .filter(|m| m.reachable)
             .map(|m| {
-                let target_key = m
-                    .route
-                    .clone()
-                    .unwrap_or_else(|| m.fingerprint.clone());
+                let target_key = m.route.clone().unwrap_or_else(|| m.fingerprint.clone());
                 let active = (self.view_target.is_some() && self.view_target == m.route)
                     || self
                         .view_target_fingerprint
@@ -1538,54 +1579,132 @@ impl MobileUiStore {
                 }
             })
             .collect();
-        workspace_switcher.sort_by(|a, b| b.online.cmp(&a.online).then(a.display_name.cmp(&b.display_name)));
+        workspace_switcher.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then(a.display_name.cmp(&b.display_name))
+        });
 
-        // Filter nearby peers: compatible + not already in personal roster + duplicate name disambiguation.
-        let filtered_nearby: Vec<(&DiscoveredPeerInput, String)> = self
-            .discovered_peers
-            .iter()
-            .filter(|peer| {
-                is_valid_nearby_peer(peer.supports_tables, &peer.fingerprint)
-                    && !self
-                        .members
-                        .iter()
-                        .any(|m| m.code.eq_ignore_ascii_case(&peer.fingerprint))
-            })
-            .map(|peer| {
-                let raw = if peer.name.trim().is_empty() {
-                    peer.id.as_str()
-                } else {
-                    peer.name.as_str()
-                };
-                (peer, peer_title(raw))
-            })
-            .collect();
+        // Filter & merge nearby peers across physical LAN discovery (`self.discovered_peers`) and
+        // same-relay presence (`self.relay_discovered_peers`) while keeping backend LAN tables
+        // and Coffee Table `invite_candidates` strictly isolated.
+        let mut merged_nearby: Vec<MergedNearbyCandidate<'_>> = Vec::new();
+        let mut seen_short_codes: HashSet<String> = HashSet::new();
+        for peer in &self.discovered_peers {
+            if !is_valid_nearby_peer(peer.supports_tables, &peer.fingerprint)
+                || self
+                    .members
+                    .iter()
+                    .any(|m| m.code.eq_ignore_ascii_case(&peer.fingerprint))
+            {
+                continue;
+            }
+            let code_upper = peer.fingerprint.trim().to_ascii_uppercase();
+            if !seen_short_codes.insert(code_upper) {
+                continue;
+            }
+            let relay_fp = self
+                .relay_discovered_peers
+                .iter()
+                .find(|r| r.short_code.eq_ignore_ascii_case(&peer.fingerprint))
+                .map(|r| r.fingerprint.clone());
+            let raw = if peer.name.trim().is_empty() {
+                peer.id.as_str()
+            } else {
+                peer.name.as_str()
+            };
+            merged_nearby.push(MergedNearbyCandidate {
+                id: &peer.id,
+                name: &peer.name,
+                platform: &peer.platform,
+                short_code: &peer.fingerprint,
+                addr: &peer.addr,
+                supports_tables: peer.supports_tables,
+                relay_fingerprint: relay_fp,
+                via_relay_only: false,
+                title: peer_title(raw),
+            });
+        }
+        for r in &self.relay_discovered_peers {
+            if !is_valid_relay_pair_peer(&r.short_code, &r.fingerprint)
+                || self.members.iter().any(|m| {
+                    m.code.eq_ignore_ascii_case(&r.short_code)
+                        || m.fingerprint.eq_ignore_ascii_case(&r.fingerprint)
+                })
+            {
+                continue;
+            }
+            let code_upper = r.short_code.trim().to_ascii_uppercase();
+            if !seen_short_codes.insert(code_upper) {
+                continue;
+            }
+            let raw = if r.name.trim().is_empty() {
+                r.id.as_str()
+            } else {
+                r.name.as_str()
+            };
+            merged_nearby.push(MergedNearbyCandidate {
+                id: &r.id,
+                name: &r.name,
+                platform: &r.platform,
+                short_code: &r.short_code,
+                addr: "",
+                supports_tables: r.supports_tables,
+                relay_fingerprint: Some(r.fingerprint.clone()),
+                via_relay_only: true,
+                title: peer_title(raw),
+            });
+        }
 
         let can_pair_global = !self.pairing && !self.blocked && self.pending.is_none();
-        let nearby_peers: Vec<NearbyPeerUi> = filtered_nearby
+        let nearby_peers: Vec<NearbyPeerUi> = merged_nearby
             .iter()
-            .map(|(peer, title)| {
-                let duplicate_name = filtered_nearby
-                    .iter()
-                    .any(|(other, other_title)| other.id != peer.id && other_title == title);
-                let plat_label = platform_display_name(&peer.platform);
-                let subtitle = if duplicate_name {
-                    format!("{plat_label} · {}", peer.addr)
+            .map(|cand| {
+                let duplicate_name = merged_nearby.iter().any(|other| {
+                    !other.short_code.eq_ignore_ascii_case(cand.short_code)
+                        && other.id != cand.id
+                        && other.title == cand.title
+                });
+                let plat_label = platform_display_name(cand.platform);
+                let subtitle = if cand.via_relay_only {
+                    if duplicate_name {
+                        let suffix: String = cand
+                            .short_code
+                            .chars()
+                            .rev()
+                            .take(4)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        format!("{plat_label} · 同中继可发现 · {suffix}")
+                    } else {
+                        format!("{plat_label} · 同中继可发现")
+                    }
+                } else if duplicate_name {
+                    format!("{plat_label} · {}", cand.addr)
                 } else {
                     plat_label.clone()
                 };
+                let pair_eligible = if cand.via_relay_only {
+                    cand.relay_fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| is_valid_relay_pair_peer(cand.short_code, fp))
+                } else {
+                    is_valid_nearby_peer(cand.supports_tables, cand.short_code)
+                };
                 NearbyPeerUi {
-                    id: peer.id.clone(),
-                    name: peer.name.clone(),
-                    display_name: title.clone(),
-                    platform: peer.platform.clone(),
+                    id: cand.id.to_owned(),
+                    name: cand.name.to_owned(),
+                    display_name: cand.title.clone(),
+                    platform: cand.platform.to_owned(),
                     platform_label: plat_label,
-                    platform_kind: platform_kind(&peer.platform).to_owned(),
+                    platform_kind: platform_kind(cand.platform).to_owned(),
                     subtitle,
-                    fingerprint: peer.fingerprint.clone(),
-                    addr: peer.addr.clone(),
-                    can_pair: can_pair_global
-                        && is_valid_nearby_peer(peer.supports_tables, &peer.fingerprint),
+                    fingerprint: cand.short_code.to_owned(),
+                    addr: cand.addr.to_owned(),
+                    can_pair: can_pair_global && pair_eligible,
+                    relay_fingerprint: cand.relay_fingerprint.clone(),
                 }
             })
             .collect();
@@ -1667,7 +1786,8 @@ impl MobileUiStore {
                     .as_deref()
                     .filter(|e| !e.is_empty())
                     .map_or_default(|e| format!("\n{e}"));
-                let subtitle = format!("来自 {} · {size_text}{progress_tag}{err_line}", item.source);
+                let subtitle =
+                    format!("来自 {} · {size_text}{progress_tag}{err_line}", item.source);
                 let action_label = if item.receiving {
                     "接收中..."
                 } else if item.expired {
@@ -1750,7 +1870,9 @@ impl MobileUiStore {
             .iter()
             .filter(|m| m.circle == active_id)
             .collect();
-        let manages = active_members_raw.iter().any(|m| m.mine && m.id == active_id);
+        let manages = active_members_raw
+            .iter()
+            .any(|m| m.mine && m.id == active_id);
         let active_members: Vec<TablePartyUi> = active_members_raw
             .into_iter()
             .map(|m| {
@@ -2220,10 +2342,8 @@ impl MobileUiStore {
                     item.landed_paths.insert(name.clone());
                     item.progress_seq = item.progress_seq.wrapping_add(1);
                     let distinct_count = item.landed_paths.len();
-                    let is_done = remaining_opt.map_or(
-                        distinct_count >= item.file_count.max(1),
-                        |rem| rem == 0,
-                    );
+                    let is_done = remaining_opt
+                        .map_or(distinct_count >= item.file_count.max(1), |rem| rem == 0);
                     if is_done {
                         self.parked_items.remove(idx);
                         self.offer_routes.remove(&pid);
@@ -2399,7 +2519,10 @@ impl MobileUiStore {
                 (true, sidebands)
             }
             "clipboard_inline" => {
-                let src = event.get("source").and_then(Value::as_str).unwrap_or("设备");
+                let src = event
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("设备");
                 let sensitive = event
                     .get("sensitive")
                     .and_then(Value::as_bool)
@@ -2468,18 +2591,11 @@ impl MobileUiStore {
                     self.view_target_fingerprint = Some(f);
                 }
                 self.stream.active = true;
-                self.stream.session_id = event
-                    .get("session_id")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                self.stream.width = event
-                    .get("width")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
-                self.stream.height = event
-                    .get("height")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
+                self.stream.session_id =
+                    event.get("session_id").and_then(Value::as_u64).unwrap_or(0);
+                self.stream.width = event.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+                self.stream.height =
+                    event.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
                 if let Some(mode) = event.get("mode").and_then(Value::as_str) {
                     normalize_stream_mode_label(mode).clone_into(&mut self.stream.mode);
                 }
@@ -2522,14 +2638,9 @@ impl MobileUiStore {
                     .get("session_id")
                     .and_then(Value::as_u64)
                     .unwrap_or(self.stream.session_id);
-                self.stream.width = event
-                    .get("width")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
-                self.stream.height = event
-                    .get("height")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0) as u32;
+                self.stream.width = event.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+                self.stream.height =
+                    event.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
                 self.stream.display_index = event
                     .get("display_index")
                     .and_then(Value::as_u64)
@@ -2537,11 +2648,13 @@ impl MobileUiStore {
                 self.remote_logical_width = event
                     .get("logical_width")
                     .and_then(Value::as_f64)
-                    .unwrap_or(self.stream.width as f64) as f32;
+                    .unwrap_or(self.stream.width as f64)
+                    as f32;
                 self.remote_logical_height = event
                     .get("logical_height")
                     .and_then(Value::as_f64)
-                    .unwrap_or(self.stream.height as f64) as f32;
+                    .unwrap_or(self.stream.height as f64)
+                    as f32;
                 let next_seq = self.remote_frame_seq.wrapping_add(1).max(1);
                 self.remote_frame_seq = next_seq;
                 self.remote_confirmed_frame_seq = next_seq;
@@ -2556,10 +2669,8 @@ impl MobileUiStore {
                     return (false, sidebands);
                 }
                 self.stream.fps = event.get("fps").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                self.stream.rtt_ms = event
-                    .get("rtt_ms")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0) as f32;
+                self.stream.rtt_ms =
+                    event.get("rtt_ms").and_then(Value::as_f64).unwrap_or(0.0) as f32;
                 self.stream.bitrate_kbps = event
                     .get("bitrate_kbps")
                     .and_then(Value::as_u64)
@@ -2951,10 +3062,7 @@ impl MobileUiStore {
                                 .get("paused")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false),
-                            input: entry
-                                .get("input")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            input: entry.get("input").and_then(Value::as_bool).unwrap_or(false),
                             route: entry
                                 .get("route")
                                 .and_then(Value::as_str)
@@ -3091,6 +3199,57 @@ impl MobileUiStore {
         }
         if let Some(relay_val) = obj.get("relay") {
             self.apply_relay_value(relay_val);
+        }
+        if let Some(arr) = obj.get("relay_discovered").and_then(Value::as_array) {
+            self.relay_discovered_peers = arr
+                .iter()
+                .filter_map(|entry| {
+                    let fp = entry
+                        .get("fingerprint")?
+                        .as_str()?
+                        .trim()
+                        .to_ascii_lowercase();
+                    let short_code = entry.get("short_code")?.as_str()?.trim().to_owned();
+                    if fp.len() != 64
+                        || !fp.bytes().all(|b| b.is_ascii_hexdigit())
+                        || short_code.is_empty()
+                    {
+                        return None;
+                    }
+                    let id = entry
+                        .get("device_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&short_code)
+                        .trim()
+                        .to_owned();
+                    let name = entry
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&id)
+                        .trim()
+                        .to_owned();
+                    let platform = entry
+                        .get("platform")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .trim()
+                        .to_owned();
+                    let supports_tables = entry
+                        .get("supports_tables")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    Some(RelayDiscoveredPeerState {
+                        fingerprint: fp,
+                        short_code,
+                        id,
+                        name,
+                        platform,
+                        supports_tables,
+                    })
+                })
+                .collect();
         }
 
         let active: HashSet<String> = self
@@ -3301,14 +3460,14 @@ impl MobileUiStore {
                 self.table_member_codes.clear();
                 if let Some(details) = data.get("details").and_then(Value::as_object) {
                     for (circle_id, info) in details {
-                        let codes = info
-                            .get("codes")
-                            .and_then(Value::as_array)
-                            .map_or_default(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.as_str().map(str::to_ascii_uppercase))
-                                    .collect::<HashSet<_>>()
-                            });
+                        let codes =
+                            info.get("codes")
+                                .and_then(Value::as_array)
+                                .map_or_default(|arr| {
+                                    arr.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_ascii_uppercase))
+                                        .collect::<HashSet<_>>()
+                                });
                         self.table_member_codes.insert(circle_id.clone(), codes);
                     }
                 }
@@ -3376,11 +3535,9 @@ impl MobileUiStore {
                                 .get("mine")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(card.mine);
-                            card.slot = row
-                                .get("slot")
-                                .and_then(Value::as_u64)
-                                .map(|s| s as usize);
-                            card.revision = row.get("revision").and_then(Value::as_u64).unwrap_or(0);
+                            card.slot = row.get("slot").and_then(Value::as_u64).map(|s| s as usize);
+                            card.revision =
+                                row.get("revision").and_then(Value::as_u64).unwrap_or(0);
                             card.position = parse_position(row.get("position"));
                             if !card.preview_emitted
                                 && let Some(preview) = row
@@ -3434,10 +3591,7 @@ impl MobileUiStore {
                 };
                 match kind {
                     "layout" => {
-                        card.slot = data
-                            .get("slot")
-                            .and_then(Value::as_u64)
-                            .map(|s| s as usize);
+                        card.slot = data.get("slot").and_then(Value::as_u64).map(|s| s as usize);
                         card.revision = data.get("revision").and_then(Value::as_u64).unwrap_or(0);
                         card.position = parse_position(data.get("position"));
                         true
@@ -3493,16 +3647,16 @@ impl MobileUiStore {
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        let hashes: Vec<String> = data
-                            .get("hashes")
-                            .and_then(Value::as_array)
-                            .map_or_else(
+                        let hashes: Vec<String> =
+                            data.get("hashes").and_then(Value::as_array).map_or_else(
                                 || vec![fallback_hash.clone(); paths.len()],
                                 |arr| {
                                     arr.iter()
                                         .map(|v| {
-                                            v.as_str()
-                                                .map_or_else(|| fallback_hash.clone(), str::to_owned)
+                                            v.as_str().map_or_else(
+                                                || fallback_hash.clone(),
+                                                str::to_owned,
+                                            )
                                         })
                                         .collect()
                                 },
@@ -3652,16 +3806,33 @@ impl MobileUiStore {
                     Some(json!({ "action": "wake", "background_ms": background_ms }));
             }
             MobileAction::PairPeer { id, code, addr } => {
-                let still_present = self.discovered_peers.iter().any(|p| {
-                    p.id == id && p.addr == addr && p.fingerprint.eq_ignore_ascii_case(&code)
-                });
-                if still_present {
+                let trimmed_addr = addr.trim();
+                let lan_present = !trimmed_addr.is_empty()
+                    && self.discovered_peers.iter().any(|p| {
+                        p.id == id
+                            && p.addr == trimmed_addr
+                            && p.fingerprint.eq_ignore_ascii_case(&code)
+                    });
+                if lan_present {
                     self.personal_message.clear();
                     out.snapshot_changed = true;
                     out.forward_request = Some(json!({
                         "action": "pair",
                         "code": code,
-                        "addr": addr,
+                        "addr": trimmed_addr,
+                    }));
+                } else if trimmed_addr.is_empty()
+                    && let Some(relay_peer) = self
+                        .relay_discovered_peers
+                        .iter()
+                        .find(|p| p.id == id && p.short_code.eq_ignore_ascii_case(&code))
+                {
+                    self.personal_message.clear();
+                    out.snapshot_changed = true;
+                    out.forward_request = Some(json!({
+                        "action": "pair",
+                        "code": code,
+                        "relay_fingerprint": relay_peer.fingerprint,
                     }));
                 } else {
                     let msg = "附近设备已变化，请重新选择并核对配对码".to_owned();
@@ -4881,6 +5052,10 @@ impl MobileUiStore {
             .get("has_token")
             .and_then(Value::as_bool)
             .unwrap_or(self.relay.has_token);
+        self.relay.workspace_synced = relay
+            .get("workspace_synced")
+            .and_then(Value::as_bool)
+            .unwrap_or(self.relay.workspace_synced);
         self.relay.on_demand_only = relay
             .get("on_demand_only")
             .and_then(Value::as_bool)
@@ -4919,13 +5094,20 @@ impl MobileUiStore {
     }
 
     /// Reverts optimistic state if forwarding a prepared action to `MobileSpace` fails.
-    pub fn record_forward_error(&mut self, action: &MobileAction, err: &str) -> MobileSidebandEvent {
+    pub fn record_forward_error(
+        &mut self,
+        action: &MobileAction,
+        err: &str,
+    ) -> MobileSidebandEvent {
         if matches!(
             action,
             MobileAction::RequestScreenshot
                 | MobileAction::StartRemoteStream { .. }
                 | MobileAction::SwitchWorkspaceTarget { .. }
-                | MobileAction::ConnectWanPeer { open_stream: true, .. }
+                | MobileAction::ConnectWanPeer {
+                    open_stream: true,
+                    ..
+                }
                 | MobileAction::WakeRemoteDisplay { .. }
         ) {
             self.remote_loading = false;
@@ -5338,8 +5520,18 @@ mod tests {
         }));
         assert!(changed);
         let snap = store.snapshot();
-        let item10 = snap.files.parked_items.iter().find(|p| p.payload_id == 10).unwrap();
-        let item20 = snap.files.parked_items.iter().find(|p| p.payload_id == 20).unwrap();
+        let item10 = snap
+            .files
+            .parked_items
+            .iter()
+            .find(|p| p.payload_id == 10)
+            .unwrap();
+        let item20 = snap
+            .files
+            .parked_items
+            .iter()
+            .find(|p| p.payload_id == 20)
+            .unwrap();
         assert!(!item10.receiving);
         assert_eq!(item10.action_label, "重试");
         assert!(item20.receiving);
@@ -5823,7 +6015,8 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn shared_contract_fixture_roundtrips_real_store_snapshot() {
-        let mut store = MobileUiStore::with_engine_id(MobileUiConfig::android(), "1111-2222-3333".into(), 7);
+        let mut store =
+            MobileUiStore::with_engine_id(MobileUiConfig::android(), "1111-2222-3333".into(), 7);
         store.apply_runtime_event(&json!({
             "type": "personal",
             "event": "roster",
@@ -6059,18 +6252,33 @@ mod tests {
         assert_eq!(snap.relay.status_label, "跨网就绪");
         assert_eq!(snap.workspace_switcher.len(), 3);
 
-        let lan = snap.personal.members.iter().find(|m| m.fingerprint == "fp-lan").unwrap();
+        let lan = snap
+            .personal
+            .members
+            .iter()
+            .find(|m| m.fingerprint == "fp-lan")
+            .unwrap();
         assert_eq!(lan.status_text, "在线");
         assert_eq!(lan.view_action_label, "进入画面");
         assert!(lan.connection_path_label.contains("局域网直连"));
 
-        let wan = snap.personal.members.iter().find(|m| m.fingerprint == "fp-wan").unwrap();
+        let wan = snap
+            .personal
+            .members
+            .iter()
+            .find(|m| m.fingerprint == "fp-wan")
+            .unwrap();
         assert_eq!(wan.status_text, "跨网待机");
         assert!(wan.reachable);
         assert_eq!(wan.view_action_label, "进入画面");
         assert_eq!(wan.connection_path_label, "跨网待机 · 按需接通");
 
-        let asleep = snap.personal.members.iter().find(|m| m.fingerprint == "fp-asleep").unwrap();
+        let asleep = snap
+            .personal
+            .members
+            .iter()
+            .find(|m| m.fingerprint == "fp-asleep")
+            .unwrap();
         assert_eq!(asleep.status_text, "已息屏");
         assert!(asleep.connection_path_label.contains("P2P 直连"));
 
@@ -6084,7 +6292,10 @@ mod tests {
             enable_audio: Some(false),
         });
         assert!(sw.forward_request.is_some());
-        assert!(sw.sidebands.contains(&MobileSidebandEvent::ClearRemoteFrame));
+        assert!(
+            sw.sidebands
+                .contains(&MobileSidebandEvent::ClearRemoteFrame)
+        );
         let connecting = store.snapshot();
         assert!(connecting.remote.can_preview);
         assert!(connecting.remote.stream.connecting);
@@ -6123,7 +6334,12 @@ mod tests {
         assert!(live.remote.stream.active);
         assert!(live.remote.interactive);
         assert_eq!(live.remote.control_status_label, "可控制");
-        let asleep_live = live.personal.members.iter().find(|m| m.fingerprint == "fp-asleep").unwrap();
+        let asleep_live = live
+            .personal
+            .members
+            .iter()
+            .find(|m| m.fingerprint == "fp-asleep")
+            .unwrap();
         assert_eq!(asleep_live.view_action_label, "回到画面");
 
         // Pointer mode defaults to "trackpad" (UU-style) and switches cleanly to "direct" & back.
@@ -6153,7 +6369,10 @@ mod tests {
             scale_factor: 2.0,
             display_index: 0,
         });
-        assert_eq!(adaptive.forward_request.unwrap()["action"], "set_adaptive_display");
+        assert_eq!(
+            adaptive.forward_request.unwrap()["action"],
+            "set_adaptive_display"
+        );
         assert!(store.snapshot().remote.stream.adaptive_resolution);
     }
 
@@ -6455,5 +6674,248 @@ mod tests {
             "snapshot JSON exceeded 16 KiB budget: {} bytes",
             bytes.len()
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn relay_discovered_peers_merge_dedup_with_lan_exclude_table_invites_and_prepare_pair_action() {
+        let mut store = MobileUiStore::new(MobileUiConfig::ios(), "SELF-CODE".into());
+        let fp_office = "11".repeat(32);
+        let fp_cloud = "22".repeat(32);
+        let fp_dup = "33".repeat(32);
+
+        // LAN discovery sees `office-win` locally.
+        store.prepare_action(MobileAction::SetNearbyPeers {
+            peers: vec![DiscoveredPeerInput {
+                id: "office-win".into(),
+                name: "Unbezel (Office PC)".into(),
+                platform: "Windows".into(),
+                fingerprint: "AAAA-BBBB-CCCC".into(),
+                addr: "192.168.1.50:54466".into(),
+                supports_tables: true,
+            }],
+        });
+
+        // Coffee Table active so `invite_candidates` filtering is also exercised.
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "table",
+            "payload": {
+                "event": "catalog",
+                "circles": [["circle-1", "共享茶几"]],
+                "members": [{"id": "circle-1", "circle": "circle-1", "label": "我", "mine": true}],
+                "details": {"circle-1": {"codes": []}},
+                "cards": []
+            }
+        }));
+
+        // Runtime roster reports workspace-synced relay + 3 same-relay discoverable peers:
+        // - `office-win` (also on LAN -> must deduplicate & keep LAN `addr`)
+        // - `cloud-1` & `cloud-2` (relay-only, duplicate display name -> disambiguated subtitle)
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "roster",
+            "joined": false,
+            "blocked": false,
+            "pairing": false,
+            "remaining": 0,
+            "pending": null,
+            "updates": null,
+            "members": [],
+            "relay": {
+                "enabled": true,
+                "mode": "custom",
+                "control_addr": "relay.example.com:44781",
+                "tls_sha256_pin": "aa".repeat(32),
+                "node_name": "Team Relay",
+                "has_token": true,
+                "workspace_synced": true,
+                "on_demand_only": true,
+                "sync_clipboard_over_wan": true,
+                "auto_upgrade_lan": true,
+                "enable_p2p": true,
+                "state": "ready",
+                "online_peer_count": 0
+            },
+            "relay_discovered": [
+                {
+                    "fingerprint": fp_office,
+                    "short_code": "aaaa-bbbb-cccc",
+                    "device_id": "office-win",
+                    "name": "Unbezel (Office PC)",
+                    "platform": "Windows",
+                    "protocol_version": 4,
+                    "app_version": "0.3.19",
+                    "supports_tables": true
+                },
+                {
+                    "fingerprint": fp_cloud,
+                    "short_code": "DDDD-EEEE-1111",
+                    "device_id": "cloud-1",
+                    "name": "Cloud Host",
+                    "platform": "Linux",
+                    "protocol_version": 4,
+                    "app_version": "0.3.19",
+                    "supports_tables": true
+                },
+                {
+                    "fingerprint": fp_dup,
+                    "short_code": "DDDD-EEEE-2222",
+                    "device_id": "cloud-2",
+                    "name": "Unbezel (Cloud Host)",
+                    "platform": "Linux",
+                    "protocol_version": 4,
+                    "app_version": "0.3.19",
+                    "supports_tables": true
+                }
+            ]
+        }));
+
+        let snap = store.snapshot();
+        assert!(snap.relay.workspace_synced);
+        assert!(snap.relay.sync_clipboard_over_wan);
+        assert_eq!(snap.nearby_peers.len(), 3);
+
+        // 1. Dual-path peer keeps physical LAN address so direct LAN pairing wins.
+        let office = snap
+            .nearby_peers
+            .iter()
+            .find(|p| p.id == "office-win")
+            .expect("deduplicated office-win");
+        assert_eq!(office.addr, "192.168.1.50:54466");
+        assert_eq!(office.subtitle, "Windows");
+        assert_eq!(
+            office.relay_fingerprint.as_deref(),
+            Some(fp_office.as_str())
+        );
+
+        // 2. Relay-only peers expose empty `addr`, `同中继可发现` subtitle, and 64-hex `relay_fingerprint`.
+        let cloud1 = snap
+            .nearby_peers
+            .iter()
+            .find(|p| p.id == "cloud-1")
+            .expect("cloud-1");
+        assert!(cloud1.addr.is_empty());
+        assert_eq!(cloud1.fingerprint, "DDDD-EEEE-1111");
+        assert_eq!(cloud1.subtitle, "Linux · 同中继可发现 · 1111");
+        assert_eq!(cloud1.relay_fingerprint.as_deref(), Some(fp_cloud.as_str()));
+
+        // 3. Coffee Table `invite_candidates` must remain strictly LAN-only.
+        assert_eq!(snap.table.invite_candidates.len(), 1);
+        assert_eq!(snap.table.invite_candidates[0].id, "office-win");
+
+        // 4. `PairPeer` routes LAN peer via `addr` and relay-only peer via `relay_fingerprint`.
+        let lan_pair = store.prepare_action(MobileAction::PairPeer {
+            id: office.id.clone(),
+            code: office.fingerprint.clone(),
+            addr: office.addr.clone(),
+        });
+        let lan_fwd = lan_pair.forward_request.expect("lan pair forward");
+        assert_eq!(lan_fwd["action"], "pair");
+        assert_eq!(lan_fwd["addr"], "192.168.1.50:54466");
+        assert!(lan_fwd.get("relay_fingerprint").is_none());
+
+        let relay_pair = store.prepare_action(MobileAction::PairPeer {
+            id: cloud1.id.clone(),
+            code: cloud1.fingerprint.clone(),
+            addr: cloud1.addr.clone(),
+        });
+        let relay_fwd = relay_pair.forward_request.expect("relay pair forward");
+        assert_eq!(relay_fwd["action"], "pair");
+        assert_eq!(relay_fwd["code"], "DDDD-EEEE-1111");
+        assert_eq!(relay_fwd["relay_fingerprint"], fp_cloud);
+        assert!(relay_fwd.get("addr").is_none());
+
+        // 5. Once `cloud-1` joins `members`, it is filtered out of `nearby_peers`.
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "roster",
+            "joined": true,
+            "blocked": false,
+            "pairing": false,
+            "remaining": 0,
+            "pending": null,
+            "updates": null,
+            "members": [{
+                "fingerprint": fp_cloud,
+                "name": "Cloud Host",
+                "platform": "Linux",
+                "code": "DDDD-EEEE-1111",
+                "paused": false,
+                "input": true,
+                "route": "cloud/1",
+                "id": "cloud-1"
+            }]
+        }));
+        let after_join = store.snapshot();
+        assert!(
+            !after_join.nearby_peers.iter().any(|p| p.id == "cloud-1"),
+            "joined member must no longer appear in nearby_peers"
+        );
+    }
+
+    #[test]
+    fn relay_discovered_peer_without_supports_tables_remains_pairable_and_excluded_from_table_invites()
+     {
+        let mut store = MobileUiStore::new(MobileUiConfig::android(), "SELF-CODE".into());
+        let fp_notables = "44".repeat(32);
+
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "table",
+            "payload": {
+                "event": "catalog",
+                "circles": [["circle-1", "共享茶几"]],
+                "members": [{"id": "circle-1", "circle": "circle-1", "label": "我", "mine": true}],
+                "details": {"circle-1": {"codes": []}},
+                "cards": []
+            }
+        }));
+        store.apply_runtime_event(&json!({
+            "type": "personal",
+            "event": "roster",
+            "joined": false,
+            "blocked": false,
+            "pairing": false,
+            "members": [],
+            "relay_discovered": [{
+                "fingerprint": fp_notables,
+                "short_code": "EEEE-FFFF-0000",
+                "device_id": "headless-relay-node",
+                "name": "Headless Server",
+                "platform": "Linux",
+                "protocol_version": 4,
+                "app_version": "0.3.19",
+                "supports_tables": false
+            }]
+        }));
+
+        let snap = store.snapshot();
+        assert_eq!(
+            snap.nearby_peers.len(),
+            1,
+            "relay-discovered peer with supports_tables=false must still appear for PersonalSpace pairing"
+        );
+        let peer = &snap.nearby_peers[0];
+        assert!(
+            peer.can_pair,
+            "relay-discovered peer with valid short_code + 64-hex fingerprint must have can_pair=true"
+        );
+        assert!(
+            snap.table.invite_candidates.is_empty(),
+            "Coffee Table invite_candidates must exclude relay-only and supports_tables=false peers"
+        );
+
+        let pair_out = store.prepare_action(MobileAction::PairPeer {
+            id: peer.id.clone(),
+            code: peer.fingerprint.clone(),
+            addr: peer.addr.clone(),
+        });
+        let fwd = pair_out
+            .forward_request
+            .expect("forward cross-relay pair for supports_tables=false peer");
+        assert_eq!(fwd["action"], "pair");
+        assert_eq!(fwd["code"], "EEEE-FFFF-0000");
+        assert_eq!(fwd["relay_fingerprint"], fp_notables);
     }
 }

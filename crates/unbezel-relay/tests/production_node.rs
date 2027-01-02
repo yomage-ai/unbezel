@@ -30,9 +30,9 @@ use unbezel_runtime::{
 };
 use unbezel_transport::{
     ConnectionPath, NodeIdentity, PeerFingerprint, PeerSession, PersonalLink, QuicConfig, QuicNode,
-    RelayControlEndpoint, RelayPresenceClient, RelayPresenceEvent, TrustStore,
-    probe_relay_endpoint, rendezvous_via_relay_purpose, renew_relay_circuit, revoke_relay_circuit,
-    validate_relay_path,
+    RelayControlEndpoint, RelayDiscoveryCard, RelayPresenceClient, RelayPresenceEvent,
+    RelayPresencePeer, TrustStore, probe_relay_endpoint, rendezvous_pair_via_relay,
+    rendezvous_via_relay_purpose, renew_relay_circuit, revoke_relay_circuit, validate_relay_path,
 };
 
 struct TestDevice {
@@ -44,6 +44,14 @@ struct TestDevice {
 
 impl TestDevice {
     fn new(name: &str, platform: Platform) -> Self {
+        Self::new_with_trust(name, platform, TrustStore::allow_pairing_tofu())
+    }
+
+    fn new_pinned_only(name: &str, platform: Platform) -> Self {
+        Self::new_with_trust(name, platform, TrustStore::pinned_only())
+    }
+
+    fn new_with_trust(name: &str, platform: Platform, trust: TrustStore) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let id = NodeIdentity::generate(name).unwrap();
         let info = DeviceInfo::new(
@@ -55,7 +63,6 @@ impl TestDevice {
             DeviceCapabilities::desktop_full(),
         );
         let space = PersonalSpace::open(dir.path().join("space.json"), id.clone()).unwrap();
-        let trust = TrustStore::allow_pairing_tofu();
         let config = QuicConfig {
             heartbeat_interval: Duration::from_millis(300),
             idle_timeout: Duration::from_secs(4),
@@ -351,10 +358,18 @@ async fn run_production_e2e() {
     assert_eq!(std::fs::read(&dst).unwrap(), data);
 
     // Cross-account revocation isolation: Account 2 CANNOT revoke Account 1's circuit!
-    assert!(!revoke_relay_circuit(&ep_acc2, info1a.circuit.id).await.unwrap());
+    assert!(
+        !revoke_relay_circuit(&ep_acc2, info1a.circuit.id)
+            .await
+            .unwrap()
+    );
 
     // Account 1 revokes its own circuit -> session breaks immediately while Account 2 stays alive!
-    assert!(revoke_relay_circuit(&ep_acc1, info1a.circuit.id).await.unwrap());
+    assert!(
+        revoke_relay_circuit(&ep_acc1, info1a.circuit.id)
+            .await
+            .unwrap()
+    );
     timeout(Duration::from_secs(6), s1a.closed()).await.unwrap();
 
     // Account 2 is completely unaffected!
@@ -370,9 +385,18 @@ async fn run_production_e2e() {
     let health = fetch_plain_http(metrics_addr, "/healthz").await;
     assert!(health.contains("\"status\":\"ok\""), "{health}");
     let metrics = fetch_plain_http(metrics_addr, "/metrics").await;
-    assert!(metrics.contains("unbezel_relay_forwarded_packets_total"), "{metrics}");
-    assert!(metrics.contains("unbezel_relay_bindings_completed_total 4"), "{metrics}");
-    assert!(metrics.contains("shard=\"0\"") && metrics.contains("shard=\"1\""), "{metrics}");
+    assert!(
+        metrics.contains("unbezel_relay_forwarded_packets_total"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("unbezel_relay_bindings_completed_total 4"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("shard=\"0\"") && metrics.contains("shard=\"1\""),
+        "{metrics}"
+    );
 
     hub_a.shutdown().await.unwrap();
     hub_b.shutdown().await.unwrap();
@@ -499,18 +523,26 @@ async fn run_sse_presence_and_probe_e2e() {
     let fp2a = pair2[0].node.fingerprint();
 
     let (h1a, mut rx1a) = RelayPresenceClient::spawn(ep_acc1.clone(), fp1a);
-    let _ = recv_presence_matching(&mut rx1a, |e| matches!(e, RelayPresenceEvent::Connected { .. }))
-        .await;
-    let ev = recv_presence_matching(&mut rx1a, |e| matches!(e, RelayPresenceEvent::OnlinePeers(_)))
-        .await;
+    let _ = recv_presence_matching(&mut rx1a, |e| {
+        matches!(e, RelayPresenceEvent::Connected { .. })
+    })
+    .await;
+    let ev = recv_presence_matching(&mut rx1a, |e| {
+        matches!(e, RelayPresenceEvent::OnlinePeers(_))
+    })
+    .await;
     assert!(matches!(ev, RelayPresenceEvent::OnlinePeers(ref list) if list.is_empty()));
 
     // Account 2 device joins: MUST NOT leak into Account 1.
     let (h2a, mut rx2a) = RelayPresenceClient::spawn(ep_acc2.clone(), fp2a);
-    let _ = recv_presence_matching(&mut rx2a, |e| matches!(e, RelayPresenceEvent::Connected { .. }))
-        .await;
-    let ev2 = recv_presence_matching(&mut rx2a, |e| matches!(e, RelayPresenceEvent::OnlinePeers(_)))
-        .await;
+    let _ = recv_presence_matching(&mut rx2a, |e| {
+        matches!(e, RelayPresenceEvent::Connected { .. })
+    })
+    .await;
+    let ev2 = recv_presence_matching(&mut rx2a, |e| {
+        matches!(e, RelayPresenceEvent::OnlinePeers(_))
+    })
+    .await;
     assert!(matches!(ev2, RelayPresenceEvent::OnlinePeers(ref list) if list.is_empty()));
 
     // Account 1 second device joins: both Account 1 peers see each other, Account 2 sees nothing.
@@ -519,15 +551,17 @@ async fn run_sse_presence_and_probe_e2e() {
         matches!(e, RelayPresenceEvent::Connected { .. })
     })
     .await;
-    let ev1b = recv_presence_matching(&mut rx1b_old, |e| {
-        matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp1a.full_hex()])
-    })
+    let ev1b = recv_presence_matching(
+        &mut rx1b_old,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp1a.full_hex()]),
+    )
     .await;
     assert!(matches!(ev1b, RelayPresenceEvent::OnlinePeers(_)));
 
-    let ev1a_join = recv_presence_matching(&mut rx1a, |e| {
-        matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp1b.full_hex()])
-    })
+    let ev1a_join = recv_presence_matching(
+        &mut rx1a,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp1b.full_hex()]),
+    )
     .await;
     assert!(matches!(ev1a_join, RelayPresenceEvent::OnlinePeers(_)));
 
@@ -541,11 +575,14 @@ async fn run_sse_presence_and_probe_e2e() {
 
     // Connection replacement for same `(account_id, fp1b)`: newer connection replaces older.
     let (h1b, mut rx1b) = RelayPresenceClient::spawn(ep_acc1.clone(), fp1b);
-    let _ = recv_presence_matching(&mut rx1b, |e| matches!(e, RelayPresenceEvent::Connected { .. }))
-        .await;
     let _ = recv_presence_matching(&mut rx1b, |e| {
-        matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp1a.full_hex()])
+        matches!(e, RelayPresenceEvent::Connected { .. })
     })
+    .await;
+    let _ = recv_presence_matching(
+        &mut rx1b,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp1a.full_hex()]),
+    )
     .await;
     // Older connection should have been closed by the server and emit Disconnected.
     let _ = recv_presence_matching(&mut rx1b_old, |e| {
@@ -747,9 +784,10 @@ async fn run_sse_presence_and_probe_e2e() {
 
     // 5. Disconnect cleanup: stopping `h1b` immediately notifies `rx1a` that `fp1b` left.
     h1b.stop();
-    let _ = recv_presence_matching(&mut rx1a, |e| {
-        matches!(e, RelayPresenceEvent::OnlinePeers(list) if list.is_empty())
-    })
+    let _ = recv_presence_matching(
+        &mut rx1a,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list.is_empty()),
+    )
     .await;
 
     h1a.stop();
@@ -799,4 +837,394 @@ async fn run_sse_presence_and_probe_e2e() {
         "live circuit on restarted server must remain intact after stale revoke"
     );
     let _ = server2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_relay_discovery_cards_cross_relay_initial_pair_and_rate_limit() {
+    timeout(
+        Duration::from_secs(30),
+        Box::pin(run_same_relay_discovery_and_pair_e2e()),
+    )
+    .await
+    .expect("same-relay discovery & initial pair e2e timeout");
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_same_relay_discovery_and_pair_e2e() {
+    let token_acc1 = "acct1-pair-secret-token-0123456789ab";
+    let token_acc2 = "acct2-pair-secret-token-fedcba987654";
+    let token_acc3 = "acct3-rate-secret-token-112233445566";
+
+    let server = RelayServer::start(ServerConfig {
+        udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        public_host: Some("127.0.0.1".to_owned()),
+        control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_listen: None,
+        workers: 2,
+        dynamic: DynamicConfig::default(),
+        default_ttl_secs: 300,
+        admin_token: None,
+        account_tokens: vec![
+            (1, token_acc1.to_owned()),
+            (2, token_acc2.to_owned()),
+            (3, token_acc3.to_owned()),
+        ],
+        tls: TlsMode::SelfSignedEphemeral {
+            sans: vec!["127.0.0.1".to_owned(), "localhost".to_owned()],
+        },
+    })
+    .await
+    .unwrap();
+
+    let make_ep = |token: &str| RelayControlEndpoint {
+        control_addr: server.control_addr().to_string(),
+        bearer_token: token.to_owned(),
+        tls_sha256_pin: server.tls_sha256_hex().to_owned(),
+    };
+    let ep_acc1 = make_ep(token_acc1);
+    let ep_acc2 = make_ep(token_acc2);
+    let ep_acc3 = make_ep(token_acc3);
+
+    // Brand-new devices that have NEVER seen each other on LAN, running with strict `PinnedOnly`
+    // trust stores (zero global TOFU).
+    let dev_a = TestDevice::new_pinned_only("office-mac", Platform::MacOs);
+    let dev_b = TestDevice::new_pinned_only("cloud-win", Platform::Windows);
+    let dev_acc2 = TestDevice::new_pinned_only("stranger-linux", Platform::Linux);
+    dev_a.node.close("no direct LAN");
+    dev_b.node.close("no direct LAN");
+    dev_acc2.node.close("no direct LAN");
+
+    let fp_a = dev_a.node.fingerprint();
+    let fp_b = dev_b.node.fingerprint();
+    let fp_acc2 = dev_acc2.node.fingerprint();
+    assert!(!dev_a.space.joined() && !dev_b.space.joined());
+    assert!(!dev_a.trust.is_trusted(fp_b) && !dev_b.trust.is_trusted(fp_a));
+
+    // Before pairing, `PersonalLink::Resume` over relay MUST be rejected immediately.
+    assert!(
+        dev_a
+            .node
+            .resume_via_public_relay(&ep_acc1, fp_b, Some(60), false, Duration::from_secs(2))
+            .await
+            .is_err()
+    );
+
+    // 1. Same-account discovery metadata via `spawn_with_card` + `online_peers_meta()`,
+    //    and strict cross-account isolation against Account 2.
+    let card_a = RelayDiscoveryCard {
+        device_id: "office-mac".to_owned(),
+        name: "办公室 MacBook Pro".to_owned(),
+        platform: "macOS".to_owned(),
+        protocol_version: 4,
+        app_version: "0.4.0".to_owned(),
+        supports_tables: true,
+        discoverable: true,
+    };
+    let card_b = RelayDiscoveryCard {
+        device_id: "cloud-win".to_owned(),
+        name: "云端工作站 Windows".to_owned(),
+        platform: "Windows".to_owned(),
+        protocol_version: 4,
+        app_version: "0.4.0".to_owned(),
+        supports_tables: false,
+        discoverable: true,
+    };
+    let card_acc2 = RelayDiscoveryCard {
+        device_id: "stranger-linux".to_owned(),
+        name: "Other Tenant Box".to_owned(),
+        platform: "Linux".to_owned(),
+        protocol_version: 4,
+        app_version: "0.4.0".to_owned(),
+        supports_tables: true,
+        discoverable: true,
+    };
+
+    let (h_a, mut rx_a) =
+        RelayPresenceClient::spawn_with_card(ep_acc1.clone(), fp_a, Some(card_a.clone()));
+    let _ = recv_presence_matching(
+        &mut rx_a,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list.is_empty()),
+    )
+    .await;
+    assert!(h_a.online_peers_meta().is_empty());
+
+    let (h_acc2, mut rx_acc2) =
+        RelayPresenceClient::spawn_with_card(ep_acc2.clone(), fp_acc2, Some(card_acc2));
+    let _ = recv_presence_matching(
+        &mut rx_acc2,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list.is_empty()),
+    )
+    .await;
+    assert!(h_acc2.online_peers_meta().is_empty());
+
+    let (h_b_disc, mut rx_b_disc) =
+        RelayPresenceClient::spawn_with_card(ep_acc1.clone(), fp_b, Some(card_b.clone()));
+    let _ = recv_presence_matching(
+        &mut rx_b_disc,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp_a.full_hex()]),
+    )
+    .await;
+    assert_eq!(
+        h_b_disc.online_peers_meta(),
+        vec![RelayPresencePeer {
+            fingerprint: fp_a.full_hex(),
+            card: Some(card_a.clone()),
+        }]
+    );
+
+    let _ = recv_presence_matching(
+        &mut rx_a,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp_b.full_hex()]),
+    )
+    .await;
+    assert_eq!(
+        h_a.online_peers_meta(),
+        vec![RelayPresencePeer {
+            fingerprint: fp_b.full_hex(),
+            card: Some(card_b.clone()),
+        }]
+    );
+
+    // Account 2 sees ZERO peers and ZERO cards from Account 1.
+    assert!(
+        timeout(Duration::from_millis(150), rx_acc2.recv())
+            .await
+            .is_err(),
+        "Account 2 must not receive Account 1 discovery events"
+    );
+    assert!(h_acc2.online_peers_meta().is_empty());
+
+    // 2. `discoverable: false` hides card metadata AND re-registering an existing `fp` notifies
+    //    other online peers in the same account immediately.
+    let hidden_card_b = RelayDiscoveryCard {
+        discoverable: false,
+        name: "Private Workstation Do Not Expose".to_owned(),
+        device_id: "private-id".to_owned(),
+        ..card_b.clone()
+    };
+    let (h_b_hidden, mut rx_b_hidden) =
+        RelayPresenceClient::spawn_with_card(ep_acc1.clone(), fp_b, Some(hidden_card_b));
+    let _ = recv_presence_matching(&mut rx_b_hidden, |e| {
+        matches!(e, RelayPresenceEvent::Connected { .. })
+    })
+    .await;
+    let _ = recv_presence_matching(
+        &mut rx_a,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp_b.full_hex()]),
+    )
+    .await;
+    assert_eq!(
+        h_a.online_peers_meta(),
+        vec![RelayPresencePeer {
+            fingerprint: fp_b.full_hex(),
+            card: None,
+        }],
+        "discoverable: false must hide card metadata while keeping fp online for Resume"
+    );
+    h_b_disc.stop();
+
+    // Re-enable discoverability on `dev_b` -> `dev_a` immediately sees `card_b` restored.
+    let (h_b, mut rx_b) =
+        RelayPresenceClient::spawn_with_card(ep_acc1.clone(), fp_b, Some(card_b.clone()));
+    let _ = recv_presence_matching(
+        &mut rx_b,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp_a.full_hex()]),
+    )
+    .await;
+    let _ = recv_presence_matching(
+        &mut rx_a,
+        |e| matches!(e, RelayPresenceEvent::OnlinePeers(list) if list == &[fp_b.full_hex()]),
+    )
+    .await;
+    assert_eq!(
+        h_a.online_peers_meta(),
+        vec![RelayPresencePeer {
+            fingerprint: fp_b.full_hex(),
+            card: Some(card_b),
+        }]
+    );
+    h_b_hidden.stop();
+
+    // 3. Cross-account pairing isolation: Account 2 cannot signal or bridge a `"pair"` circuit
+    //    into Account 1 even if Account 2 knows `fp_a`.
+    let acc2_lease = rendezvous_pair_via_relay(&ep_acc2, fp_acc2, fp_a, Some(60), false)
+        .await
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(150), rx_a.recv())
+            .await
+            .is_err(),
+        "cross-account pair rendezvous must never signal Account 1"
+    );
+    let acc1_lease_vs_acc2 = rendezvous_pair_via_relay(&ep_acc1, fp_a, fp_acc2, Some(60), false)
+        .await
+        .unwrap();
+    assert_ne!(
+        acc2_lease.circuit.id, acc1_lease_vs_acc2.circuit.id,
+        "different accounts must never coalesce onto the same pair circuit"
+    );
+    assert!(
+        dev_acc2
+            .node
+            .connect_via_relay_lease(
+                &acc2_lease,
+                fp_a,
+                PersonalLink::Pair,
+                Duration::from_millis(350),
+            )
+            .await
+            .is_err(),
+        "cross-account pair lease must never bind with another tenant's peer"
+    );
+
+    // 4. Complete initial pairing over relay (`purpose = "pair"` + `PersonalLink::Pair` + `admit`),
+    //    verifying `self.inner.trust` is not mutated by `Pair`, then reconnect via `Resume`!
+    let pair_initiator = async {
+        let lease_a = rendezvous_pair_via_relay(&ep_acc1, fp_a, fp_b, Some(120), true)
+            .await
+            .unwrap();
+        dev_a
+            .node
+            .connect_via_relay_lease(&lease_a, fp_b, PersonalLink::Pair, Duration::from_secs(10))
+            .await
+            .unwrap()
+    };
+    let pair_responder = async {
+        let ev = recv_presence_matching(&mut rx_b, |e| {
+            matches!(
+                e,
+                RelayPresenceEvent::IncomingRendezvous { purpose, .. } if purpose == "pair"
+            )
+        })
+        .await;
+        let RelayPresenceEvent::IncomingRendezvous {
+            peer_fp,
+            purpose,
+            lease,
+        } = ev
+        else {
+            unreachable!()
+        };
+        assert_eq!(peer_fp, fp_a.full_hex());
+        assert_eq!(purpose, "pair");
+        let parsed_fp = PeerFingerprint::from_hex(&peer_fp).unwrap();
+        dev_b
+            .node
+            .connect_via_relay_lease(
+                &lease,
+                parsed_fp,
+                PersonalLink::Pair,
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap()
+    };
+
+    let ((pair_sa, pair_info_a), (pair_sb, pair_info_b)) =
+        tokio::join!(pair_initiator, pair_responder);
+    assert_eq!(pair_info_a.circuit, pair_info_b.circuit);
+    assert_ne!(pair_info_a.side, pair_info_b.side);
+    assert_eq!(pair_sa.personal_link(), Some(PersonalLink::Pair));
+    assert_eq!(pair_sb.personal_link(), Some(PersonalLink::Pair));
+    assert_ne!(pair_sa.is_outbound(), pair_sb.is_outbound());
+
+    // `PersonalLink::Pair` MUST NOT pollute global `TrustStore` before user approval!
+    assert!(!dev_a.trust.is_trusted(fp_b));
+    assert!(!dev_b.trust.is_trusted(fp_a));
+
+    // Both users confirm pairing codes -> mutual signed PersonalSpace admission succeeds over relay!
+    tokio::try_join!(dev_a.admit(&pair_sa), dev_b.admit(&pair_sb)).unwrap();
+    assert!(dev_a.space.joined() && dev_b.space.joined());
+    assert_eq!(dev_a.space.devices().len(), 1);
+    assert_eq!(dev_b.space.devices().len(), 1);
+    assert_eq!(dev_a.space.devices()[0].fingerprint, fp_b.full_hex());
+    assert_eq!(dev_b.space.devices()[0].fingerprint, fp_a.full_hex());
+    assert!(dev_a.space.allows(&fp_b.full_hex()));
+    assert!(dev_b.space.allows(&fp_a.full_hex()));
+
+    // Sync approved roster fingerprints into `TrustStore` (mirroring app runtime), retire the
+    // initial `Pair` session, and reconnect cleanly via `PersonalLink::Resume`.
+    dev_a
+        .trust
+        .sync_approved_codes(dev_a.space.devices().into_iter().map(|p| p.fingerprint));
+    dev_b
+        .trust
+        .sync_approved_codes(dev_b.space.devices().into_iter().map(|p| p.fingerprint));
+    pair_sa.close("initial pair complete");
+    pair_sb.close("initial pair complete");
+
+    let resume_dial = dev_a.node.resume_via_public_relay(
+        &ep_acc1,
+        fp_b,
+        Some(120),
+        true,
+        Duration::from_secs(10),
+    );
+    let resume_answer = async {
+        let ev = recv_presence_matching(&mut rx_b, |e| {
+            matches!(
+                e,
+                RelayPresenceEvent::IncomingRendezvous { purpose, .. } if purpose == "control"
+            )
+        })
+        .await;
+        let RelayPresenceEvent::IncomingRendezvous { peer_fp, lease, .. } = ev else {
+            unreachable!()
+        };
+        let parsed_fp = PeerFingerprint::from_hex(&peer_fp).unwrap();
+        dev_b
+            .node
+            .resume_via_relay_lease(&lease, parsed_fp, Duration::from_secs(10))
+            .await
+    };
+    let ((res_sa, _), (res_sb, _)) = tokio::try_join!(resume_dial, resume_answer).unwrap();
+    assert_eq!(res_sa.personal_link(), Some(PersonalLink::Resume));
+    assert_eq!(res_sb.personal_link(), Some(PersonalLink::Resume));
+    tokio::try_join!(dev_a.admit(&res_sa), dev_b.admit(&res_sb)).unwrap();
+    let ping = DatagramFrame::Ping {
+        seq: 42,
+        sent_at_us: 777,
+    };
+    res_sa.send_datagram(&ping).unwrap();
+    assert_eq!(res_sb.recv_datagram().await.unwrap(), ping);
+    res_sa.close("done");
+    res_sb.close("done");
+
+    // 5. Per-account `"pair"` rate limiting (max 12 allocations per 60s window -> HTTP 429),
+    //    without blocking `"control"` on the same account or `"pair"` on other accounts.
+    //    First allocation also verifies opposite-side coalescing (`replace = false`) shares one slot.
+    let first_a = rendezvous_pair_via_relay(&ep_acc3, fp_a, fp_b, Some(60), false)
+        .await
+        .unwrap();
+    let first_b = rendezvous_pair_via_relay(&ep_acc3, fp_b, fp_a, Some(60), false)
+        .await
+        .unwrap();
+    assert_eq!(first_a.circuit, first_b.circuit);
+    for _ in 1..12 {
+        rendezvous_pair_via_relay(&ep_acc3, fp_a, fp_b, Some(60), true)
+            .await
+            .expect("within 12 pair allocations/60s");
+    }
+    let limited_err = rendezvous_pair_via_relay(&ep_acc3, fp_a, fp_b, Some(60), true)
+        .await
+        .expect_err("13th pair allocation in 60s window must return HTTP 429")
+        .to_string();
+    assert!(
+        limited_err.contains("429"),
+        "expected HTTP 429 on 13th pair allocation, got: {limited_err}"
+    );
+    assert!(!limited_err.contains(token_acc3));
+
+    // `"control"` on Account 3 and `"pair"` on Account 2 remain unaffected!
+    rendezvous_via_relay_purpose(&ep_acc3, fp_a, fp_b, "control", Some(60), true)
+        .await
+        .expect("control purpose must still succeed when pair window is saturated");
+    rendezvous_pair_via_relay(&ep_acc2, fp_acc2, fp_b, Some(60), true)
+        .await
+        .expect("other tenant account pair window must be independent");
+
+    h_a.stop();
+    h_b.stop();
+    h_acc2.stop();
+    let _ = server.shutdown().await;
 }

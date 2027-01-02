@@ -79,7 +79,13 @@ impl BackendState {
     }
 
     pub(super) fn refresh_personal(&mut self) {
-        let revision = self.personal.revision();
+        let is_joined = self.personal.joined() && !self.personal.is_blocked();
+        if self.personal_was_joined && !is_joined {
+            self.purge_local_bootstrap_relay();
+        }
+        self.personal_was_joined = is_joined;
+
+        let revision = (self.personal.revision(), self.personal.relay_revision());
         if revision == self.personal_revision {
             return;
         }
@@ -108,7 +114,11 @@ impl BackendState {
                 false
             });
         }
+        self.recompute_relay_discovered_peers_from_cache();
         self.recompute_wan_peers();
+        if self.in_flight_personal_admissions == 0 {
+            self.reconcile_relay_if_effective_changed();
+        }
         self.push_state();
     }
 
@@ -156,7 +166,9 @@ impl BackendState {
     pub(super) fn finish_personal_dial(&mut self, fp: &str, success: bool) {
         if success {
             self.personal_attempts.remove(fp);
-            self.relay.lan_upgrade_attempts.remove(&fp.to_ascii_lowercase());
+            self.relay
+                .lan_upgrade_attempts
+                .remove(&fp.to_ascii_lowercase());
         } else if let Some(retry) = self.personal_attempts.get_mut(fp) {
             let delay = (1_u64 << retry.failures.min(5)).min(30);
             retry.failures = retry.failures.saturating_add(1);
@@ -179,25 +191,38 @@ impl BackendState {
             }
         };
         let dial = (mode == PersonalLink::Resume).then(|| key.clone());
-        self.admit_personal(None, mode, dial, async move {
+        self.admit_personal(None, mode, dial, None, async move {
             connect(node, addresses, &key, mode).await
         });
     }
 
-    pub(super) fn accept_personal(&self, session: PeerSession, listener_gen: u64) {
+    pub(super) fn accept_personal(
+        &mut self,
+        session: PeerSession,
+        listener_gen: Option<u64>,
+        relay_lease: Option<(u64, u32, unbezel_transport::RelayControlEndpoint)>,
+    ) {
         let Some(mode) = session.personal_link() else {
             return;
         };
-        self.admit_personal(Some(listener_gen), mode, None, async move { Ok(session) });
+        self.admit_personal(
+            listener_gen,
+            mode,
+            None,
+            relay_lease,
+            async move { Ok(session) },
+        );
     }
 
     fn admit_personal(
-        &self,
+        &mut self,
         listener_gen: Option<u64>,
         mode: PersonalLink,
         dial: Option<String>,
+        relay_lease: Option<(u64, u32, unbezel_transport::RelayControlEndpoint)>,
         connection: impl Future<Output = Result<PeerSession, String>> + Send + 'static,
     ) {
+        self.in_flight_personal_admissions = self.in_flight_personal_admissions.saturating_add(1);
         let space = self.personal.clone();
         let device = self.local_device.clone();
         let tx = self.internal_tx.clone();
@@ -218,7 +243,9 @@ impl BackendState {
                 session_gen,
                 listener_gen,
                 manual,
+                counted_admission: true,
                 dial,
+                relay_lease,
                 result,
             });
         });

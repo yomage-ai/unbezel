@@ -114,11 +114,8 @@ impl PairedNode {
         );
         let sa = sa.expect("left connect");
         let sb = sb.expect("right accept").expect("right session");
-        tokio::try_join!(
-            a.space.admit(&sa, &a.device),
-            b.space.admit(&sb, &b.device)
-        )
-        .expect("admit personal pair");
+        tokio::try_join!(a.space.admit(&sa, &a.device), b.space.admit(&sb, &b.device))
+            .expect("admit personal pair");
         a.trust
             .sync_approved_codes(a.space.devices().into_iter().map(|p| p.fingerprint));
         b.trust
@@ -377,7 +374,9 @@ async fn workspace_mode_modifier_override_and_zero_stuck_keys() {
             let s = client_a.snapshot().await.ok()?;
             s.peers
                 .iter()
-                .find(|p| p.device.id == tid && !p.layout_conflict && p.seam_edge == Some(Edge::Right))
+                .find(|p| {
+                    p.device.id == tid && !p.layout_conflict && p.seam_edge == Some(Edge::Right)
+                })
                 .map(|_| ())
         })
     })
@@ -402,7 +401,11 @@ async fn workspace_mode_modifier_override_and_zero_stuck_keys() {
         .set_workspace_mode(WorkspaceMode::Portable)
         .unwrap();
     wait_for_event(&mut hub_a, "WorkspaceModeChanged Portable", |ev| {
-        matches!(ev, HubNotification::WorkspaceModeChanged(WorkspaceMode::Portable)).then_some(())
+        matches!(
+            ev,
+            HubNotification::WorkspaceModeChanged(WorkspaceMode::Portable)
+        )
+        .then_some(())
     })
     .await;
     let snap_portable = hub_a.client().snapshot().await.unwrap();
@@ -413,7 +416,10 @@ async fn workspace_mode_modifier_override_and_zero_stuck_keys() {
         .find(|p| p.device.id == b.device.id)
         .unwrap();
     assert_eq!(peer_portable.crossing_mode, CrossingMode::SlideScreen);
-    assert_eq!(peer_portable.configured_crossing_mode, CrossingMode::Physical);
+    assert_eq!(
+        peer_portable.configured_crossing_mode,
+        CrossingMode::Physical
+    );
     assert!(!peer_portable.can_demote_to_physical);
 
     // Switch back to Desk -> restores Physical mode.
@@ -422,7 +428,11 @@ async fn workspace_mode_modifier_override_and_zero_stuck_keys() {
         .set_workspace_mode(WorkspaceMode::Desk)
         .unwrap();
     wait_for_event(&mut hub_a, "WorkspaceModeChanged Desk", |ev| {
-        matches!(ev, HubNotification::WorkspaceModeChanged(WorkspaceMode::Desk)).then_some(())
+        matches!(
+            ev,
+            HubNotification::WorkspaceModeChanged(WorkspaceMode::Desk)
+        )
+        .then_some(())
     })
     .await;
 
@@ -464,16 +474,19 @@ async fn workspace_mode_modifier_override_and_zero_stuck_keys() {
         now_ms: push_ms + 250,
     });
 
-    let (entered_id, needs_connect) =
-        wait_for_event(&mut hub_a, "SlideFocusEntered via Alt override", |ev| match ev {
+    let (entered_id, needs_connect) = wait_for_event(
+        &mut hub_a,
+        "SlideFocusEntered via Alt override",
+        |ev| match ev {
             HubNotification::SlideFocusEntered {
                 device_id,
                 needs_connect,
                 ..
             } => Some((device_id, needs_connect)),
             _ => None,
-        })
-        .await;
+        },
+    )
+    .await;
     assert_eq!(entered_id, b.device.id);
     assert!(!needs_connect);
 
@@ -494,8 +507,14 @@ async fn workspace_mode_modifier_override_and_zero_stuck_keys() {
     })
     .await;
     assert!(snap_after.active_slide.is_none());
-    assert!(mock_a.held_keys().is_empty(), "local must have zero stuck keys");
-    assert!(mock_b.held_keys().is_empty(), "remote must have zero stuck keys");
+    assert!(
+        mock_a.held_keys().is_empty(),
+        "local must have zero stuck keys"
+    );
+    assert!(
+        mock_b.held_keys().is_empty(),
+        "remote must have zero stuck keys"
+    );
 
     let _ = hub_a.shutdown().await;
     let _ = hub_b.shutdown().await;
@@ -564,31 +583,34 @@ async fn unified_reachability_dormant_wan_peer_edge_approach_and_slide_connect()
         dy_px: 0.0,
         now_ms: p1,
     });
-    let approach = wait_for_event(&mut hub, "EdgeApproach for dormant WAN peer", |ev| match ev {
-        HubNotification::EdgeApproach {
-            device_id,
-            device_name,
-            edge,
-            progress,
-            start_ratio,
-            end_ratio,
-            needs_connect,
-            ..
-        } if device_id == dormant_dev.id && progress > 0.0 => Some((
-            device_name,
-            edge,
-            start_ratio,
-            end_ratio,
-            needs_connect,
-        )),
-        _ => None,
-    })
+    let approach = wait_for_event(
+        &mut hub,
+        "EdgeApproach for dormant WAN peer",
+        |ev| match ev {
+            HubNotification::EdgeApproach {
+                device_id,
+                device_name,
+                edge,
+                progress,
+                start_ratio,
+                end_ratio,
+                needs_connect,
+                ..
+            } if device_id == dormant_dev.id && progress > 0.0 => {
+                Some((device_name, edge, start_ratio, end_ratio, needs_connect))
+            }
+            _ => None,
+        },
+    )
     .await;
     assert_eq!(approach.0, "Home Studio");
     assert_eq!(approach.1, Edge::Right);
     assert!((approach.2 - 0.0).abs() < 0.02);
     assert!((approach.3 - 0.5).abs() < 0.02);
-    assert!(approach.4, "dormant peer EdgeApproach must set needs_connect=true");
+    assert!(
+        approach.4,
+        "dormant peer EdgeApproach must set needs_connect=true"
+    );
 
     // Sustain push past slide dwell -> SlideFocusEntered { needs_connect: true }.
     mock.emit_event(PlatformEvent::PointerMove {
@@ -611,7 +633,10 @@ async fn unified_reachability_dormant_wan_peer_edge_approach_and_slide_connect()
     .await;
     assert_eq!(slide.0, "Home Studio");
     assert_eq!(slide.1, Edge::Right);
-    assert!(slide.2, "dormant peer must emit SlideFocusEntered with needs_connect=true");
+    assert!(
+        slide.2,
+        "dormant peer must emit SlideFocusEntered with needs_connect=true"
+    );
 
     // Removing dormant peers clears them cleanly from snapshot (not PersonalSpace members).
     hub.client()
@@ -622,7 +647,10 @@ async fn unified_reachability_dormant_wan_peer_edge_approach_and_slide_connect()
         .unwrap();
     let snap_after = hub.client().snapshot().await.unwrap();
     assert!(
-        !snap_after.peers.iter().any(|p| p.device.id == dormant_dev.id),
+        !snap_after
+            .peers
+            .iter()
+            .any(|p| p.device.id == dormant_dev.id),
         "removed dormant peer must disappear from snapshot"
     );
 
@@ -699,7 +727,9 @@ async fn lossless_three_way_view_handoff_physical_and_slide_screen() {
             let s = client_a.snapshot().await.ok()?;
             s.peers
                 .iter()
-                .find(|p| p.device.id == tid && !p.layout_conflict && p.seam_edge == Some(Edge::Right))
+                .find(|p| {
+                    p.device.id == tid && !p.layout_conflict && p.seam_edge == Some(Edge::Right)
+                })
                 .map(|_| ())
         })
     })
@@ -743,18 +773,32 @@ async fn lossless_three_way_view_handoff_physical_and_slide_screen() {
         .client()
         .promote_physical_to_slide(Some(Edge::Right))
         .unwrap();
-    let handoff_up = wait_for_event(&mut hub_a, "ViewModeHandoff Physical->Slide", |ev| match ev {
-        HubNotification::ViewModeHandoff { target, from, to } => Some((target, from, to)),
-        _ => None,
-    })
+    let handoff_up = wait_for_event(
+        &mut hub_a,
+        "ViewModeHandoff Physical->Slide",
+        |ev| match ev {
+            HubNotification::ViewModeHandoff { target, from, to } => Some((target, from, to)),
+            _ => None,
+        },
+    )
     .await;
-    assert_eq!(handoff_up, (b.device.id.clone(), CrossingMode::Physical, CrossingMode::SlideScreen));
+    assert_eq!(
+        handoff_up,
+        (
+            b.device.id.clone(),
+            CrossingMode::Physical,
+            CrossingMode::SlideScreen
+        )
+    );
 
     let snap_slide = hub_a.client().snapshot().await.unwrap();
     // In SlideScreen mode, local OS focus returns to the SlideScreen overlay window while
     // `active_slide` and the remote control lease remain continuously bound to `win-handoff`.
     assert_eq!(snap_slide.active_focus, a.device.id);
-    assert_eq!(snap_slide.active_slide, Some((b.device.id.clone(), Edge::Right)));
+    assert_eq!(
+        snap_slide.active_slide,
+        Some((b.device.id.clone(), Edge::Right))
+    );
     let peer_slide = snap_slide
         .peers
         .iter()
@@ -784,29 +828,39 @@ async fn lossless_three_way_view_handoff_physical_and_slide_screen() {
         state: KeyState::Up,
         now_ms: now + 15,
     });
-    wait_until("remote win-handoff receives KeyA in SlideScreen after promote", || {
-        let mock_b = mock_b.clone();
-        Box::pin(async move {
-            mock_b
-                .injected_actions()
-                .iter()
-                .any(|a| matches!(a, InjectedAction::Key(KeyCode::KeyA, KeyState::Down)))
-                .then_some(())
-        })
-    })
+    wait_until(
+        "remote win-handoff receives KeyA in SlideScreen after promote",
+        || {
+            let mock_b = mock_b.clone();
+            Box::pin(async move {
+                mock_b
+                    .injected_actions()
+                    .iter()
+                    .any(|a| matches!(a, InjectedAction::Key(KeyCode::KeyA, KeyState::Down)))
+                    .then_some(())
+            })
+        },
+    )
     .await;
 
     // Demote SlideScreen -> Physical in-place ("放回原屏").
     hub_a.client().demote_slide_to_physical().unwrap();
-    let handoff_down =
-        wait_for_event(&mut hub_a, "ViewModeHandoff Slide->Physical", |ev| match ev {
+    let handoff_down = wait_for_event(
+        &mut hub_a,
+        "ViewModeHandoff Slide->Physical",
+        |ev| match ev {
             HubNotification::ViewModeHandoff { target, from, to } => Some((target, from, to)),
             _ => None,
-        })
-        .await;
+        },
+    )
+    .await;
     assert_eq!(
         handoff_down,
-        (b.device.id.clone(), CrossingMode::SlideScreen, CrossingMode::Physical)
+        (
+            b.device.id.clone(),
+            CrossingMode::SlideScreen,
+            CrossingMode::Physical
+        )
     );
 
     let snap_phys = hub_a.client().snapshot().await.unwrap();
@@ -825,25 +879,28 @@ async fn lossless_three_way_view_handoff_physical_and_slide_screen() {
         state: KeyState::Up,
         now_ms: now2 + 15,
     });
-    wait_until("remote win-handoff receives KeyB in Physical after demote", || {
-        let mock_b = mock_b.clone();
-        Box::pin(async move {
-            mock_b
-                .injected_actions()
-                .iter()
-                .any(|a| matches!(a, InjectedAction::Key(KeyCode::KeyB, KeyState::Down)))
-                .then_some(())
-        })
-    })
+    wait_until(
+        "remote win-handoff receives KeyB in Physical after demote",
+        || {
+            let mock_b = mock_b.clone();
+            Box::pin(async move {
+                mock_b
+                    .injected_actions()
+                    .iter()
+                    .any(|a| matches!(a, InjectedAction::Key(KeyCode::KeyB, KeyState::Down)))
+                    .then_some(())
+            })
+        },
+    )
     .await;
 
     hub_a.send(HubCommand::FocusLocal).unwrap();
     wait_until("focus returns local after handoff", || {
         let client_a = client_a.clone();
         let local_id = a.device.id.clone();
-        Box::pin(async move {
-            (client_a.snapshot().await.ok()?.active_focus == local_id).then_some(())
-        })
+        Box::pin(
+            async move { (client_a.snapshot().await.ok()?.active_focus == local_id).then_some(()) },
+        )
     })
     .await;
     assert!(mock_b.held_keys().is_empty());
@@ -1442,18 +1499,13 @@ async fn privacy_curtain_policy_enforcement_and_safe_toggle() {
 // 9. Reusable WanRelayClient: URI/Secret + Live RelayServer Presence/Dial/P2P
 // ============================================================================
 
-async fn wait_ready_and_peer(
-    handle: &mut unbezel_runtime::WanRelayHandle,
-    expected_fp: &str,
-) {
+async fn wait_ready_and_peer(handle: &mut unbezel_runtime::WanRelayHandle, expected_fp: &str) {
     timeout(Duration::from_secs(10), async {
         let mut ready = false;
         let mut sees_peer = false;
         while let Some(ev) = handle.events.recv().await {
             match ev {
-                WanRelayEvent::StatusChanged(st)
-                    if st.state == WanRelayConnectionState::Ready =>
-                {
+                WanRelayEvent::StatusChanged(st) if st.state == WanRelayConnectionState::Ready => {
                     ready = true;
                 }
                 WanRelayEvent::ReachabilityChanged(peers)
@@ -1514,11 +1566,17 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
     assert!(roundtrip.starts_with("unbezel-relay://relay.example.com:44781?"));
 
     let secret_path = tmp.path().join("relay-secret.json");
-    secret.save_to_path(&secret_path).expect("atomic save secret");
+    secret
+        .save_to_path(&secret_path)
+        .expect("atomic save secret");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&secret_path).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&secret_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600, "secret file must enforce mode 0600 on Unix");
     }
     let loaded_secret = WanRelaySecret::load_from_path(&secret_path).expect("load secret");
@@ -1605,14 +1663,19 @@ async fn wan_relay_client_uri_secret_presence_dial_and_p2p_e2e() {
     })
     .await
     .expect("probe timed out");
-    assert!(probe.tls_ok && probe.auth_ok && probe.udp_ok, "probe failed: {probe:?}");
+    assert!(
+        probe.tls_ok && probe.auth_ok && probe.udp_ok,
+        "probe failed: {probe:?}"
+    );
 
     // On-demand dial from Alice -> Bob auto-answers via presence SSE IncomingRendezvous!
     relay_a.client.dial_peer(bob_fp.clone(), true).unwrap();
-    let (sess_a, sess_b) = timeout(
-        Duration::from_secs(15),
-        async { tokio::join!(wait_relayed_session(&mut relay_a), wait_relayed_session(&mut relay_b)) },
-    )
+    let (sess_a, sess_b) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            wait_relayed_session(&mut relay_a),
+            wait_relayed_session(&mut relay_b)
+        )
+    })
     .await
     .expect("timed out waiting for relayed SessionEstablished");
 
@@ -1843,7 +1906,10 @@ async fn ipc_workspace_mode_wake_and_dormant_peer_filtering() {
     )
     .await
     .expect("ipc set workspace mode");
-    assert_eq!(mode_resp.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+    assert_eq!(
+        mode_resp.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
     let snap = hub_a.client().snapshot().await.unwrap();
     assert_eq!(snap.workspace_mode, WorkspaceMode::Portable);
 
@@ -1858,7 +1924,10 @@ async fn ipc_workspace_mode_wake_and_dormant_peer_filtering() {
     )
     .await
     .expect("ipc wake display");
-    assert_eq!(wake_resp.get("ok").and_then(serde_json::Value::as_bool), Some(true));
+    assert_eq!(
+        wake_resp.get("ok").and_then(serde_json::Value::as_bool),
+        Some(true)
+    );
     let wake_res = wait_for_event(&mut hub_a, "WakeDisplayResult via IPC", |ev| match ev {
         HubNotification::WakeDisplayResult { device_id, result } if device_id == b.device.id => {
             Some(result)
@@ -2113,4 +2182,245 @@ async fn unplaced_peer_without_authoritative_geometry_is_not_auto_signed_and_if_
     let _ = hub_mac.shutdown().await;
     node_mac.close("done");
     node_win.close("done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wan_relay_client_cross_relay_pair_discoverable_toggle_and_workspace_relay_gossip_e2e() {
+    use unbezel_runtime::personal::WorkspaceRelayInput;
+
+    // Unified personal clipboard behavior defaults `sync_clipboard_over_wan` to `true`.
+    assert!(
+        WanRelayConfig::default().sync_clipboard_over_wan,
+        "WanRelayConfig::default().sync_clipboard_over_wan must default to true"
+    );
+
+    let tok_team = "wan-e2e-team-token-111";
+    let tok_other = "wan-e2e-other-token-222";
+    let server = RelayServer::start(ServerConfig {
+        udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        public_host: Some("127.0.0.1".to_owned()),
+        control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_listen: None,
+        workers: 1,
+        dynamic: DynamicConfig::default(),
+        default_ttl_secs: 300,
+        admin_token: None,
+        account_tokens: vec![(1, tok_team.to_owned()), (2, tok_other.to_owned())],
+        tls: TlsMode::SelfSignedEphemeral {
+            sans: vec!["127.0.0.1".to_owned(), "localhost".to_owned()],
+        },
+    })
+    .await
+    .unwrap();
+
+    let alice = PairedNode::new("alice-xpair", "Alice Studio", Platform::MacOs);
+    let bob = PairedNode::new("bob-xpair", "Bob Workstation", Platform::Windows);
+    let eve = PairedNode::new("eve-xpair", "Eve Foreign", Platform::Linux);
+    let carol = PairedNode::new("carol-gossip", "Carol Laptop", Platform::MacOs);
+    alice.node.close("no lan");
+    bob.node.close("no lan");
+    eve.node.close("no lan");
+
+    let alice_fp = alice.identity.fingerprint().full_hex();
+    let bob_fp = bob.identity.fingerprint().full_hex();
+    let eve_fp = eve.identity.fingerprint().full_hex();
+    let carol_fp = carol.identity.fingerprint().full_hex();
+
+    let base_cfg = WanRelayConfig {
+        enabled: true,
+        mode: "custom".to_owned(),
+        control_addr: server.control_addr().to_string(),
+        tls_sha256_pin: server.tls_sha256_hex().to_owned(),
+        node_name: "Overlay Relay".to_owned(),
+        on_demand_only: true,
+        sync_clipboard_over_wan: true,
+        auto_upgrade_lan: true,
+        enable_p2p: false,
+    };
+
+    let mut relay_a = WanRelayClient::spawn(
+        alice.device.clone(),
+        alice.identity.clone(),
+        alice.space.clone(),
+        base_cfg.clone(),
+        WanRelaySecret::new(tok_team).unwrap(),
+    );
+    let mut relay_b = WanRelayClient::spawn(
+        bob.device.clone(),
+        bob.identity.clone(),
+        bob.space.clone(),
+        base_cfg.clone(),
+        WanRelaySecret::new(tok_team).unwrap(),
+    );
+    let relay_eve = WanRelayClient::spawn(
+        eve.device.clone(),
+        eve.identity.clone(),
+        eve.space.clone(),
+        base_cfg.clone(),
+        WanRelaySecret::new(tok_other).unwrap(),
+    );
+
+    // 1. Same-account unpaired discovery surfaces `bob` to `alice` while keeping `eve` isolated.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(WanRelayEvent::DiscoveredPeersChanged(list)) = relay_a.events.recv().await {
+                assert!(
+                    !list.iter().any(|p| p.fingerprint == eve_fp),
+                    "foreign account peer must never leak into discovered_peers"
+                );
+                if list
+                    .iter()
+                    .any(|p| p.fingerprint == bob_fp && p.name == "Bob Workstation")
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("alice must discover bob over same-account relay presence");
+
+    // 2. Toggling `set_discoverable(false)` hides `bob` from unpaired discovery; re-enabling
+    //    restores `bob`.
+    relay_b.client.set_discoverable(false).unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(WanRelayEvent::DiscoveredPeersChanged(list)) = relay_a.events.recv().await
+                && !list.iter().any(|p| p.fingerprint == bob_fp)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("set_discoverable(false) must withdraw peer from unpaired discovery");
+
+    relay_b.client.set_discoverable(true).unwrap();
+    timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(WanRelayEvent::DiscoveredPeersChanged(list)) = relay_a.events.recv().await
+                && list.iter().any(|p| p.fingerprint == bob_fp)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("set_discoverable(true) must re-advertise peer");
+
+    // 3. Cross-relay `pair_peer` emits `IncomingPairRequest` on Bob WITHOUT auto-admitting, then
+    //    completes bilateral admission once Bob explicitly calls `space.admit`.
+    relay_a.client.pair_peer(bob_fp.clone()).unwrap();
+    let incoming_sess = timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(WanRelayEvent::IncomingPairRequest {
+                fingerprint,
+                session,
+            }) = relay_b.events.recv().await
+            {
+                assert_eq!(fingerprint, alice_fp);
+                return *session;
+            }
+        }
+    })
+    .await
+    .expect("bob must receive IncomingPairRequest");
+    assert!(
+        !bob.space.joined(),
+        "IncomingPairRequest must NEVER auto-admit into PersonalSpace"
+    );
+    assert_eq!(incoming_sess.personal_link(), Some(PersonalLink::Pair));
+
+    let (admit_b, sess_a) = timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            bob.space.admit(&incoming_sess, &bob.device),
+            wait_relayed_session(&mut relay_a),
+        )
+    })
+    .await
+    .expect("cross-relay pair admission must complete");
+    admit_b.expect("bob admit");
+    assert!(alice.space.joined() && bob.space.joined());
+    assert!(sess_a.via_relay() && incoming_sess.via_relay());
+
+    // 4. Spawn Carol's `WanRelayClient` with untouched default (disabled, no token) BEFORE Carol
+    //    joins, pair Carol with Bob over LAN, then commit workspace relay on Alice -> verify
+    //    `Alice -> Bob -> Carol` mTLS gossip automatically wakes Carol's `WanRelayClient` via
+    //    `PersonalSpaceWatcher` and connects Carol to the relay!
+    let mut relay_c = WanRelayClient::spawn(
+        carol.device.clone(),
+        carol.identity.clone(),
+        carol.space.clone(),
+        WanRelayConfig::default(),
+        WanRelaySecret::default(),
+    );
+    let bob_lan = QuicNode::bind(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        bob.device.clone(),
+        bob.identity.clone(),
+        TrustStore::allow_pairing_tofu(),
+        QuicConfig::app_listener(),
+    )
+    .unwrap();
+    let (sc, sb_lan) = tokio::join!(
+        carol
+            .node
+            .connect_personal(bob_lan.local_addr().unwrap(), PersonalLink::Pair),
+        bob_lan.accept(),
+    );
+    let sc = sc.expect("carol connect bob");
+    let sb_lan = sb_lan.expect("bob accept carol").expect("session");
+    tokio::try_join!(
+        carol.space.admit(&sc, &carol.device),
+        bob.space.admit(&sb_lan, &bob.device),
+    )
+    .expect("carol-bob lan pair");
+
+    // Alice commits workspace relay -> gossips over `sess_a <-> incoming_sess` to Bob, and Bob
+    // forwards over `sb_lan <-> sc` to Carol!
+    alice
+        .space
+        .set_workspace_relay(WorkspaceRelayInput {
+            enabled: true,
+            mode: "custom".to_owned(),
+            control_addr: base_cfg.control_addr.clone(),
+            tls_sha256_pin: base_cfg.tls_sha256_pin.clone(),
+            node_name: "Overlay Relay".to_owned(),
+            enable_p2p: false,
+            bearer_token: Some(tok_team.to_owned()),
+            clear_token: false,
+        })
+        .expect("set workspace relay on alice");
+
+    wait_ready_and_peer(&mut relay_c, &alice_fp).await;
+    let snap_c = relay_c.client.snapshot().await.unwrap();
+    assert!(snap_c.workspace_synced);
+    assert!(snap_c.has_token);
+    assert_eq!(snap_c.config.control_addr, base_cfg.control_addr);
+    assert!(
+        snap_c
+            .peers
+            .iter()
+            .any(|p| p.fingerprint == alice_fp && p.status == WanPeerStatus::Reachable)
+    );
+    let snap_a = relay_a.client.snapshot().await.unwrap();
+    assert!(
+        !snap_a
+            .discovered_peers
+            .iter()
+            .any(|p| p.fingerprint == carol_fp),
+        "joined workspace member carol must appear in reachability, not unpaired discovered_peers"
+    );
+
+    sc.close("done");
+    sb_lan.close("done");
+    bob_lan.close("done");
+    carol.node.close("done");
+    sess_a.close("done");
+    incoming_sess.close("done");
+    relay_a.shutdown().await;
+    relay_b.shutdown().await;
+    relay_c.shutdown().await;
+    relay_eve.shutdown().await;
+    server.shutdown().await;
 }

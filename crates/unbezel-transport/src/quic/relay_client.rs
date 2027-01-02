@@ -3,6 +3,7 @@
 //! `UBRC` UDP return-routability path validation.
 
 use std::{
+    collections::HashMap,
     fmt,
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
@@ -35,7 +36,7 @@ use unbezel_relay_proto::{
     CONTROL_PACKET, Circuit, ControlFrame, ControlOp, ControlPacket, TAG, Ticket,
 };
 
-use super::{PeerFingerprint, PeerSession, QuicNode, TransportError};
+use super::{PeerFingerprint, PeerSession, PersonalLink, QuicNode, TransportError};
 
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
@@ -44,6 +45,9 @@ const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const SSE_IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const SSE_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const SSE_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Maximum UTF-8 byte length of any single discovery metadata string (`id`, `name`, `plat`, `ver`).
+pub const MAX_RELAY_DISCOVERY_FIELD_BYTES: usize = 128;
+const MAX_RAW_DISCOVERY_QUERY_VAL_BYTES: usize = 2048;
 
 /// Connection details for a production `unbezel-relay node` TLS 1.3 control plane.
 #[derive(Clone, PartialEq, Eq)]
@@ -134,9 +138,50 @@ struct ProbeApiResponse {
     expires_in_secs: u32,
 }
 
+/// Lightweight same-account discovery summary optionally advertised on `GET /v1/events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayDiscoveryCard {
+    pub device_id: String,
+    pub name: String,
+    pub platform: String,
+    pub protocol_version: u16,
+    pub app_version: String,
+    pub supports_tables: bool,
+    pub discoverable: bool,
+}
+
+/// Online peer entry observed on the same relay account, pairing its 64-hex fingerprint with
+/// an optional [`RelayDiscoveryCard`] when that peer opted into same-relay discoverability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayPresencePeer {
+    pub fingerprint: String,
+    pub card: Option<RelayDiscoveryCard>,
+}
+
+#[derive(Deserialize)]
+struct PresencePeerApiPayload {
+    fp: String,
+    #[serde(default)]
+    discoverable: bool,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    proto: u16,
+    #[serde(default)]
+    app_ver: String,
+    #[serde(default)]
+    supports_tables: bool,
+}
+
 #[derive(Deserialize)]
 struct PresenceApiPayload {
     online: Vec<String>,
+    #[serde(default)]
+    peers: Vec<PresencePeerApiPayload>,
 }
 
 #[derive(Deserialize)]
@@ -183,6 +228,7 @@ pub enum RelayPresenceEvent {
 /// Handle controlling a background [`RelayPresenceClient`] task; stops cleanly on `stop()` or drop.
 pub struct RelayPresenceHandle {
     stop_tx: watch::Sender<bool>,
+    online_peers: Arc<StdMutex<Vec<RelayPresencePeer>>>,
     task: StdMutex<Option<JoinHandle<()>>>,
 }
 
@@ -195,6 +241,17 @@ impl fmt::Debug for RelayPresenceHandle {
 }
 
 impl RelayPresenceHandle {
+    /// Returns the latest account-scoped online peers and their sanitized [`RelayDiscoveryCard`]s.
+    ///
+    /// Updated synchronously right before each [`RelayPresenceEvent::OnlinePeers`] event is sent.
+    #[must_use]
+    pub fn online_peers_meta(&self) -> Vec<RelayPresencePeer> {
+        self.online_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Signals the presence stream to stop and cancels any in-flight I/O immediately.
     pub fn stop(&self) {
         let _ = self.stop_tx.send(true);
@@ -224,13 +281,38 @@ impl RelayPresenceClient {
     pub fn spawn(
         endpoint: RelayControlEndpoint,
         local_fp: PeerFingerprint,
-    ) -> (RelayPresenceHandle, mpsc::UnboundedReceiver<RelayPresenceEvent>) {
+    ) -> (
+        RelayPresenceHandle,
+        mpsc::UnboundedReceiver<RelayPresenceEvent>,
+    ) {
+        Self::spawn_with_card(endpoint, local_fp, None)
+    }
+
+    /// Spawns a background presence/signaling stream carrying an optional same-account
+    /// [`RelayDiscoveryCard`] on `GET /v1/events`.
+    pub fn spawn_with_card(
+        endpoint: RelayControlEndpoint,
+        local_fp: PeerFingerprint,
+        card: Option<RelayDiscoveryCard>,
+    ) -> (
+        RelayPresenceHandle,
+        mpsc::UnboundedReceiver<RelayPresenceEvent>,
+    ) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = watch::channel(false);
-        let task = tokio::spawn(run_presence_loop(endpoint, local_fp, events_tx, stop_rx));
+        let online_peers = Arc::new(StdMutex::new(Vec::new()));
+        let task = tokio::spawn(run_presence_loop(
+            endpoint,
+            local_fp,
+            card,
+            Arc::clone(&online_peers),
+            events_tx,
+            stop_rx,
+        ));
         (
             RelayPresenceHandle {
                 stop_tx,
+                online_peers,
                 task: StdMutex::new(Some(task)),
             },
             events_rx,
@@ -367,7 +449,7 @@ impl RelayProfileUri {
 }
 
 /// Requests an account-scoped bidirectional circuit lease over pinned TLS 1.3 for a specific
-/// `purpose` (`"control"` or `"media"`).
+/// `purpose` (`"control"`, `"media"`, or `"pair"`).
 pub async fn rendezvous_via_relay_purpose(
     endpoint: &RelayControlEndpoint,
     local_fingerprint: PeerFingerprint,
@@ -429,6 +511,26 @@ pub async fn rendezvous_via_relay(
     .await
 }
 
+/// Requests an account-scoped bidirectional `"pair"` circuit lease over pinned TLS 1.3 for
+/// initial cross-relay `PersonalLink::Pair` verification.
+pub async fn rendezvous_pair_via_relay(
+    endpoint: &RelayControlEndpoint,
+    local_fingerprint: PeerFingerprint,
+    peer_fingerprint: PeerFingerprint,
+    ttl_secs: Option<u32>,
+    replace: bool,
+) -> Result<RelayLease, TransportError> {
+    rendezvous_via_relay_purpose(
+        endpoint,
+        local_fingerprint,
+        peer_fingerprint,
+        "pair",
+        ttl_secs,
+        replace,
+    )
+    .await
+}
+
 /// End-to-end relay connectivity probe: verifies pinned TLS 1.3 handshake, Bearer token
 /// authentication (`POST /v1/probe`), and a real 1-RTT `UBRC` UDP bind on the returned worker.
 #[allow(clippy::too_many_lines)]
@@ -470,12 +572,17 @@ pub async fn probe_relay_endpoint(
         "POST /v1/probe HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         endpoint.control_addr, endpoint.bearer_token
     );
-    if !matches!(timeout(rem, tls.write_all(req.as_bytes())).await, Ok(Ok(())))
-        || !matches!(
-            timeout(deadline.saturating_duration_since(TokioInstant::now()), tls.flush()).await,
-            Ok(Ok(()))
+    if !matches!(
+        timeout(rem, tls.write_all(req.as_bytes())).await,
+        Ok(Ok(()))
+    ) || !matches!(
+        timeout(
+            deadline.saturating_duration_since(TokioInstant::now()),
+            tls.flush()
         )
-    {
+        .await,
+        Ok(Ok(()))
+    ) {
         report.error = Some("failed to send relay probe request".to_owned());
         return report;
     }
@@ -781,8 +888,8 @@ pub(super) async fn validate_relay_path_from_seq(
                 let rem = wait_until.saturating_duration_since(TokioInstant::now());
                 match timeout(rem, sock.recv_from(&mut rx_buf)).await {
                     Ok(Ok((n, from))) if from == relay => {
-                        if let Some(frame) = ControlPacket::parse(&rx_buf[..n])
-                            .and_then(|p| p.verify(ticket, side))
+                        if let Some(frame) =
+                            ControlPacket::parse(&rx_buf[..n]).and_then(|p| p.verify(ticket, side))
                         {
                             if frame.op == ControlOp::BindAck && frame.peer_bound() {
                                 peer_bound = true;
@@ -852,27 +959,35 @@ async fn recv_matching_control(
 }
 
 impl QuicNode {
-    /// Connects a pinned 1-RTT `PersonalLink::Resume` mTLS QUIC session directly from an
-    /// already-obtained [`RelayLease`] (e.g. received via SSE `IncomingRendezvous`), completing
-    /// 1-RTT `UBRC` return-routability UDP validation without an extra HTTPS call.
+    /// Connects a 1-RTT `PersonalLink` (`Pair` or `Resume`) mTLS QUIC session directly from an
+    /// already-obtained [`RelayLease`] (e.g. from [`rendezvous_pair_via_relay`] or SSE
+    /// `IncomingRendezvous`), completing 1-RTT `UBRC` return-routability UDP validation.
     ///
-    /// Preserves deterministic `side == 0` dial / `side == 1` accept role matching
-    /// [`Self::resume_via_public_relay`].
-    pub async fn resume_via_relay_lease(
+    /// - When `mode == PersonalLink::Resume`, `expected` must already be pinned in this node's
+    ///   [`TrustStore`].
+    /// - When `mode == PersonalLink::Pair`, `expected` is pinned only in a per-session
+    ///   [`TrustStore::pinned_only`] without requiring or mutating global node trust.
+    pub async fn connect_via_relay_lease(
         &self,
         lease: &RelayLease,
-        peer_fp: PeerFingerprint,
-        wait_timeout: Duration,
+        expected: PeerFingerprint,
+        mode: PersonalLink,
+        wait_for_peer_timeout: Duration,
     ) -> Result<(PeerSession, RelayConnectionInfo), TransportError> {
-        if peer_fp == self.fingerprint() || !self.inner.trust.is_pinned(peer_fp) {
+        if expected == self.fingerprint()
+            || (mode == PersonalLink::Resume && !self.inner.trust.is_pinned(expected))
+        {
             return Err(TransportError::Handshake(
                 "relay requires a trusted peer".into(),
             ));
         }
+        if !self.inner.config.accept_personal_links {
+            return Err(TransportError::Handshake("personal links disabled".into()));
+        }
         if lease.side > 1 {
             return Err(TransportError::Handshake("invalid relay side".into()));
         }
-        let expected_side = u8::from(self.fingerprint().0 >= peer_fp.0);
+        let expected_side = u8::from(self.fingerprint().0 >= expected.0);
         if lease.side != expected_side {
             return Err(TransportError::Handshake(
                 "relay lease side does not match peer fingerprint ordering".into(),
@@ -892,19 +1007,20 @@ impl QuicNode {
             &ticket,
             lease.side,
             &control_seq,
-            wait_timeout,
+            wait_for_peer_timeout,
             true,
         )
         .await?;
         let next_control_seq = control_seq.load(std::sync::atomic::Ordering::Relaxed);
         let session = self
-            .resume_via_relay_with_rebind(
+            .connect_via_relay_with_rebind(
                 socket,
                 lease.udp_addr,
                 ticket,
                 lease.side,
                 next_control_seq,
-                peer_fp,
+                expected,
+                mode,
             )
             .await?;
         session.set_relay_peer_observed_ip(lease.peer_observed_ip);
@@ -921,6 +1037,22 @@ impl QuicNode {
                 peer_observed_ip: lease.peer_observed_ip,
             },
         ))
+    }
+
+    /// Connects a pinned 1-RTT `PersonalLink::Resume` mTLS QUIC session directly from an
+    /// already-obtained [`RelayLease`] (e.g. received via SSE `IncomingRendezvous`), completing
+    /// 1-RTT `UBRC` return-routability UDP validation without an extra HTTPS call.
+    ///
+    /// Preserves deterministic `side == 0` dial / `side == 1` accept role matching
+    /// [`Self::resume_via_public_relay`].
+    pub async fn resume_via_relay_lease(
+        &self,
+        lease: &RelayLease,
+        peer_fp: PeerFingerprint,
+        wait_timeout: Duration,
+    ) -> Result<(PeerSession, RelayConnectionInfo), TransportError> {
+        self.connect_via_relay_lease(lease, peer_fp, PersonalLink::Resume, wait_timeout)
+            .await
     }
 
     /// Full production WAN relay connection:
@@ -1154,11 +1286,14 @@ async fn parse_lease_fields(
 async fn run_presence_loop(
     endpoint: RelayControlEndpoint,
     local_fp: PeerFingerprint,
+    card: Option<RelayDiscoveryCard>,
+    online_peers: Arc<StdMutex<Vec<RelayPresencePeer>>>,
     events_tx: mpsc::UnboundedSender<RelayPresenceEvent>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let mut backoff = SSE_INITIAL_BACKOFF;
-    let fp_hex = local_fp.full_hex();
+    let query = encode_relay_discovery_query(local_fp, card.as_ref());
+    drop(card);
 
     loop {
         if *stop_rx.borrow() || events_tx.is_closed() {
@@ -1173,13 +1308,19 @@ async fn run_presence_loop(
                 }
                 continue;
             }
-            res = open_sse_stream(&endpoint, &fp_hex) => res,
+            res = open_sse_stream(&endpoint, &query) => res,
         };
 
         let (mut reader, tls_rtt) = match connect_outcome {
             Ok(pair) => pair,
             Err(reason) => {
-                if *stop_rx.borrow() || events_tx.send(RelayPresenceEvent::Disconnected(reason)).is_err()
+                if let Ok(mut guard) = online_peers.lock() {
+                    guard.clear();
+                }
+                if *stop_rx.borrow()
+                    || events_tx
+                        .send(RelayPresenceEvent::Disconnected(reason))
+                        .is_err()
                 {
                     break;
                 }
@@ -1205,10 +1346,7 @@ async fn run_presence_loop(
             if *stop_rx.borrow() || events_tx.is_closed() {
                 break None;
             }
-            match reader
-                .next_line(SSE_IDLE_READ_TIMEOUT, &mut stop_rx)
-                .await
-            {
+            match reader.next_line(SSE_IDLE_READ_TIMEOUT, &mut stop_rx).await {
                 Ok(Some(line)) => {
                     if line.is_empty() {
                         if data_lines.is_empty() {
@@ -1217,10 +1355,16 @@ async fn run_presence_loop(
                             let ev_type = event_name.take().unwrap_or_else(|| "message".to_owned());
                             let data = data_lines.join("\n");
                             data_lines.clear();
-                            if let Some(ev) = parse_sse_event(&ev_type, &data).await
-                                && events_tx.send(ev).is_err()
+                            if let Some((ev, maybe_peers)) = parse_sse_event(&ev_type, &data).await
                             {
-                                break None;
+                                if let Some(peers_meta) = maybe_peers
+                                    && let Ok(mut guard) = online_peers.lock()
+                                {
+                                    *guard = peers_meta;
+                                }
+                                if events_tx.send(ev).is_err() {
+                                    break None;
+                                }
                             }
                         }
                     } else if line.starts_with(':') {
@@ -1251,6 +1395,9 @@ async fn run_presence_loop(
         let Some(reason) = disconnect_reason else {
             break;
         };
+        if let Ok(mut guard) = online_peers.lock() {
+            guard.clear();
+        }
         if events_tx
             .send(RelayPresenceEvent::Disconnected(reason))
             .is_err()
@@ -1274,7 +1421,7 @@ async fn sleep_or_stop(dur: Duration, stop_rx: &mut watch::Receiver<bool>) -> bo
 
 async fn open_sse_stream(
     endpoint: &RelayControlEndpoint,
-    fp_hex: &str,
+    events_query: &str,
 ) -> Result<(SseStreamReader, Duration), String> {
     validate_header_control_addr(&endpoint.control_addr).map_err(|e| e.to_string())?;
     validate_header_bearer_token(&endpoint.bearer_token).map_err(|e| e.to_string())?;
@@ -1282,7 +1429,7 @@ async fn open_sse_stream(
         .await
         .map_err(|e| e.to_string())?;
     let req = format!(
-        "GET /v1/events?fp={fp_hex} HTTP/1.1\r\n\
+        "GET /v1/events?{events_query} HTTP/1.1\r\n\
          Host: {}\r\n\
          Authorization: Bearer {}\r\n\
          Accept: text/event-stream\r\n\
@@ -1474,11 +1621,212 @@ impl SseStreamReader {
     }
 }
 
-async fn parse_sse_event(event_type: &str, data: &str) -> Option<RelayPresenceEvent> {
+fn truncate_utf8_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn sanitize_discovery_field(raw: &str) -> String {
+    let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = stripped.trim();
+    truncate_utf8_boundary(trimmed, MAX_RELAY_DISCOVERY_FIELD_BYTES).to_owned()
+}
+
+/// Encodes the `GET /v1/events?<query>` query string for `(local_fp, card)`, sanitizing and
+/// UTF-8-bounding every metadata field (`<= 128` bytes, zero control characters) and omitting
+/// identifying metadata when `card.discoverable == false`.
+#[must_use]
+pub fn encode_relay_discovery_query(
+    local_fp: PeerFingerprint,
+    card: Option<&RelayDiscoveryCard>,
+) -> String {
+    let fp_hex = local_fp.full_hex();
+    let Some(card) = card else {
+        return format!("fp={fp_hex}");
+    };
+    if !card.discoverable {
+        return format!("fp={fp_hex}&disc=0");
+    }
+    let id = percent_encode(&sanitize_discovery_field(&card.device_id));
+    let name = percent_encode(&sanitize_discovery_field(&card.name));
+    let plat = percent_encode(&sanitize_discovery_field(&card.platform));
+    let ver = percent_encode(&sanitize_discovery_field(&card.app_version));
+    let tea = if card.supports_tables { "1" } else { "0" };
+    format!(
+        "fp={fp_hex}&disc=1&id={id}&name={name}&plat={plat}&proto={}&ver={ver}&tea={tea}",
+        card.protocol_version
+    )
+}
+
+/// Decodes and validates a `GET /v1/events?<query>` query string into an optional sanitized
+/// [`RelayDiscoveryCard`]. Never echoes input or credentials in error strings.
+#[allow(clippy::too_many_lines)]
+pub fn decode_relay_discovery_query(query: &str) -> Result<Option<RelayDiscoveryCard>, String> {
+    let mut fp_ok = false;
+    let mut disc: Option<bool> = None;
+    let mut id: Option<String> = None;
+    let mut name: Option<String> = None;
+    let mut platform: Option<String> = None;
+    let mut proto: Option<u16> = None;
+    let mut app_ver: Option<String> = None;
+    let mut supports_tables: Option<bool> = None;
+
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err("malformed discovery query parameter".to_owned());
+        };
+        if v.len() > MAX_RAW_DISCOVERY_QUERY_VAL_BYTES {
+            return Err("discovery query parameter exceeds size bound".to_owned());
+        }
+        match k {
+            "fp" => {
+                if fp_ok {
+                    return Err("duplicate fp query parameter".to_owned());
+                }
+                if v.len() != 64 || parse_hex_32(v).is_none() {
+                    return Err("invalid fp query parameter (expected 64 hex chars)".to_owned());
+                }
+                fp_ok = true;
+            }
+            "disc" => {
+                if disc.is_some() {
+                    return Err("duplicate disc query parameter".to_owned());
+                }
+                disc = Some(match v {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err("invalid disc query parameter (expected 0 or 1)".to_owned()),
+                });
+            }
+            "id" => {
+                if id.is_some() {
+                    return Err("duplicate id query parameter".to_owned());
+                }
+                id = Some(sanitize_discovery_field(&percent_decode(v)?));
+            }
+            "name" => {
+                if name.is_some() {
+                    return Err("duplicate name query parameter".to_owned());
+                }
+                name = Some(sanitize_discovery_field(&percent_decode(v)?));
+            }
+            "plat" => {
+                if platform.is_some() {
+                    return Err("duplicate plat query parameter".to_owned());
+                }
+                platform = Some(sanitize_discovery_field(&percent_decode(v)?));
+            }
+            "proto" => {
+                if proto.is_some() {
+                    return Err("duplicate proto query parameter".to_owned());
+                }
+                proto = Some(
+                    v.parse::<u16>()
+                        .map_err(|_| "invalid proto query parameter".to_owned())?,
+                );
+            }
+            "ver" => {
+                if app_ver.is_some() {
+                    return Err("duplicate ver query parameter".to_owned());
+                }
+                app_ver = Some(sanitize_discovery_field(&percent_decode(v)?));
+            }
+            "tea" => {
+                if supports_tables.is_some() {
+                    return Err("duplicate tea query parameter".to_owned());
+                }
+                supports_tables = Some(match v {
+                    "1" => true,
+                    "0" => false,
+                    _ => return Err("invalid tea query parameter (expected 0 or 1)".to_owned()),
+                });
+            }
+            "" => return Err("empty discovery query parameter key".to_owned()),
+            _ => {
+                let _ = percent_decode(v)?;
+            }
+        }
+    }
+
+    if !fp_ok {
+        return Err("missing fp query parameter".to_owned());
+    }
+    if disc != Some(true) {
+        return Ok(None);
+    }
+    Ok(Some(RelayDiscoveryCard {
+        device_id: id.unwrap_or_default(),
+        name: name.unwrap_or_default(),
+        platform: platform.unwrap_or_default(),
+        protocol_version: proto.unwrap_or(0),
+        app_version: app_ver.unwrap_or_default(),
+        supports_tables: supports_tables.unwrap_or(false),
+        discoverable: true,
+    }))
+}
+
+/// Parses an SSE `event: presence` JSON payload (`{"online": [...], "peers": [...]}`),
+/// bounding and sanitizing every discovery card field while preserving backward compatibility
+/// with legacy `"online"`-only payloads.
+#[must_use]
+pub fn parse_relay_presence_payload(data: &str) -> Option<(Vec<String>, Vec<RelayPresencePeer>)> {
+    let payload: PresenceApiPayload = serde_json::from_str(data).ok()?;
+    let mut cards_by_fp: HashMap<String, Option<RelayDiscoveryCard>> =
+        HashMap::with_capacity(payload.peers.len());
+    for peer in payload.peers {
+        if parse_hex_32(&peer.fp).is_none() {
+            continue;
+        }
+        let fp_norm = peer.fp.trim().to_ascii_lowercase();
+        let card = if peer.discoverable {
+            Some(RelayDiscoveryCard {
+                device_id: sanitize_discovery_field(&peer.id),
+                name: sanitize_discovery_field(&peer.name),
+                platform: sanitize_discovery_field(&peer.platform),
+                protocol_version: peer.proto,
+                app_version: sanitize_discovery_field(&peer.app_ver),
+                supports_tables: peer.supports_tables,
+                discoverable: true,
+            })
+        } else {
+            None
+        };
+        cards_by_fp.insert(fp_norm, card);
+    }
+
+    let mut peers_meta = Vec::with_capacity(payload.online.len());
+    for raw_fp in &payload.online {
+        if parse_hex_32(raw_fp).is_none() {
+            continue;
+        }
+        let fp_norm = raw_fp.trim().to_ascii_lowercase();
+        let card = cards_by_fp.remove(&fp_norm).flatten();
+        peers_meta.push(RelayPresencePeer {
+            fingerprint: fp_norm,
+            card,
+        });
+    }
+
+    Some((payload.online, peers_meta))
+}
+
+async fn parse_sse_event(
+    event_type: &str,
+    data: &str,
+) -> Option<(RelayPresenceEvent, Option<Vec<RelayPresencePeer>>)> {
     match event_type {
         "presence" => {
-            let payload: PresenceApiPayload = serde_json::from_str(data).ok()?;
-            Some(RelayPresenceEvent::OnlinePeers(payload.online))
+            let (online, peers_meta) = parse_relay_presence_payload(data)?;
+            Some((RelayPresenceEvent::OnlinePeers(online), Some(peers_meta)))
         }
         "incoming_rendezvous" => {
             let payload: IncomingRendezvousApiPayload = serde_json::from_str(data).ok()?;
@@ -1495,11 +1843,14 @@ async fn parse_sse_event(event_type: &str, data: &str) -> Option<RelayPresenceEv
             )
             .await
             .ok()?;
-            Some(RelayPresenceEvent::IncomingRendezvous {
-                peer_fp: payload.peer_fp,
-                purpose: payload.purpose,
-                lease,
-            })
+            Some((
+                RelayPresenceEvent::IncomingRendezvous {
+                    peer_fp: payload.peer_fp,
+                    purpose: payload.purpose,
+                    lease,
+                },
+                None,
+            ))
         }
         _ => None,
     }
@@ -1705,7 +2056,10 @@ mod tests {
 
         // Debug must never leak bearer_token.
         let dbg = format!("{decoded:?}");
-        assert!(!dbg.contains("tok_abc-123"), "Debug leaked bearer_token: {dbg}");
+        assert!(
+            !dbg.contains("tok_abc-123"),
+            "Debug leaked bearer_token: {dbg}"
+        );
         let ep_dbg = format!("{ep:?}");
         assert!(
             !ep_dbg.contains("tok_abc-123"),
@@ -1766,10 +2120,7 @@ mod tests {
         for bad in cases {
             let err = RelayProfileUri::parse(&bad)
                 .expect_err(&format!("expected URI to be rejected: {bad}"));
-            assert!(
-                !err.contains("secret"),
-                "parse error leaked token: {err}"
-            );
+            assert!(!err.contains("secret"), "parse error leaked token: {err}");
         }
     }
 
@@ -1813,9 +2164,11 @@ mod tests {
         use tokio_rustls::TlsAcceptor;
 
         // Spin up a minimal pinned TLS 1.3 loopback listener that records whether ANY HTTP bytes arrive.
-        let certified =
-            rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
-                .unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "127.0.0.1".to_owned(),
+            "localhost".to_owned(),
+        ])
+        .unwrap();
         let cert_der = certified.cert.der().clone();
         let key_pem = certified.key_pair.serialize_pem();
         let key_der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
@@ -1868,7 +2221,10 @@ mod tests {
             .await
             .expect_err("CRLF token must fail rendezvous")
             .to_string();
-        assert!(!rdv_err.contains("secret-tok-123"), "error leaked token: {rdv_err}");
+        assert!(
+            !rdv_err.contains("secret-tok-123"),
+            "error leaked token: {rdv_err}"
+        );
 
         let (sse_handle, mut sse_rx) = RelayPresenceClient::spawn(ep_bad_tok.clone(), fp_a);
         let ev = timeout(Duration::from_secs(3), sse_rx.recv())
@@ -1878,7 +2234,10 @@ mod tests {
         sse_handle.stop();
         match ev {
             RelayPresenceEvent::Disconnected(msg) => {
-                assert!(!msg.contains("secret-tok-123"), "SSE error leaked token: {msg}");
+                assert!(
+                    !msg.contains("secret-tok-123"),
+                    "SSE error leaked token: {msg}"
+                );
             }
             other => panic!("expected Disconnected on CRLF token, got {other:?}"),
         }

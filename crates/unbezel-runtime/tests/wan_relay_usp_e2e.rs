@@ -7,6 +7,10 @@
 //! 5. Real `UBR3` `"media"` circuit streaming (`relay_active == true`) concurrent with remote input.
 //! 6. Graceful `QuicDatagramFallback` over the existing relayed `PeerSession` (both symmetric and
 //!    asymmetric `wan_relay_control` configs) with zero leaked USP workers.
+//! 7. Explicit `CrossingMode::Physical` override + `Physical ⇄ SlideScreen` handoff over Relay while
+//!    keeping the safe `SlideScreen` default for unconfigured relayed peers.
+//! 8. Native cross-screen `file_drag` and lazy `file_clipboard` (`PayloadKind::Files` + bulk fetch)
+//!    over Relay even when `PeerAccessPolicy.shared_table == false` (`unbezel-app` personal policy).
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -18,13 +22,14 @@ use tokio::time::timeout;
 use unbezel_platform::{MockPlatform, PlatformEvent, mock::InjectedAction};
 use unbezel_proto::{
     AgentAction, AgentKeyboardAction, AgentPointerAction, DeviceCapabilities, DeviceId, DeviceInfo,
-    DeviceRole, DisplaySpec, Edge, MouseButton, PermissionPolicy, Platform,
+    DeviceRole, DisplaySpec, Edge, MouseButton, PayloadKind, PeerAccessPolicy, PeerRelation,
+    PermissionPolicy, Platform,
 };
 use unbezel_relay::{DynamicConfig, RelayServer, ServerConfig, TlsMode};
 use unbezel_runtime::{
-    DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification, HubPeerSnapshot,
-    UspCaptureMode, UspDecodedFrame, UspStreamMode, UspStreamRequest, personal::PersonalSpace,
-    split_platform_bundle,
+    Alignment, CrossingMode, DeskHubHandle, DeskHubRuntime, HubCommand, HubConfig, HubNotification,
+    HubPeerSnapshot, UspCaptureMode, UspDecodedFrame, UspStreamMode, UspStreamRequest,
+    personal::PersonalSpace, split_platform_bundle,
 };
 use unbezel_transport::{
     ConnectionPath, NodeIdentity, PeerSession, PersonalLink, QuicConfig, QuicNode,
@@ -105,6 +110,17 @@ impl RelayTestDevice {
         allow_agent: bool,
         policy: PermissionPolicy,
     ) -> (DeskHubHandle, MockPlatform) {
+        self.spawn_hub_with(edge, session, allow_agent, policy, |_| {})
+    }
+
+    fn spawn_hub_with(
+        &self,
+        edge: Edge,
+        session: PeerSession,
+        allow_agent: bool,
+        policy: PermissionPolicy,
+        customize: impl FnOnce(&mut HubConfig),
+    ) -> (DeskHubHandle, MockPlatform) {
         let (mock, bundle) = MockPlatform::create();
         let (services, rx) = split_platform_bundle(bundle).unwrap();
         let mut cfg = HubConfig::new(edge, self.dir.path().to_owned());
@@ -114,6 +130,7 @@ impl RelayTestDevice {
         cfg.permission_policy = policy;
         cfg.local_fingerprint = self.node.fingerprint().full_hex();
         cfg.usp_capture_mode = UspCaptureMode::Synthetic;
+        customize(&mut cfg);
         let hub =
             DeskHubRuntime::spawn(self.node.local_device().clone(), services, rx, cfg).unwrap();
         hub.send(HubCommand::AddPeer {
@@ -279,6 +296,15 @@ async fn run_wan_relay_usp_e2e() {
         .expect("sender peer present in snapshot");
     assert!(queried_snap.via_relay());
     assert_eq!(queried_snap.connection_path, connected_snap.connection_path);
+    assert!(
+        queried_snap.physical_capable,
+        "relayed desktop peer with input_control must report physical_capable == true"
+    );
+    assert_eq!(
+        queried_snap.crossing_mode,
+        CrossingMode::SlideScreen,
+        "unconfigured relayed peer must still default to SlideScreen"
+    );
 
     // Relayed peers default to SlideScreen so a casual 1-step touch of the physical monitor edge
     // does NOT steal focus onto an absent remote screen.
@@ -545,5 +571,440 @@ async fn run_wan_relay_usp_e2e() {
         stats.total.bindings_completed >= 4,
         "expected >= 4 UBRC bindings (2 control + 2 media), got: {stats:?}"
     );
-    assert!(stats.total.forwarded > 0, "expected forwarded relay packets");
+    assert!(
+        stats.total.forwarded > 0,
+        "expected forwarded relay packets"
+    );
+}
+
+async fn eventually_cond(label: &str, mut pred: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while !pred() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wan_relay_explicit_physical_crossing_and_personal_file_clipboard_and_drag() {
+    timeout(
+        Duration::from_secs(40),
+        Box::pin(run_wan_relay_unify_features_e2e()),
+    )
+    .await
+    .expect("WAN relay unified features e2e timed out");
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_wan_relay_unify_features_e2e() {
+    let token = "wan-unify-e2e-token-0123456789abcdef";
+    let server = RelayServer::start(ServerConfig {
+        udp_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        public_host: Some("127.0.0.1".to_owned()),
+        control_listen: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_listen: None,
+        workers: 1,
+        dynamic: DynamicConfig::default(),
+        default_ttl_secs: 300,
+        admin_token: None,
+        account_tokens: vec![(1, token.to_owned())],
+        tls: TlsMode::SelfSignedEphemeral {
+            sans: vec!["127.0.0.1".to_owned(), "localhost".to_owned()],
+        },
+    })
+    .await
+    .unwrap();
+
+    let endpoint = RelayControlEndpoint {
+        control_addr: server.control_addr().to_string(),
+        bearer_token: token.to_owned(),
+        tls_sha256_pin: server.tls_sha256_hex().to_owned(),
+    };
+
+    let [viewer_dev, sender_dev] = RelayTestDevice::pair_pair().await;
+    let ((viewer_sess, _), (sender_sess, _)) = tokio::try_join!(
+        viewer_dev.node.resume_via_public_relay(
+            &endpoint,
+            sender_dev.node.fingerprint(),
+            Some(120),
+            false,
+            Duration::from_secs(10),
+        ),
+        sender_dev.node.resume_via_public_relay(
+            &endpoint,
+            viewer_dev.node.fingerprint(),
+            Some(120),
+            false,
+            Duration::from_secs(10),
+        ),
+    )
+    .unwrap();
+    tokio::try_join!(
+        viewer_dev.admit(&viewer_sess),
+        sender_dev.admit(&sender_sess),
+    )
+    .unwrap();
+
+    let full_perms = PermissionPolicy::from_allow_agent(true);
+    let (mut viewer_hub, viewer_mock) =
+        viewer_dev.spawn_hub_with(Edge::Right, viewer_sess, true, full_perms.clone(), |cfg| {
+            cfg.poll_local_clipboard = true;
+            cfg.auto_materialize_clipboard_max_bytes = 256 * 1024;
+        });
+    let (mut sender_hub, sender_mock) =
+        sender_dev.spawn_hub_with(Edge::Left, sender_sess, true, full_perms, |cfg| {
+            cfg.poll_local_clipboard = true;
+            cfg.auto_materialize_clipboard_max_bytes = 256 * 1024;
+        });
+
+    let viewer_id = DeviceId::new("mac-wan-viewer");
+    let sender_id = DeviceId::new("win-wan-sender");
+    let viewer_connected = wait_for_peer_connected(&mut viewer_hub, &sender_id).await;
+    assert!(viewer_connected.via_relay());
+    let sender_connected = wait_for_peer_connected(&mut sender_hub, &viewer_id).await;
+    assert!(sender_connected.via_relay());
+
+    // Apply `unbezel-app`'s exact personal-peer policy (`shared_table: false`) on both hubs.
+    let personal_policy = PeerAccessPolicy {
+        shared_table: false,
+        ..PeerAccessPolicy::for_relation(PeerRelation::Personal)
+    };
+    viewer_hub
+        .client()
+        .set_peer_policy(sender_id.clone(), personal_policy.clone())
+        .unwrap();
+    sender_hub
+        .client()
+        .set_peer_policy(viewer_id.clone(), personal_policy.clone())
+        .unwrap();
+
+    // Place `win-wan-sender` on `mac-wan-viewer`'s Right edge and wait for PersonalSpace layout
+    // projection to settle on BOTH hubs (`!layout_conflict` + matching seam edges).
+    viewer_hub
+        .send(HubCommand::PlacePeerRelative {
+            device_id: sender_id.clone(),
+            edge: Edge::Right,
+            alignment: Alignment::Center,
+        })
+        .unwrap();
+    timeout(Duration::from_secs(6), async {
+        loop {
+            let v_snap = viewer_hub.client().snapshot().await.unwrap();
+            let s_snap = sender_hub.client().snapshot().await.unwrap();
+            let v_ready = v_snap.peers.iter().any(|p| {
+                p.device.id == sender_id
+                    && p.connected
+                    && !p.layout_conflict
+                    && p.seam_edge == Some(Edge::Right)
+                    && p.native_file_drag
+            });
+            let s_ready = s_snap.peers.iter().any(|p| {
+                p.device.id == viewer_id
+                    && p.connected
+                    && !p.layout_conflict
+                    && p.seam_edge == Some(Edge::Left)
+                    && p.native_file_drag
+            });
+            if v_ready && s_ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for relayed layout projection and native_file_drag");
+
+    // Verify initial unconfigured WAN defaults: physical_capable + native_file_drag are true,
+    // while crossing_mode safely defaults to SlideScreen and can_demote_to_physical is false.
+    let initial_peers = viewer_hub.client().list_peers().await.unwrap();
+    let queried_snap = initial_peers
+        .iter()
+        .find(|p| p.device.id == sender_id)
+        .expect("sender peer present");
+    assert!(queried_snap.via_relay());
+    assert!(queried_snap.physical_capable);
+    assert!(
+        !queried_snap.can_demote_to_physical,
+        "unconfigured WAN peer must not expose can_demote_to_physical"
+    );
+    assert!(
+        queried_snap.native_file_drag,
+        "signed personal peer over Relay must enable native_file_drag even with shared_table=false"
+    );
+    assert_eq!(queried_snap.crossing_mode, CrossingMode::SlideScreen);
+    assert_eq!(
+        queried_snap.configured_crossing_mode,
+        CrossingMode::SlideScreen
+    );
+
+    // 1. Default SlideScreen prevents casual 1-step physical edge crossing (uses 200ms slide dwell).
+    viewer_mock.emit_event(PlatformEvent::PointerMove {
+        x_px: 639.0,
+        y_px: 180.0,
+        dx_px: 20.0,
+        dy_px: 0.0,
+        now_ms: 100_000,
+    });
+    assert_eq!(
+        viewer_hub.client().snapshot().await.unwrap().active_focus,
+        viewer_id,
+        "unconfigured relayed peer must not warp physical focus on 1-step edge touch"
+    );
+    // Retract pointer from the edge so background periodic ticks cannot complete the 200ms slide dwell
+    // under heavy CI runner CPU scheduling jitter.
+    viewer_mock.emit_event(PlatformEvent::PointerMove {
+        x_px: 320.0,
+        y_px: 180.0,
+        dx_px: -40.0,
+        dy_px: 0.0,
+        now_ms: 100_020,
+    });
+    let _ = viewer_hub.client().snapshot().await.unwrap();
+
+    // 2. Explicitly configuring `CrossingMode::Physical` on the relayed desktop peer enables
+    //    seamless physical edge crossing, `PromotePhysicalToSlide` ("拉入画面"),
+    //    `DemoteTargetToPhysical` ("放回原屏"), and switching back to `SlideScreen`.
+    viewer_hub
+        .client()
+        .set_peer_crossing_mode(sender_id.clone(), CrossingMode::Physical)
+        .unwrap();
+    let phys_snap = viewer_hub.client().snapshot().await.unwrap();
+    let phys_peer = phys_snap
+        .peers
+        .iter()
+        .find(|p| p.device.id == sender_id)
+        .unwrap();
+    assert_eq!(phys_peer.crossing_mode, CrossingMode::Physical);
+    assert_eq!(phys_peer.configured_crossing_mode, CrossingMode::Physical);
+    assert!(phys_peer.physical_capable);
+    assert!(phys_peer.can_demote_to_physical);
+
+    viewer_mock.emit_event(PlatformEvent::PointerMove {
+        x_px: 639.0,
+        y_px: 180.0,
+        dx_px: 25.0,
+        dy_px: 0.0,
+        now_ms: 100_500,
+    });
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let s = viewer_hub.client().snapshot().await.unwrap();
+            if s.active_focus == sender_id && viewer_mock.is_capture_locked() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("physical edge crossing should enter relayed desktop peer once set to Physical");
+
+    // Promote Physical -> SlideScreen ("拉入画面").
+    viewer_hub
+        .client()
+        .promote_physical_to_slide(Some(Edge::Right))
+        .unwrap();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let s = viewer_hub.client().snapshot().await.unwrap();
+            if s.active_focus == viewer_id
+                && s.active_slide == Some((sender_id.clone(), Edge::Right))
+            {
+                let p = s.peers.iter().find(|p| p.device.id == sender_id).unwrap();
+                assert!(p.physical_capable);
+                assert!(p.can_demote_to_physical);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("PromotePhysicalToSlide should transition relayed peer into SlideScreen");
+
+    // Demote SlideScreen -> Physical ("放回原屏").
+    viewer_hub
+        .client()
+        .demote_target_to_physical(sender_id.clone())
+        .unwrap();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let s = viewer_hub.client().snapshot().await.unwrap();
+            if s.active_focus == sender_id && s.active_slide.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("DemoteTargetToPhysical should return relayed peer to Physical focus");
+
+    // Return focus locally and switch crossing mode back to SlideScreen.
+    viewer_hub.send(HubCommand::FocusLocal).unwrap();
+    viewer_hub
+        .client()
+        .set_peer_crossing_mode(sender_id.clone(), CrossingMode::SlideScreen)
+        .unwrap();
+    timeout(Duration::from_secs(4), async {
+        loop {
+            let s = viewer_hub.client().snapshot().await.unwrap();
+            let p = s.peers.iter().find(|p| p.device.id == sender_id).unwrap();
+            if s.active_focus == viewer_id && p.crossing_mode == CrossingMode::SlideScreen {
+                assert!(!p.can_demote_to_physical);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("focus should return local and crossing_mode should switch back to SlideScreen");
+
+    viewer_mock.emit_event(PlatformEvent::PointerMove {
+        x_px: 639.0,
+        y_px: 180.0,
+        dx_px: 25.0,
+        dy_px: 0.0,
+        now_ms: 900,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        viewer_hub.client().snapshot().await.unwrap().active_focus,
+        viewer_id,
+        "switching back to SlideScreen must prevent 1-step physical edge warp again"
+    );
+
+    // Verify SetPeerPolicy input_control revocation/re-grant updates physical_capable on Relay too.
+    viewer_hub
+        .client()
+        .set_peer_policy(
+            sender_id.clone(),
+            PeerAccessPolicy {
+                input_control: false,
+                ..personal_policy.clone()
+            },
+        )
+        .unwrap();
+    let view_only_peers = viewer_hub.client().list_peers().await.unwrap();
+    let view_only_snap = view_only_peers
+        .iter()
+        .find(|p| p.device.id == sender_id)
+        .unwrap();
+    assert!(!view_only_snap.physical_capable);
+    assert!(!view_only_snap.can_demote_to_physical);
+    assert!(!view_only_snap.native_file_drag);
+
+    viewer_hub
+        .client()
+        .set_peer_policy(sender_id.clone(), personal_policy)
+        .unwrap();
+    let restored_peers = viewer_hub.client().list_peers().await.unwrap();
+    let restored_snap = restored_peers
+        .iter()
+        .find(|p| p.device.id == sender_id)
+        .unwrap();
+    assert!(restored_snap.physical_capable);
+    assert!(!restored_snap.can_demote_to_physical);
+    assert!(restored_snap.native_file_drag);
+
+    // 3. End-to-end native file drag (`DropOnViewer` + bulk fetch) over Relay with shared_table=false.
+    let drag_root = viewer_dev.dir.path().join("relayed-drag-bundle");
+    std::fs::create_dir_all(drag_root.join("nested")).unwrap();
+    std::fs::create_dir_all(drag_root.join("empty-sub")).unwrap();
+    std::fs::write(
+        drag_root.join("nested/hello.txt"),
+        b"relayed-native-drag-ok",
+    )
+    .unwrap();
+
+    viewer_hub
+        .send(HubCommand::DropOnViewer {
+            target: sender_id.clone(),
+            paths: vec![drag_root],
+            x_px: 220.0,
+            y_px: 140.0,
+        })
+        .unwrap();
+    eventually_cond("relayed DropOnViewer received on sender", || {
+        sender_mock.peer_drag().is_some()
+    })
+    .await;
+    let (prepare_drag, drag_ctrl, local_mouse) = sender_mock.peer_drag().unwrap();
+    assert!(!local_mouse && drag_ctrl.released());
+    assert!(
+        sender_mock
+            .injected_actions()
+            .contains(&InjectedAction::WarpAbsolute(220.0, 140.0))
+    );
+    let dragged_dir =
+        tokio::task::spawn_blocking(move || prepare_drag("relayed-drag-bundle".as_ref()))
+            .await
+            .unwrap()
+            .expect("relayed file drag bulk fetch should succeed");
+    assert_eq!(
+        std::fs::read(dragged_dir.join("nested/hello.txt")).unwrap(),
+        b"relayed-native-drag-ok"
+    );
+    assert!(dragged_dir.join("empty-sub").is_dir());
+    viewer_hub.send(HubCommand::FocusLocal).unwrap();
+    let _ = viewer_hub.client().list_peers().await.unwrap();
+
+    // 4. End-to-end file clipboard copy/paste (`ClipboardOffer` with `PayloadKind::Files` + lazy
+    //    bulk fetch) over Relay with `shared_table == false`.
+    eventually_cond("relayed file clipboard baseline", || {
+        viewer_mock.file_poll_count() >= 4 && sender_mock.file_poll_count() >= 4
+    })
+    .await;
+
+    let clip_root = sender_dev.dir.path().join("relayed-clip-files");
+    std::fs::create_dir_all(clip_root.join("empty-dir")).unwrap();
+    std::fs::write(clip_root.join("report.txt"), b"relayed-file-clipboard-ok").unwrap();
+    sender_mock.copy_files(vec![clip_root]);
+
+    let offer = timeout(Duration::from_secs(6), async {
+        while let Some(note) = viewer_hub.notifications.recv().await {
+            if let HubNotification::ClipboardOfferReceived(offer) = note
+                && offer.source == sender_id
+                && matches!(offer.kind, PayloadKind::Files { .. })
+            {
+                return offer;
+            }
+        }
+        panic!("viewer notifications closed before relayed file ClipboardOfferReceived");
+    })
+    .await
+    .expect("timed out waiting for relayed file ClipboardOfferReceived");
+    let PayloadKind::Files { ref entries } = offer.kind else {
+        unreachable!("checked PayloadKind::Files above");
+    };
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.relative_path == "relayed-clip-files/report.txt" && !e.is_dir),
+        "expected relayed-clip-files/report.txt in offer entries: {entries:?}"
+    );
+
+    eventually_cond("viewer file clipboard provider installed", || {
+        viewer_mock.file_provider().is_some()
+    })
+    .await;
+    let paste_provider = viewer_mock.file_provider().unwrap();
+    let pasted_dir =
+        tokio::task::spawn_blocking(move || paste_provider("relayed-clip-files".as_ref()))
+            .await
+            .unwrap()
+            .expect("relayed file clipboard lazy bulk fetch should succeed");
+    assert_eq!(
+        std::fs::read(pasted_dir.join("report.txt")).unwrap(),
+        b"relayed-file-clipboard-ok"
+    );
+    assert!(pasted_dir.join("empty-dir").is_dir());
+
+    viewer_hub.shutdown().await.unwrap();
+    sender_hub.shutdown().await.unwrap();
+    let stats = server.shutdown().await;
+    assert!(
+        stats.total.forwarded > 0,
+        "expected forwarded relay packets"
+    );
 }
