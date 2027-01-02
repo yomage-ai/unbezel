@@ -107,14 +107,13 @@ impl DeskHubRuntime {
         self.config.device_mode == DeviceMode::Personal
             && policy.relation == PeerRelation::Personal
             && policy.input_control
-            && policy.shared_table
             && !self.engine.layout().is_blocked(id)
             && !self.engine.layout().is_blocked(&self.local_device.id)
             && self.peers.get(id).is_some_and(|p| {
                 p.supports_drag
                     && !p.session.table_only()
                     && !p.session.is_closed()
-                    && !p.session.connection_path().is_wan()
+                    && (p.session.personal_link().is_some() || policy.shared_table)
                     && (p.session.personal_link().is_some() || self.peer_policies.contains_key(id))
             })
     }
