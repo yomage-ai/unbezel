@@ -64,6 +64,7 @@ fn capabilities_bitmask_operations_and_platform_mode_scoping() {
         ControlCapabilities::WAN_P2P_SYMMETRIC_V2,
         ControlCapabilities::INPUT_TEXT,
         ControlCapabilities::WAKE_ON_LAN,
+        ControlCapabilities::PATH_HANDOFF,
     ];
     let mut combined = ControlCapabilities::NONE;
     for flag in flags {

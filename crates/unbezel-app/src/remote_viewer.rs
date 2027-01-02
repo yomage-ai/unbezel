@@ -38,6 +38,8 @@ use crate::state::{
 /// Minimum interval between real-time absolute pointer warps (~125 Hz) so UDP/QUIC datagram rate
 /// stays smooth without flooding on high-DPI trackpads.
 const POINTER_WARP_MIN_INTERVAL: Duration = Duration::from_millis(8);
+/// A kept picture looks live, so give up if a path switch takes longer than this.
+const HELD_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum remote logical pixel movement required to emit a pointer warp when inside the throttle window.
 const POINTER_WARP_MIN_DELTA_PX: f32 = 0.5;
 /// Canonical logical pixels per 1.0 scroll line unit when translating `cpui` scroll deltas.
@@ -1113,6 +1115,8 @@ pub(crate) struct RemoteViewerState {
     /// presentation (e.g. slide animation, portrait card, or native layer loss) so the UI thread
     /// never stalls on synchronous GPU readback while the background receiver delivers CPU RGBA.
     pub(crate) last_cpu_bitmap: Option<Bitmap>,
+    /// Set while `last_frame` bridges a path switch until the next stream's first frame.
+    held_frame_since: Option<Instant>,
     /// Minimum monotonic hub pre-warm request ID accepted while awaiting a deferred hub-initiated
     /// stream (e.g. dormant WAN slide-in or tests injecting the legacy sentinel), preventing
     /// delayed stops from older pre-warm attempts from clearing this `Starting` attempt.
@@ -1209,6 +1213,7 @@ impl Default for RemoteViewerState {
             pending_action_refresh_at: None,
             last_frame: None,
             last_cpu_bitmap: None,
+            held_frame_since: None,
             awaiting_hub_prewarm_min_request_id: None,
             last_finished_hub_prewarm_request_id: 0,
             last_error: None,
@@ -1242,6 +1247,7 @@ impl RemoteViewerState {
             && self.is_remote_target()
             && self.last_error.is_none()
             && !self.control_suspended_by_stop
+            && self.held_frame_since.is_none()
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1316,6 +1322,7 @@ impl RemoteViewerState {
         dst.cursor_cache = std::mem::take(&mut self.cursor_cache);
         dst.last_frame = self.last_frame.take();
         dst.last_cpu_bitmap = self.last_cpu_bitmap.take();
+        dst.held_frame_since = self.held_frame_since.take();
         dst.awaiting_hub_prewarm_min_request_id = self.awaiting_hub_prewarm_min_request_id.take();
         dst.last_finished_hub_prewarm_request_id = dst
             .last_finished_hub_prewarm_request_id
@@ -1474,8 +1481,7 @@ impl RemoteViewerState {
         self.in_flight = false;
         self.active_request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
-        self.last_frame = None;
-        self.last_cpu_bitmap = None;
+        self.drop_frame();
         self.record_finished_hub_prewarm_request_id();
         self.awaiting_hub_prewarm_min_request_id = None;
         self.last_error = None;
@@ -1829,6 +1835,25 @@ impl RemoteViewerState {
         self.control_suspended_by_stop = false;
     }
 
+    fn drop_frame(&mut self) {
+        self.hide_native_video_layer();
+        self.last_frame = None;
+        self.last_cpu_bitmap = None;
+        self.held_frame_since = None;
+    }
+
+    /// Drops a picture kept across a path switch if the stream did not resume in time.
+    /// Returns how long to wait before checking again.
+    pub(crate) fn expire_held_frame(&mut self, now: Instant) -> Option<Duration> {
+        let left = HELD_FRAME_TIMEOUT
+            .checked_sub(now.saturating_duration_since(self.held_frame_since?))
+            .filter(|left| !left.is_zero());
+        if left.is_none() {
+            self.drop_frame();
+        }
+        left
+    }
+
     /// Hides the cross-platform native GPU video layer (`CALayer` on macOS / `DirectComposition`
     /// on Windows) and releases any retained GPU surface handle.
     pub(crate) fn hide_native_video_layer(&mut self) {
@@ -2053,6 +2078,7 @@ impl RemoteViewerState {
         self.measured_fps = frame.telemetry.fps;
         self.stream_telemetry = Some(frame.telemetry);
         self.last_frame = Some(decoded);
+        self.held_frame_since = None;
     }
 
     pub(crate) fn on_usp_cursor(&mut self, cur: UspUiCursor) {
@@ -2176,12 +2202,14 @@ impl RemoteViewerState {
         if orientation_changed {
             self.last_error = None;
         } else {
-            // Hide any native GPU video overlay and drop frozen frames immediately so a host-side
-            // disconnect or stream tear-down never leaves stale remote visuals on screen or keeps
-            // forwarding hover/keyboard input.
-            self.hide_native_video_layer();
-            self.last_frame = None;
-            self.last_cpu_bitmap = None;
+            // Drop frozen frames immediately so a host-side disconnect or stream tear-down never
+            // leaves stale remote visuals on screen or keeps forwarding hover/keyboard input.
+            // A path switch resumes within moments: keep the picture, but not for long.
+            if upgrading && self.last_frame.is_some() {
+                self.held_frame_since.get_or_insert_with(Instant::now);
+            } else {
+                self.drop_frame();
+            }
             self.hover_coords = None;
             self.hover_local_pos = None;
             self.last_click_feedback = None;
@@ -2218,10 +2246,8 @@ impl RemoteViewerState {
         let stop_cmd = self.stop_stream();
         let release = self.release_all_control_now();
         self.pending_control_release.extend(release);
-        self.hide_native_video_layer();
+        self.drop_frame();
         self.clear_usp_viewer_presentation();
-        self.last_frame = None;
-        self.last_cpu_bitmap = None;
         self.hover_coords = None;
         self.hover_local_pos = None;
         self.last_click_feedback = None;
@@ -2261,6 +2287,7 @@ impl RemoteViewerState {
         }
         match Bitmap::from_png(&frame.png_bytes) {
             Ok(bitmap) => {
+                self.held_frame_since = None;
                 self.last_cpu_bitmap = Some(bitmap.clone());
                 self.last_frame = Some(DecodedRemoteFrame::from_bitmap(
                     frame.target,
@@ -4817,6 +4844,9 @@ pub(crate) fn render_remote_frame_stage(
 ) {
     let is_phone = is_phone_target(snap, viewer.target.as_ref());
     let is_windows = target_platform_for(snap, viewer.target.as_ref()) == Platform::Windows;
+    if let Some(left) = viewer.expire_held_frame(Instant::now()) {
+        ui.request_repaint_after(left);
+    }
     let Some(frame) = viewer.last_frame.clone() else {
         viewer.hide_native_video_layer();
         let pre_first_frame_pres = if viewer.is_usp_active()
@@ -5642,6 +5672,85 @@ mod tests {
         assert!(!v.auto_stream_pending && !v.is_usp_active());
         v.on_usp_stopped(second, Some(42), &peer, upgrade(), true);
         assert!(!v.auto_stream_pending);
+    }
+
+    #[test]
+    fn path_upgrade_keeps_the_picture_without_control_until_the_next_frame() {
+        let peer = UiTarget::Peer("test".into());
+        let streaming = || {
+            let mut v = RemoteViewerState::default();
+            v.select_target(peer.clone());
+            v.start_stream().unwrap();
+            show_test_frame(&mut v, &peer, 41);
+            assert!(v.is_live_control_active());
+            v
+        };
+        let stop = |v: &mut RemoteViewerState, session: u64, reason: &str| {
+            let request = v.active_stream_request_id;
+            v.on_usp_stopped(request, Some(session), &peer, Some(reason.to_owned()), true);
+        };
+        let upgraded = unbezel_runtime::hub::USP_PATH_UPGRADED;
+
+        let mut v = streaming();
+        stop(&mut v, 41, upgraded);
+        assert!(v.last_frame.is_some() && !v.is_live_control_active());
+        v.start_stream().unwrap();
+        assert!(v.last_frame.is_some() && !v.is_live_control_active());
+        show_test_frame(&mut v, &peer, 42);
+        assert!(v.is_live_control_active());
+        assert_eq!(
+            v.expire_held_frame(Instant::now() + HELD_FRAME_TIMEOUT),
+            None
+        );
+        assert!(v.last_frame.is_some(), "a live picture never expires");
+
+        // The stream does not come back: first too late, then refused.
+        let mut v = streaming();
+        stop(&mut v, 41, upgraded);
+        assert!(v.expire_held_frame(Instant::now()).is_some());
+        assert!(v.last_frame.is_some());
+        v.expire_held_frame(Instant::now() + HELD_FRAME_TIMEOUT);
+        assert!(v.last_frame.is_none());
+
+        let mut v = streaming();
+        stop(&mut v, 41, upgraded);
+        v.start_stream().unwrap();
+        let request = v.active_stream_request_id;
+        v.on_usp_stopped(
+            request,
+            None,
+            &peer,
+            Some("permission_revoked".into()),
+            true,
+        );
+        assert!(v.last_frame.is_none() && !v.is_live_control_active());
+    }
+
+    fn show_test_frame(v: &mut RemoteViewerState, target: &UiTarget, session_id: u64) {
+        v.on_usp_started(
+            v.active_stream_request_id,
+            session_id,
+            target,
+            v.stream_mode,
+        );
+        v.on_usp_frame(UspUiFrame {
+            request_id: v.active_stream_request_id,
+            session_id,
+            target: target.clone(),
+            width: 4,
+            height: 4,
+            logical_width: 4,
+            logical_height: 4,
+            display_index: 0,
+            logical_origin_x: 0.0,
+            logical_origin_y: 0.0,
+            rgba: Arc::from(vec![0xBB; 4 * 4 * 4]),
+            gpu_surface: None,
+            telemetry: StreamTelemetrySnapshot {
+                session_id,
+                ..StreamTelemetrySnapshot::default()
+            },
+        });
     }
 
     #[test]

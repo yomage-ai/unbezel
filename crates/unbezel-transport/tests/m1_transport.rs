@@ -1241,3 +1241,28 @@ async fn striped_large_file_and_adaptive_lz4_bulk_verify_blake3() {
     mac_node.close("done");
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
+
+/// A write that fails after the peer closed also closes our side. The reason the peer gave must
+/// survive that: it tells an upgrade to a better path from a lost connection.
+#[tokio::test]
+async fn closing_again_keeps_the_reason_the_peer_gave() {
+    let node = |id: &str| {
+        QuicNode::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            sample_device(id, Platform::Windows),
+            NodeIdentity::generate(id).unwrap(),
+            TrustStore::allow_pairing_tofu(),
+            QuicConfig::default(),
+        )
+        .unwrap()
+    };
+    let (a, b) = (node("a"), node("b"));
+    let (ours, theirs) = tokio::join!(a.connect(b.local_addr().unwrap()), b.accept());
+    let (ours, theirs) = (ours.unwrap(), theirs.unwrap().unwrap());
+    theirs.close("moved");
+    timeout(Duration::from_secs(4), ours.closed())
+        .await
+        .expect("the close arrives");
+    ours.close("write failed");
+    assert!(ours.remote_closed_with(b"moved"));
+}

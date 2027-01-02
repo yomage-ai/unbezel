@@ -46,9 +46,11 @@ use crate::packetizer::{
     FramePacketizer, encode_hybrid_blits, encode_hybrid_tiles, send_usp_packet,
     send_usp_packet_until, split_annexb_into_blocks, split_encoded_tiles_into_batches,
 };
+use crate::path_budget::{DeliveryMeter, LanPathJudge, WanMediaBudget};
 use crate::session::{
     SendFrameReport, SenderConfig, SenderStats, SessionCredentials, video_codec_to_wire,
 };
+use crate::video_regions::{COARSE_GRID, VideoRegions};
 
 /// Dedicated 4-bit wire `slice_id` domain tag for low-latency `PacketType::AudioFrame` packets
 /// (provides deterministic AEAD nonce domain separation from video/hybrid `slice_id`s `0..=13`).
@@ -71,6 +73,8 @@ const HYBRID_RETX_MAX_TX_SEQ_AGE: u64 = 32_768;
 /// Total TX queue/pool backpressure budget shared across all NACK retransmissions in one feedback
 /// poll round so saturated transports never stall past the 15 ms LAN / 40 ms WAN deadlines.
 const HYBRID_RETX_SEND_BUDGET: Duration = Duration::from_millis(2);
+/// Largest lossless refinement batch per frame on a fast WAN path.
+const WAN_MAX_SETTLE_BYTES: usize = 96 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct RetxSlotMeta {
@@ -239,101 +243,6 @@ impl PrevAudioRedFrame {
     }
 }
 
-/// A local pacer can hide a bottleneck from delay-based CC. Limit source
-/// production only after repeated backlog with fresh delivery samples. Leave
-/// the transport rate unchanged so queued data drains and probes can recover.
-#[derive(Default)]
-struct WanMediaBudget {
-    last_us: Option<u64>,
-    congested: bool,
-    peak_queued: usize,
-    last_relay_bytes: Option<u64>,
-    limit: Option<u64>,
-    video_probe: Option<u64>,
-}
-
-impl WanMediaBudget {
-    // Polling feedback immediately after enqueue sees our own fresh burst.
-    // Only packets still present at the next capture indicate a backlog.
-    fn begin_capture(&mut self, queued: usize) {
-        self.peak_queued = self.peak_queued.max(queued);
-    }
-
-    fn observe(
-        &mut self,
-        now: u64,
-        delivered: u64,
-        target: u64,
-        floor: u64,
-        relay_bytes: Option<u64>,
-    ) {
-        let elapsed = self
-            .last_us
-            .map_or(u64::MAX, |last| now.saturating_sub(last));
-        if elapsed < 200_000 || delivered == 0 {
-            return;
-        }
-        self.last_us = Some(now);
-        // A relay may accept packets faster than it can forward them. A
-        // locally empty queue then hides sustained oversupply downstream.
-        // Compare two complete windows, never application-limited text alone.
-        let relay_overfed = relay_bytes
-            .zip(self.last_relay_bytes)
-            .is_some_and(|(total, prev)| {
-                let offered = total.saturating_sub(prev).saturating_mul(8_000_000) / elapsed;
-                elapsed < 1_000_000 && offered > delivered.max(floor) * 5 / 4
-            });
-        self.last_relay_bytes = relay_bytes;
-        let queued = std::mem::take(&mut self.peak_queued);
-        let pressure =
-            (relay_overfed || (queued >= 12 && delivered >= floor)) && delivered < target * 3 / 4;
-        if pressure && self.congested && elapsed < 1_000_000 {
-            // One delivery sample can straddle a scene cut or IDR burst.
-            // A large downward step fills the hardware encoder's leaky
-            // bucket for many frames. Bound each *local* cut to 20% per
-            // window. A lower network CC target still applies immediately.
-            let step = self.video_target(target) * 4 / 5;
-            self.limit = Some((delivered * 9 / 10).max(step).max(floor));
-        } else if !pressure && let Some(limit) = self.limit {
-            let next = limit + (limit / 16).max(200_000);
-            self.limit = (elapsed < 1_000_000 && next < target).then_some(next);
-        }
-        // A text-only interval can leave the CC target far above the last
-        // *tested* throughput. Don't spend that entire headroom on the first
-        // full-motion burst. Probe progressively when video fills the link,
-        // without limiting the pacer, lossless tiles or low-rate recovery.
-        if let Some(probe) = self.video_probe {
-            let cap = self.apply(target);
-            let next = if !pressure && delivered >= probe * 3 / 4 {
-                probe + (probe / 16).max(200_000)
-            } else {
-                probe
-            };
-            self.video_probe = Some(next.min(cap).max(floor));
-        }
-        self.congested = pressure;
-    }
-
-    fn video_target(&self, target: u64) -> u64 {
-        self.apply(self.video_probe.unwrap_or(target).min(target))
-    }
-
-    fn apply(&self, target: u64) -> u64 {
-        self.limit.map_or(target, |limit| target.min(limit))
-    }
-
-    // The QUIC receive rate includes lossless updates and FEC. Spending
-    // the entire probed wire rate again on H.26x bursts starves those
-    // packets on mixed desktop/video transitions. Apply the reservation
-    // only to the probe, never compound it with a lower CC/local cap.
-    fn hybrid_quic_video_target(&self, target: u64, overhead: f64) -> u64 {
-        let probe = self.video_probe.map_or(target, |rate| {
-            (rate as f64 / (1.0 + overhead.clamp(0.0, 1.0))) as u64
-        });
-        self.apply(probe.min(target))
-    }
-}
-
 /// Unified USP v1 media sender supporting `HybridAdaptive`, `UltraLowLatencyVideo`, and
 /// `SharpDesktop` modes over encrypted UDP or QUIC datagrams.
 pub struct UspSender {
@@ -348,6 +257,7 @@ pub struct UspSender {
     cc: UspCc,
     twcc: SendTimestampTracker,
     last_twcc_rtt_us: Option<u64>,
+    last_rtt_seq: Option<u16>,
     decode_skip_counter: u64,
     decode_backpressure_skips: u64,
     wan_queue_skips: u64,
@@ -379,6 +289,8 @@ pub struct UspSender {
     last_sender_jitter_us: u32,
     last_recv_rate_kbps: u32,
     media_budget: WanMediaBudget,
+    lan_judge: LanPathJudge,
+    delivery: DeliveryMeter,
     last_congestion_warning: bool,
     last_encoder_bitrate_bps: u64,
     last_fec_parity_m: u8,
@@ -416,6 +328,9 @@ pub struct UspSender {
     hybrid_dirty_rects_buf: Vec<HybridRect>,
     hybrid_retx_cache: HybridRetransmitCache,
     active_hybrid_roi_sent: bool,
+    video_regions: VideoRegions,
+    /// The configured per-frame settle cap, which the link rate may raise.
+    settle_bytes_floor: usize,
     last_video_clean_vbv_drop: bool,
     bgra_scratch: Vec<u8>,
     rx_batch: Vec<ReceivedPacket>,
@@ -533,6 +448,7 @@ impl UspSender {
         .max(1024) as u64;
         let hybrid = build_hybrid_encoder(&config, video_encoder.is_some(), max_single_tile_area)?;
 
+        let settle_bytes_floor = config.hybrid.classifier.max_settle_bytes_per_frame;
         let mut cc_cfg = config.cc;
         cc_cfg.loss_tracker.reorder_window = cc_cfg.loss_tracker.reorder_window.min(12);
         let cc = UspCc::new(cc_cfg);
@@ -562,6 +478,7 @@ impl UspSender {
             cc,
             twcc: SendTimestampTracker::new(),
             last_twcc_rtt_us: None,
+            last_rtt_seq: None,
             decode_skip_counter: 0,
             decode_backpressure_skips: 0,
             wan_queue_skips: 0,
@@ -588,11 +505,13 @@ impl UspSender {
             last_cal_owd_us: 0,
             last_sender_jitter_us: 0,
             last_recv_rate_kbps: 0,
-            media_budget: WanMediaBudget {
-                video_probe: (config.cc.profile == LinkProfile::WanRelay)
-                    .then_some(initial_bitrate),
-                ..WanMediaBudget::default()
+            media_budget: if config.cc.profile == LinkProfile::WanRelay {
+                WanMediaBudget::probing_from(initial_bitrate)
+            } else {
+                WanMediaBudget::default()
             },
+            lan_judge: LanPathJudge::default(),
+            delivery: DeliveryMeter::default(),
             last_congestion_warning: false,
             last_encoder_bitrate_bps: initial_encoder_bitrate,
             last_fec_parity_m: config.min_fec_parity_m,
@@ -624,6 +543,8 @@ impl UspSender {
             hybrid_dirty_rects_buf: Vec::with_capacity(16),
             hybrid_retx_cache: HybridRetransmitCache::new(HYBRID_RETX_CACHE_SLOTS, max_sym_bytes),
             active_hybrid_roi_sent: false,
+            video_regions: VideoRegions::new(),
+            settle_bytes_floor,
             last_video_clean_vbv_drop: false,
             bgra_scratch: Vec::new(),
             rx_batch: Vec::with_capacity(64),
@@ -723,7 +644,8 @@ impl UspSender {
     /// Marks that a non-idle captured frame was skipped before submission (e.g. due to decode
     /// backpressure pacing), invalidating cached BGRA scratch and arming a full-frame recovery
     /// readback/scan on the next capture (even if OS capture reports `is_idle`).
-    pub fn on_capture_skipped(&mut self) {
+    pub fn on_capture_skipped(&mut self, frame: &CapturedFrame) {
+        self.video_regions.note_capture(frame);
         self.settled_bgra_valid = false;
         self.deferred_capture = true;
     }
@@ -1215,6 +1137,7 @@ impl UspSender {
         self.settle_idle_ticks = 0;
         self.small_dirty_while_stale = 0;
         self.hybrid_retx_cache.clear();
+        self.video_regions.reset();
         if self.resolution_changed_ever {
             self.pending_resolution_sync = true;
         }
@@ -1313,6 +1236,8 @@ impl UspSender {
             self.settled_bgra_valid = false;
             self.settle_idle_ticks = 0;
             self.active_hybrid_roi_sent = false;
+            self.video_regions.reset();
+            self.video_regions.note_unknown();
             self.small_dirty_while_stale = 0;
             self.hybrid_retx_cache.clear();
         }
@@ -1730,6 +1655,7 @@ impl UspSender {
         capture_ts_us: u32,
     ) -> StreamResult<SendFrameReport> {
         self.settled_bgra_valid = false;
+        self.video_regions.note_unknown();
         self.send_desktop_frame_inner(frame, move_hints, capture_ts_us, None, None)
     }
 
@@ -1788,9 +1714,7 @@ impl UspSender {
                     ..SendFrameReport::default()
                 });
             }
-            if self.active_hybrid_roi_sent {
-                self.clear_video_region_roi(self.next_frame_id, capture_ts_us);
-            }
+            self.announce_video_regions(COARSE_GRID, capture_ts_us);
             let video_rep = match captured_gpu {
                 Some(c) => self.send_video_captured_frame(c)?,
                 None => self.send_view_as_video(frame, capture_ts_us)?,
@@ -1804,8 +1728,8 @@ impl UspSender {
             self.retry_full_video = false;
             if let Some(hybrid) = self.hybrid.as_mut() {
                 hybrid.sync_prev_frame(frame);
-                hybrid.mark_video_fallback_for_settle();
             }
+            self.commit_video_regions();
             return Ok(video_rep);
         }
 
@@ -1831,10 +1755,12 @@ impl UspSender {
         if self.hybrid_prev_stale {
             self.request_keyframe();
         }
+        let settle_bytes = self.settle_byte_budget();
         let start = Instant::now();
         let Some(hybrid) = self.hybrid.as_mut() else {
             return Err(StreamError::InvalidConfig("hybrid encoder not initialized"));
         };
+        hybrid.set_settle_byte_budget(settle_bytes);
         let encode_res = match dirty_rects {
             Some(rects) if !rects.is_empty() && move_hints.is_empty() => {
                 hybrid.encode_frame_with_dirty_rects(frame, move_hints, rects)
@@ -1866,7 +1792,27 @@ impl UspSender {
                 let is_settle_frame = update.settle_refine_count() > 0;
                 self.hybrid_roi_buf.clear();
                 self.hybrid_roi_buf
-                    .extend(update.video_regions().iter().take(8).copied());
+                    .extend_from_slice(update.video_regions());
+                // `encode_frame` compared against the last transmitted frame.
+                self.video_regions.set_exact(
+                    update
+                        .damage_tiles()
+                        .map(|(h, ..)| {
+                            HybridRect::new(
+                                u32::from(h.x),
+                                u32::from(h.y),
+                                u32::from(h.width),
+                                u32::from(h.height),
+                            )
+                        })
+                        .chain(
+                            update
+                                .blits()
+                                .iter()
+                                .map(unbezel_stream_hybrid::scroll::BlitOp::dst_rect),
+                        )
+                        .chain(update.video_regions().iter().copied()),
+                );
 
                 if let Err(err) = encode_hybrid_blits(update.blits(), &mut self.blit_payload_buf)
                     .and_then(|_| encode_hybrid_tiles(update, &mut self.tile_payload_buf))
@@ -1904,9 +1850,7 @@ impl UspSender {
                     if let Some(hybrid) = self.hybrid.as_mut() {
                         hybrid.rollback_last_frame_history();
                     }
-                    if self.active_hybrid_roi_sent {
-                        self.clear_video_region_roi(self.next_frame_id, capture_ts_us);
-                    }
+                    self.announce_video_regions(COARSE_GRID, capture_ts_us);
                     let video_res = match captured_gpu {
                         Some(c) => self.send_video_captured_frame(c),
                         None => self.send_view_as_video(frame, capture_ts_us),
@@ -1934,11 +1878,7 @@ impl UspSender {
                         self.settle_idle_ticks = 0;
                         self.small_dirty_while_stale = 0;
                     }
-                    // Arm `HybridEncoder` settle refinement so once motion stops for
-                    // `settle_delay_frames`, static pixels converge back to exact 4:4:4 lossless!
-                    if let Some(hybrid) = self.hybrid.as_mut() {
-                        hybrid.mark_video_fallback_for_settle();
-                    }
+                    self.commit_video_regions();
                     video_rep.encode_us = video_rep.encode_us.saturating_add(encode_us);
                     return Ok(video_rep);
                 }
@@ -1962,7 +1902,10 @@ impl UspSender {
                 }
 
                 if has_video_regions && self.video_encoder.is_some() {
-                    self.emit_staged_video_region_roi(self.next_frame_id, capture_ts_us);
+                    // The tiles are sent. Only the video regions are still missing.
+                    self.video_regions
+                        .set_exact(self.hybrid_roi_buf.iter().copied());
+                    self.announce_video_regions(1, capture_ts_us);
                     let video = match captured_gpu {
                         Some(c) => self.send_video_captured_frame(c),
                         None => self.send_view_as_video(frame, capture_ts_us),
@@ -1973,12 +1916,8 @@ impl UspSender {
                         self.recover_missing_hybrid_video();
                     }
                     let video_rep = video?;
-                    // Keep sender-side settle safety invariants intact while allowing capable
-                    // receivers to preserve bit-exact 4:4:4 pixels outside `video_regions`!
-                    if video_rep.packets_sent > 0
-                        && let Some(hybrid) = self.hybrid.as_mut()
-                    {
-                        hybrid.mark_video_fallback_for_settle();
+                    if video_rep.packets_sent > 0 {
+                        self.commit_video_regions();
                     }
                     report.frame_id = video_rep.frame_id.or(report.frame_id);
                     report.packets_sent += video_rep.packets_sent;
@@ -2007,16 +1946,57 @@ impl UspSender {
         }
     }
 
-    fn emit_staged_video_region_roi(&mut self, effective_frame_id: u32, capture_ts_us: u32) {
-        if self.hybrid_roi_buf.is_empty() {
-            return;
+    /// Tells the viewer which part of its canvas the next video frame replaces. Call this right
+    /// before sending it, and [`Self::commit_video_regions`] once it is on the wire.
+    fn announce_video_regions(&mut self, grid: u32, capture_ts_us: u32) {
+        let (w, h) = (self.config.width, self.config.height);
+        let grid = grid.next_multiple_of(self.config.hybrid.tile_size.clamp(16, 256));
+        self.hybrid_roi_buf.clear();
+        if self.config.mode == StreamMode::HybridAdaptive {
+            self.hybrid_roi_buf
+                .extend_from_slice(self.video_regions.plan(w, h, grid));
         }
+        if !self.hybrid_roi_buf.is_empty() {
+            self.emit_staged_video_region_roi(self.next_frame_id, capture_ts_us);
+        } else if self.active_hybrid_roi_sent {
+            self.clear_video_region_roi(self.next_frame_id, capture_ts_us);
+        }
+    }
+
+    /// Once motion stops, tiles that now show video are sharpened first. The rest of the screen
+    /// is only checked, in case the viewer missed the announcement and used all of the picture.
+    fn commit_video_regions(&mut self) {
+        let shown = self.video_regions.video_sent();
+        if let Some(hybrid) = self.hybrid.as_mut() {
+            if shown.is_empty() {
+                hybrid.mark_video_fallback_for_settle();
+            } else {
+                hybrid.mark_video_regions_for_settle(shown);
+            }
+        }
+    }
+
+    /// Sharpen as fast as the link allows, one frame interval at a time.
+    fn settle_byte_budget(&self) -> usize {
+        if self.config.cc.profile != LinkProfile::WanRelay {
+            return self.settle_bytes_floor;
+        }
+        let rate = self.media_budget.video_target(self.cc.target_bitrate_bps());
+        let per_frame = rate / 8 / u64::from(self.config.fps.max(1));
+        usize::try_from(per_frame)
+            .unwrap_or(usize::MAX)
+            .min(WAN_MAX_SETTLE_BYTES)
+            .max(self.settle_bytes_floor)
+    }
+
+    fn emit_staged_video_region_roi(&mut self, effective_frame_id: u32, capture_ts_us: u32) {
         let tile_size = self.config.hybrid.tile_size.clamp(16, 256) as u16;
         let count = self.hybrid_roi_buf.len();
         let mut payload = [0u8; CONTROL_SYNC_LEN];
         let mut any_sent = false;
-        for idx in 0..count {
-            let rect = self.hybrid_roi_buf[idx];
+        // A viewer that misses one shows the whole frame as video, so send each twice.
+        for idx in 0..count * 2 {
+            let rect = self.hybrid_roi_buf[idx % count];
             let msg = ControlSync::VideoRegionRect {
                 reset_regions: idx == 0,
                 clear_all: false,
@@ -2026,6 +2006,7 @@ impl UspSender {
                 height: rect.height.min(u32::from(u16::MAX)) as u16,
                 tile_size,
                 effective_frame_id,
+                region_count: count as u8,
             };
             if encode_control_sync_into(&msg, &mut payload).is_err() {
                 continue;
@@ -2065,6 +2046,7 @@ impl UspSender {
             height: 0,
             tile_size: self.config.hybrid.tile_size.clamp(16, 256) as u16,
             effective_frame_id,
+            region_count: 0,
         };
         let mut payload = [0u8; CONTROL_SYNC_LEN];
         if encode_control_sync_into(&msg, &mut payload).is_err() {
@@ -2220,6 +2202,7 @@ impl UspSender {
 
         if has_blits || has_tiles {
             self.hybrid_frames_sent += 1;
+            self.video_regions.tiles_sent();
         }
         Ok(())
     }
@@ -2282,9 +2265,7 @@ impl UspSender {
             return Ok(None);
         }
 
-        if self.active_hybrid_roi_sent {
-            self.clear_video_region_roi(self.next_frame_id, frame.capture_ts_us as u32);
-        }
+        self.announce_video_regions(COARSE_GRID, frame.capture_ts_us as u32);
         let video_rep = self.send_video_captured_frame(frame)?;
         if video_rep.packets_sent == 0 {
             // Frame was deferred under WAN backpressure: never clear pending keyframe state or
@@ -2292,6 +2273,7 @@ impl UspSender {
             return Ok(Some(video_rep));
         }
         self.settle_idle_ticks = 0;
+        self.commit_video_regions();
 
         // If only tiny regions have changed for >= `resync_threshold` consecutive frames while
         // staying on GPU video (e.g. continuous typing right after switching windows), sync
@@ -2339,7 +2321,6 @@ impl UspSender {
                 && let Some(hybrid) = self.hybrid.as_mut()
             {
                 hybrid.sync_prev_frame(view);
-                hybrid.mark_video_fallback_for_settle();
                 self.hybrid_prev_stale = false;
                 self.settled_bgra_valid = true;
                 self.small_dirty_while_stale = 0;
@@ -2349,9 +2330,6 @@ impl UspSender {
 
         self.hybrid_prev_stale = true;
         self.settled_bgra_valid = false;
-        if let Some(hybrid) = self.hybrid.as_mut() {
-            hybrid.mark_video_fallback_for_settle();
-        }
         Ok(Some(video_rep))
     }
 
@@ -2367,6 +2345,7 @@ impl UspSender {
         if frame.width != self.config.width || frame.height != self.config.height {
             let _ = self.reconfigure_resolution(frame.width, frame.height, None)?;
         }
+        self.video_regions.note_capture(frame);
 
         // Never skip the initial keyframe even if OS desktop duplication reports `is_idle` on the
         // first static grab; while post-video settle refinement is pending, advance budgeted settle
@@ -3069,8 +3048,11 @@ impl UspSender {
         let pkts = usize::from(summary.data_k) + usize::from(summary.parity_m);
         if pkts > 0 {
             let start_seq = self.next_packet_seq.wrapping_sub(pkts as u16);
+            let now_us = monotonic_now_us();
             self.twcc
-                .record_range(start_seq, pkts, capture_ts_us, monotonic_now_us());
+                .record_range(start_seq, pkts, capture_ts_us, now_us);
+            self.delivery
+                .record(start_seq, pkts, summary.wire_bytes, now_us);
         }
         report.frame_id = Some(frame_id);
         report.packets_sent += pkts;
@@ -3181,8 +3163,29 @@ impl UspSender {
             now_us,
             |seq| transport.tx_queue_wait_us(seq),
         );
-        if let Some(rtt_us) = twcc_cal.tx_rtt_us {
+        // Heartbeats on a still screen repeat the last ACK. Its age is not an RTT.
+        if let Some(rtt_us) = twcc_cal.tx_rtt_us
+            && self.last_rtt_seq != twcc_cal.matched_media_seq
+        {
+            self.last_rtt_seq = twcc_cal.matched_media_seq;
             self.last_twcc_rtt_us = Some(rtt_us);
+        }
+        let losses = self.cc.loss_tracker();
+        let losses = (losses.total_lost(), losses.total_delivered());
+        let wan = self.config.cc.profile == LinkProfile::WanRelay;
+        if let Some(path) = self
+            .delivery
+            .on_ack(&ack, now_us, losses, |seq| transport.tx_queue_wait_us(seq))
+        {
+            let target = self.cc.target_bitrate_bps();
+            if wan {
+                let floor = self.config.cc.min_bitrate_bps;
+                self.media_budget.observe(now_us, path, target, floor);
+            } else {
+                let initial = self.config.cc.initial_bitrate_bps;
+                let state = self.lan_judge.judge(path, target, initial);
+                self.cc.on_path_state(now_us, state, path.delivered_bps);
+            }
         }
         let queue_delay_us = twcc_cal.calibrated_queue_delay_us;
         let congestion_warning = ack.flags.contains(FeedbackFlags::CONGESTION_WARNING);
@@ -3224,17 +3227,6 @@ impl UspSender {
             _ => true,
         };
         if is_fresh_media_feedback {
-            if self.config.cc.profile == LinkProfile::WanRelay {
-                self.media_budget.observe(
-                    now_us,
-                    delivery_rate_bps,
-                    self.cc.target_bitrate_bps(),
-                    self.config.cc.min_bitrate_bps,
-                    (self.transport.kind()
-                        == unbezel_stream_transport::TransportKind::EncryptedRelay)
-                        .then_some(self.wire_bytes_sent),
-                );
-            }
             self.last_cc_feedback_sig = Some((
                 twcc_cal.matched_media_seq,
                 media_metrics.0,
@@ -3242,8 +3234,10 @@ impl UspSender {
                 media_metrics.2,
                 media_metrics.3,
             ));
-            self.cc
-                .on_rate_feedback(now_us, queue_delay_us, delay_gradient, delivery_rate_bps);
+            if wan {
+                self.cc
+                    .on_rate_feedback(now_us, queue_delay_us, delay_gradient, delivery_rate_bps);
+            }
         }
 
         if let Some(pacer) = self.pacer.as_ref() {
@@ -3682,100 +3676,13 @@ fn copy_view_to_bgra(frame: HybridFrameView<'_>, dst: &mut [u8]) {
 mod tests {
     mod commit;
     mod display;
+    mod regions;
 
     use super::*;
     use unbezel_stream_proto::MAX_FRAME_ID;
     use unbezel_stream_transport::{
         InMemoryQuicDatagramPair, QuicDatagramConfig, QuicDatagramFallback,
     };
-
-    #[test]
-    fn relay_rate_mismatch_limits_media_even_with_empty_local_queue() {
-        let mut budget = WanMediaBudget::default();
-        let target = 32_000_000;
-        let mut bytes = 1_000_000;
-        let mut sample = |now, increment| {
-            bytes += increment;
-            budget.observe(now, 4_000_000, target, 2_000_000, Some(bytes));
-            budget.apply(target)
-        };
-        assert_eq!(sample(0, 0), target);
-        // Fully delivered 4 Mbps, then a short burst and a pause.
-        assert_eq!(sample(200_000, 100_000), target);
-        assert_eq!(sample(400_000, 300_000), target);
-        assert_eq!(sample(600_000, 0), target);
-        assert_eq!(sample(800_000, 300_000), target);
-        assert_eq!(sample(1_000_000, 300_000), 25_600_000);
-        assert!(sample(1_200_000, 300_000) < 25_600_000);
-        assert_eq!(sample(3_000_000, 0), target);
-    }
-
-    #[test]
-    fn hybrid_quic_reserves_overhead_once_and_never_exceeds_cc() {
-        let mut budget = WanMediaBudget {
-            video_probe: Some(13_500_000),
-            ..WanMediaBudget::default()
-        };
-        assert_eq!(
-            budget.hybrid_quic_video_target(32_000_000, 0.35),
-            10_000_000
-        );
-        assert_eq!(budget.video_target(32_000_000), 13_500_000);
-        assert_eq!(budget.hybrid_quic_video_target(8_000_000, 0.35), 8_000_000);
-        budget.limit = Some(5_000_000);
-        assert_eq!(budget.hybrid_quic_video_target(32_000_000, 0.35), 5_000_000);
-    }
-
-    #[test]
-    fn wan_video_only_probes_on_demonstrated_throughput() {
-        let mut budget = WanMediaBudget {
-            video_probe: Some(8_000_000),
-            ..WanMediaBudget::default()
-        };
-        let target = 32_000_000;
-        for n in 0..20 {
-            budget.observe(n * 200_000, 1_500_000, target, 2_000_000, None);
-        }
-        assert_eq!(budget.video_target(target), 8_000_000);
-        assert_eq!(budget.apply(target), target);
-        for n in 20..50 {
-            budget.observe(n * 200_000, target, target, 2_000_000, None);
-            if n == 20 {
-                assert_eq!(budget.video_target(target), 8_500_000);
-            }
-        }
-        assert_eq!(budget.video_target(target), target);
-        assert_eq!(budget.video_target(2_000_000), 2_000_000);
-        assert_eq!(WanMediaBudget::default().video_target(target), target);
-    }
-
-    #[test]
-    fn wan_media_budget_requires_sustained_backlog_and_recovers() {
-        let mut budget = WanMediaBudget::default();
-        let target = 32_000_000;
-        let sample = |budget: &mut WanMediaBudget, now, queue, rate| {
-            budget.begin_capture(queue);
-            budget.observe(now, rate, target, 2_000_000, None);
-            budget.apply(target)
-        };
-        // A low delivery rate alone can mean an easy-to-compress scene.
-        for n in 0..10 {
-            budget.observe(n * 250_000, 4_000_000, target, 2_000_000, None);
-            assert_eq!(budget.apply(target), target);
-        }
-        let mut budget = WanMediaBudget::default();
-        assert_eq!(sample(&mut budget, 0, 30, 8_000_000), target);
-        assert_eq!(sample(&mut budget, 30_000, 30, 8_000_000), target);
-        assert_eq!(sample(&mut budget, 250_000, 30, 8_000_000), 25_600_000);
-        assert_eq!(budget.apply(2_000_000), 2_000_000);
-        for n in 2..=7 {
-            sample(&mut budget, n * 250_000, 30, 8_000_000);
-        }
-        assert_eq!(budget.apply(target), 7_200_000);
-        assert!(sample(&mut budget, 2_000_000, 0, 8_000_000) > 7_200_000);
-        assert_eq!(sample(&mut budget, 3_500_000, 0, 1_000), target);
-        assert_eq!(sample(&mut budget, 3_750_000, 20, 1_000), target);
-    }
 
     #[test]
     fn sack_checkpoints_for_one_capture_do_not_throttle_decode() {

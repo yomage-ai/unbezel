@@ -39,8 +39,21 @@ fn roi([path, mask, sharp, pending, left, right, shown_l, shown_r]: [u64; 8]) {
         rx.compositor_has_base = true;
         rx.compositor_sharp_valid = true;
         let fid = |n: u32| (origin + n) & 0xFF_FFFF;
+        let mut latest = 0;
         for op in path.to_string().bytes().map(|b| u32::from(b - b'0')) {
             match op {
+                9 if latest >= 2 => {}
+                9 => rx.stage_video_region_rect(
+                    fid(latest + 1),
+                    true,
+                    false,
+                    if latest == 1 { 64 } else { 0 },
+                    0,
+                    64,
+                    64,
+                    64,
+                    2,
+                ),
                 1..=3 | 7 => rx.stage_video_region_rect(
                     fid(if op == 7 { 0 } else { op }),
                     true,
@@ -50,9 +63,11 @@ fn roi([path, mask, sharp, pending, left, right, shown_l, shown_r]: [u64; 8]) {
                     64,
                     64,
                     64,
+                    u8::from(op < 3),
                 ),
                 4..=6 => {
-                    let id = fid(op - 3);
+                    latest = op - 3;
+                    let id = fid(latest);
                     let color = (op - 3) as u8;
                     let pixels = [color, color, color, 255].repeat(128 * 64);
                     rx.finish_decoded_video_frame(
@@ -101,6 +116,13 @@ fn roi([path, mask, sharp, pending, left, right, shown_l, shown_r]: [u64; 8]) {
 #[test]
 fn delayed_clear_cannot_erase_newer_active_roi() {
     roi([147, 1, 1, 1, 0, 0, 1, 0]);
+}
+
+#[test]
+fn a_lost_region_message_shows_the_whole_video_frame() {
+    roi([94, 0, 0, 1, 0, 0, 1, 1]);
+    // The repeated message completes the set.
+    roi([914, 1, 1, 1, 0, 0, 1, 0]);
 }
 
 #[test]

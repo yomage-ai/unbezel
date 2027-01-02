@@ -3623,7 +3623,7 @@ pub(super) fn spawn_receiver_worker(args: ReceiverWorkerArgs) -> Result<JoinHand
     std::thread::Builder::new()
         .name(format!("unbezel-usp-rx-{session_id}"))
         .spawn(move || {
-            let _guard = WorkerCountGuard(active_workers);
+            let _guard = WorkerCountGuard::new(active_workers);
             let _done = FinishFlagGuard(Arc::clone(&args.finished));
             ReceiverPipeline::new(args, presentation).run();
         })

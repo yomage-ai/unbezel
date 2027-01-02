@@ -7,6 +7,7 @@ mod heartbeat;
 pub(crate) use heartbeat::IDLE_TIMEOUT_MS;
 mod mobile;
 mod notify;
+mod path_upgrade;
 mod screens;
 mod table_metadata;
 pub mod wol;
@@ -96,6 +97,17 @@ pub const USP_PATH_UPGRADED: &str = "peer disconnected: upgraded connection path
 pub use crate::usp_stream::USP_PREWARM_SKIPPED_DISPLAY_ASLEEP;
 
 const PATH_UPGRADE_CLOSE: &str = "upgraded connection path";
+/// Both devices dialled at once, and the other connection was kept.
+const GLARE_CLOSE: &str = "glare loser";
+const INFERIOR_PATH_CLOSE: &str = "inferior path glare loser";
+const REPLACED_CLOSE: &str = "replaced by newer connection";
+/// Reasons for closing a connection that another one to the same peer has already replaced.
+const SUPERSEDED: [&str; 4] = [
+    PATH_UPGRADE_CLOSE,
+    GLARE_CLOSE,
+    INFERIOR_PATH_CLOSE,
+    REPLACED_CLOSE,
+];
 const PATH_UPGRADE_GRACE: Duration = Duration::from_millis(500);
 
 const PENDING_RPC_TTL: Duration = Duration::from_secs(20);
@@ -983,6 +995,12 @@ pub enum HubCommand {
         target: DeviceId,
         signal: Box<WanP2pSignal>,
     },
+    /// Replaces the peer's connection with this better one as soon as both sides are ready.
+    /// Requires [`ControlCapabilities::PATH_HANDOFF`]; exactly one side must lead.
+    UpgradePath {
+        session: PeerSession,
+        leader: bool,
+    },
     /// Records a privacy-safe cross-WAN P2P upgrade attempt into [`DiagnosticsSnapshot::p2p`]
     /// and the flight recorder so both local and remote diagnostic bundles capture it.
     RecordP2pAttempt(Box<P2pAttemptRecord>),
@@ -1318,6 +1336,13 @@ pub enum HubNotification {
     WanP2pReady {
         peer_id: DeviceId,
         full_fingerprint_hex: String,
+        /// The connection may be replaced while the peer is in use (`UpgradePath`).
+        supports_handoff: bool,
+    },
+    /// An `UpgradePath` ended. On an error the peer keeps its current connection.
+    PathUpgradeFinished {
+        peer_id: DeviceId,
+        result: Result<(), String>,
     },
     /// Peer delivered an authenticated cross-WAN P2P NAT hole-punching signal over mTLS QUIC.
     WanP2pSignalReceived {
@@ -1632,6 +1657,10 @@ impl DeskHubClient {
             target,
             signal: Box::new(signal),
         })
+    }
+
+    pub fn upgrade_path(&self, session: PeerSession, leader: bool) -> Result<(), String> {
+        self.send(HubCommand::UpgradePath { session, leader })
     }
 
     /// Records a privacy-safe cross-WAN P2P upgrade attempt into runtime diagnostics.
@@ -2459,6 +2488,11 @@ impl DeskHubHandle {
 type FileBatch = (Vec<FileEntry>, Vec<(String, PathBuf)>);
 
 enum PeerWireEvent {
+    PathUpgradeReady {
+        peer_id: DeviceId,
+        id: u64,
+        ready: bool,
+    },
     DirectFilesReady {
         target: DeviceId,
         generation: u64,
@@ -2607,10 +2641,35 @@ struct ConnectedPeer {
     last_pointer_rx_at: Option<Instant>,
     last_pointer_tx_at: Option<Instant>,
     last_activity: Instant,
+    /// Milliseconds from `connected_at` to the last message that was not merely periodic.
+    exchanged_ms: AtomicU64,
     tasks: [JoinHandle<()>; 4],
 }
 
+const fn is_heartbeat(msg: &ControlMessage) -> bool {
+    matches!(
+        msg,
+        ControlMessage::Heartbeat { .. } | ControlMessage::HeartbeatAck { .. }
+    )
+}
+
+/// Repeated on a timer whether or not anything happens.
+const fn is_periodic(msg: &ControlMessage) -> bool {
+    is_heartbeat(msg) || matches!(msg, ControlMessage::ModifierSync { .. })
+}
+
 impl ConnectedPeer {
+    fn note_exchange(&self) {
+        let at = u64::try_from(self.connected_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.exchanged_ms.store(at, Ordering::Relaxed);
+    }
+
+    fn exchanged_within(&self, window: Duration, now: Instant) -> bool {
+        let at =
+            self.connected_at + Duration::from_millis(self.exchanged_ms.load(Ordering::Relaxed));
+        now.saturating_duration_since(at) < window
+    }
+
     fn enqueue(
         &self,
         peer_id: &DeviceId,
@@ -2629,6 +2688,9 @@ impl ConnectedPeer {
     ) -> Result<(), String> {
         if expires_at.is_some_and(|exp| Instant::now() >= exp) {
             return Err("control message expired before enqueue".to_owned());
+        }
+        if !is_periodic(&msg) {
+            self.note_exchange();
         }
         if let Err(reason) = self.control.try_send_with_expiry(msg, expires_at) {
             if reason == "control message expired before enqueue" {
@@ -2934,6 +2996,8 @@ pub struct DeskHubRuntime {
     auto_alt_slide_override: bool,
     next_wake_req_id: u64,
     next_display_profile_req_id: u64,
+    path_upgrades: HashMap<DeviceId, path_upgrade::PathUpgrade>,
+    next_path_upgrade_id: u64,
     pending_wakes: HashMap<DeviceId, workspace::PendingWakeRequest>,
     pending_dormant_slide_display: HashMap<DeviceId, u32>,
     active_display_profiles: HashMap<(DeviceId, u32), workspace::ActiveDisplayProfile>,
@@ -3207,6 +3271,8 @@ impl DeskHubRuntime {
             auto_alt_slide_override: false,
             next_wake_req_id: 1_u64 << 32,
             next_display_profile_req_id: 0,
+            path_upgrades: HashMap::new(),
+            next_path_upgrade_id: 0,
             pending_wakes: HashMap::new(),
             pending_dormant_slide_display: HashMap::new(),
             active_display_profiles: HashMap::new(),
@@ -3257,6 +3323,9 @@ impl DeskHubRuntime {
     ) -> mpsc::UnboundedReceiver<PlatformEvent> {
         let mut hb_tick = time::interval(self.config.heartbeat_interval);
         hb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let mut upgrade_tick = time::interval(path_upgrade::POLL_INTERVAL);
+        upgrade_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         let mut cb_tick = time::interval(Duration::from_millis(300));
         cb_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -3384,6 +3453,9 @@ impl DeskHubRuntime {
                 }, if space_watcher.is_some() => {
                     self.poll_screens();
                 }
+                _ = upgrade_tick.tick(), if !self.path_upgrades.is_empty() => {
+                    self.poll_path_upgrades();
+                }
                 _ = hb_tick.tick(), if !self.peers.is_empty() => {
                     self.poll_screens();
                     self.handle_heartbeat_tick();
@@ -3440,12 +3512,23 @@ impl DeskHubRuntime {
         plat_rx
     }
 
-    #[allow(clippy::too_many_lines)]
     fn add_peer(
         &mut self,
         session: PeerSession,
         preferred_edge: Option<Edge>,
         origin_mm: Option<(f32, f32)>,
+    ) {
+        self.install_peer(session, preferred_edge, origin_mm, None);
+    }
+
+    /// `first` goes out before any other message on this connection.
+    #[allow(clippy::too_many_lines)]
+    fn install_peer(
+        &mut self,
+        session: PeerSession,
+        preferred_edge: Option<Edge>,
+        origin_mm: Option<(f32, f32)>,
+        first: Option<ControlMessage>,
     ) {
         if session.table_only() {
             session.close("table links cannot enter a desk");
@@ -3542,6 +3625,10 @@ impl DeskHubRuntime {
                 });
             }
         });
+
+        if let Some(first) = first {
+            let _ = control.try_send(first);
+        }
 
         let initial_rtt = session.rtt();
         let rtt_ms = initial_rtt.as_secs_f64() * 1000.0;
@@ -3693,6 +3780,7 @@ impl DeskHubRuntime {
                 last_pointer_rx_at: None,
                 last_pointer_tx_at: None,
                 last_activity: now,
+                exchanged_ms: AtomicU64::new(0),
                 tasks: [dg_task, ctrl_task, bulk_task, writer_task],
             },
         );
@@ -3931,6 +4019,7 @@ impl DeskHubRuntime {
                 let _ = self.notify_tx.send(HubNotification::WanP2pReady {
                     peer_id: peer_id.clone(),
                     full_fingerprint_hex,
+                    supports_handoff: negotiated_caps.contains(ControlCapabilities::PATH_HANDOFF),
                 });
             }
             if v4_supports_space_sync {
@@ -3979,7 +4068,7 @@ impl DeskHubRuntime {
         }
         let within_glare_window = now.saturating_duration_since(existing.connected_at) < GLARE_WINDOW;
         if within_glare_window && incoming_rank < existing_rank {
-            incoming.close("inferior path glare loser");
+            incoming.close(INFERIOR_PATH_CLOSE);
             return true;
         }
         if within_glare_window && existing.is_outbound != incoming_is_outbound {
@@ -3998,7 +4087,7 @@ impl DeskHubRuntime {
                         "kept existing {existing_dir} winner (gen={existing_gen}); closed incoming {incoming_dir} glare loser"
                     ),
                 );
-                incoming.close("glare loser");
+                incoming.close(GLARE_CLOSE);
                 return true;
             }
 
@@ -4012,13 +4101,13 @@ impl DeskHubRuntime {
             // Replace cleanly without firing spurious disconnect or injector.release_all();
             // any pending Disconnected event from the old connection carries `existing_gen`
             // and is ignored once the winning connection installs a higher `conn_gen`.
-            self.replace_existing_peer(peer_id, now_ms, "glare loser", false);
+            self.replace_existing_peer(peer_id, now_ms, GLARE_CLOSE, false);
             return false;
         }
 
         // Same direction (e.g. real fast-reconnect after drop) or outside glare window:
         // preserve full replacement semantics including injector.release_all().
-        self.replace_existing_peer(peer_id, now_ms, "replaced by newer connection", true);
+        self.replace_existing_peer(peer_id, now_ms, REPLACED_CLOSE, true);
         false
     }
 
@@ -4044,18 +4133,18 @@ impl DeskHubRuntime {
                 .retain(|(id, _, _, _), _| id != peer_id);
             self.fail_pending_inline_acks_for_peer(peer_id);
             self.fail_pending_rpcs_for_peer(peer_id, reason);
-            self.interrupt_relay_viewer_setup(peer_id, reason);
-            self.usp_streams.stop_all_for_peer(peer_id, reason);
+            // To a stream, every replacement is the same: open again on the new connection.
+            self.interrupt_relay_viewer_setup(peer_id, PATH_UPGRADE_CLOSE);
+            self.usp_streams
+                .stop_all_for_peer(peer_id, PATH_UPGRADE_CLOSE);
             self.active_ubr3_media_leases
                 .retain(|_, lease| lease.peer_id != *peer_id);
             self.clear_usp_viewer_for_peer(peer_id);
             if release_inputs {
-                self.fail_pending_usp_cap_start_for_peer(peer_id, reason);
                 self.restore_display_profiles_for_peer(Some(peer_id));
                 self.teardown_privacy_curtain_for_peer(Some(peer_id), false);
-            } else if reason == PATH_UPGRADE_CLOSE
-                && let Some(pending) = self.pending_usp_cap_starts.remove(peer_id)
-            {
+            }
+            if let Some(pending) = self.pending_usp_cap_starts.remove(peer_id) {
                 let err = USP_PATH_UPGRADED.to_owned();
                 let _ = self.notify_tx.send(HubNotification::UspStreamStopped {
                     request_id: pending.request.request_id,
@@ -4466,6 +4555,7 @@ impl DeskHubRuntime {
                 return;
             }
             peer.last_activity = Instant::now();
+            peer.note_exchange();
             peer.entry_warp.allows_input()
         };
         self.flight.inc_datagrams_rx_by(merged as u64);
@@ -4499,6 +4589,7 @@ impl DeskHubRuntime {
                 .map(|prev| now.saturating_duration_since(prev).as_millis() as u64);
             peer.last_pointer_rx_at = Some(now);
             peer.last_activity = now;
+            peer.note_exchange();
             (gap, peer.entry_warp.allows_input())
         };
         self.flight.inc_datagrams_rx_by(merged as u64);
@@ -4560,6 +4651,12 @@ impl DeskHubRuntime {
                     return;
                 }
                 peer.last_activity = Instant::now();
+                if !matches!(
+                    frame,
+                    DatagramFrame::Ping { .. } | DatagramFrame::Pong { .. }
+                ) {
+                    peer.note_exchange();
+                }
                 self.flight.inc_datagrams_rx();
                 self.handle_incoming_datagram(&peer_id, frame);
             }
@@ -4575,13 +4672,11 @@ impl DeskHubRuntime {
                     return;
                 }
                 peer.last_activity = Instant::now();
-                peer.heartbeat.received(
-                    peer.last_activity,
-                    matches!(
-                        msg,
-                        ControlMessage::Heartbeat { .. } | ControlMessage::HeartbeatAck { .. }
-                    ),
-                );
+                peer.heartbeat
+                    .received(peer.last_activity, is_heartbeat(&msg));
+                if !is_periodic(&msg) {
+                    peer.note_exchange();
+                }
                 self.handle_incoming_control(&peer_id, conn_gen, msg).await;
             }
             PeerWireEvent::Bulk {
@@ -4655,10 +4750,11 @@ impl DeskHubRuntime {
                 // The authenticated QUIC close can beat AddPeer on another
                 // channel. Only an actual higher-ranked replacement can trigger
                 // recovery. A close reason alone must never start a stream.
-                if peer
-                    .session
-                    .remote_closed_with(PATH_UPGRADE_CLOSE.as_bytes())
-                    && (self.in_flight_relayed_offers.contains_key(&peer_id)
+                if self.path_upgrades.contains_key(&peer_id)
+                    || SUPERSEDED
+                        .iter()
+                        .any(|reason| peer.session.remote_closed_with(reason.as_bytes()))
+                        && (self.in_flight_relayed_offers.contains_key(&peer_id)
                         || self.active_usp_viewers.contains_key(&peer_id)
                         || self.pending_usp_cap_starts.contains_key(&peer_id))
                 {
@@ -4677,6 +4773,9 @@ impl DeskHubRuntime {
                 } else {
                     self.remove_peer_internal(&peer_id, &reason, false);
                 }
+            }
+            PeerWireEvent::PathUpgradeReady { peer_id, id, ready } => {
+                self.on_path_upgrade_ready(&peer_id, id, ready);
             }
             PeerWireEvent::UpgradeExpired {
                 peer_id,
@@ -4894,6 +4993,7 @@ impl DeskHubRuntime {
                             })
                             .is_ok()
                         {
+                            peer.note_exchange();
                             self.flight.inc_datagrams_tx();
                         }
                     }
@@ -5148,6 +5248,7 @@ impl DeskHubRuntime {
                 self.add_peer(session, preferred_edge, origin_mm);
             }
             HubCommand::RemovePeer { device_id } => {
+                self.end_path_upgrade(&device_id, "user disconnected");
                 self.remove_peer_internal(&device_id, "user disconnected", true);
             }
             HubCommand::UpdateDevicePosition {
@@ -6726,6 +6827,9 @@ impl DeskHubRuntime {
                     let _ = self.enqueue_control(&target, ControlMessage::WanP2pSignal(signal));
                 }
             }
+            HubCommand::UpgradePath { session, leader } => {
+                self.begin_path_upgrade(session, leader);
+            }
             HubCommand::RecordP2pAttempt(record) => {
                 self.flight.record_p2p_attempt(*record);
             }
@@ -7639,6 +7743,7 @@ impl DeskHubRuntime {
                         let _ = self.notify_tx.send(HubNotification::WanP2pReady {
                             peer_id: peer_id.clone(),
                             full_fingerprint_hex,
+                            supports_handoff: false,
                         });
                     }
                     return;
@@ -11976,6 +12081,7 @@ impl DeskHubRuntime {
                         DatagramFrame::PointerDelta { .. } | DatagramFrame::PointerWarp { .. }
                     );
                     if peer.session.send_datagram(&frame).is_ok() {
+                        peer.note_exchange();
                         self.flight.inc_datagrams_tx();
                         if is_pointer {
                             let now = Instant::now();
@@ -13002,6 +13108,9 @@ impl DeskHubRuntime {
     }
 
     fn shutdown_all_peers(&mut self) {
+        for peer_id in self.path_upgrades.keys().cloned().collect::<Vec<_>>() {
+            self.end_path_upgrade(&peer_id, "hub shut down");
+        }
         self.active_usp_viewers.clear();
         self.active_ubr3_media_leases.clear();
         self.in_flight_relayed_offers.clear();
@@ -13604,6 +13713,12 @@ mod tests {
 
     #[tokio::test]
     async fn remote_upgrade_close_without_replacement_expires_only_its_own_generation() {
+        for reason in SUPERSEDED {
+            superseded_close_waits_for_its_replacement(reason).await;
+        }
+    }
+
+    async fn superseded_close_waits_for_its_replacement(close: &str) {
         let local = make_device("viewer", Platform::Windows, 640, 360, 14.0);
         let peer = make_device("sender", Platform::MacOs, 640, 360, 14.0);
         let a = bind_test_node(&local);
@@ -13626,12 +13741,9 @@ mod tests {
                 request_id: 27,
             },
         );
-        remote.unwrap().close(PATH_UPGRADE_CLOSE);
+        remote.unwrap().close(close);
         tokio::time::timeout(Duration::from_secs(4), async {
-            while !hub.peers[&id]
-                .session
-                .remote_closed_with(PATH_UPGRADE_CLOSE.as_bytes())
-            {
+            while !hub.peers[&id].session.remote_closed_with(close.as_bytes()) {
                 tokio::task::yield_now().await;
             }
         })
@@ -13730,6 +13842,12 @@ mod tests {
 
     #[tokio::test]
     async fn path_upgrade_notifies_pending_usp_cap_start_with_usp_path_upgraded() {
+        for reason in SUPERSEDED {
+            pending_stream_start_is_told_to_open_again(reason).await;
+        }
+    }
+
+    async fn pending_stream_start_is_told_to_open_again(close: &str) {
         let local = make_device("viewer", Platform::Windows, 640, 360, 14.0);
         let peer = make_device("sender", Platform::MacOs, 640, 360, 14.0);
         let a = bind_test_node(&local);
@@ -13758,7 +13876,7 @@ mod tests {
                 deadline: Instant::now() + Duration::from_secs(5),
             },
         );
-        hub.replace_existing_peer(&peer_id, 1000, PATH_UPGRADE_CLOSE, false);
+        hub.replace_existing_peer(&peer_id, 1000, close, close == REPLACED_CLOSE);
         assert!(hub.pending_usp_cap_starts.is_empty());
         assert_eq!(rx.try_recv().unwrap(), Err(USP_PATH_UPGRADED.to_owned()));
         let mut saw_upgrade = false;
@@ -15214,6 +15332,7 @@ mod tests {
 
     mod focus_contract;
     mod mesh;
+    mod path_upgrade;
     mod privacy_curtain;
     mod revocation;
 

@@ -404,6 +404,26 @@ impl DisplaySleepAssertionGuard {
     }
 }
 
+/// Lets waits of a few milliseconds end on time while media is flowing.
+///
+/// Windows stretches such waits to its 15.6 ms tick by default. The send pacer then lets out about
+/// one jumbo packet per tick, a third of a 30 Mbps target. Other systems need nothing.
+#[derive(Debug)]
+pub struct FineTimerGuard {
+    #[cfg(target_os = "windows")]
+    _inner: Option<crate::win::timer::FineTimer>,
+}
+
+impl FineTimerGuard {
+    #[must_use]
+    pub fn acquire() -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            _inner: crate::win::timer::FineTimer::acquire(),
+        }
+    }
+}
+
 /// Stateful host keep-awake controller that acquires/releases [`SystemSleepAssertionGuard`] only
 /// on power-state transitions and guarantees cleanup on `Drop`.
 #[derive(Debug, Default)]
@@ -729,6 +749,23 @@ impl Drop for PrivacyCurtainGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn fine_timer_ends_short_waits_on_time() {
+        let _timer = FineTimerGuard::acquire();
+        let start = Instant::now();
+        for _ in 0..20 {
+            let _ = std::sync::Condvar::new()
+                .wait_timeout(Mutex::new(()).lock().unwrap(), Duration::from_millis(2));
+        }
+        // 20 default ticks take more than 300 ms.
+        assert!(
+            start.elapsed() < Duration::from_millis(150),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     #[test]
     fn triple_esc_tracker_triggers_only_within_window() {

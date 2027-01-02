@@ -494,6 +494,7 @@ fn golden_payload_codecs_cursor_control_and_fec_prefix() {
             height: 540,
             tile_size: 64,
             effective_frame_id: 0x0012_3457,
+            region_count: 3,
         },
         ControlSync::nack(0x00AB_CDEF, 64, 0x8000_0000_0000_0105),
     ];

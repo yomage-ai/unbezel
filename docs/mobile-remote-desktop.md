@@ -47,7 +47,7 @@
 | 层次 | 新增/扩展项 | 兼容性与设计约束 |
 | --- | --- | --- |
 | **`ControlMessage`（尾部追加）** | Tag `73`：`InputText { generation, text }`；Tag `74`：`InputFeedback { code, message }`（含 Windows `SasElevationRequired`）；Tag `75`：`WakeOnLanRequest`；Tag `76`：`WakeOnLanResult` | 原有 Tag `0..=72` 零位移；旧对端不支持 `INPUT_TEXT` 时自动回退 |
-| **`ControlCapabilities`** | Bit `19`：`INPUT_TEXT`；Bit `20`：`WAKE_ON_LAN` | 按位协商，未声明的对端自动隐藏或降级 |
+| **`ControlCapabilities`** | Bit `19`：`INPUT_TEXT`；Bit `20`：`WAKE_ON_LAN`；Bit `21`：`PATH_HANDOFF`（仅桌面端声明，手机端连接升级的时机不变） | 按位协商，未声明的对端自动隐藏或降级 |
 | **`v4` 握手 TLV** | `TLV_TAG_DISPLAY_METADATA`（`0x0003`，多屏 2D 坐标/缩放/主屏标记）；`TLV_TAG_WOL_MAC_ADDRS`（`0x0004`，个人空间 WoL MAC 列表） | 未知 TLV 按规范安全跳过 |
 | **热路径零分配路由** | `route_token: u64` 查表 + `FastInputController` 相对指针/滚轮/按键直发 + 心跳周期 `ModifierSync` | 120 Hz 触摸位移零字符串/哈希分配，实时控制态由 `SetViewOnly` 独立门控 |
 | **`unbezel-mobile` 控制面契约** | 新增 8 个 `MobileAction`（`set_remote_privacy_curtain`、`set_remote_view_only`、`set_remote_audio_muted`、`set_app_foreground`、`notify_network_changed`、`send_wake_on_lan`、`set_away_desktop_notifications`、`send_remote_input_text`）及扩展 `RemoteDisplayUi` / `RemoteUiSnapshot` 字段 | `MobileUiSnapshot` 严格维持纯元数据 JSON（`<= 16,384 B` 门控，零像素/位图/PCM），1:1 校验 `mobile_action_contract.json` |

@@ -20,7 +20,7 @@ RULES = {
     "HybridRoi": ("Canvas", RX, {
         "stream/src/receiver.rs": r"roi|video_region|compositor_sharp|deferred_video|finish_decoded_video",
         "stream/src/sender.rs": r"roi|video_region",
-        "stream-proto/src/payload.rs": r"VideoRegionRect|reset_regions|clear_all",
+        "stream-proto/src/payload.rs": r"VideoRegionRect|reset_regions|clear_all|region_count",
     }),
     "EncoderRecovery": ("CleanSkip", TX, {
         "stream/src/sender.rs": r"video_attempt|encode_and_transmit_video|vbv|pending_hybrid_keyframe|keyframe|ltr",

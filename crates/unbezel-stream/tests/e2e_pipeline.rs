@@ -109,39 +109,29 @@ fn bind_loopback_pair(
 
 // Both endpoints share a test thread. A blocking receive can sleep through
 // the NACK window on Windows, leaving the sender unable to service feedback.
-fn try_poll_desktop(
-    sender: &mut UspSender,
-    receiver: &mut UspReceiver,
-    report: unbezel_stream::SendFrameReport,
-    timeout: Duration,
-) -> Option<ReceivedFrame> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let frame = receiver.poll_frame(Duration::ZERO).expect("poll desktop");
-        sender.poll_feedback().expect("process feedback");
-        if let Some(frame) = frame {
-            assert!(
-                matches!(frame, ReceivedFrame::Desktop { frame_id, .. }
-                if Some(frame_id) == report.frame_id),
-                "unexpected frame {frame:?}, sent {report:?}"
-            );
-            return Some(frame);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::yield_now();
-    }
-}
-
-fn poll_desktop(
+fn poll_sent_frame(
     sender: &mut UspSender,
     receiver: &mut UspReceiver,
     report: unbezel_stream::SendFrameReport,
     batch: usize,
 ) -> ReceivedFrame {
-    try_poll_desktop(sender, receiver, report, Duration::from_secs(2)).unwrap_or_else(|| {
-        panic!(
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let frame = receiver.poll_frame(Duration::ZERO).expect("poll frame");
+        sender.poll_feedback().expect("process feedback");
+        if let Some(frame) = frame {
+            assert!(
+                matches!(
+                    frame,
+                    ReceivedFrame::Desktop { frame_id, .. } | ReceivedFrame::Video { frame_id, .. }
+                        if Some(frame_id) == report.frame_id
+                ),
+                "unexpected frame {frame:?}, sent {report:?}"
+            );
+            return frame;
+        }
+        assert!(
+            Instant::now() < deadline,
             "batch={batch} sent={report:?} nacks={} retransmits={} tx_queue={} tx_pool={:?} rx_pool={:?} tx={:?} rx={:?}",
             receiver.nack_requests_sent(),
             sender.nack_retransmits_sent(),
@@ -150,26 +140,9 @@ fn poll_desktop(
             receiver.transport().pool().stats(),
             sender.stats(),
             receiver.stats(),
-        )
-    })
-}
-
-fn is_os_loopback_single_packet_drop(
-    sender: &UspSender,
-    receiver: &UspReceiver,
-    report: &unbezel_stream::SendFrameReport,
-) -> bool {
-    let tx_tel = sender.stats().transport;
-    let rx_tel = receiver.stats().transport;
-    report.packets_sent == 1
-        && sender.transport().tx_queue_len() == 0
-        && receiver.nack_requests_sent() == 0
-        && tx_tel.tx_errors == 0
-        && tx_tel.tx_queue_drops == 0
-        && rx_tel.rx_queue_drops == 0
-        && rx_tel.rx_decrypt_failures == 0
-        && rx_tel.rx_replay_drops == 0
-        && tx_tel.tx_packets > rx_tel.rx_packets
+        );
+        std::thread::yield_now();
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -200,7 +173,7 @@ fn e2e_desktop_hybrid_encrypted_loopback_udp() {
         .expect("send initial desktop keyframe");
     assert!(!init_rep.is_idle);
     assert!(init_rep.wire_bytes > 0);
-    let init_rx = poll_desktop(&mut sender, &mut receiver, init_rep, 0);
+    let init_rx = poll_sent_frame(&mut sender, &mut receiver, init_rep, 0);
     assert!(matches!(init_rx, ReceivedFrame::Desktop { .. }));
     assert_eq!(
         count_pixel_errors(scene.pixels(), receiver.compositor().unwrap().framebuffer()),
@@ -239,7 +212,7 @@ fn e2e_desktop_hybrid_encrypted_loopback_udp() {
         scroll_wire_bytes += rep.wire_bytes;
         total_blits += rep.blit_count;
 
-        let rx = poll_desktop(&mut sender, &mut receiver, rep, i);
+        let rx = poll_sent_frame(&mut sender, &mut receiver, rep, i);
         scroll_e2e_us.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
         assert!(matches!(rx, ReceivedFrame::Desktop { .. }));
         scroll_pixel_errors +=
@@ -251,7 +224,7 @@ fn e2e_desktop_hybrid_encrypted_loopback_udp() {
     let reset_rep = sender
         .send_desktop_frame(scene.view(), &[], monotonic_now_us() as u32)
         .expect("reset scroll_y = 0");
-    let _ = poll_desktop(&mut sender, &mut receiver, reset_rep, scroll_frames + 1);
+    let _ = poll_sent_frame(&mut sender, &mut receiver, reset_rep, scroll_frames + 1);
 
     // 4. Realistic typing (~20 chars/s) + blinking caret + autocomplete popup (60 frames @ 60fps).
     let typing_frames = 60usize;
@@ -278,7 +251,7 @@ fn e2e_desktop_hybrid_encrypted_loopback_udp() {
             typing_idle_frames += 1;
             typing_e2e_us.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
         } else {
-            let rx = poll_desktop(&mut sender, &mut receiver, rep, i);
+            let rx = poll_sent_frame(&mut sender, &mut receiver, rep, i);
             typing_e2e_us.push(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
             assert!(matches!(rx, ReceivedFrame::Desktop { .. }));
         }
@@ -406,10 +379,7 @@ fn e2e_synthetic_multi_slice_video_and_vsync_pll_over_encrypted_udp() {
             rep.parity_packets_sent
         );
 
-        let rx = receiver
-            .poll_frame(Duration::from_secs(2))
-            .expect("poll decoded video frame")
-            .expect("video frame must arrive");
+        let rx = poll_sent_frame(&mut sender, &mut receiver, rep, idx);
         let ReceivedFrame::Video { decoded, .. } = rx else {
             panic!("expected Video frame");
         };
@@ -3056,60 +3026,17 @@ fn run_ultrawide_settle(in_memory: bool) {
     // small <= 24-tile chunks (1 FEC block each!) until all 54x23=1242 tiles settle losslessly!
     let mut settle_batches = 0usize;
     let mut max_blocks_per_tick = 0usize;
-    let mut os_single_pkt_drops = 0usize;
-    let mut needs_keyframe_recovery = false;
     while sender.has_pending_settle() {
         let rep = sender
             .tick_pending_settle(&last_frame)
             .expect("progressive settle tick must succeed")
             .expect("settle tick must emit budgeted chunk");
         assert!(rep.damage_tile_count > 0);
-        if !needs_keyframe_recovery {
-            max_blocks_per_tick = max_blocks_per_tick.max(rep.blocks_sent);
-        }
+        max_blocks_per_tick = max_blocks_per_tick.max(rep.blocks_sent);
         settle_batches += 1;
 
-        if in_memory {
-            poll_desktop(&mut sender, &mut receiver, rep, settle_batches);
-        } else if needs_keyframe_recovery {
-            // After an OS loopback drop of a 1-packet settle batch, advance real USP gap-detection
-            // + REQUEST_KEYFRAME recovery until the receiver commits a clean keyframe.
-            if try_poll_desktop(&mut sender, &mut receiver, rep, Duration::from_millis(250))
-                .is_some()
-            {
-                needs_keyframe_recovery = false;
-            }
-        } else if try_poll_desktop(&mut sender, &mut receiver, rep, Duration::from_millis(400))
-            .is_none()
-        {
-            if is_os_loopback_single_packet_drop(&sender, &receiver, &rep)
-                && os_single_pkt_drops < 2
-            {
-                os_single_pkt_drops += 1;
-                needs_keyframe_recovery = true;
-            } else {
-                poll_desktop(&mut sender, &mut receiver, rep, settle_batches);
-            }
-        }
+        poll_sent_frame(&mut sender, &mut receiver, rep, settle_batches);
         assert!(settle_batches <= 80, "progressive settle failed to finish");
-    }
-
-    if needs_keyframe_recovery {
-        // Complete real USP keyframe recovery if the OS dropped a 1-packet settle chunk right
-        // before settle finished. Uses the already-cached desktop buffer (0 extra GPU readbacks).
-        sender.request_keyframe();
-        let view = unbezel_stream::HybridFrameView::new(
-            &desktop_arc,
-            width,
-            height,
-            HybridPixelFormat::Bgra8,
-        )
-        .expect("recovery desktop view");
-        let rep = sender
-            .send_desktop_frame(view, &[], monotonic_now_us() as u32)
-            .expect("send recovery desktop keyframe");
-        assert!(rep.is_keyframe);
-        poll_desktop(&mut sender, &mut receiver, rep, settle_batches + 1);
     }
 
     assert_eq!(
@@ -3132,12 +3059,10 @@ fn run_ultrawide_settle(in_memory: bool) {
         1,
         "receiver lazy compositor sync must materialize deferred video surface ONLY ONCE"
     );
-    if os_single_pkt_drops == 0 {
-        assert_eq!(
-            max_blocks_per_tick, 1,
-            "every progressive desktop settle chunk must fit in 1 single FEC block"
-        );
-    }
+    assert_eq!(
+        max_blocks_per_tick, 1,
+        "every progressive desktop settle chunk must fit in 1 single FEC block"
+    );
     assert_eq!(
         count_pixel_errors(&desktop_arc, receiver.compositor().unwrap().framebuffer()),
         0,

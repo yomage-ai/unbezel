@@ -15,16 +15,16 @@ use unbezel_stream_transport::{
 };
 
 #[derive(Debug)]
-struct Wire {
+pub(super) struct Wire {
     pool: PacketPool,
-    busy: AtomicBool,
+    pub(super) busy: AtomicBool,
     wait: AtomicU32,
     fail_tail: AtomicBool,
     packets: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Wire {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             pool: PacketPool::new(8, 1500),
             busy: AtomicBool::new(false),
@@ -34,7 +34,7 @@ impl Wire {
         })
     }
 
-    fn drain(&self) -> Vec<Vec<u8>> {
+    pub(super) fn drain(&self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.packets.lock().unwrap())
     }
 }
@@ -675,6 +675,9 @@ fn tlc_encoder_recovery() {
         )
         .unwrap();
         let mut last = (false, false);
+        // The viewer has a complete canvas, and the capture changes one corner.
+        tx.video_regions.tiles_sent();
+        let mut partial = true;
         for op in path.to_string().bytes() {
             last = (false, false);
             let before = tx.video_frames_sent;
@@ -698,6 +701,16 @@ fn tlc_encoder_recovery() {
                 }
             }
             assert_eq!(tx.video_frames_sent, before + u64::from(last.0));
+            // This mode always sends the whole screen, so only a recovery matters here.
+            assert!(!tx.active_hybrid_roi_sent);
+            partial &= !matches!(op, b'3' | b'4');
+            tx.video_regions
+                .set_exact([unbezel_stream_hybrid::tile::Rect::new(0, 0, 8, 8)].into_iter());
+            assert_eq!(
+                !tx.video_regions.plan(128, 64, 16).is_empty(),
+                partial,
+                "only a failed encode or a request ends partial video at {path}"
+            );
             let stats = tx.stats();
             assert_eq!(
                 stats.video_keyframes_sent,
@@ -792,19 +805,24 @@ fn tlc_congestion_loop() {
         // path rate, drain rate and TWCC state must remain network-derived.
         let target = rate * 1000;
         let budget = &mut sender.media_budget;
+        let steady = |delivered_bps| crate::path_budget::PathSample {
+            delivered_bps,
+            overfed: false,
+            queue_us: 0,
+        };
         let now = 1_u64 << 34;
         budget.begin_capture(30);
-        budget.observe(now, 2_100_000, target, 2_000_000, None);
+        budget.observe(now, steady(2_100_000), target, 2_000_000);
         assert_eq!(budget.apply(target), target);
         budget.begin_capture(30);
-        budget.observe(now + 250_000, 2_100_000, target, 2_000_000, None);
+        budget.observe(now + 250_000, steady(2_100_000), target, 2_000_000);
         let limited = budget.apply(target);
         assert!((2_000_000..=target).contains(&limited));
         if target > 2_800_000 {
             assert!(limited < target, "sustained backlog {path}");
         }
         budget.begin_capture(0);
-        budget.observe(now + 1_500_000, target, target, 2_000_000, None);
+        budget.observe(now + 1_500_000, steady(target), target, 2_000_000);
         assert_eq!(budget.apply(target), target);
         assert_eq!(sender.cc.target_bitrate_bps(), rate * 1000, "rate {path}");
         assert_eq!(pacer.target_bps(), pacing * 1000, "pacer {path}");
@@ -815,7 +833,73 @@ fn tlc_congestion_loop() {
                 "overuse {path}"
             );
         }
+        local_link_replay(path);
     });
+}
+
+/// The same trace on an unpaced local link. Delay inside the viewer, which its one-way delay and
+/// warning include, must not lower the rate. Packets waiting on the path must.
+fn local_link_replay(path: u64) {
+    let wire = Wire::new();
+    let mut cfg = config(StreamMode::HybridAdaptive);
+    cfg.cc.profile = unbezel_stream_core::LinkProfile::Auto;
+    cfg.cc.min_bitrate_bps = 2_000_000;
+    cfg.cc.initial_bitrate_bps = 3_200_000;
+    cfg.cc.max_bitrate_bps = 6_400_000;
+    let mut sender = UspSender::with_transport(cfg, wire, None, None).unwrap();
+    let (mut now, mut seq) = (1_u64 << 33, 0_u16);
+    let mut step = |sender: &mut UspSender, viewer_us: i32, path_us: u64, load_pct: u64| {
+        for _ in 0..12 {
+            let bytes = sender.cc.target_bitrate_bps() / 8 / 20 * load_pct / 100;
+            sender.delivery.record(seq, 4, bytes as usize, now);
+            sender.handle_feedback_ack(
+                FeedbackAck {
+                    highest_packet_seq: seq.wrapping_add(3),
+                    echo_capture_ts_us: now as u32,
+                    sack_bitmap: u64::MAX,
+                    owd_gradient_us: viewer_us,
+                    recv_rate_kbps: 1_000,
+                    flags: if viewer_us > 0 {
+                        FeedbackFlags::CONGESTION_WARNING
+                    } else {
+                        FeedbackFlags::NONE
+                    },
+                    ..FeedbackAck::default()
+                },
+                now + 1_000 + path_us,
+            );
+            seq = seq.wrapping_add(4);
+            now += 50_000;
+        }
+        sender.cc.target_bitrate_bps()
+    };
+    step(&mut sender, 0, 0, 95);
+    for op in path.to_string().bytes() {
+        let before = sender.cc.target_bitrate_bps();
+        let (viewer, waiting) = match op {
+            b'2' => (120_000, 0),
+            b'3' => (0, 100_000),
+            b'4' => (120_000, 100_000),
+            _ => (0, 0),
+        };
+        let after = step(&mut sender, viewer, waiting, 95);
+        if waiting == 0 {
+            assert!(after >= before, "local {path}: {before} fell to {after}");
+        } else {
+            assert!(
+                after < before || after == 2_000_000,
+                "local {path}: {before} stayed at {after}"
+            );
+        }
+    }
+    // Light traffic is enough to recover, even while the viewer is busy.
+    for _ in 0..4 {
+        step(&mut sender, 120_000, 0, 20);
+    }
+    assert!(
+        sender.cc.target_bitrate_bps() >= 3_200_000,
+        "local {path} stuck"
+    );
 }
 
 #[test]

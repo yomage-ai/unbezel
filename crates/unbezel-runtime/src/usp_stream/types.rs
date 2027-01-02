@@ -558,11 +558,24 @@ impl WorkerHandle {
     }
 }
 
-pub(super) struct WorkerCountGuard(pub(super) Arc<AtomicUsize>);
+/// Held by every media worker for as long as it runs.
+pub(super) struct WorkerCountGuard {
+    workers: Arc<AtomicUsize>,
+    _fine_timer: unbezel_platform::FineTimerGuard,
+}
+
+impl WorkerCountGuard {
+    pub(super) fn new(workers: Arc<AtomicUsize>) -> Self {
+        Self {
+            workers,
+            _fine_timer: unbezel_platform::FineTimerGuard::acquire(),
+        }
+    }
+}
 
 impl Drop for WorkerCountGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.workers.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

@@ -112,6 +112,9 @@ pub struct TileClassifier {
     rows: u32,
     motion_streak: Vec<u16>,
     was_video: Vec<bool>,
+    // A `was_video` tile the viewer most likely shows sharp already. It only
+    // covers a lost region update, so every visibly lossy tile goes first.
+    recheck: Vec<bool>,
     // Dirty tiles changing from video to text must be covered in full.
     // Keep the pre-classification flag separate from the next frame's state.
     full_damage: Vec<bool>,
@@ -130,6 +133,7 @@ impl TileClassifier {
             rows,
             motion_streak: vec![0u16; total],
             was_video: vec![false; total],
+            recheck: vec![false; total],
             full_damage: vec![false; total],
             still_streak: vec![0u16; total],
             active_video_count: 0,
@@ -147,6 +151,7 @@ impl TileClassifier {
     pub fn reset(&mut self) {
         self.motion_streak.fill(0);
         self.was_video.fill(false);
+        self.recheck.fill(false);
         self.full_damage.fill(false);
         self.still_streak.fill(0);
         self.active_video_count = 0;
@@ -163,7 +168,32 @@ impl TileClassifier {
             return;
         }
         self.was_video.fill(true);
+        self.recheck.fill(false);
         self.still_streak.fill(0);
+        self.active_video_count = self.was_video.len();
+    }
+
+    /// Marks tiles under `regions` as showing lossy video, and every other tile as sharp but
+    /// unconfirmed: the viewer replaces the whole screen if it misses the region update.
+    ///
+    /// Tiles outside `regions` that are still waiting to be sharpened keep their progress.
+    pub fn mark_regions_as_video_for_settle(&mut self, grid: &TileGrid, regions: &[Rect]) {
+        if !self.config.enable_settle_refinement {
+            return;
+        }
+        for idx in 0..self.was_video.len() {
+            let (tx, ty) = (idx as u32 % self.cols, idx as u32 / self.cols);
+            let rect = grid.tile_rect(tx, ty);
+            if regions.iter().any(|region| region.intersects(rect)) {
+                self.recheck[idx] = false;
+                self.still_streak[idx] = 0;
+            } else if !self.was_video[idx] || self.recheck[idx] {
+                // Starting over on every video frame holds rechecks until the video stops.
+                self.recheck[idx] = true;
+                self.still_streak[idx] = 0;
+            }
+        }
+        self.was_video.fill(true);
         self.active_video_count = self.was_video.len();
     }
 
@@ -202,6 +232,7 @@ impl TileClassifier {
                         self.was_video[idx] = true;
                         self.active_video_count += 1;
                     }
+                    self.recheck[idx] = false;
                     self.still_streak[idx] = 0;
                 }
             }
@@ -215,8 +246,21 @@ impl TileClassifier {
         self.active_video_count > 0
     }
 
-    pub(crate) fn may_be_lossy(&self, index: usize) -> bool {
-        self.was_video[index]
+    pub(crate) fn is_lossy(&self, index: usize) -> bool {
+        self.was_video[index] && !self.recheck[index]
+    }
+
+    pub(crate) fn needs_recheck(&self, index: usize) -> bool {
+        self.was_video[index] && self.recheck[index]
+    }
+
+    pub(crate) fn mark_recheck(&mut self, index: usize) {
+        if self.config.enable_settle_refinement && !self.was_video[index] {
+            self.was_video[index] = true;
+            self.recheck[index] = true;
+            self.still_streak[index] = 0;
+            self.active_video_count += 1;
+        }
     }
 
     /// Re-queues tiles intersecting `rect` as immediately ready for `SettleRefine` on the next
@@ -330,6 +374,9 @@ impl TileClassifier {
                 || grid.dirty_tiles().len() > self.config.max_concurrent_settle_dirty_tiles);
         let mut settle_emitted = 0usize;
         let mut next_video_count = 0usize;
+        // Motion elsewhere must not hold rechecks back forever.
+        let hold_rechecks =
+            (0..self.was_video.len()).any(|idx| !dirty_flags[idx] && self.is_lossy(idx));
 
         for ty in 0..grid.rows() {
             let base = (ty as usize) * cols;
@@ -347,7 +394,7 @@ impl TileClassifier {
                             grid,
                             settle_delay,
                             settle_cap,
-                            defer_settle,
+                            defer_settle || (hold_rechecks && self.recheck[idx]),
                             &mut settle_emitted,
                         )
                     {
@@ -391,6 +438,7 @@ impl TileClassifier {
 
                 let class = if is_motion_video {
                     self.was_video[idx] = true;
+                    self.recheck[idx] = false;
                     next_video_count += 1;
                     TileClass::MotionVideo
                 } else {
