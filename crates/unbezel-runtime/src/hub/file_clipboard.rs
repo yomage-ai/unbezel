@@ -88,7 +88,6 @@ impl DeskHubRuntime {
                 p.supports_file_clipboard
                     && !p.session.table_only()
                     && !p.session.is_closed()
-                    && !p.session.connection_path().is_wan()
                     && (p.session.personal_link().is_some() || self.peer_policies.contains_key(id))
             })
             && self.effective_peer_policy(id).relation == PeerRelation::Personal
