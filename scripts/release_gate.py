@@ -19,12 +19,25 @@ def api(path):
     return json.loads(output("gh", "api", path))
 
 
-def run_passed_all_jobs(repo, run, expected_sha):
+def step_passed(jobs, sha, step):
+    return any(j["name"] == "changes" and j["head_sha"] == sha and j["conclusion"] == "success"
+               and any(s["name"] == step and s["conclusion"] == "success" for s in j.get("steps", []))
+               for j in jobs)
+
+
+def run_passed_all_jobs(repo, run, expected_sha, pr_number=None):
     root = f"repos/{repo}/actions"
     print(f"Checking {run['html_url']} ({run['conclusion'] or run['status']})")
     if run["conclusion"] != "success":
         return False
     jobs = api(f"{root}/runs/{run['id']}/jobs?filter=latest&per_page=100")["jobs"]
+    if pr_number is not None:
+        if not step_passed(jobs, expected_sha, f"Verified PR #{pr_number} checkout tree"):
+            print("Missing proof of the tested PR merge tree")
+            return False
+    elif run["event"] == "push" and step_passed(jobs, expected_sha, "Reuse identical-tree PR CI"):
+        # A green lightweight run is never itself evidence of six passing jobs.
+        return green_pr_ci_for_identical_tree(repo, expected_sha)
     if any(
         s.get("name") == "Skip platform checks (docs/metadata-only PR)"
         and s.get("conclusion") == "success"
@@ -72,7 +85,7 @@ def green_pr_ci_for_identical_tree(repo, sha):
         if not pr_runs:
             continue
         latest = max(pr_runs, key=lambda r: r["run_number"])
-        if run_passed_all_jobs(repo, latest, pr_head):
+        if run_passed_all_jobs(repo, latest, pr_head, pr["number"]):
             print(f"Reusing identical-tree PR #{pr.get('number')} CI ({pr_head[:7]} == {sha[:7]} tree {target_tree[:7]})")
             return True
     return False
@@ -147,10 +160,14 @@ def check_release_format(repo, tag, sha):
     subprocess.run([sys.executable, "scripts/fmt_check.py", base], check=True)
 
 
-def check_tag(tag, sha, creating=False):
+def workspace_version(sha):
     manifest = output("git", "show", f"{sha}:Cargo.toml")
     package = manifest.split("[workspace.package]", 1)[1].split("\n[", 1)[0]
-    version = re.search(r'^version\s*=\s*"([^"]+)"', package, re.M).group(1)
+    return re.search(r'^version\s*=\s*"([^"]+)"', package, re.M).group(1)
+
+
+def check_tag(tag, sha, creating=False):
+    version = workspace_version(sha)
     if tag != f"v{version}" or not re.fullmatch(r"v\d+\.\d+\.\d+(?:-[\w.-]+)?", tag):
         raise SystemExit(f"Select tag v{version} for {sha}, got {tag!r}")
     ref = f"refs/tags/{tag}"

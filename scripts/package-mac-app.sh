@@ -58,9 +58,13 @@ else
 fi
 
 echo "[1/3] Building unbezel-app & unbezel-cli v${APP_VERSION} (${PLATFORM_ARCH}, release)..."
-cargo "${CARGO_ARGS[@]}"
+cargo "${CARGO_ARGS[@]}" --locked
 
-APP_DIR="dist/Unbezel.app"
+APP_PARENT="dist"
+if [[ "${UNBEZEL_SPLIT_ARCH:-0}" == "1" ]]; then
+  APP_PARENT="dist/${PLATFORM_ARCH}"
+fi
+APP_DIR="${APP_PARENT}/Unbezel.app"
 rm -rf "${APP_DIR}"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
@@ -250,7 +254,7 @@ if [[ "${MAKE_ARCHIVE}" == "1" ]]; then
   ARCHIVE_PATH="dist/${ARCHIVE_NAME}"
   echo ""
   echo "[+] Creating auto-update archive ${ARCHIVE_PATH}..."
-  COPYFILE_DISABLE=1 tar -C dist -czf "${ARCHIVE_PATH}" Unbezel.app
+  COPYFILE_DISABLE=1 tar -czf "${ARCHIVE_PATH}" -C "${APP_PARENT}" Unbezel.app
   shasum -a 256 "${ARCHIVE_PATH}" > "${ARCHIVE_PATH}.sha256"
   ls -lh "${ARCHIVE_PATH}"
   cat "${ARCHIVE_PATH}.sha256"

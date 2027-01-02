@@ -26,18 +26,51 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       code: ${{ steps.pr_filter.outputs.code || steps.non_pr_filter.outputs.code }}
+      reuse: ${{ steps.plan.outputs.reuse }}
     steps:
-      - name: Always run full checks on push and manual runs
-        id: non_pr_filter
-        if: github.event_name != 'pull_request'
-        run: echo "code=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v7
-        if: github.event_name == 'pull_request'
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check the tested tree and release intent
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+        run: python3 scripts/ci_plan.py
+      - name: "Verified PR #${{ github.event.pull_request.number }} checkout tree"
+        if: github.event_name == 'pull_request' && steps.plan.outputs.same == 'true'
+        run: git rev-parse 'HEAD^{tree}'
+      - uses: dtolnay/rust-toolchain@1.100.1
+        if: steps.plan.outputs.reuse == 'true'
+        with:
+          components: rustfmt
+      - name: Check rustfmt on changed Rust files
+        if: steps.plan.outputs.reuse == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base="$(python3 scripts/ci_base.py)"
+          if [[ "$base" == --all ]]; then
+            ./scripts/fmt-check.sh --all
+          else
+            ./scripts/fmt-check.sh --base "$base"
+          fi
+      - name: Reuse identical-tree PR CI
+        if: github.event_name == 'push' && steps.plan.outputs.reuse == 'true'
+        run: echo "Reusing full PR CI for $GITHUB_SHA"
+      - name: Request automatic release
+        if: github.event_name == 'push' && steps.plan.outputs.tag != ''
+        run: echo "Release requested for $GITHUB_SHA"
+      - name: Run full checks on non-reusable pushes and manual runs
+        id: non_pr_filter
+        if: github.event_name != 'pull_request'
+        run: echo "code=true" >> "$GITHUB_OUTPUT"
       - name: Classify pull request file changes
         id: pr_filter
         if: github.event_name == 'pull_request'
@@ -66,9 +99,15 @@ jobs:
           echo "PR changes require full platform CI: ${code} (${#files[@]} file(s))"
 
   audit:
+    needs: changes
+    # A failed plan must fail a required check even if other dependent jobs skip.
+    if: "!cancelled() && (needs.changes.result != 'success' || github.event_name != 'push' || needs.changes.outputs.reuse != 'true')"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Require successful CI planning
+        if: needs.changes.result != 'success'
+        run: exit 1
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -81,10 +120,13 @@ jobs:
           command-arguments: advisories licenses bans sources
 
   verify-usp:
+    needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.reuse != 'true'
     uses: ./.github/workflows/usp.yml
 
   checks-linux:
     needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.reuse != 'true'
     permissions:
       contents: read
       actions: read
@@ -132,6 +174,7 @@ jobs:
 
   checks-windows:
     needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.reuse != 'true'
     runs-on: ${{ needs.changes.outputs.code == 'true' && 'windows-latest' || 'ubuntu-latest' }}
     timeout-minutes: 60
     steps:
@@ -157,6 +200,7 @@ jobs:
 
   checks-macos:
     needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.reuse != 'true'
     # PRs always run on GitHub-hosted macOS runners for isolation; trusted post-merge pushes
     # to `main` default to the self-hosted Mac mini to avoid hosted ARM64 queue stalls.
     runs-on: ${{ needs.changes.outputs.code != 'true' && 'ubuntu-latest' || inputs.macos_runner || (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'unbezel-macmini') || 'macos-15' }}
@@ -233,6 +277,7 @@ jobs:
 
   checks-android:
     needs: changes
+    if: github.event_name != 'push' || needs.changes.outputs.reuse != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
